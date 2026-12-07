@@ -6,14 +6,17 @@ export function subagentLabel(thread){
   return agent?`子代理 · ${agent.nickname||agent.role||agent.task||'未命名'}`:thread.title;
 }
 export function subagentRunning(thread){return ['running','starting'].includes(thread.status)||thread.goal?.status==='active';}
-export function conversationRunningAgents(threads,threadId){
+export function conversationDescendantAgents(threads,threadId){
   const children=new Map();
   for(const thread of threads)if(thread.subagent){const siblings=children.get(thread.subagent.parentThreadId)||[];siblings.push(thread);children.set(thread.subagent.parentThreadId,siblings);}
   const descendants=new Set([threadId]),pending=[threadId];
   while(pending.length)for(const child of children.get(pending.pop())||[])if(!descendants.has(child.id)){descendants.add(child.id);pending.push(child.id);}
   descendants.delete(threadId);
   const seen=new Set();
-  return threads.filter(thread=>{if(seen.has(thread.id))return false;seen.add(thread.id);return descendants.has(thread.id)&&subagentRunning(thread);});
+  return threads.filter(thread=>{if(seen.has(thread.id))return false;seen.add(thread.id);return descendants.has(thread.id);});
+}
+export function conversationRunningAgents(threads,threadId){
+  return conversationDescendantAgents(threads,threadId).filter(subagentRunning);
 }
 export function sidebarInactiveAgents(threads,query=''){
   const parents=new Map(threads.map(thread=>[thread.id,thread])),seen=new Set(),search=query.trim().toLowerCase();
@@ -22,6 +25,7 @@ export function sidebarInactiveAgents(threads,query=''){
     return thread.subagent&&!subagentRunning(thread)&&`${subagentLabel(thread)} ${thread.subagent.role||''} ${thread.subagent.task||''} ${thread.title||''} ${thread.projectPath||''} ${parents.get(thread.subagent.parentThreadId)?.title||''}`.toLowerCase().includes(search);
   });
 }
+/** Same ordering as the server cursor: newest first, id breaks second ties. */
 export function conversationParent(threads,threadId){
   const current=threads.find(thread=>thread.id===threadId),id=current?.subagent?.parentThreadId;
   if(!id||id===threadId)return null;
@@ -36,4 +40,14 @@ export function threadFamilyRunning(thread,children){
   const pending=[thread],seen=new Set();
   while(pending.length){const row=pending.pop();if(seen.has(row.id))continue;seen.add(row.id);if(row.status==='running')return true;pending.push(...(children.get(row.id)||[]));}
   return false;
+}
+/** Newest first with the id breaking same-second ties, matching the server
+ * cursor so client-side merging never reorders a page. */
+export function compareSubagentHistory(left,right){
+  return String(right.updatedAt||'').localeCompare(String(left.updatedAt||''))||String(right.id).localeCompare(String(left.id));
+}
+export function mergeSubagentHistory(existing,incoming){
+  const rows=new Map(existing.map(thread=>[thread.id,thread]));
+  for(const thread of incoming)if(!rows.has(thread.id))rows.set(thread.id,thread);
+  return [...rows.values()].sort(compareSubagentHistory);
 }

@@ -3,8 +3,9 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {parse} from 'smol-toml';
 import {randomUUID} from 'node:crypto';
-import {resolveRollout,rolloutTail} from './rollout-reader.mjs';
+import {resolveRollout} from './rollout-reader.mjs';
 import {nativeSessionTitle} from './native-speed.mjs';
+import {SessionListIndex,stateFingerprint} from './session-list-index.mjs';
 
 const subagentSources=['subAgent','subAgentReview','subAgentCompact','subAgentThreadSpawn','subAgentOther'];
 function sourceFilter(source){if(!['interactive','subagent'].includes(source))throw new Error('会话来源无效');return source==='subagent'?{sourceKinds:subagentSources}:{};}
@@ -14,39 +15,51 @@ function sessionFile(home,thread){
   if(!thread.path)return null;
   try{const file=resolveRollout(thread.path),normalize=p=>process.platform==='win32'?p.toLowerCase():p;
     const allowed=['sessions','archived_sessions'].some(name=>{const root=path.join(home,name);return fs.existsSync(root)&&normalize(file).startsWith(normalize(fs.realpathSync(root)+path.sep));});
-    if(!allowed)return null;const stat=fs.statSync(file);return stat.isFile()?{file,bytes:stat.size}:null;
+    if(!allowed)return null;const stat=fs.statSync(file);return stat.isFile()?{file,bytes:stat.size,mtimeMs:stat.mtimeMs}:null;
   }catch{return null;}
 }
 const threadTitle=t=>nativeSessionTitle({...t,agent_nickname:t.agentNickname||t.agent_nickname,agent_role:t.agentRole||t.agent_role,agent_path:t.agentPath||t.agent_path});
 const numericFilter=(value,label,max)=>{const n=Number(value||0);if(!Number.isFinite(n)||n<0||n>max)throw new Error(label+'无效');return n;};
 
-const compressedActivityCache=new Map();
 function tailActivity(bytes){
   const lines=bytes.toString('utf8').split('\n');
   for(let i=lines.length-1;i>=0;i--){let v;try{v=JSON.parse(lines[i]);}catch{continue;}if(v.type!=='event_msg')continue;if(v.payload?.type==='task_started')return 'inProgress';if(['task_complete','turn_aborted'].includes(v.payload?.type))return 'idle';}
   return 'unknown';
 }
-export function sessionActivity(home,thread){
+const activityCache=new Map();
+// Read back-to-front in growing chunks: most sessions resolve in the first 64 KB
+// instead of pulling half a megabyte out of every log on the page.
+function tailScan(file,size){
+  let fd;
+  try{
+    fd=fs.openSync(file,'r');
+    for(const chunk of [64*1024,256*1024,512*1024]){
+      const length=Math.min(size,chunk),bytes=Buffer.alloc(length);
+      fs.readSync(fd,bytes,0,length,size-length);
+      const value=tailActivity(bytes);
+      if(value!=='unknown')return value;
+      if(length===size)return 'unknown';
+    }
+    return 'unknown';
+  }catch{return 'unknown';}finally{if(fd!==undefined)fs.closeSync(fd);}
+}
+export function sessionActivity(home,thread,resolved){
   if(['inProgress','active'].includes(thread.status?.type))return 'inProgress';
   if(thread.status?.type==='idle')return 'idle';
-  const resolved=sessionFile(home,thread);if(!resolved)return 'unknown';
-  const {file}=resolved;
-  if(file.endsWith('.jsonl.zst'))return compressedActivity(file);
-  let fd;
-  try{fd=fs.openSync(file,'r');const size=fs.fstatSync(fd).size,bytes=Buffer.alloc(Math.min(size,512*1024));fs.readSync(fd,bytes,0,bytes.length,size-bytes.length);return tailActivity(bytes);}
-  catch{return 'unknown';}finally{if(fd!==undefined)fs.closeSync(fd);}
+  const entry=resolved||sessionFile(home,thread);if(!entry)return 'unknown';
+  const {file,bytes,mtimeMs}=entry;
+  // Codex only compacts rollouts after the session stops. Decompressing a
+  // multi-GB archive just to read its last line made the first list load take
+  // tens of seconds; the archive itself is enough to know the turn is over.
+  if(file.endsWith('.jsonl.zst'))return 'idle';
+  const stamp=bytes+':'+mtimeMs;
+  const cached=activityCache.get(file);
+  if(cached&&cached.stamp===stamp&&cached.expires>Date.now())return cached.value;
+  const value=tailScan(file,bytes);
+  if(activityCache.size>=500)activityCache.delete(activityCache.keys().next().value);
+  activityCache.set(file,{stamp,value,expires:Date.now()+60000});
+  return value;
 }
-async function compressedActivity(file){
-  try{
-    const stat=fs.statSync(file),stamp=JSON.stringify([stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs]);
-    const cached=compressedActivityCache.get(file);if(cached?.stamp===stamp&&cached.expires>Date.now())return cached.value;
-    const value=tailActivity(await rolloutTail(file)),after=fs.statSync(file);
-    if(JSON.stringify([after.dev,after.ino,after.size,after.mtimeMs,after.ctimeMs])!==stamp)return 'unknown';
-    if(compressedActivityCache.size>=200)compressedActivityCache.delete(compressedActivityCache.keys().next().value);
-    compressedActivityCache.set(file,{stamp,value,expires:Date.now()+60000});return value;
-  }catch{return 'unknown';}
-}
-
 class NativeClient {
   constructor(home){this.home=home;this.pending=new Map();this.seq=0;this.buffer='';this.closed=false;}
   async start(){
@@ -67,10 +80,12 @@ class NativeClient {
   close(){this.fail(new Error('会话连接已关闭'));this.child?.stdin.end();this.child?.kill();}
 }
 export class SessionService {
-  constructor(home,{clientFactory=async()=>new NativeClient(home).start(),idleMs=30000,useStateDbOnly}={}){
+  constructor(home,{clientFactory=async()=>new NativeClient(home).start(),idleMs=Number(process.env.LOCAL_CONSOLE_SESSION_IDLE_MS||600000),useStateDbOnly,listIndexFile}={}){
     this.home=home;this.factory=clientFactory;this.idleMs=idleMs;this.mutating=false;this.queue=Promise.resolve();this.plans=new Map();this.closed=false;
+    this.listCache=new Map();this.listPending=new Map();
     // Existing Desktop state is authoritative; fresh test/CLI homes still need initial log discovery.
     this.useStateDbOnly=useStateDbOnly??(fs.existsSync(home)&&fs.readdirSync(home).some(n=>/^state_\d+\.sqlite$/.test(n)));
+    this.listIndex=new SessionListIndex(listIndexFile||path.join(home,'codexmate','local-console','session-list-index.json'));
   }
   listParams(params){return {...params,...(this.useStateDbOnly?{useStateDbOnly:true}:{})};}
   use(fn){
@@ -83,13 +98,25 @@ export class SessionService {
   }
   close(){this.closed=true;clearTimeout(this.idleTimer);this.client?.close();this.client=null;this.plans.clear();}
   async describe(thread,{archived=false,selected=false}={}){
-    const file=sessionFile(this.home,thread),activity=await sessionActivity(this.home,thread);
+    const file=sessionFile(this.home,thread),activity=await sessionActivity(this.home,thread,file);
     return {id:thread.id,title:threadTitle(thread),cwd:thread.cwd||'',createdAt:thread.createdAt,updatedAt:thread.updatedAt,status:archived?'archived':activity,activity,archived,pinned:!!thread.isPinned,isSubagent:isSubagent(thread),agentRole:thread.agentRole||null,logBytes:file?.bytes??null,selected};
   }
   async list({archived=false,cursor=null,search='',source='interactive',cwd='',olderThanDays=0,minBytes=0,onlyIdle=false}={}){
     if(typeof search!=='string'||search.length>200||cursor&&typeof cursor!=='string'||typeof cwd!=='string'||cwd.length>2000||typeof onlyIdle!=='boolean')throw new Error('会话查询参数无效');
     olderThanDays=numericFilter(olderThanDays,'保留天数',36500);minBytes=numericFilter(minBytes,'日志大小',1e12);const sources=sourceFilter(source),cutoff=Date.now()/1000-olderThanDays*86400;
-    return this.use(async c=>{
+    // Same page visited twice in a row (tab switch, back/forward) must not pay the
+    // app-server round trip again; 5 s is short enough that archives still show up.
+    const cacheKey=JSON.stringify([archived,cursor,search,source,cwd,olderThanDays,minBytes,onlyIdle]);
+    const cached=this.listCache.get(cacheKey);
+    if(cached&&cached.expires>Date.now())return cached.value;
+    const fingerprint=this.useStateDbOnly?stateFingerprint(this.home):'';
+    if(fingerprint){
+      const indexed=this.listIndex.get(cacheKey,fingerprint);
+      if(indexed){this.rememberList(cacheKey,indexed);return indexed;}
+    }
+    const inflight=this.listPending.get(cacheKey);
+    if(inflight)return inflight;
+    const promise=this.use(async c=>{
       const visited=new Set();let next=cursor;
       for(let page=0;page<100;page++){
         if(visited.has(next))throw new Error('会话分页未前进');visited.add(next);
@@ -100,6 +127,18 @@ export class SessionService {
         if(threads.length||!next||page===99)return {threads,nextCursor:next,projects:[...new Set(all.map(t=>t.cwd).filter(Boolean))],pageLogBytes:threads.reduce((sum,t)=>sum+(t.logBytes||0),0),unknownSizes:threads.filter(t=>t.logBytes==null).length};
       }
     });
+    this.listPending.set(cacheKey,promise);
+    try{
+      const value=await promise;
+      // Do not persist a page if the source changed while it was being read.
+      if(fingerprint&&fingerprint===stateFingerprint(this.home))this.listIndex.put(cacheKey,fingerprint,value);
+      this.rememberList(cacheKey,value);
+      return value;
+    }finally{this.listPending.delete(cacheKey);}
+  }
+  rememberList(key,value){
+    if(this.listCache.size>=32)this.listCache.delete(this.listCache.keys().next().value);
+    this.listCache.set(key,{value,expires:Date.now()+5000});
   }
   validateIds(ids){if(!Array.isArray(ids)||!ids.length||ids.length>30||ids.some(id=>typeof id!=='string'||!/^[a-zA-Z0-9_-]{8,100}$/.test(id)))throw new Error('请选择 1–30 个有效会话');return [...new Set(ids)];}
   async archivedMatches(c,ids,source='interactive'){
@@ -158,6 +197,7 @@ export class SessionService {
     });
   }
   async change(ids,action,{source='interactive',planId}={}){
+    this.listCache.clear();this.listIndex.clear();
     const unique=this.validateIds(ids);if(!['archive','restore','delete'].includes(action))throw new Error('不支持该清理方式');sourceFilter(source);
     if(this.mutating)throw new Error('另一批会话操作正在执行');this.mutating=true;
     try{return await this.use(async c=>{

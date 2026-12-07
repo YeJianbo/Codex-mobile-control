@@ -2,7 +2,7 @@ package com.localcodex.control
 
 internal enum class ModelServiceIssue { QUOTA, CAPACITY }
 
-data class ModelServiceNotice(val kind:String,val title:String,val message:String,val threadId:String="",val quotaSnapshot:Boolean=false)
+data class ModelServiceNotice(val kind:String,val title:String,val message:String,val threadId:String="",val quotaSnapshot:Boolean=false,val quotaKeys:Set<String> = emptySet())
 
 internal fun modelServiceIssue(message:String):ModelServiceIssue? {
     val text=message.lowercase()
@@ -51,10 +51,18 @@ internal fun quotaWindowNotice(windows:List<NativeQuotaWindow>,nowSeconds:Long,c
 }
 
 /** 同一轮的重复错误只提醒一次；历史回放不触发提醒。 */
-internal class ModelServiceNoticeTracker {
+internal class ModelServiceNoticeTracker(dismissedQuota:Set<String> = emptySet(),private val saveDismissedQuota:(Set<String>)->Unit = {}) {
     private val rounds=linkedMapOf<String,MutableSet<ModelServiceIssue>>()
     private val seen=linkedSetOf<String>()
     private val quotaWarnings=mutableMapOf<String,Set<String>>()
+    private val dismissedQuota=LinkedHashSet(dismissedQuota)
+
+    fun dismiss(notice:ModelServiceNotice?){
+        if(notice==null||notice.quotaKeys.isEmpty())return
+        dismissedQuota.addAll(notice.quotaKeys)
+        while(dismissedQuota.size>256)dismissedQuota.remove(dismissedQuota.first())
+        saveDismissedQuota(dismissedQuota.toSet())
+    }
 
     fun accept(event:ChatEvent):ModelServiceNotice? {
         if(event.replayed)return null
@@ -74,10 +82,13 @@ internal class ModelServiceNoticeTracker {
         val known=windows.filter{it.remainingPercent?.isFinite()==true}
         if(known.isEmpty())return null
         val low=known.filter{it.remainingPercent!!<=LOW_QUOTA_PERCENT&&(it.resetsAt==null||it.resetsAt>nowSeconds)}
-        val keys=low.map{"${it.name}:${it.durationMins}:${it.resetsAt}:${if(it.remainingPercent!!<=0)"empty" else "low"}"}.toSet()
+        fun prefix(window:NativeQuotaWindow)="$harness|${window.name}:${window.durationMins}:"
+        val keys=low.map{prefix(it)+"${it.resetsAt}:${if(it.remainingPercent!!<=0)"empty" else "low"}"}.toSet()
         val previous=quotaWarnings[harness].orEmpty()
-        val unknown=windows.filter{it.remainingPercent?.isFinite()!=true}.map{"${it.name}:${it.durationMins}:"}
-        quotaWarnings[harness]=keys+previous.filter{key->unknown.any{key.startsWith(it)}}
-        return if((keys-previous).isNotEmpty())quotaWindowNotice(windows,nowSeconds,credits,unlimitedCredits) else null
+        // Missing windows are not recovery. Only a fresh known value replaces
+        // that window's warning state; other windows retain their history.
+        val observed=known.map(::prefix)
+        quotaWarnings[harness]=keys+previous.filter{key->observed.none{key.startsWith(it)}}
+        return if((keys-previous-dismissedQuota).isNotEmpty())quotaWindowNotice(windows,nowSeconds,credits,unlimitedCredits)?.copy(quotaKeys=keys) else null
     }
 }

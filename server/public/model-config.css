@@ -1,0 +1,94 @@
+/* Model config section (settings page). Namespaced under .mc9-*; reuses the
+   console theme tokens from console.css so light/dark both come for free. */
+
+.mc9-section { display: flex; flex-direction: column; gap: 14px; }
+.mc9-hint { margin: 0; font-size: var(--text-sm); }
+.mc9-guide { margin: 0 0 4px; font-size: var(--text-sm); }
+.mc9-status { display: flex; flex-direction: column; gap: 6px; }
+.mc9-status p { margin: 0; font-size: var(--text-sm); }
+.mc9-loaded { color: var(--muted); }
+.mc9-error { margin: 4px 0; color: var(--danger); font-size: var(--text-sm); }
+.mc9-notice { margin: 4px 0; color: var(--ink); font-size: var(--text-sm); }
+.mc9-outcome { margin-top: 6px; }
+
+.mc9-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.mc9-tab {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 7px 14px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+  font-size: var(--text-sm);
+}
+.mc9-tab:hover { background: var(--accent-soft); }
+.mc9-tab.active { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+.mc9-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+.mc9-dot.pending { background: var(--tone-999999, #999); }
+.mc9-tab.unavailable { opacity: .6; }
+
+.mc9-body { display: flex; flex-direction: column; gap: 14px; }
+.mc9-card {
+  display: flex; flex-direction: column; gap: 10px;
+  border: 1px solid var(--line); border-radius: var(--radius-card);
+  background: var(--surface); padding: 14px 16px;
+}
+.mc9-card-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
+.mc9-card-head strong { font-size: var(--text-ui); }
+.mc9-badges { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.mc9-badge {
+  font-size: 12px; padding: 2px 9px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--ink);
+}
+.mc9-badge-warn { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.mc9-badge-soft { background: transparent; border: 1px solid var(--line); color: var(--muted); }
+.mc9-meta { font-size: var(--text-xs); word-break: break-all; }
+.mc9-default-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+
+.mc9-rows { display: flex; flex-direction: column; }
+.mc9-row { border-top: 1px solid var(--line); padding: 9px 0; }
+.mc9-row:first-child { border-top: 0; }
+.mc9-row-main { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.mc9-row-toggle {
+  flex: 1 1 260px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  text-align: left; padding: 2px 0; min-width: 0;
+}
+.mc9-row-toggle:hover { opacity: .85; }
+.mc9-row-title { font-weight: 600; display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.mc9-row-id { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.mc9-row-static { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.mc9-row.unavailable .mc9-row-title { color: var(--muted); }
+.mc9-tag {
+  font-size: 11px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted); font-weight: 400;
+}
+.mc9-tag-accent { border-color: transparent; background: var(--accent-soft); color: var(--ink); }
+
+.mc9-pills { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.mc9-pill {
+  font-size: 12px; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--ink); white-space: nowrap;
+}
+.mc9-pill.mc9-inherit { border-style: dashed; color: var(--muted); }
+.mc9-pill-warn { border-color: var(--danger); color: var(--danger); border-style: dashed; }
+
+.mc9-switch { display: inline-flex; align-items: center; gap: 7px; font-size: var(--text-sm); color: var(--muted); }
+.mc9-switch input { width: 18px; height: 18px; padding: 0; }
+
+.mc9-editor {
+  margin-top: 8px; padding: 12px; border-radius: var(--radius-control);
+  background: var(--accent-soft); display: flex; flex-direction: column; gap: 8px;
+}
+.mc9-field-note { margin: 4px 0 0; font-size: 12px; }
+
+@media (max-width: 480px) {
+  .mc9-default-grid { grid-template-columns: 1fr; }
+  .mc9-card { padding: 12px; }
+  .mc9-row-main { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .mc9-row-toggle { width: 100%; }
+  .mc9-switch { align-self: flex-end; }
+  .mc9-button-row .button, .mc9-editor .button-row .button { flex: 1 1 auto; }
+}
+
+/* Model search filter (chat dialog shares the matching algorithm). */
+.mc9-search { width: 100%; min-height: 40px; margin: 10px 0 2px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); color: inherit; font-size: 14px; }
+.mc9-row[hidden] { display: none; }
+.mc9-card[hidden] { display: none; }
+.mc9-filter-empty { padding: 12px 2px; }

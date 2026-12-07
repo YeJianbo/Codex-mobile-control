@@ -6,15 +6,25 @@ test('agent routing never changes an existing Codex thread',()=>{
   assert.equal(threadAgent('01a07e7c-abc'),'codex');
   assert.equal(threadAgent('claude-123'),'claude');
 });
-test('AGY streams public text and tool lifecycle, excluding internal steps',()=>{
-  assert.deepEqual(agentUpdates('antigravity',{event:'step_update',step_update:{step_type:'thinking',text_delta:'hidden'}}),[]);
-  assert.equal(agentUpdates('antigravity',{event:'step_update',step_update:{step_type:'agent_response',step_index:3,text_delta:'hello'}})[0].text,'hello');
-  assert.deepEqual(agentUpdates('antigravity',{event:'step_update',step_update:{step_type:'tool',step_index:4,state:'DONE',tool_name:'read',tool_info:{output:'value'}}}).map(e=>e.kind),['tool','output','complete']);
+test('AGY streams public text, thinking, and tool lifecycle without cross-contamination',()=>{
+  const delta=agentUpdates('antigravity',{event:'step_update',step_update:{step_type:'thinking',step_index:2,thinking_delta:'plan step'}});
+  assert.deepEqual(delta,[{kind:'reasoning',id:'2',text:'plan step'}]);
+  const snap=agentUpdates('antigravity',{event:'step_update',step_update:{step_type:'thinking',step_index:2,thinking:'plan step full'}});
+  assert.deepEqual(snap,[{kind:'reasoning',id:'2',text:'plan step full',snapshot:true}]);
+  const statusOnly=agentUpdates('antigravity',{event:'step_update',step_update:{step_type:'thinking',step_index:2,state:'ACTIVE'}});
+  assert.deepEqual(statusOnly,[{kind:'reasoning',id:'2',text:'',status:'running',name:'正在思考'}]);
+  const mixed=agentUpdates('antigravity',{event:'step_update',step_update:{step_type:'agent_response',step_index:3,thinking_delta:'thought ',text_delta:'hello'}});
+  assert.deepEqual(mixed,[{kind:'reasoning',id:'3',text:'thought '},{kind:'text',id:'3',text:'hello'}]);
+  const tool=agentUpdates('antigravity',{event:'step_update',step_update:{step_type:'tool',step_index:4,state:'DONE',tool_name:'read',tool_info:{output:'value'}}});
+  assert.deepEqual(tool.map(e=>e.kind),['tool','output','complete']);
 });
 test('Claude and Grok messages preserve tool ids and failures without exposing thinking',()=>{
   for(const agent of ['claude','grok']){
     const events=agentUpdates(agent,{type:'assistant',message:{id:'m',content:[{type:'thinking',thinking:'hidden'},{type:'text',text:'visible'},{type:'tool_use',id:'t',name:'Read',input:{path:'a'}}]}});
-    assert.equal(events.length,2);assert.equal(events[1].id,'t');
+    // Thinking is its own collapsed stream, not answer text: both clients keep
+    // it in a separate 思考 row. It must never be folded into message.delta.
+    assert.deepEqual(events.map(event=>event.kind),['reasoning','text','tool']);
+    assert.equal(events[0].text,'hidden');assert.equal(events[2].id,'t');
     assert.equal(agentUpdates(agent,{type:'result',is_error:true,result:'denied'})[0].error,true);
   }
 });

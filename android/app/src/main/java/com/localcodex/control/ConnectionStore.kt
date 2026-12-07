@@ -1,16 +1,157 @@
 package com.localcodex.control
 
 import android.content.Context
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
-class ConnectionStore(context: Context) {
-    private val prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
+enum class CredentialStorageStatus {
+    ENCRYPTED,
+    MIGRATED,
+    KEYSTORE_UNAVAILABLE,
+    TEMPORARY_IN_MEMORY,
+}
+
+class ConnectionStore internal constructor(
+    private val prefs: SharedPreferences,
+    private val securePrefs: SharedPreferences?,
+    private val keystoreErrorKind: String = "",
+) {
+    constructor(context: Context) : this(
+        prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE),
+        securePrefsAndError = openSecurePrefs(context),
+    )
+
+    private constructor(prefs: SharedPreferences, securePrefsAndError: Pair<SharedPreferences?, String>) : this(
+        prefs = prefs,
+        securePrefs = securePrefsAndError.first,
+        keystoreErrorKind = securePrefsAndError.second,
+    )
+
+    companion object {
+        private fun openSecurePrefs(context: Context): Pair<SharedPreferences?, String> {
+            return try {
+                val masterKey = MasterKey.Builder(context)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    context,
+                    "secure_connection",
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+                ) to ""
+            } catch (first: Exception) {
+                try {
+                    context.deleteSharedPreferences("secure_connection")
+                    val masterKey = MasterKey.Builder(context)
+                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                        .build()
+                    EncryptedSharedPreferences.create(
+                        context,
+                        "secure_connection",
+                        masterKey,
+                        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+                    ) to ""
+                } catch (second: Exception) {
+                    null to second.javaClass.simpleName
+                }
+            }
+        }
+    }
+
+    private val temporarySecrets = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var storageStatusValue: CredentialStorageStatus =
+        if (securePrefs != null) CredentialStorageStatus.ENCRYPTED else CredentialStorageStatus.KEYSTORE_UNAVAILABLE
     private val sidebarWrites=Mutex()
+
+    fun storageStatus(): CredentialStorageStatus = storageStatusValue
+    fun storageErrorKind(): String = keystoreErrorKind
+    fun hasLegacyPlaintextSecret(): Boolean =
+        !prefs.getString("token", null).isNullOrEmpty() || !prefs.getString("remotePassword", null).isNullOrEmpty()
+
+    // Token and remote password migrate from plaintext prefs only after verified
+    // encrypted write+readback succeeds. Keystore failures keep secrets in RAM
+    // only or surface a clear re-bind / temporary status without plaintext writes.
+    private fun secureSecret(key:String):String{
+        temporarySecrets[key]?.let { return it }
+        val secureStore = securePrefs
+        if (secureStore != null) {
+            val secure = runCatching { secureStore.getString(key, null) }.getOrNull()
+            if (secure != null) {
+                if (prefs.contains(key)) {
+                    prefs.edit().remove(key).apply()
+                }
+                return secure
+            }
+            val legacy = prefs.getString(key, null) ?: return ""
+            val verified = runCatching {
+                secureStore.edit().putString(key, legacy).commit() &&
+                    secureStore.getString(key, null) == legacy
+            }.getOrDefault(false)
+            if (verified) {
+                prefs.edit().remove(key).commit()
+                storageStatusValue = CredentialStorageStatus.MIGRATED
+                return legacy
+            }
+            // Do not erase the old credential when encrypted persistence cannot verify the write.
+            temporarySecrets[key] = legacy
+            storageStatusValue = CredentialStorageStatus.TEMPORARY_IN_MEMORY
+            return legacy
+        }
+        val legacy = prefs.getString(key, null)
+        if (!legacy.isNullOrEmpty()) {
+            temporarySecrets[key] = legacy
+            storageStatusValue = CredentialStorageStatus.KEYSTORE_UNAVAILABLE
+            return legacy
+        }
+        storageStatusValue = CredentialStorageStatus.KEYSTORE_UNAVAILABLE
+        return ""
+    }
+
+    private fun writeSecret(key:String,value:String){
+        if (value.isEmpty()) {
+            temporarySecrets.remove(key)
+            securePrefs?.let { runCatching { it.edit().remove(key).commit() } }
+            prefs.edit().remove(key).commit()
+            storageStatusValue = if (securePrefs != null) CredentialStorageStatus.ENCRYPTED else CredentialStorageStatus.KEYSTORE_UNAVAILABLE
+            return
+        }
+        val secureStore = securePrefs
+        if (secureStore != null) {
+            val verified = runCatching {
+                secureStore.edit().putString(key, value).commit() &&
+                    secureStore.getString(key, null) == value
+            }.getOrDefault(false)
+            if (verified) {
+                temporarySecrets.remove(key)
+                if (prefs.contains(key)) {
+                    prefs.edit().remove(key).commit()
+                }
+                storageStatusValue = CredentialStorageStatus.ENCRYPTED
+                return
+            }
+        }
+        // Never silently downgrade new secrets into plaintext SharedPreferences.
+        temporarySecrets[key] = value
+        storageStatusValue = CredentialStorageStatus.TEMPORARY_IN_MEMORY
+    }
+
+    fun clearCredentials() {
+        temporarySecrets.clear()
+        securePrefs?.let { runCatching { it.edit().remove("token").remove("remotePassword").commit() } }
+        prefs.edit().remove("token").remove("remotePassword").commit()
+        storageStatusValue = if (securePrefs != null) CredentialStorageStatus.ENCRYPTED else CredentialStorageStatus.KEYSTORE_UNAVAILABLE
+    }
 
     fun route():ConnectionRoute=runCatching{ConnectionRoute.valueOf(prefs.getString("route","AUTO")!!)}.getOrDefault(ConnectionRoute.AUTO)
     fun saveRoute(route:ConnectionRoute){prefs.edit().putString("route",route.name).apply()}
@@ -21,6 +162,11 @@ class ConnectionStore(context: Context) {
     internal fun sidebar(baseUrl:String,agent:String,fingerprint:String):NativeSidebarSnapshot?=runCatching{
         prefs.getString(sidebarKey(baseUrl,agent,fingerprint),null)?.let{NativeSidebarSnapshot.decode(it)}
     }.getOrNull()
+    // Decoding a large cached snapshot must not run on the UI thread (A3);
+    // the stored JSON is read here and parsed on Dispatchers.Default.
+    internal suspend fun sidebarAsync(baseUrl:String,agent:String,fingerprint:String):NativeSidebarSnapshot?=withContext(Dispatchers.Default){
+        sidebar(baseUrl,agent,fingerprint)
+    }
     internal suspend fun saveSidebar(baseUrl:String,agent:String,fingerprint:String,snapshot:NativeSidebarSnapshot){
         if(baseUrl.isBlank())return
         val key=sidebarKey(baseUrl,agent,fingerprint);val ownerToken=token()
@@ -32,6 +178,8 @@ class ConnectionStore(context: Context) {
         }
     }
 
+    internal suspend fun modelsAsync(baseUrl: String): List<NativeModel> = withContext(Dispatchers.Default){ models(baseUrl) }
+
     fun models(baseUrl: String): List<NativeModel> = runCatching {
         val rows = JSONArray(prefs.getString("models:${baseUrl.trimEnd('/')}", "[]"))
         (0 until rows.length()).map { index ->
@@ -39,7 +187,7 @@ class ConnectionStore(context: Context) {
             val efforts = row.getJSONArray("efforts")
             NativeModel(row.getString("id"), row.getString("name"),
                 (0 until efforts.length()).map { efforts.getString(it) }, row.getString("defaultEffort"),row.optBoolean("available",true),row.optString("unavailableReason"),row.optString("providerId"),row.optString("providerName"),row.optString("shortName"),
-                row.optString("harness").takeIf{it in nativeHarnesses}?:nativeAgent(row.getString("id")))
+                if(row.getString("id").startsWith("antigravity::desktop/"))"agy-desktop" else row.optString("harness").takeIf{it in nativeHarnesses}?:nativeAgent(row.getString("id")))
         }
     }.getOrDefault(emptyList())
 
@@ -69,13 +217,14 @@ class ConnectionStore(context: Context) {
         if(prefs.getString(key,null)!=encoded)prefs.edit().putString(key,encoded).apply()
     }
 
-    fun token(): String = prefs.getString("token", "") ?: ""
+    fun token(): String = secureSecret("token")
     fun publicUrl(): String = prefs.getString("publicUrl", "") ?: ""
-    fun remotePassword(): String = prefs.getString("remotePassword", "") ?: ""
+    fun remotePassword(): String = secureSecret("remotePassword")
     fun certificateSha256(): String = prefs.getString("certificateSha256", "") ?: ""
     fun saveRemote(publicUrl:String,remotePassword:String,certificateSha256:String){
-        prefs.edit().putString("publicUrl",publicUrl).putString("remotePassword",remotePassword)
+        prefs.edit().putString("publicUrl",publicUrl)
             .putString("certificateSha256",certificateSha256).apply()
+        writeSecret("remotePassword",remotePassword)
     }
 
     fun trustSelfSigned(): Boolean = prefs.getBoolean("trustSelfSigned", false)
@@ -94,17 +243,19 @@ class ConnectionStore(context: Context) {
         if(token!=this.token())prefs.edit().also{edit->prefs.all.keys.filter{it.startsWith("sidebar:")}.forEach{edit.remove(it)}}.apply()
         prefs.edit()
             .putString("baseUrl", baseUrl)
-            .putString("token", token)
             .putBoolean("trustSelfSigned", trustSelfSigned)
             .apply()
+        writeSecret("token",token)
     }
 
     internal fun saveProfile(baseUrl:String,token:String,publicUrl:String,remotePassword:String,certificateSha256:String,route:ConnectionRoute){
         val edit=prefs.edit()
         if(token!=this.token())prefs.all.keys.filter{it.startsWith("sidebar:")}.forEach{edit.remove(it)}
-        edit.putString("baseUrl",baseUrl).putString("token",token)
-            .putString("publicUrl",publicUrl).putString("remotePassword",remotePassword)
+        edit.putString("baseUrl",baseUrl)
+            .putString("publicUrl",publicUrl)
             .putString("certificateSha256",certificateSha256).putString("route",route.name).apply()
+        writeSecret("token",token)
+        writeSecret("remotePassword",remotePassword)
     }
 
     fun saveChatDraft(value: String) {
@@ -131,6 +282,12 @@ class ConnectionStore(context: Context) {
     }
 
     private fun chatDraftPrefKey(key: String): String = "chatDraft:$key"
+    internal fun sidePending(key:String):String = prefs.getString("sidePending:$key", "").orEmpty()
+    internal fun saveSidePending(key:String,value:String){
+        val edit=prefs.edit()
+        if(value.isEmpty())edit.remove("sidePending:$key") else edit.putString("sidePending:$key",value)
+        edit.apply()
+    }
     internal fun migrateNativeChatDrafts(address:String,fingerprint:String){
         val legacy=prefs.all.filterKeys{it.startsWith("chatDraft:native:")}
         if(legacy.isEmpty())return

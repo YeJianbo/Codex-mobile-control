@@ -47,6 +47,62 @@ test('AGY estimate uses only consecutive same-account observations in the same p
   assert.equal(agyQuotaEstimates([sample(0,'a',80),sample(5,'b',79),sample(10,'a',75)],'a',usage).size,0);
 });
 
+test('AGY estimate prices Hydrogen and Flash in the base pool while Argon stays isolated',()=>{
+  const start=Date.parse('2026-10-01T00:00:00Z'),reset='2026-10-02T00:00:00.000Z',argonReset='2026-10-05T00:00:00.000Z';
+  // 主线程只读核验的本机原生样本：基础池描述明确列出 Hydrogen 与 Flash，
+  // Argon 独立成组——不能虚构独立的 Hydrogen 池。
+  const baseDescription='Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash';
+  const sample=(minutes,remaining)=>({at:new Date(start+minutes*60000).toISOString(),source:'cli-live',accountId:'a',windows:[
+    {poolId:'gemini-5h',window:'5h',group:'Gemini Models',description:baseDescription,resetsAt:reset,remainingPercent:remaining},
+    {poolId:'gemini-argon-wtu-weekly',window:'weekly',group:'Gemini 4 Argon',description:'Models within this group: Gemini 4 Argon',resetsAt:argonReset,remainingPercent:remaining+10}]});
+  const usage=()=>[
+    // 同一基础池内不同模型与不同 effort 全部计入同一池。
+    {time:start+60000,model:'gemini-3.8-flash',displayModel:'Gemini 3.8 Flash',input:1000,cached:0,cacheWrite:0,output:100,messageId:'g',effort:'high'},
+    {time:start+120000,model:'gemini-3.8-flash',displayModel:'Gemini 3.8 Flash (low)',input:500,cached:0,cacheWrite:0,output:50,messageId:'g2',effort:'low'},
+    {time:start+180000,model:'gemini-4-hydrogen',displayModel:'Gemini 4 Hydrogen (high)',input:300,cached:0,cacheWrite:0,output:30,messageId:'h'},
+    // reasoning 已含在 output 里，不得重复计入 Token。
+    {time:start+240000,model:'antigravity::gemini-4-argon',displayModel:'Gemini 4 Argon (high)',input:2000,cached:0,cacheWrite:0,output:200,reasoning:5000,messageId:'a'},
+  ];
+  const totals=agyQuotaEstimates([sample(0,80),sample(10,75)],'a',usage);
+  const gemini=totals.get(JSON.stringify(['gemini-5h','5h',reset]));
+  const argon=totals.get(JSON.stringify(['gemini-argon-wtu-weekly','weekly',argonReset]));
+  // 基础池 = Flash(1100+550) + Hydrogen(330)，Argon 行不进基础池。
+  assert.equal(gemini.tokens,1980);assert.equal(gemini.requests,3);assert(gemini.usd>0);assert(gemini.pricedTokens>0);
+  assert.equal(argon.tokens,2200);assert.equal(argon.requests,1);assert(argon.usd>0);
+});
+
+test('AGY estimate excludes usage rows of another account and marks the sample partial',()=>{
+  const start=Date.parse('2026-10-01T00:00:00Z'),reset='2026-10-02T00:00:00.000Z';
+  const sample=(minutes,remaining)=>({at:new Date(start+minutes*60000).toISOString(),source:'cli-live',accountId:'a',windows:[{poolId:'pool',window:'5h',group:'Gemini Models',resetsAt:reset,remainingPercent:remaining}]});
+  const usage=()=>[
+    {time:start+60000,model:'gemini-3.8-flash',displayModel:'Gemini 3.8 Flash',input:1000,cached:0,cacheWrite:0,output:100,messageId:'g'},
+    // accountId 明确属于其他账号的行：排除，绝不跨账号借用。
+    {time:start+120000,model:'gemini-3.8-flash',displayModel:'Gemini 3.8 Flash',input:5000,cached:0,cacheWrite:0,output:500,messageId:'x',accountId:'b'},
+    // 无账号 ID 的行沿用同账号连续采样本机折算。
+    {time:start+180000,model:'gemini-3.8-flash',displayModel:'Gemini 3.8 Flash',input:300,cached:0,cacheWrite:0,output:30,messageId:'n'},
+  ];
+  const totals=agyQuotaEstimates([sample(0,80),sample(10,75)],'a',usage);
+  const gemini=totals.get(JSON.stringify(['pool','5h',reset]));
+  assert.equal(gemini.tokens,1430);
+  assert.equal(gemini.requests,2);
+  assert.equal(gemini.partial,true);
+});
+
+test('AGY estimate flags pools partial when a model cannot be attributed and collecting without samples',()=>{
+  const start=Date.parse('2026-10-01T00:00:00Z'),reset='2026-10-02T00:00:00.000Z';
+  const sample=(minutes,remaining)=>({at:new Date(start+minutes*60000).toISOString(),source:'cli-live',accountId:'a',windows:[{poolId:'pool',window:'5h',group:'Gemini Models',resetsAt:reset,remainingPercent:remaining}]});
+  const usage=()=>[
+    {time:start+60000,model:'gemini-3.8-flash',displayModel:'Gemini 3.8 Flash',input:1000,cached:0,cacheWrite:0,output:100,messageId:'g'},
+    {time:start+120000,model:'mystery-model',displayModel:'Mystery',input:100,cached:0,cacheWrite:0,output:10,messageId:'m'},
+  ];
+  const totals=agyQuotaEstimates([sample(0,80),sample(10,75)],'a',usage);
+  const gemini=totals.get(JSON.stringify(['pool','5h',reset]));
+  assert.equal(gemini.tokens,1100,'unattributed rows never leak into the pool sample');
+  assert.equal(gemini.partial,true);
+  // 没有可归属样本的池：完全不出样本。
+  assert.equal(agyQuotaEstimates([sample(0,80),sample(10,75)],'a',()=>[{time:start+60000,model:'mystery-model',displayModel:'Mystery',input:100,output:10,messageId:'m'}]).size,0);
+});
+
 test('native telemetry accepts an explicitly verified official HTTPS provider alias only',async t=>{
   const home=await fs.mkdtemp(path.join(os.tmpdir(),'credit-provider-'));t.after(()=>fs.rm(home,{recursive:true,force:true}));
   const file=path.join(home,'activity.sqlite'),db=new DatabaseSync(file);

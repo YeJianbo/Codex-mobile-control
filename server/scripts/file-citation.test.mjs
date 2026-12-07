@@ -4,11 +4,11 @@ import {Marked} from 'marked';
 import {fileCitationExtension,parseFileCitation} from '../src/services/fileCitation.ts';
 
 const parser=new Marked({extensions:[fileCitationExtension]});
-const directive=':codex-file-citation{path="D:/codex/project/skill/output/墨尔本 航班_%20#最终.xlsx" artifact_kind="workbook" purpose="output"}';
+const directive=':codex-file-citation{path="D:/TestWorkspaces/Example/skill/output/墨尔本 航班_%20#最终.xlsx" artifact_kind="workbook" purpose="output"}';
 test('Codex workbook directives render as local file links with the exact filename',()=>{
   const file=parseFileCitation(directive);
   assert.equal(file.label,'墨尔本 航班_%20#最终.xlsx');
-  assert.equal(decodeURIComponent(file.href),'D:/codex/project/skill/output/墨尔本 航班_%20#最终.xlsx');
+  assert.equal(decodeURIComponent(file.href),'D:/TestWorkspaces/Example/skill/output/墨尔本 航班_%20#最终.xlsx');
   const links=[];parser.walkTokens(parser.lexer('已改好。\n\n'+directive),token=>{if(token.type==='link')links.push(token);});
   assert.equal(links.length,1);assert.equal(links[0].text,file.label);
   const html=parser.parse(directive);assert.match(html,/<a href=/);assert(!html.includes('artifact_kind'));assert(!html.includes('codex-file-citation'));

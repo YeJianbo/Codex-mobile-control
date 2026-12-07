@@ -5,7 +5,8 @@ import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {AgyCliPool} from '../src/services/agyCli.ts';
+import {AgyCliPool,classifyAgyStderrError,formatAgyStderrError} from '../src/services/agyCli.ts';
+import {AgyTurnThinkingReader,agyThinkingReaderStats} from '../src/services/agyTurnResult.ts';
 
 function fixture(idleMs=300000,maxIdle=4){
   const runs=[];
@@ -134,4 +135,198 @@ test('AGY late init after the user turn never recovers through a late cursor',as
   children[0].emit({event:'result',result:{conversation_id:'nativeid',status:'ERROR',error:transportMessage,response:'本轮完整答复\n',usage:{total_tokens:100}}});
   await turn;
   assert.deepEqual(resultRecord(out).result,{conversation_id:'nativeid',status:'ERROR',error:transportMessage,response:'本轮完整答复\n',usage:{total_tokens:100}});
+});
+
+test('AGY emits incremental native sqlite thinking before step/result without leaking answer or tool output',async t=>{
+  const file=nativeHome(t);
+  const {children,launch}=emittingLaunch();
+  const pool=new AgyCliPool(launch,undefined,300000,4);t.after(()=>pool.close());
+  const turn=(await pool.run('thinking','agy',args,'workspace',input)).process;
+  let out='';turn.stdout.on('data',d=>out+=d);
+  const initForwarded=forwarded(turn,'"init"');
+  children[0].emit({event:'init',conversation_id:'nativeid'});
+  await initForwarded;
+  const db=new DatabaseSync(file);
+  db.prepare('INSERT INTO steps VALUES(10,14,3,?)').run(Buffer.alloc(0));
+  db.prepare('INSERT INTO steps VALUES(11,15,2,?)').run(bytes(20,Buffer.concat([bytes(1,'答案前缀'),bytes(3,'第一段思考'),bytes(7,bytes(2,'view_file'))])));
+  const toolForwarded=forwarded(turn,'"tool"');
+  children[0].emit({event:'step_update',step_update:{step_type:'tool',step_index:12,state:'DONE',tool_name:'view_file',tool_info:{output:'tool out'}}});
+  await toolForwarded;
+  db.prepare('UPDATE steps SET status=3, step_payload=? WHERE idx=11').run(bytes(20,Buffer.concat([bytes(1,'最终答复'),bytes(3,'第一段思考，补充第二段')])));
+  db.close();
+  children[0].emit({event:'result',result:{conversation_id:'nativeid',status:'SUCCESS',response:'最终答复'}});
+  await turn;
+  const thinkingEvents=lines(out).filter(r=>r.event==='step_update'&&r.step_update?.step_type==='thinking');
+  assert.deepEqual(thinkingEvents.map(r=>r.step_update.thinking_delta),['第一段思考','，补充第二段']);
+  assert.deepEqual(thinkingEvents.map(r=>r.step_update.step_index),[11,11]);
+  assert.equal(resultRecord(out).result.response,'最终答复');
+});
+
+test('AGY high-frequency 1000-line stream reuses one SQLite connection, advances done cursor, and throttles DB queries',async t=>{
+  const file=nativeHome(t);
+  const db=new DatabaseSync(file);
+  // Seed one already-finished step before the turn and one active thinking step inside the turn.
+  db.prepare('INSERT INTO steps VALUES(10,14,3,?)').run(Buffer.alloc(0));
+  db.prepare('INSERT INTO steps VALUES(11,15,3,?)').run(bytes(20,bytes(3,'已完成步骤')));
+  db.prepare('INSERT INTO steps VALUES(12,15,2,?)').run(bytes(20,bytes(3,'流式思考中')));
+  db.close();
+  const {children,launch}=emittingLaunch();
+  const pool=new AgyCliPool(launch,undefined,300000,4,500);t.after(()=>pool.close());
+  const opensBefore=agyThinkingReaderStats.opens,queriesBefore=agyThinkingReaderStats.stepQueries;
+  const turn=(await pool.run('perf','agy',[...args,'--conversation','nativeid'],'workspace',input)).process;
+  let out='';turn.stdout.on('data',d=>out+=d);
+  // Reset cursor so step 11 & 12 are both inspected once, then simulate 1000 rapid text_delta tokens.
+  const connInit=async()=>{
+    for(let i=0;i<1000;i++){
+      children[0].emit({event:'step_update',step_update:{step_type:'agent_response',step_index:13,text_delta:'x'}});
+    }
+  };
+  const db2=new DatabaseSync(file);
+  // Pre-turn cursor was 12 (from nativeHome + inserts above), insert turn steps after run() sampled cursor:
+  db2.prepare('INSERT INTO steps VALUES(20,14,3,?)').run(Buffer.alloc(0));
+  db2.prepare('INSERT INTO steps VALUES(21,15,3,?)').run(bytes(20,bytes(3,'已完结思考')));
+  db2.prepare('INSERT INTO steps VALUES(22,15,2,?)').run(bytes(20,bytes(3,'活动思考')));
+  db2.close();
+  await connInit();
+  children[0].emit({event:'result',result:{conversation_id:'nativeid',status:'SUCCESS',response:'x'.repeat(1000)}});
+  await turn;
+  const opensUsed=agyThinkingReaderStats.opens-opensBefore;
+  const queriesUsed=agyThinkingReaderStats.stepQueries-queriesBefore;
+  assert.equal(opensUsed,1,'must reuse one SQLite connection across 1000 token updates');
+  assert(queriesUsed<=4,`expected <=4 step queries for 1000 token updates, got ${queriesUsed}`);
+  const thinkingEvents=lines(out).filter(r=>r.event==='step_update'&&r.step_update?.step_type==='thinking');
+  assert.deepEqual(thinkingEvents.map(r=>[r.step_update.step_index,r.step_update.thinking_delta]),[[21,'已完结思考'],[22,'活动思考']]);
+});
+
+test('AGY pure thinking phase refreshes on timer without stdout lines and stops cleanly on interrupt with zero leakage',async t=>{
+  const file=nativeHome(t);
+  const {children,launch}=emittingLaunch();
+  const pool=new AgyCliPool(launch,undefined,300000,4,25);t.after(()=>pool.close());
+  const turn=(await pool.run('timer','agy',args,'workspace',input)).process;
+  let out='';turn.stdout.on('data',d=>out+=d);
+  const initForwarded=forwarded(turn,'"init"');
+  children[0].emit({event:'init',conversation_id:'nativeid'});
+  await initForwarded;
+  const db=new DatabaseSync(file);
+  db.prepare('INSERT INTO steps VALUES(10,14,3,?)').run(Buffer.alloc(0));
+  db.prepare('INSERT INTO steps VALUES(11,15,2,?)').run(bytes(20,bytes(3,'纯思考阶段')));
+  await new Promise(r=>setTimeout(r,60));
+  assert(out.includes('纯思考阶段'),'timer poll must surface thinking even when no step_update arrives');
+  // Calling interrupt/close must stop all timers and close SQLite handles with zero cross-turn leaks.
+  const countBeforeStop=lines(out).length;
+  await turn.interrupt();
+  db.prepare('UPDATE steps SET step_payload=? WHERE idx=11').run(bytes(20,bytes(3,'纯思考阶段，停止后绝不泄露')));
+  db.close();
+  await new Promise(r=>setTimeout(r,60));
+  assert.equal(lines(out).length,countBeforeStop,'stopped turn must emit nothing afterwards');
+  assert(!out.includes('停止后绝不泄露'));
+});
+
+test('AgyTurnThinkingReader skips completed steps on later reads and skips unchanged data_version',t=>{
+  const file=nativeHome(t);
+  const db=new DatabaseSync(file);
+  const reader=new AgyTurnThinkingReader(file,9);
+  try{
+    db.prepare('INSERT INTO steps VALUES(10,15,3,?)').run(bytes(20,bytes(3,'完结一')));
+    db.prepare('INSERT INTO steps VALUES(11,15,2,?)').run(bytes(20,bytes(3,'未完结')));
+    assert.deepEqual(reader.read(false).map(c=>c.text),['完结一','未完结']);
+    const q1=agyThinkingReaderStats.stepQueries;
+    // Unchanged DB version -> 0 step queries.
+    assert.deepEqual(reader.read(false),[]);
+    assert.equal(agyThinkingReaderStats.stepQueries,q1);
+    // Updating only active step 11 -> queries only pending step 11 + scan > 11 (never re-queries finished step 10).
+    db.prepare('UPDATE steps SET status=3, step_payload=? WHERE idx=11').run(bytes(20,bytes(3,'未完结-补充')));
+    assert.deepEqual(reader.read(false).map(c=>c.text),['-补充']);
+    const q2=agyThinkingReaderStats.stepQueries;
+    assert.equal(q2-q1,2,'only one pending step query + one incremental scan query');
+    // Now step 11 is also finished (status=3); next DB change triggers only 1 incremental scan query, 0 pending queries.
+    db.prepare('INSERT INTO steps VALUES(12,14,3,?)').run(Buffer.alloc(0));
+    assert.deepEqual(reader.read(false),[]);
+    assert.equal(agyThinkingReaderStats.stepQueries-q2,1,'finished steps are never queried again');
+  }finally{
+    reader.close();
+    db.close();
+  }
+});
+
+test('AGY duplicate buffered results and late step_update do not reopen thinking reader or duplicate thinking',async t=>{
+  const file=nativeHome(t);
+  const {children,launch}=emittingLaunch();
+  const pool=new AgyCliPool(launch,undefined,300000,4,500);t.after(()=>pool.close());
+  const opensBefore=agyThinkingReaderStats.opens;
+  const turn=(await pool.run('dup-result','agy',args,'workspace',input)).process;
+  let out='';turn.stdout.on('data',d=>out+=d);
+  const initForwarded=forwarded(turn,'"init"');
+  children[0].emit({event:'init',conversation_id:'nativeid'});
+  await initForwarded;
+  const db=new DatabaseSync(file);
+  db.prepare('INSERT INTO steps VALUES(10,15,3,?)').run(bytes(20,bytes(3,'public thought')));
+  db.close();
+  const dupResult={event:'result',result:{conversation_id:'nativeid',status:'SUCCESS',response:'final ok'}};
+  // Emit two identical results and a late step_update in the exact same stdout chunk before seal runs.
+  children[0].stdout.write(
+    JSON.stringify(dupResult)+'\n'+
+    JSON.stringify({event:'step_update',step_update:{step_type:'agent_response',step_index:11,text_delta:'late'}})+'\n'+
+    JSON.stringify(dupResult)+'\n'
+  );
+  await turn;
+  assert.equal(agyThinkingReaderStats.opens-opensBefore,1,'only the first result opens the SQLite thinking reader');
+  const thinkingEvents=lines(out).filter(r=>r.event==='step_update'&&r.step_update?.step_type==='thinking');
+  assert.deepEqual(thinkingEvents.map(r=>r.step_update.thinking_delta),['public thought']);
+  assert.equal(lines(out).filter(r=>r.event==='result').length,2,'duplicate results still forward for integrity verification');
+});
+
+test('AGY concurrent same-thread run rejects without spawning a second process or killing an active turn on signature change',async t=>{
+  const f=fixture();t.after(()=>f.pool.close());
+  const first=(await f.pool.run('busy','agy',args,'workspace',input)).process;
+  let firstOut='';first.stdout.on('data',d=>firstOut+=d);
+  await assert.rejects(
+    f.pool.run('busy','agy',[...args.slice(0,6),'--dangerously-skip-permissions'],'workspace',input),
+    /AGY 进程已退出或仍有任务/,
+  );
+  assert.equal(f.runs.length,1,'must not spawn a second process while turn is active');
+  f.runs[0].result('still-alive');
+  assert.equal((await first).exitCode,0);
+  assert(firstOut.includes('still-alive'));
+});
+
+test('AGY bounded LRU evicts least-recently-used idle connection even within the same millisecond',async t=>{
+  const f=fixture(300000,2);t.after(()=>f.pool.close());
+  for(const id of ['one','two']){
+    const turn=(await f.pool.run(id,'agy',args,'workspace',input)).process;
+    f.runs.at(-1).result();await turn;f.pool.release(id);
+  }
+  // Reuse 'one' so 'two' becomes least-recently-used.
+  const reused=(await f.pool.run('one','agy',args,'workspace',input)).process;
+  f.runs[0].result();await reused;f.pool.release('one');
+  const third=(await f.pool.run('three','agy',args,'workspace',input)).process;
+  f.runs.at(-1).result();await third;f.pool.release('three');
+  await new Promise(r=>setTimeout(r,10));
+  assert.equal(f.pool.connections.size,2);
+  assert(f.pool.connections.has('one'));
+  assert(f.pool.connections.has('three'));
+  assert(!f.pool.connections.has('two'));
+});
+
+test('AGY interrupt settles pending turn even if child stdout stays open after exit',async t=>{
+  const launch=()=>{
+    const stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough();
+    let resolveChild;const done=new Promise(r=>{resolveChild=r;});
+    const child={stdin,stdout,stderr,then:done.then.bind(done),kill(){resolveChild({exitCode:1});return true;}};
+    return child;
+  };
+  const pool=new AgyCliPool(launch,undefined,300000,4);t.after(()=>pool.close());
+  const turn=(await pool.run('hung-pipe','agy',args,'workspace',input)).process;
+  await turn.interrupt();
+  const res=await Promise.race([turn,new Promise((_,rej)=>setTimeout(()=>rej(Error('turn hung')),500))]);
+  assert.equal(res.exitCode,1);
+});
+
+test('AGY stderr classifier distinguishes quota, busy, auth, and transient retry notices',()=>{
+  assert.equal(classifyAgyStderrError('⚠ Individual quota reached. Resets in 48m.')?.kind,'quota');
+  assert.equal(classifyAgyStderrError('API error: RESOURCE_EXHAUSTED (code 429): No capacity available')?.kind,'busy');
+  assert.equal(classifyAgyStderrError('⚠ API error (attempt 1): transient 503 — retrying in 1s...')?.kind,'error');
+  assert.equal(classifyAgyStderrError('UNAUTHENTICATED: please sign in')?.kind,'auth');
+  assert(formatAgyStderrError('Individual quota reached').startsWith('AGY 配额已用尽'));
+  assert(formatAgyStderrError('RESOURCE_EXHAUSTED (code 429)').startsWith('AGY 服务当前繁忙或限流'));
 });

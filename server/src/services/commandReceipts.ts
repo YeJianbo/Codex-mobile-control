@@ -28,6 +28,8 @@ export class CommandReceipts {
   async list(){await this.load();return this.store.list().map(({fingerprint,...row})=>row);}
   async get(id:string){await this.load();const row=this.row(id);return row?{...row,fingerprint:undefined,retryAllowed:this.canRetry(row)}:undefined;}
   async markQueued(id:string,threadId:string){await this.load();const row=this.row(id);if(row?.state==='failed'&&(row.failureKind==='writer_occupied'||!row.failureKind&&isWriterOccupied(row.error))){row.state='accepted';row.queued=true;row.threadId=threadId;row.error=undefined;row.failureKind=undefined;await this.save(row);}}
+  /** A writer-occupied send that merged into the live turn: accepted, not queued. */
+  async markGuided(id:string,threadId:string){await this.load();const row=this.row(id);if(row?.state==='failed'&&(row.failureKind==='writer_occupied'||!row.failureKind&&isWriterOccupied(row.error))){row.state='accepted';row.threadId=threadId;row.error=undefined;row.failureKind=undefined;await this.save(row);}}
   async noteThread(id:string|undefined,threadId:string){if(!id)return;await this.load();const row=this.row(id);if(row){row.threadId=threadId;row.updatedAt=new Date().toISOString();await this.save(row);}}
   async noteReplacement(id:string,replacement:NonNullable<CommandReceipt['replacement']>){await this.load();const row=this.row(id);if(row){row.replacement=replacement;row.updatedAt=new Date().toISOString();await this.save(row);}}
   async exportJson(file=this.file){await this.load();if(this.hasProcessing())throw new Error('消息正在提交，完成后再导出记录');await this.store.exportJson(file);}
@@ -42,7 +44,16 @@ export class CommandReceipts {
     let knownThread=previous?.threadId;
     if(previous){
       if(consumeQueued&&previous.queued)fingerprint=previous.fingerprint;
-      if(previous.fingerprint!==fingerprint)throw new Error('请求 ID 已用于不同内容，请使用新的请求 ID。');
+      if(previous.fingerprint!==fingerprint){
+        // A queued entry is the authoritative copy of its own message: the queue
+        // resolves projectPath/defaults between attempts and the user may edit
+        // the text under the same queue id. Rejecting that difference locked a
+        // writer-occupied retry out for good ("请求 ID 已用于不同内容"). Only a
+        // direct socket replay of a different payload is a real conflict.
+        if(!consumeQueued)throw new Error('请求 ID 已用于不同内容，请使用新的请求 ID。');
+        // Keep the freshly computed fingerprint: it describes what this attempt
+        // actually sends, so later receipts stay accurate.
+      }
       const receipt=await (this.active.get(requestId)||Promise.resolve(previous));
       if(receipt.state==='accepted'&&!(consumeQueued&&receipt.queued)){replay(receipt);return;}
       if(!(consumeQueued&&receipt.queued)&&!this.canRetry(receipt))throw new SubmissionFailure(receipt.failureKind??'uncertain',receipt.error||'提交结果尚未确认，请先查看会话状态。');

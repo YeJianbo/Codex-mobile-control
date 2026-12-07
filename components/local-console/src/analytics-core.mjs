@@ -29,7 +29,7 @@ export function classifyTool(name){
 }
 export function normalizeAnalyticsTier(value){if(typeof value!=='string'||!value.trim())return null;const v=value.toLowerCase();if(['fast','priority'].includes(v))return 'fast';if(['default','standard'].includes(v))return 'standard';return v.slice(0,80);}
 export const ANALYTICS_DIMENSION_VERSION=3;
-export function initialAnalyticsState(){return {id:null,created:null,turn:null,previous:null,fork:false,skipped:0,resets:0,legacyTokens:0,dimensionVersion:ANALYTICS_DIMENSION_VERSION,skillVersion:1,model:null,effort:null,tier:null,threadTier:null};}
+export function initialAnalyticsState(){return {id:null,created:null,turn:null,previous:null,fork:false,skipped:0,resets:0,legacyTokens:0,dimensionVersion:ANALYTICS_DIMENSION_VERSION,skillVersion:1,lineVersion:1,model:null,effort:null,tier:null,threadTier:null};}
 export function parseAnalyticsRecord(record,state,position){
   const p=record.payload||{},time=Date.parse(record.timestamp);const events=[];
   if(record.type==='session_meta'){state.id=p.id||state.id;state.creditAccount=typeof p.creator_account_id==='string'?p.creator_account_id:null;state.creditProvider=p.model_provider||null;state.created=Date.parse(p.timestamp||record.timestamp)||state.created;state.fork=!!(p.forked_from_id||p.forkedFromId||p.forked_from);return events;}

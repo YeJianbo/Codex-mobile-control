@@ -153,11 +153,59 @@ document.querySelectorAll('select:not(#chatModel):not(#chatEffort)').forEach((se
 });
 
 mountModelSettings();
+// Fuzzy model matching shared by the chat model dialog: case-insensitive,
+// separator-insensitive (`glm53` hits `GLM-5.3-Flash`), multi-term AND, ranked
+// exact-id > prefix > contains > provider > id-subsequence. Returns -1 when the
+// entry does not match every term.
+function normalizeModelKey(text) {
+  return String(text || '').toLowerCase().replace(/[\s_\-.]+/g, '');
+}
+function isSubsequence(needle, haystack) {
+  let at = 0;
+  for (const char of haystack) {
+    if (char === needle[at]) at++;
+    if (at >= needle.length) return true;
+  }
+  return at >= needle.length;
+}
+function fuzzyModelScore(query, fields) {
+  const queryKey = normalizeModelKey(query);
+  if (!queryKey) return 0;
+  const id = normalizeModelKey(fields.id), name = normalizeModelKey(fields.name), provider = normalizeModelKey(fields.provider);
+  let total = 0;
+  for (const term of queryKey.split(/\s+/).filter(Boolean)) {
+    let best = -1;
+    if (id === term) best = 1000;
+    else if (id.startsWith(term)) best = 800;
+    else if (id.includes(term)) best = 600;
+    if (name === term) best = Math.max(best, 900);
+    else if (name.startsWith(term)) best = Math.max(best, 700);
+    else if (name.includes(term)) best = Math.max(best, 500);
+    if (best < 0 && provider && provider.includes(term)) best = 300;
+    if (best < 0 && isSubsequence(term, id)) best = 200;
+    if (best < 0) return -1;
+    total += best;
+  }
+  return total;
+}
+function readRecentModels(harness) {
+  try {
+    const parsed = JSON.parse(localStorage.getItem('cmc.recentModels.' + harness) || '[]');
+    return Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string') : [];
+  } catch { return []; }
+}
+function rememberRecentModel(harness, modelId) {
+  if (!harness || !modelId) return;
+  try {
+    const next = [modelId, ...readRecentModels(harness).filter(id => id !== modelId)].slice(0, 6);
+    localStorage.setItem('cmc.recentModels.' + harness, JSON.stringify(next));
+  } catch {}
+}
 function mountModelSettings() {
   const model = document.getElementById('chatModel');
   const effort = document.getElementById('chatEffort');
   const trigger = document.getElementById('modelSettingsBtn');
-  const order = ['none','minimal','low','medium','high','xhigh','max','ultra'];
+  const order = ['off','none','minimal','low','medium','high','xhigh','max','ultra'];
   const compact = option => option?.dataset.compactLabel || option?.textContent || '';
   const modelOptions = () => visibleSelectOptions(model).filter(option => option.value);
   const levels = () => visibleSelectOptions(effort).filter(enabledOption)
@@ -192,7 +240,7 @@ function mountModelSettings() {
         <button type="button" class="icon-button model-settings-close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
       </div>
       <div class="reasoning-panel">
-        <div class="reasoning-heading"><span>思考强度</span><strong class="reasoning-value"></strong></div>
+        <div class="reasoning-heading"><span>思考强度</span><strong class="reasoning-value"></strong><input class="reasoning-toggle" type="checkbox" role="switch" aria-label="思考" hidden></div>
         <div id="reasoningSlider" class="reasoning-slider" role="slider" tabindex="0" aria-label="思考强度" aria-valuemin="0">
           <div class="reasoning-track"><div class="reasoning-fill"></div><div class="reasoning-ticks" aria-hidden="true"></div><span class="reasoning-thumb" aria-hidden="true"></span></div>
         </div>
@@ -224,7 +272,7 @@ function mountModelSettings() {
     if(permissionHarness==='antigravity'){
       const hint=document.createElement('p');
       hint.className='form-help';hint.style.margin='4px 0 0';
-      hint.textContent='Antigravity CLI 无逐条审批能力，工具操作将自动执行。';
+      hint.textContent='Antigravity Cli 无逐条审批能力，工具操作将自动执行。';
       permissionOptions.after(hint);
     }
     let choosingModel = false, modelSignature = '', levelSignature = '', dragging = false, composing = false;
@@ -232,6 +280,11 @@ function mountModelSettings() {
       select.value = value;
       select.dispatchEvent(new Event('input',{bubbles:true}));
       select.dispatchEvent(new Event('change',{bubbles:true}));
+    };
+    find('.reasoning-toggle').onchange=event=>{
+      if(effort.disabled)return;
+      const value=event.target.checked?levels().find(option=>option.value!=='off')?.value:'off';
+      if(value)selectValue(effort,value);
     };
     const setLevel = index => {
       const choices = levels();
@@ -254,16 +307,50 @@ function mountModelSettings() {
       dialog.style.left=`${Math.max(12,Math.min(innerWidth-bounds.width-12,anchor.right-bounds.width))}px`;
       dialog.style.top=`${Math.max(12,openBelow?anchor.bottom+6:anchor.top-bounds.height-6)}px`;
     };
+    const recentsHeading=document.createElement('p');
+    recentsHeading.className='agent-section-heading model-recents-heading';
+    recentsHeading.textContent='常用';
+    let recentIds=[];
+    // Order-only relayout: the option cards are built once per catalog change and
+    // every keystroke only toggles `hidden` and CSS `order`, so a large directory
+    // never rebuilds its cards while searching.
     const filterModels = () => {
-      const query=search.value.trim().toLowerCase();let count=0;
-      list.querySelectorAll('.choice-option').forEach(item=>{item.hidden=!item.dataset.search.includes(query);if(!item.hidden)count++;});
-      list.querySelectorAll('.agent-section-heading').forEach(heading=>{
+      const query=search.value.trim();
+      const searching=Boolean(query);
+      const items=[...list.querySelectorAll('.choice-option')];
+      if(searching){
+        const ranked=items.map(item=>({item,score:fuzzyModelScore(query,{id:item.dataset.modelId||'',name:item.dataset.displayName||'',provider:item.dataset.provider||''})}))
+          .filter(entry=>entry.score>=0)
+          .sort((a,b)=>b.score-a.score||(a.item.dataset.modelId||'').localeCompare(b.item.dataset.modelId||''));
+        const ranks=new Map(ranked.map((entry,index)=>[entry.item,index+1]));
+        let count=0;
+        items.forEach(item=>{const rank=ranks.get(item);item.hidden=rank===undefined;if(rank!==undefined){item.style.order=rank;count++;}});
+        recentsHeading.hidden=true;
+        list.querySelectorAll('.agent-section-heading:not(.model-recents-heading)').forEach(heading=>heading.hidden=true);
+        list.querySelector('.choice-empty').hidden=count>0;
+        return;
+      }
+      // Empty query: 常用 section first (available recents only, never merged across
+      // providers), then the grouped catalog in its natural order.
+      const recentOrder=new Map();recentIds.forEach((id,index)=>recentOrder.set(id,index+1));
+      let order=recentIds.length+1;
+      let count=0;let recentsShown=0;
+      items.forEach(item=>{
+        const recentRank=recentOrder.get(item.dataset.modelId);
+        if(recentRank!==undefined&&!item.disabled){item.style.order=recentRank;recentsShown++;}
+        else item.style.order=order++;
+        item.hidden=false;count++;
+      });
+      recentsHeading.hidden=recentsShown===0;
+      recentsHeading.style.order=0;
+      list.querySelectorAll('.agent-section-heading:not(.model-recents-heading)').forEach(heading=>{
         let row=heading.nextElementSibling,visible=false;
         while(row&&!row.classList.contains('agent-section-heading')){
-          if(row.classList.contains('choice-option')&&!row.hidden)visible=true;
+          if(row.classList.contains('choice-option')&&!row.hidden&&!(recentOrder.has(row.dataset.modelId)&&!row.disabled))visible=true;
           row=row.nextElementSibling;
         }
         heading.hidden=!visible;
+        if(visible)heading.style.order=order++;
       });
       list.querySelector('.choice-empty').hidden=count>0;
     };
@@ -272,6 +359,11 @@ function mountModelSettings() {
       modelButton.querySelector('.model-current-name').textContent=name;
       modelButton.setAttribute('aria-label', `选择模型：${name}`);
       const choices=levels(),index=Math.max(0,choices.findIndex(option=>option.value===effort.value));
+      const toggle=effort.dataset.thinkingToggle==='true';
+      const toggleInput=find('.reasoning-toggle');
+      toggleInput.hidden=!toggle;toggleInput.checked=effort.value!=='off';toggleInput.disabled=effort.disabled;
+      find('.reasoning-heading > span').textContent=toggle?'思考':'思考强度';
+      find('.reasoning-value').hidden=toggle;slider.hidden=toggle;find('.reasoning-scale').hidden=toggle;
       find('.reasoning-panel').hidden=choosingModel || choices.filter(option=>option.value).length<2;
       const percent=choices.length>1 ? index/(choices.length-1)*100 : 0;
       const disabled=effort.disabled || choices.length<2;
@@ -279,7 +371,7 @@ function mountModelSettings() {
       slider.setAttribute('aria-valuenow',String(index));
       slider.setAttribute('aria-valuetext',compact(choices[index]));
       slider.setAttribute('aria-disabled',String(disabled));
-      slider.tabIndex=disabled ? -1 : 0;
+      slider.tabIndex=disabled||toggle ? -1 : 0;
       find('.reasoning-value').textContent=compact(choices[index]);
       find('.reasoning-thumb').style.left=percent+'%';
       find('.reasoning-fill').style.width=percent+'%';
@@ -298,22 +390,32 @@ function mountModelSettings() {
       if(nextSignature!==modelSignature) {
         modelSignature=nextSignature;
         let lastGroup='';
-        list.replaceChildren(...options.flatMap(option=>{
+        list.replaceChildren(recentsHeading,...options.flatMap(option=>{
           const agent=option.dataset.agent||'codex';
           const heading=document.createElement('p');heading.className='agent-section-heading';
           const group=option.dataset.group?`${agent}:${option.dataset.group}`:agent;
-          heading.textContent=option.dataset.groupLabel||({codex:'Codex',claude:'Claude Code',antigravity:'Antigravity',grok:'Grok Build',deepseek:'DeepSeek Harness',hermes:'Hermes',opencode:'OpenCode',zcode:'ZCode',pi:'Pi',acp:'自定义 ACP'})[agent]||agent;
+          heading.textContent=option.dataset.groupLabel||({codex:'Codex',claude:'Claude Code',antigravity:'Antigravity Cli','agy-desktop':'Antigravity',grok:'Grok Build',deepseek:'DeepSeek Harness',hermes:'Hermes',opencode:'OpenCode',zcode:'ZCode',pi:'Pi',commandcode:'Command Code',acp:'自定义 ACP'})[agent]||agent;
           const section=group!==lastGroup?[heading]:[];lastGroup=group;
           const item=document.createElement('button');item.type='button';item.className='choice-option';
           item.dataset.value=option.value;item.dataset.search=`${option.textContent} ${option.value} ${option.dataset.groupLabel||''}`.toLowerCase();item.disabled=!enabledOption(option);
           item.dataset.agent=agent;
-          const label=document.createElement('span');label.className='choice-label';label.textContent=compact(option);
+          item.dataset.modelId=option.value;
+          item.dataset.displayName=compact(option);
+          item.dataset.provider=option.dataset.groupLabel||option.dataset.agent||'';
+          const label=document.createElement('span');label.className='choice-label';
+          const name=document.createElement('span');name.className='choice-name';name.textContent=compact(option);
+          const meta=document.createElement('span');meta.className='choice-meta';
+          const rawId=(()=>{const tail=option.value.replace(/^[a-z]+::/i,'');try{return decodeURIComponent(tail);}catch{return tail;}})();
+          meta.textContent=rawId===name.textContent?`${item.dataset.provider}`:`${item.dataset.provider} · ${rawId}`;
+          label.append(name,meta);
           if(option.disabled)item.title=option.dataset.unavailableReason||'请在新会话中切换助手';
           const check=document.createElement('span');check.className='choice-check';check.setAttribute('aria-hidden','true');
           check.innerHTML='<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>';
           item.append(label,check);
           item.onclick=()=>{
             if(model.disabled || !modelOptions().some(choice=>choice.value===option.value&&enabledOption(choice)))return;
+            rememberRecentModel(localStorage.getItem('cmc.harness')||'codex',option.value);
+            recentIds=readRecentModels(localStorage.getItem('cmc.harness')||'codex');
             selectValue(model,option.value);showModelList(false);
           };
           return [...section,item];
@@ -323,13 +425,17 @@ function mountModelSettings() {
       }
       list.querySelectorAll('.choice-option').forEach(item=>item.setAttribute('aria-pressed',String(item.dataset.value===model.value)));
     };
+    // Keyboard navigation must follow the visual (flex `order`) sequence, which
+    // diverges from DOM order while search results are ranked or 常用 is hoisted.
+    const visibleItems=()=>[...list.querySelectorAll('.choice-option')].filter(item=>!item.hidden&&!item.disabled)
+      .sort((a,b)=>(parseInt(a.style.order,10)||0)-(parseInt(b.style.order,10)||0));
     function showModelList(show) {
       choosingModel=show;
       back.hidden=!show;find('.model-list-title').hidden=!show;modelButton.hidden=show;
       find('.reasoning-panel').hidden=show || levels().filter(option=>option.value).length<2;search.hidden=!show;list.hidden=!show;
       syncPopup();position();
       if(show) {
-        search.value='';filterModels();
+        search.value='';recentIds=readRecentModels(localStorage.getItem('cmc.harness')||'codex');filterModels();
         const selected=list.querySelector('[aria-pressed=true]:not(:disabled)');
         selected?.focus({preventScroll:true});selected?.scrollIntoView({block:'nearest'});
       } else (slider.tabIndex===0?slider:modelButton).focus({preventScroll:true});
@@ -353,10 +459,10 @@ function mountModelSettings() {
     dialog.addEventListener('keydown',event=>{
       if(composing||event.isComposing||event.keyCode===229)return;
       if(choosingModel&&event.key==='Escape'){event.preventDefault();event.stopPropagation();showModelList(false);return;}
-      if(choosingModel&&event.key==='Enter'&&event.target===search){const items=[...list.querySelectorAll('.choice-option')].filter(item=>!item.hidden&&!item.disabled);if(items.length===1){event.preventDefault();items[0].click();}return;}
+      if(choosingModel&&event.key==='Enter'&&event.target===search){const items=visibleItems();if(items.length===1){event.preventDefault();items[0].click();}return;}
       if(!choosingModel || !['ArrowDown','ArrowUp','Home','End'].includes(event.key) || event.isComposing)return;
       if(event.target===search&&['Home','End'].includes(event.key))return;
-      const items=[...list.querySelectorAll('.choice-option')].filter(item=>!item.hidden&&!item.disabled);
+      const items=visibleItems();
       if(!items.length)return;event.preventDefault();
       const current=items.indexOf(document.activeElement);
       const next=event.key==='Home'?0:event.key==='End'?items.length-1:event.key==='ArrowDown'?(current+1)%items.length:current<0?items.length-1:(current-1+items.length)%items.length;

@@ -7,6 +7,8 @@ import androidx.compose.material.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -26,15 +28,22 @@ import androidx.compose.ui.window.DialogProperties
     content:@Composable (Dp)->Unit,
 ){
     val background=MaterialTheme.colors.background.copy(alpha=1f)
+    val topInset=WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val floating=LocalNativeGlassMode.current.floatingChrome
     // Let the native MATCH_PARENT window supply the full display constraints.
     // Compose's custom-width Dialog instead caps height at screenHeightDp.
     Dialog(onDismissRequest=close,properties=DialogProperties(
         dismissOnClickOutside=false,usePlatformDefaultWidth=true,decorFitsSystemWindows=false,
     )){
         val source=rememberNativeGlassBackdrop(LocalNativeGlassMode.current)
-        NativeDialogSystemBars(background=background,edgeToEdge=true)
+        NativeDialogSystemBars(background=Color.Transparent,edgeToEdge=true)
         CompositionLocalProvider(LocalNativeGlassBackdrop provides source,LocalNativeOverlayBackdrop provides source){
         Box(modifier.fillMaxSize().background(background)){
+            if(floating&&topInset>0.dp)NativeGlassSurface(
+                modifier=Modifier.align(Alignment.TopCenter).fillMaxWidth().height(topInset).testTag("readerStatusGlass"),
+                shape=RectangleShape,color=MaterialTheme.colors.surface,
+                border=androidx.compose.foundation.BorderStroke(0.dp,Color.Transparent),kind=NativeGlassKind.MENU,
+            ){}
             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)){
                 NativeReaderLayout(header=header,source=source,content=content)
             }

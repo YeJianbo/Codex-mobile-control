@@ -66,6 +66,14 @@ try{
   assert.equal(await side.getByLabel('侧聊消息').inputValue(),'');
   assert.equal(await side.getByText('fixture output',{exact:true}).count(),0);
   await side.locator('summary').first().click();
+  await side.locator('details.dsh-process-root > summary').click();
+  const tool=side.locator('details.dsh-tool-root').filter({hasText:'读取文件'});
+  await tool.locator('summary').click();await side.getByText('fixture output',{exact:true}).waitFor();
+  const updated={...history.find(event=>event.itemId==='tool'),eventId:'event-'+(++sequence),text:'fixture output updated',textSnapshot:true};
+  history.push(updated);
+  for(const socket of wss.clients)socket.send(JSON.stringify(updated));
+  await side.getByText('fixture output updated',{exact:true}).waitFor({timeout:5000}).catch(async error=>{console.error(await side.evaluate(node=>({text:node.textContent,folds:[...node.querySelectorAll('details')].map(d=>({key:d.dataset.activityKey,title:d.querySelector('summary')?.textContent,open:d.open}))})));throw error;});
+  assert.equal(await tool.evaluate(node=>node.open),true,'Live replacement retains the opened tool inside its lazy group');
   await side.getByRole('button',{name:'关闭',exact:true}).click();
   await page.getByRole('button',{name:'发起侧聊',exact:true}).click();await side.getByText('旁支回复',{exact:true}).waitFor();assert.equal(forks,1);
   for(const socket of wss.clients)socket.terminate();

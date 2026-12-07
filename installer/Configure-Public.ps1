@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Domain,[Parameter(Mandatory=$true)][Guid]$TunnelId,[Parameter(Mandatory=$true)][string]$CredentialsFile,[string]$CloudflaredPath,[int]$ProxyPort=0)
+﻿param([Parameter(Mandatory=$true)][string]$Domain,[Parameter(Mandatory=$true)][Guid]$TunnelId,[Parameter(Mandatory=$true)][string]$CredentialsFile,[string]$CloudflaredPath,[int]$ProxyPort=0)
 . "$PSScriptRoot\Common.ps1"
 $installation=Read-Installation;$home=$installation.Info.dataDirectory
 if($Domain -notmatch '^(?=.{1,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$'){throw '请输入不带 https:// 和路径的域名'}

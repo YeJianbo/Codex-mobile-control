@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+
+const source=process.env.CONSOLE_TEST_SRC||fileURLToPath(new URL('../../components/local-console/src',import.meta.url));
+const {HarnessProfiles}=await import(pathToFileURL(path.join(source,'harness-profiles.mjs')));
+const {applyDesktop,desktopStatus,restoreDesktop,DESKTOP_PROFILE_ID}=await import(pathToFileURL(path.join(source,'claude-desktop.mjs')));
+test('one saved profile can be applied directly to Claude Desktop without modifying Code settings',async t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'cmc-claude-desktop-'));
+ t.after(()=>{if(path.dirname(root)===path.resolve(os.tmpdir())&&path.basename(root).startsWith('cmc-claude-desktop-'))fs.rmSync(root,{recursive:true,force:true});});
+ const home=path.join(root,'home'),dir=path.join(root,'store'),localAppData=path.join(root,'app');
+ const seal=async value=>Buffer.from(value).toString('base64'),unseal=async value=>Buffer.from(value,'base64').toString();
+ const profiles=new HarnessProfiles({home,storeDir:dir,seal,unseal,environment:{}});
+ const row=await profiles.save({app:'claude',name:'Fixture',category:'custom',authType:'apiKey',apiKey:'fixture-secret',settings:{env:{ANTHROPIC_BASE_URL:'https://gateway.example.com/anthropic',ANTHROPIC_DEFAULT_SONNET_MODEL:'claude-sonnet-fixture',ANTHROPIC_DEFAULT_OPUS_MODEL:'claude-opus-fixture'},model:'claude-sonnet-fixture'}});
+ assert(profiles.list().apps['claude-desktop'].profiles.some(item=>item.id===row.id));
+ const resolved=await profiles.resolvedProfile('claude-desktop',row.id);
+ const status=applyDesktop({home,userHome:home,localAppData,dir,providerId:row.id,resolvedProfile:resolved});
+ const file=path.join(localAppData,'Claude-3p','configLibrary',DESKTOP_PROFILE_ID+'.json'),written=JSON.parse(fs.readFileSync(file,'utf8'));
+ assert.equal(written.inferenceGatewayBaseUrl,'https://gateway.example.com/anthropic');
+ assert.equal(written.inferenceGatewayAuthScheme,'x-api-key');assert.equal(written.inferenceGatewayApiKey,'fixture-secret');
+ assert.deepEqual(written.inferenceModels.map(model=>model.name),['claude-sonnet-fixture','claude-opus-fixture']);
+ assert.equal(status.profileApplied,true);assert.equal(status.providerId,row.id);
+ assert.equal(fs.existsSync(path.join(home,'.claude','settings.json')),false);
+ assert.equal(desktopStatus({userHome:home,localAppData,dir}).providerId,row.id);
+ applyDesktop({userHome:home,localAppData,dir,providerId:row.id,resolvedProfile:resolved,useLocalRelay:true,port:25820});
+ const relayed=JSON.parse(fs.readFileSync(file,'utf8'));
+ assert.equal(relayed.inferenceGatewayBaseUrl,'http://127.0.0.1:25820/claude-desktop');
+ assert.equal(relayed.inferenceGatewayAuthScheme,'bearer');
+ assert.notEqual(relayed.inferenceGatewayApiKey,'fixture-secret');
+ assert.deepEqual(relayed.inferenceModels.map(model=>model.name),['claude-sonnet-fixture','claude-opus-fixture']);
+ assert.deepEqual(restoreDesktop({localAppData,dir}),{restored:true});
+});

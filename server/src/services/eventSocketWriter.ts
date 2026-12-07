@@ -1,4 +1,5 @@
 import type {WebSocket} from 'ws';
+import type {Socket} from 'node:net';
 
 export type EventDisconnectCause='peer_close'|'socket_error'|'heartbeat_timeout'|'unauthorized'|'not_open'|'backpressure';
 type Disconnected=(client:WebSocket,cause:EventDisconnectCause,closeCode?:number,errorCode?:string)=>void;
@@ -14,6 +15,7 @@ export function encodeEventPayload(event:unknown):EventPayload {
 
 /** Bound each socket's pending writes; committed history handles reconnection. */
 export class EventSocketWriter {
+  private readonly batches=new WeakMap<Socket,NodeJS.Immediate>();
   constructor(private readonly disconnected:Disconnected){}
 
   send(client:WebSocket,payload:EventPayload):void {
@@ -29,7 +31,19 @@ export class EventSocketWriter {
       return;
     }
     try{
+      // ws otherwise uncorks the TCP socket after every frame. Keep adjacent
+      // frames in one writev for this event-loop turn; their WS framing and
+      // callbacks stay separate. Flush large bursts before the backpressure cap.
+      const socket=(client as WebSocket&{_socket?:Socket})._socket;
+      if(socket&&!this.batches.has(socket)){
+        socket.cork();
+        const flush=setImmediate(()=>{this.batches.delete(socket);socket.uncork();});
+        this.batches.set(socket,flush);
+      }
       client.send(payload.text,error=>{if(error)this.failed(client,error);});
+      if(socket&&socket.writableLength>=64*1024){
+        clearImmediate(this.batches.get(socket));this.batches.delete(socket);socket.uncork();
+      }
     }catch(error){this.failed(client,error);}
   }
 

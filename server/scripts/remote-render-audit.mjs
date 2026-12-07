@@ -10,7 +10,7 @@ export async function audit(page,artifacts,{base,token}){
   const api=async(body)=>{const r=await fetch(base+'/api/cloud-snapshots/import',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,snapshots:body})});assert.equal(r.status,200);};
   const drawer=async()=>{if(!(await page.locator('#sidebar').evaluate(n=>n.classList.contains('open')))){const button=await page.locator('#mobileDrawer').isVisible()?'#mobileDrawer':'#openDrawer';await page.locator(button).click();}};
   const choose=async(title)=>{await drawer();await page.locator('#threads .thread-row').filter({hasText:title}).first().click();};
-  const importUI=async(rows)=>{await drawer();await page.locator('#cloudSnapshotImportBtn').click();await page.locator('.snapshot-json').fill(JSON.stringify({schemaVersion:1,snapshots:rows}));await page.locator('.snapshot-import button.button:not(.secondary)').click();};
+  const importUI=async(rows)=>{await drawer();if(!await page.locator('.sidebar-toolbox').evaluate(node=>node.open))await page.locator('.sidebar-toolbox > summary').click();await page.locator('#cloudSnapshotImportBtn').click();await page.locator('.snapshot-json').fill(JSON.stringify({schemaVersion:1,snapshots:rows}));await page.locator('.snapshot-import button.button:not(.secondary)').click();};
   await page.goto(base+'/console');
   await page.locator('#welcomeConnect').click();await page.locator('#token').fill(token);await page.locator('#connectBtn').click();
   await page.waitForFunction(()=>document.querySelector('#status').textContent==='已连接');

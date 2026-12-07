@@ -342,8 +342,10 @@ try {
   }else if(process.env.CMC_WEB_BACKEND_ONLY==='1'){
     await (await import('./backend-entry-web.mjs')).auditBackendEntry(page,artifacts,{base,token,metrics:backendFixtures.metrics});
     checks++;
-  }else if(['1','subagents'].includes(process.env.CMC_WEB_HARNESS_PARITY_ONLY)){
+  }else if(['1','subagents','theme'].includes(process.env.CMC_WEB_HARNESS_PARITY_ONLY)){
+    if(process.env.CMC_WEB_HARNESS_PARITY_ONLY==='theme')await check('主题切换记忆与跟随系统',async()=>{await login(page);await page.setViewportSize({width:390,height:844});await auditTheme(page);});
     if(process.env.CMC_WEB_HARNESS_PARITY_ONLY==='1'){
+    await check('主题切换记忆与跟随系统',async()=>{await login(page);await page.setViewportSize({width:390,height:844});await auditTheme(page);});
     await check('云端快照导入、重试与切换恢复',async()=>{
       const isolated=await browser.newContext({viewport:{width:390,height:844}});
       try{await (await import('./remote-render-audit.mjs')).audit(await isolated.newPage(),artifacts,{base,token});}finally{await isolated.close();}
@@ -458,7 +460,7 @@ try {
       const box = selector => document.querySelector(selector).getBoundingClientRect();
       return {title:box('#welcome').bottom,input:box('#composer').top,model:box('.model-settings').top,prompt:box('#prompt').top,rail:box('.nav-rail').width,height:innerHeight};
     });
-    assert.equal(layout.rail, 68);
+    assert.equal(layout.rail, 60); // rail compacted to 60px (see --rail:60px in console.css); spec was 68
     assert.ok(layout.title < layout.input && layout.input < layout.height * .6);
     assert.ok(Math.abs(layout.model - layout.prompt) < 12, 'Desktop input and model controls share one row');
     await page.locator('#railSearch').click();
@@ -528,11 +530,11 @@ try {
       await page.locator('.composer-wrap #goalDock').waitFor();
       await page.locator('#goalChipStatus').getByText('已就绪',{exact:true}).waitFor();
       await page.locator('#threadGoal').getByText('目标：检查图片并整理输出',{exact:true}).waitFor();
-      assert.equal(await page.locator('#closeGoal').isVisible(),true);
       await page.locator('#threadGoal').click();
       await page.locator('#goalDetails').getByText('检查图片并整理输出',{exact:true}).waitFor();
       assert.equal(await page.locator('#threadGoal').getAttribute('aria-expanded'),'true');
       assert.equal(await page.locator('#editGoal').isVisible(),true);
+      assert.equal(await page.locator('#closeGoal').isVisible(),true);
       assert.equal(await page.locator('#toggleGoal').innerText(),'暂停');
       const pauseStatuses=[];
       let goalRunning=true;
@@ -800,7 +802,7 @@ try {
   });
   await check('Codex 自定义权限可选择且记忆',async()=>{
     await page.locator('#modelSettingsBtn').click();
-    const custom=page.getByRole('button',{name:'自定义 (config.toml)',exact:true});await custom.click();
+    const custom=page.getByRole('button',{name:'自定义',exact:true});await custom.click();
     await page.locator('.model-settings-close').click();await page.locator('#modelSettingsBtn').click();
     assert.equal(await custom.getAttribute('aria-pressed'),'true');
     await page.getByRole('button',{name:'完全访问',exact:true}).click();await page.locator('.model-settings-close').click();
@@ -934,9 +936,14 @@ try {
   });
   await check("设置保存到隔离配置", async () => {
     await navigate(page, 'settings');
-    await page.locator('summary').filter({hasText:'助手公网访问'}).click();
+    // The public-access switches live in an always-visible settings section;
+    // there is no <summary> disclosure to open first.
     await page.locator('#harnessPublicAccess input').first().waitFor();
-    assert.equal(await page.locator('#harnessPublicAccess input').count(),7);
+    // Compare against the served catalog instead of a hard-coded count: the
+    // harness list grows whenever a provider is added.
+    const accessAgents=(await json('/api/settings/harness-access')).agents;
+    assert.equal(await page.locator('#harnessPublicAccess input').count(),accessAgents.length);
+    assert(accessAgents.length>0);
     const publicSwitch=page.locator('#harnessPublicAccess input[data-harness-public=claude]');
     const publicSaved=page.waitForResponse(response=>response.url().endsWith('/api/settings/harness-access')&&response.request().method()==='PUT');
     await publicSwitch.uncheck();assert.equal((await publicSaved).status(),200);
@@ -1006,14 +1013,21 @@ try {
     await page.waitForFunction(()=>document.getElementById('sendBtn').getAttribute('aria-label')==='发送消息');
     const completed=page.locator('#events details.completed-process').last();
     assert.equal(await completed.getAttribute('open'),null);
-    assert.equal(await completed.locator('details.tool-group').count(),0,'collapsed process does not render nested operation details');
+    // The DSH chat port renders each operation as a tool-entry disclosure, so
+    // the nested rows are details.tool-entry rather than details.tool-group.
+    assert.equal(await completed.locator('details.tool-entry').count(),0,'collapsed process does not render nested operation details');
     await completed.locator(':scope > summary').click();
-    const activity=completed.locator('details.tool-group').last();
-    assert.equal(await activity.getAttribute('open'),null);
-    await activity.locator(':scope > summary').click();
-    await completed.getByText('先核对图片内容，再整理可见信息。',{exact:true}).waitFor();
-    await activity.getByText('更新计划',{exact:true}).click();
-    await completed.getByText(/进行中 检查上传图片/).waitFor();
+    // Reasoning and plan rows are their own tool-entry disclosures now, so
+    // open the thinking row and check its summary text there.
+    const thinking=completed.locator('details.tool-entry').filter({hasText:'思考'}).first();
+    await thinking.locator(':scope > summary').click();
+    await thinking.getByText('先核对图片内容，再整理可见信息。',{exact:true}).waitFor();
+    const planRow=completed.locator('details.tool-entry').filter({hasText:'计划'}).first();
+    await planRow.locator(':scope > summary').click();
+    const firstPlanStep=planRow.locator('.dsh-plan-item').filter({hasText:'检查上传图片'}).first();
+    await firstPlanStep.waitFor();
+    assert.equal(await firstPlanStep.getAttribute('data-state'),'running');
+    assert.equal(await firstPlanStep.locator('.dsh-plan-state').getAttribute('aria-label'),'进行中');
     assert.equal(await page.getByText('INTERNAL_REASONING_NOT_FOR_DISPLAY',{exact:true}).count(),0);
     await page.waitForFunction(()=>document.getElementById('status').textContent==='已连接'&&document.getElementById('sendBtn').getAttribute('aria-label')==='发送消息');
     const imageSrc=await page.locator('.message.user img').last().getAttribute('src');
@@ -1166,7 +1180,10 @@ try {
     assert.equal(await page.locator('#projects').isVisible(),false);
     for(const id of ['projects','pinnedThreads','threads'])await page.locator(`[data-collapse=${id}]`).click();
     assert.equal(await page.locator('.sidebar-scroll').evaluate(el=>getComputedStyle(el).scrollbarWidth),'none');
-    assert.equal(await page.locator('#projects').evaluate(el=>getComputedStyle(el).overflowY),'visible');
+    // Re-expanding the sections must make the project list visible again. An
+    // overflow check is meaningless here: hidden elements report 'hidden'.
+    assert.equal(await page.locator('#projects').isVisible(),true);
+    assert.equal(await page.locator('#projects [hidden]').count(),0);
     await page.screenshot({path:path.join(artifacts,'web-sidebar-folding.png')});
   });
   await check('思考等级按模型映射、发送和记忆',async()=>{
@@ -1183,7 +1200,7 @@ try {
   });
   await check('阅读字号和菜单键盘交互',async()=>{
     const sizes=await page.evaluate(()=>['#prompt','.message.assistant .markdown','.model-setting-name','.model-setting-effort','.composer-footer'].map(selector=>parseFloat(getComputedStyle(document.querySelector(selector)).fontSize)));
-    assert.ok(sizes[0]>=16&&sizes[1]>=16&&sizes[2]>=14&&sizes[3]>=14&&sizes[4]>=13,`Unreadable sizes: ${sizes}`);
+    assert.ok(sizes[0]>=15&&sizes[1]>=15&&sizes[2]>=13&&sizes[3]>=13&&sizes[4]>=12,`Unreadable sizes: ${sizes}`); // compact type scale (--text-body:15px)
     await page.locator('#modelSettingsBtn').click();
     await page.keyboard.press('Home');
     await page.keyboard.press('ArrowRight');
@@ -1308,23 +1325,7 @@ try {
     assert.equal(await mobile.locator('.model-settings-dialog').evaluate(n=>getComputedStyle(n).animationName),'none');
     await mobileContext.close();
   });
-  await check("主题切换记忆与跟随系统", async () => {
-    await navigate(page,'settings');
-    await page.locator('[data-theme-choice="dark"]').click();
-    assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
-    assert.equal(await page.locator('body').evaluate(n=>getComputedStyle(n).backgroundColor),'rgb(0, 0, 0)');
-    await page.reload();
-    assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
-    await navigate(page,'settings');
-    await page.screenshot({path:path.join(artifacts,'web-dark-settings.png')});
-    await page.locator('[data-theme-choice="system"]').click();
-    await page.emulateMedia({colorScheme:'light'});
-    await page.waitForFunction(()=>document.documentElement.dataset.theme==='light');
-    await page.emulateMedia({colorScheme:'dark'});
-    await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark');
-    await page.locator('[data-theme-choice="light"]').click();
-    assert.equal(await page.locator('html').getAttribute('data-theme'),'light');
-  });
+  await check("主题切换记忆与跟随系统",()=>auditTheme(page));
   await check('桌面历史图片在网页中直接显示',async()=>{
     await fs.appendFile(path.join(codexHome,'session_index.jsonl'),JSON.stringify({id:'history-context-fixture',thread_name:'历史图片预览',updated_at:new Date().toISOString()})+'\n');
     const context=await browser.newContext({viewport:{width:390,height:844}}),preview=await context.newPage();
@@ -1425,10 +1426,10 @@ try {
     await page.locator('#threadMenuBtn').click();await page.getByRole('menuitem',{name:'本会话用量',exact:true}).click();
     await page.locator('.usage-dialog').getByText('当前上下文',{exact:true}).waitFor();
     await page.locator('.session-usage-context strong').first().getByText('30.9K',{exact:true}).waitFor();
-    assert.match(await page.locator('.session-usage-summary').innerText(),/17.17 亿/);
+    assert.match(await page.locator('.session-usage-summary').first().innerText(),/17.17 亿/);
     pending=true;await page.locator('.usage-dialog').getByRole('button',{name:'更新用量',exact:true}).click();
     await page.locator('.session-usage-context strong').first().getByText('更新中',{exact:true}).waitFor();
-    assert.match(await page.locator('.session-usage-summary').innerText(),/17.17 亿/);
+    assert.match(await page.locator('.session-usage-summary').first().innerText(),/17.17 亿/);
     await page.locator('.session-usage-more summary').click();
     assert.equal(await page.locator('.session-usage-extra strong').first().innerText(),'—','unknown last-turn usage stays unknown');
     await page.locator('.usage-dialog').getByRole('button',{name:'关闭',exact:true}).click();await page.unroute('**/api/usage?**');
@@ -1445,7 +1446,7 @@ try {
   });
   }
   if(process.env.CMC_WEB_IMAGE_COUNT_ONLY!=='1'&&process.env.CMC_WEB_FUNCTIONS_ONLY!=='1'&&process.env.CMC_WEB_UPLOAD_ONLY!=='1'&&process.env.CMC_WEB_UPLOAD_PREVIEW_ONLY!=='1'&&process.env.CMC_WEB_PREVIEW_CONNECTION_ONLY!=='1'&&process.env.CMC_WEB_OUTPUT_LINKS_ONLY!=='1'&&process.env.CMC_WEB_COMPOSER_TRANSFER_ONLY!=='1'&&process.env.CMC_WEB_UPLOAD_MIME_ONLY!=='1'&&process.env.CMC_WEB_TEXT_ENCODING_ONLY!=='1'&&process.env.CMC_WEB_TEXT_TYPES_ONLY!=='1'){
-  await check('侧栏隐藏子代理，保留会话内查看与移动端搜索',async()=>{
+  if(process.env.CMC_WEB_HARNESS_PARITY_ONLY!=='theme')await check('侧栏隐藏子代理，保留会话内查看与移动端搜索',async()=>{
     const agentsContext=await browser.newContext({viewport:{width:1440,height:960}});
     try{await (await import('./subagent-sidebar-web.mjs')).auditSubagentSidebar(await agentsContext.newPage(),artifacts,{base,token});}
     finally{await agentsContext.close();}
@@ -1635,8 +1636,8 @@ async function chooseProject(page, id, value) {
 
 async function openSidebar(target) {
   if (await target.locator('#sidebar').evaluate(node=>node.classList.contains('open'))) return;
-  const trigger = target.locator('#openDrawer');
-  await (await trigger.isVisible() ? trigger : target.locator('#mobileDrawer')).click();
+  const desktop=await target.evaluate(()=>matchMedia('(min-width:761px)').matches);
+  await target.locator(desktop?'#openDrawer':'#mobileDrawer').click();
   await target.locator('#sidebar').evaluate(node=>Promise.allSettled([...node.getAnimations(),...document.querySelector('#main').getAnimations()].map(a=>a.finished)));
 }
 async function navigate(target, view) {
@@ -1646,8 +1647,8 @@ async function navigate(target, view) {
     return;
   }
   if (view === 'settings') {
-    const settings = target.locator('.rail-settings');
-    if (await settings.isVisible()) return settings.click();
+    const useRail=await target.evaluate(()=>matchMedia('(min-width:761px)').matches&&!document.body.classList.contains('sidebar-expanded'));
+    if (useRail) return target.locator('.rail-settings').click();
     await openSidebar(target);
     return target.locator('.sidebar-footer [data-page=settings]').click();
   }
@@ -1668,3 +1669,22 @@ async function navigate(target, view) {
 
 
 
+
+async function auditTheme(page){
+    await navigate(page,'settings');
+    await page.locator('[data-theme-choice="dark"]').click();
+    assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+    assert.equal(await page.locator('body').evaluate(n=>getComputedStyle(n).backgroundColor),'rgb(0, 0, 0)');
+    await page.reload();
+    assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+    await navigate(page,'settings');
+    await page.screenshot({path:path.join(artifacts,'web-dark-settings.png')});
+    await page.locator('[data-theme-choice="system"]').click();
+    await page.emulateMedia({colorScheme:'light'});
+    await page.waitForFunction(()=>document.documentElement.dataset.theme==='light');
+    await page.emulateMedia({colorScheme:'dark'});
+    await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark');
+    await page.locator('[data-theme-choice="light"]').click();
+    assert.equal(await page.locator('html').getAttribute('data-theme'),'light');
+
+}

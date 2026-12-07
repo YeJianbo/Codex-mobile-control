@@ -12,6 +12,10 @@ export function validateModelSettings(value) {
     if(!Number.isInteger(n)||n<4096||n>2000000)throw new Error('上下文范围为 4096–2000000');
     result.contextWindow=n;
   }
+  if(value.keyId!=null && value.keyId!=='') {
+    if(typeof value.keyId!=='string'||!/^[\w-]{1,40}$/.test(value.keyId))throw new Error('密钥标识无效');
+    result.keyId=value.keyId;
+  }
   return result;
 }
 export function applyModelSettings(model, settings={}) {

@@ -27,7 +27,7 @@ test('a cold ZCode sidebar loads its own native history independently of DeepSee
   assert(retained.some(row=>row.id===thread.id));
   assert.deepEqual(nativeSidebarAgents('deepseek'),['deepseek']);
   assert.deepEqual(nativeSidebarAgents('codex'),[]);
-  assert.deepEqual(nativeSidebarAgents(),['deepseek','zcode']);
+  assert.deepEqual(nativeSidebarAgents(),['claude','deepseek','zcode']);
  }finally{
   zcodeNativeSessions.list=oldZcode;zcodeNativeSessions.isAliasedThread=oldAlias;deepseekNativeSessions.list=oldDeepSeek;
   if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;

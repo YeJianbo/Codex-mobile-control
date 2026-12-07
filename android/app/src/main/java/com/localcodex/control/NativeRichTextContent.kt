@@ -51,18 +51,21 @@ internal val LocalChatMarkdownCache=staticCompositionLocalOf<NativeMarkdownRende
     text:String,open:(String)->Unit,cacheOwner:String?=null,resolveImage:(String)->String?,
     image:@Composable (String,Modifier)->Unit,
 ){
+    val linkRepairs=remember(text){nativeMarkdownWindowsLinkRepairs(text)}
+    val openLink:(String)->Unit={href->open(linkRepairs[href]?:href)}
+    val resolveImageLink:(String)->String?={href->resolveImage(linkRepairs[href]?:href)}
     val matches=remember(text){Regex("!\\[([^]]*)\\]\\((?:<[^>\\n]+>|\\\\.|[^()\\n]|\\([^()\\n]*\\))+\\)").findAll(text).mapNotNull{match->nativeMarkdownImageDestination(match.value)?.let{match to it}}.toList()}
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
         var start=0
         matches.forEachIndexed{index,(match,destination)->
-            if(match.range.first>start)NativeDocument(text.substring(start,match.range.first),open,cacheOwner?.let{"$it/segment:$index"})
+            if(match.range.first>start)NativeDocument(text.substring(start,match.range.first),openLink,cacheOwner?.let{"$it/segment:$index"})
             val href=destination
-            val endpoint=resolveImage(href)
+            val endpoint=resolveImageLink(href)
             if(endpoint!=null)image(endpoint,Modifier.fillMaxWidth())
-            else TextButton(onClick={open(destination)}){Text(match.groupValues[1].ifBlank{"打开图片"})}
+            else TextButton(onClick={openLink(destination)}){Text(match.groupValues[1].ifBlank{"打开图片"})}
             start=match.range.last+1
         }
-        if(start<text.length)NativeDocument(text.substring(start),open,cacheOwner?.let{"$it/segment:${matches.size}"})
+        if(start<text.length)NativeDocument(text.substring(start),openLink,cacheOwner?.let{"$it/segment:${matches.size}"})
     }
 }
 @Composable private fun NativeDocument(text:String,open:(String)->Unit,cacheOwner:String?=null){
@@ -85,8 +88,10 @@ internal val LocalChatMarkdownCache=staticCompositionLocalOf<NativeMarkdownRende
     val selectionColors=LocalTextSelectionColors.current
     val context=LocalContext.current
     val ink=NativeInk.toArgb();val wash=NativeWash.toArgb();val surface=MaterialTheme.colors.surface.toArgb()
-    val markwon=LocalChatMarkwon.current?:remember(ink,wash,surface,open){nativeMarkwon(context,open,ink,wash,surface)}
-    val markdownCache=LocalChatMarkdownCache.current?:remember(markwon){NativeMarkdownRenderCache(markwon,background={nativeMarkwon(context,open,ink,wash,surface)})}
+    val linkRepairs=remember(text){nativeMarkdownWindowsLinkRepairs(text)}
+    val resolvedOpen=remember(open,linkRepairs){open.let{callback->{href:String->callback(linkRepairs[href]?:href)}}}
+    val markwon=LocalChatMarkwon.current?:remember(ink,wash,surface,resolvedOpen){nativeMarkwon(context,resolvedOpen,ink,wash,surface)}
+    val markdownCache=LocalChatMarkdownCache.current?:remember(markwon){NativeMarkdownRenderCache(markwon,background={nativeMarkwon(context,resolvedOpen,ink,wash,surface)})}
     if(table){
         val tableScroll=rememberScrollState()
         val thumbColor=NativeMuted.copy(alpha=0.45f)
@@ -155,7 +160,7 @@ internal fun nativeMarkwon(context:android.content.Context,open:((String)->Unit)
             // Cached spans are shared, but the owning message supplies the event
             // needed to resolve local image/file links outside listed projects.
             val handler=view.getTag(R.id.markdown_link_handler) as? NativeMarkdownLinkHandler
-            if(handler!=null)handler.open(link) else open?.invoke(link)
+            if(handler!=null)handler.open(link) else open(link)
         }}
         override fun configureTheme(builder:io.noties.markwon.core.MarkwonTheme.Builder){builder.headingBreakHeight(0).headingTextSizeMultipliers(floatArrayOf(1.5f,1.25f,1.12f,1.05f,1f,1f)).linkColor(android.graphics.Color.rgb(45,96,156)).codeBackgroundColor(nativeInlineCodeBackground(ink,surface))}
     })
@@ -166,8 +171,10 @@ internal fun nativeMarkwon(context:android.content.Context,open:((String)->Unit)
     val selectionColors=LocalTextSelectionColors.current
     val context=LocalContext.current
     val ink=NativeInk.toArgb();val wash=NativeWash.toArgb();val surface=MaterialTheme.colors.surface.toArgb()
-    val markwon=LocalChatMarkwon.current?:remember(ink,wash,surface,open){nativeMarkwon(context,open,ink,wash,surface)}
-    val markdownCache=LocalChatMarkdownCache.current?:remember(markwon){NativeMarkdownRenderCache(markwon,background={nativeMarkwon(context,open,ink,wash,surface)})}
+    val linkRepairs=remember(text){nativeMarkdownWindowsLinkRepairs(text)}
+    val resolvedOpen=remember(open,linkRepairs){open?.let{callback->{href:String->callback(linkRepairs[href]?:href)}}}
+    val markwon=LocalChatMarkwon.current?:remember(ink,wash,surface,resolvedOpen){nativeMarkwon(context,resolvedOpen,ink,wash,surface)}
+    val markdownCache=LocalChatMarkdownCache.current?:remember(markwon){NativeMarkdownRenderCache(markwon,background={nativeMarkwon(context,resolvedOpen,ink,wash,surface)})}
     val prepared by rememberNativeRenderedMarkdown(markdownCache,text,cacheOwner)
     val selectAcross by rememberUpdatedState(LocalNativeTextSelection.current)
     AndroidView(factory={NativeSelectableTextView(it).apply{setTextColor(android.graphics.Color.rgb(36,36,36));textSize=16f;setLineSpacing(2f,1.12f);setTextIsSelectable(true)}},modifier=Modifier.fillMaxWidth().clipToBounds(),onReset={it.text="";it.tag=null},onRelease={it.text=""},update={it.applySelectionColors(selectionColors);it.setTextColor(ink);if(it.tag!=Pair(prepared.source,ink)){
@@ -177,7 +184,7 @@ internal fun nativeMarkwon(context:android.content.Context,open:((String)->Unit)
         val end=rendered.indexOfLast{char->!char.isWhitespace()}+1
         markwon.setParsedMarkdown(it,android.text.SpannableStringBuilder(rendered,0,end))
         it.tag=Pair(prepared.source,ink)
-    };it.setTag(R.id.markdown_link_handler,open?.let(::NativeMarkdownLinkHandler));val selectionView=it;it.customSelectionActionModeCallback=if(selectAcross==null)null else object:android.view.ActionMode.Callback{
+    };it.setTag(R.id.markdown_link_handler,resolvedOpen?.let(::NativeMarkdownLinkHandler));val selectionView=it;it.customSelectionActionModeCallback=if(selectAcross==null)null else object:android.view.ActionMode.Callback{
         private val fullScreenId=android.view.View.generateViewId()
         override fun onCreateActionMode(mode:android.view.ActionMode,menu:android.view.Menu):Boolean{
             menu.add(0,fullScreenId,10,"整屏选文").setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_IF_ROOM)
@@ -204,14 +211,16 @@ internal fun nativeMarkwon(context:android.content.Context,open:((String)->Unit)
     val context=LocalContext.current
     val ink=NativeInk.toArgb();val wash=NativeWash.toArgb();val surface=MaterialTheme.colors.surface.toArgb()
     // Reader links have the document's base directory, independently of chat link handlers.
-    val markwon=remember(context,ink,wash,surface,open){nativeMarkwon(context,open,ink,wash,surface)}
+    val linkRepairs=remember(document.content){nativeMarkdownWindowsLinkRepairs(document.content)}
+    val openLink=remember(open,linkRepairs){ {href:String->open(linkRepairs[href]?:href)} }
+    val markwon=remember(context,ink,wash,surface,openLink){nativeMarkwon(context,openLink,ink,wash,surface)}
     val parts=remember(markwon,document.content){nativeReaderParts(markwon,document.content)}
     LazyColumn(modifier,state=listState,contentPadding=PaddingValues(start=20.dp,end=20.dp,top=18.dp+topInset,bottom=18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
         items(parts,contentType={if(it.code!=null)"code" else if(it.rendered!=null)"text" else "image"}){part->
             when{
                 part.code!=null->{
                     val fence="`".repeat(maxOf(3,(Regex("`+").findAll(part.code).maxOfOrNull{it.value.length}?:0)+1))
-                    NativeDocument("$fence${part.language}\n${part.code}\n$fence",open)
+                    NativeDocument("$fence${part.language}\n${part.code}\n$fence",openLink)
                 }
                 part.rendered!=null->AndroidView(factory={NativeSelectableTextView(it).apply{textSize=16f;setLineSpacing(2f,1.12f)}},modifier=Modifier.fillMaxWidth().clipToBounds(),
                     onReset={it.text="";it.tag=null},onRelease={it.text=""},update={view->
@@ -227,7 +236,7 @@ internal fun nativeMarkwon(context:android.content.Context,open:((String)->Unit)
                     val target=nativeMarkdownTarget(document.sourcePath,part.image)
                     val endpoint=resolveImage(target)
                     if(endpoint!=null)image(endpoint,Modifier.fillMaxWidth())
-                    else TextButton(onClick={open(part.image)}){Text(part.label.ifBlank{"打开图片"})}
+                    else TextButton(onClick={openLink(part.image)}){Text(part.label.ifBlank{"打开图片"})}
                 }
             }
         }
@@ -249,11 +258,14 @@ internal fun nativeMarkwon(context:android.content.Context,open:((String)->Unit)
         NativeMarkdownReaderContent(document,open,resolveImage={target->
             runCatching{nativeFileEndpoint(vm.state,target)}.getOrNull()
                 ?:document.takeIf{it.eventId.isNotBlank()&&it.threadId.isNotBlank()&&"local-thread-output-files" in vm.state.capabilities}?.let{nativeThreadOutputEndpoint(it.threadId,it.eventId,target,it.sourcePath)}
-        },image={endpoint,imageModifier->NativeImageView(vm,endpoint,imageModifier,adaptive=true)},modifier=modifier,listState=listState,topInset=topInset)
+        },image={endpoint,imageModifier->
+            NativeImageView(vm,endpoint,imageModifier,adaptive=true,refresh=nativeMutablePreview(endpoint))
+        },modifier=modifier,listState=listState,topInset=topInset)
     },open=open,feedback={
         val feedback=vm.state
         if(feedback.fileFeedbackVisible)NativeFileFeedback(feedback.fileBusy,feedback.fileMessage,feedback.fileError,
-            vm::retryFile,vm::hideFileFeedback,Modifier.padding(12.dp).navigationBarsPadding(),kind=NativeGlassKind.INSET)
+            vm::retryFile,vm::hideFileFeedback,Modifier.padding(horizontal=12.dp,vertical=4.dp),kind=NativeGlassKind.INSET,
+            progress=feedback.fileProgress,onCancel=vm::cancelFile)
     })
 }
 
@@ -284,6 +296,7 @@ internal fun nativeMarkwon(context:android.content.Context,open:((String)->Unit)
                     Box(Modifier.padding(horizontal=14.dp),contentAlignment=Alignment.Center){Text(page.name,maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=13.sp,color=NativeInk)}
                 }}
             }
+            feedback()
         }
     }){topInset->
         if(source||!rich||document.pages.isEmpty())NativeBackdropScrollMotion{
@@ -293,9 +306,13 @@ internal fun nativeMarkwon(context:android.content.Context,open:((String)->Unit)
             if(source||!rich)Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(sourcePosition).padding(start=20.dp,end=20.dp,top=18.dp+topInset,bottom=18.dp)){
                 val prose=document.name.endsWith(".txt",true)
                 SelectionContainer{Text(document.content,fontFamily=if(prose)FontFamily.Default else FontFamily.Monospace,fontSize=if(prose)16.sp else 13.sp,lineHeight=if(prose)26.sp else 20.sp)}
-            }else if(document.pages.isNotEmpty())NativeDocumentWebContent(document.pages[section.coerceAtMost(document.pages.lastIndex)],topInset,open,Modifier.fillMaxWidth().weight(1f))
+            }else if(document.pages.isNotEmpty()){
+                // The WebView fills the scene so scrolled text passes behind the floating
+                // glass toolbar; its body padding keeps scroll-top content below the toolbar.
+                NativeDocumentWebContent(document.pages[section.coerceAtMost(document.pages.lastIndex)],topInset,open,
+                    Modifier.fillMaxWidth().weight(1f))
+            }
             else reader(Modifier.fillMaxWidth().weight(1f),readingPosition,topInset)
-            feedback()
         }
     }
 }

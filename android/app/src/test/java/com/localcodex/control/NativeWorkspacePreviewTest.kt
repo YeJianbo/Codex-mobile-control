@@ -10,6 +10,14 @@ class NativeWorkspacePreviewTest {
     private val state=NativeState(projects=listOf(root,nested),projectId=nested.id,fileProjectId=root.id)
     private fun routePath(endpoint:String)=URLDecoder.decode(endpoint.substringAfter("?path="),"UTF-8")
 
+    @Test fun onlyMutableWorkspaceAndConversationFilesRequireFreshPreviews(){
+        assertTrue(nativeMutablePreview("/raw/projects/nested/file?path=report.pdf"))
+        assertTrue(nativeMutablePreview("/api/projects/nested/file?path=report.md"))
+        assertTrue(nativeMutablePreview("/api/threads/codex-session/output-file/chart.png?eventId=old&path=chart.png"))
+        assertFalse(nativeMutablePreview("/api/uploads/images/image-id"))
+        assertFalse(nativeMutablePreview("/api/threads/codex-session/history-image?eventId=old&index=0"))
+    }
+
     @Test fun backStopsAtTheBrowsedWorkspaceRoot(){
         assertEquals("research/docs",nativeWorkspaceParentPath("research/docs/images","research"))
         assertEquals("research",nativeWorkspaceParentPath("research/docs","research"))

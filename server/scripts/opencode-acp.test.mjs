@@ -8,7 +8,8 @@ import {harnessAcp,readHarnessCatalog} from '../src/services/harnessAcp.ts';
 import {AgentSessions} from '../src/services/agentSessions.ts';
 import {createOpencodePolicy} from '../src/services/opencodePolicy.ts';
 import mobilePolicy from './opencode-mobile-policy.mjs';
-import {opencodeAcpEnvironment,refreshOpencodeModels} from '../src/services/opencodeConfig.ts';
+import policyV2 from './opencode-mobile-policy-v2/index.mjs';
+import {opencodeAcpEnvironment,parseOpencodeDialect,refreshOpencodeModels} from '../src/services/opencodeConfig.ts';
 
 const originalModelsFetch=process.env.OPENCODE_DISABLE_MODELS_FETCH;
 process.env.OPENCODE_DISABLE_MODELS_FETCH='true';
@@ -87,6 +88,19 @@ test('OpenCode catalog uses modern configOptions and discovers each model effort
   ]);
 });
 
+test('targeted ACP capability lookup reads only the selected model without a prompt',async()=>{
+  const run=fixture();
+  const result=await readHarnessCatalog('opencode','fixture',process.cwd(),run.launch,false,[],'private/folder/model-b');
+  const model=result.models.find(entry=>entry.model==='opencode::private/folder/model-b');
+  assert.deepEqual(model.supportedReasoningEfforts.map(entry=>entry.reasoningEffort),['tiny','huge','__default']);
+  assert.equal(model.defaultReasoningEffort,'__default');
+  assert.deepEqual(run.requests.filter(request=>request.method==='session/set_config_option').map(request=>request.params),[
+    {sessionId:'saved-opencode',configId:'model',value:'private/folder/model-b'},
+  ]);
+  assert(!run.requests.some(request=>request.method==='session/prompt'));
+  assert(run.requests.some(request=>request.method==='session/close'));
+});
+
 test('OpenCode load suppresses old text and tools, applies opaque model/effort/plan and asks permission',async()=>{
   let permissions=0;
   const run=fixture({onLaunch:options=>{assert.equal(options.env.OPENCODE_DISABLE_MODELS_FETCH,process.env.OPENCODE_DISABLE_MODELS_FETCH??'false');assert(!Object.hasOwn(options.env,'OPENCODE_PERMISSION'));}});
@@ -115,9 +129,10 @@ test('OpenCode native permission first and the policy hook share one pending dec
 });
 
 test('OpenCode policy stays local, preserves native permissions and fails closed',async()=>{
-  const inline=process.env.OPENCODE_CONFIG_CONTENT,permission=process.env.OPENCODE_PERMISSION;
+  const inline=process.env.OPENCODE_CONFIG_CONTENT,permission=process.env.OPENCODE_PERMISSION,dialect=process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT;
   let policy;
   try{
+    process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT='v1';
     process.env.OPENCODE_CONFIG_CONTENT='{// retain native deny\n"permission":{"edit":"deny"},"plugin":["file:///existing-plugin.mjs",],}';
     process.env.OPENCODE_PERMISSION='{"bash":"allow"}';
     let allow=false,received;
@@ -131,12 +146,53 @@ test('OpenCode policy stays local, preserves native permissions and fails closed
     assert.equal(received.toolCall.kind,'other');assert.equal(received.toolCall.rawInput.value,'中文输入');
     allow=true;await hooks['tool.execute.before']({sessionID:'local-session',callID:'two',tool:'write'},{args:{filePath:'result.txt',content:'mock-only'}});
     assert.deepEqual(received.toolCall.locations,[{path:'result.txt'}]);
+    for(const [tool,kind] of [['read','read'],['glob','search'],['grep','search'],['webfetch','fetch'],['websearch','fetch'],['shell','execute'],['bash','execute']]){
+      await hooks['tool.execute.before']({sessionID:'local-session',callID:'classify-'+tool,tool},{args:{filePath:'README.md'}});
+      assert.equal(received.toolCall.kind,kind,tool+' must preserve its non-mutating kind');
+    }
+    // OpenCode 2 renamed tools and file arguments; both dialects classify alike.
+    await hooks['tool.execute.before']({sessionID:'local-session',callID:'v2-edit',tool:'edit'},{args:{path:'src/app.ts',oldString:'a',newString:'b'}});
+    assert.equal(received.toolCall.kind,'edit');assert.deepEqual(received.toolCall.locations,[{path:'src/app.ts'}]);
+    await hooks['tool.execute.before']({sessionID:'local-session',callID:'v2-shell',tool:'shell'},{args:{command:'npm test'}});
+    assert.equal(received.toolCall.kind,'execute');assert.equal(received.toolCall.rawInput.command,'npm test');
     await policy.close();assert.equal(policy.ready,false);
     await assert.rejects(hooks['tool.execute.before']({sessionID:'local-session',callID:'three',tool:'bash'},{args:{command:'mock-only'}}),/rejected/);
   }finally{
     await policy?.close();
     if(inline===undefined)delete process.env.OPENCODE_CONFIG_CONTENT;else process.env.OPENCODE_CONFIG_CONTENT=inline;
     if(permission===undefined)delete process.env.OPENCODE_PERMISSION;else process.env.OPENCODE_PERMISSION=permission;
+    if(dialect===undefined)delete process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT;else process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT=dialect;
+  }
+});
+
+test('OpenCode 2 policy loads from a plugin directory and restores the external-directory prompt',async()=>{
+  const inline=process.env.OPENCODE_CONFIG_CONTENT,dialect=process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT;
+  let policy;
+  try{
+    process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT='v2';
+    process.env.OPENCODE_CONFIG_CONTENT=JSON.stringify({permissions:[{action:'shell',resource:'git status *',effect:'allow'}]});
+    let allow=true,received;
+    policy=await createOpencodePolicy(async params=>{received=params;return allow;});
+    const config=JSON.parse(policy.env.OPENCODE_CONFIG_CONTENT),entry=config.plugins.at(-1);
+    assert.equal(config.plugin,undefined);
+    assert.deepEqual(config.permissions,[{action:'external_directory',resource:'*',effect:'ask'},{action:'shell',resource:'git status *',effect:'allow'}]);
+    assert.equal(entry.package.replaceAll('\\','/').endsWith('/scripts/opencode-mobile-policy-v2'),true);
+    assert.match(entry.options.endpoint,/^http:\/\/127\.0\.0\.1:\d+$/);assert.match(entry.options.token,/^[a-f0-9]{64}$/);
+    // The v2 entrypoint registers its gate through the plugin context and shares
+    // the same identifiers the ACP permission request uses.
+    let gate;
+    await policyV2.setup({options:entry.options,tool:{hook:async(name,callback)=>{assert.equal(name,'execute.before');gate=callback;return {dispose:async()=>{}};}}});
+    assert.equal(policy.ready,true);
+    await gate({tool:'shell',sessionID:'local-session',agent:'build',messageID:'msg-1',id:'call-1',input:{command:'npm test'}});
+    assert.equal(received.toolCall.kind,'execute');assert.equal(received.toolCall.toolCallId,'call-1');assert.equal(received.sessionId,'local-session');
+    allow=false;
+    await assert.rejects(gate({tool:'edit',sessionID:'local-session',agent:'build',messageID:'msg-2',id:'call-2',input:{path:'x.ts'}}),/rejected/);
+    await policy.close();
+    await assert.rejects(gate({tool:'shell',sessionID:'local-session',id:'call-3',input:{command:'ls'}}),/rejected/);
+  }finally{
+    await policy?.close();
+    if(inline===undefined)delete process.env.OPENCODE_CONFIG_CONTENT;else process.env.OPENCODE_CONFIG_CONTENT=inline;
+    if(dialect===undefined)delete process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT;else process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT=dialect;
   }
 });
 
@@ -198,10 +254,12 @@ test('OpenCode config changed during the first catalog read cannot validate the 
     // round rejects it directly or validation reports the in-flight re-discovery.
     await assert.rejects(pending,/模型已不在当前可用目录|模型目录正在重新发现/);
     await sessions.models();
+    const settledReads=reads;
     await assert.rejects(sessions.validate('opencode::provider/model-a'),/模型已不在当前可用目录，请重新选择/);
     await sessions.validate('opencode::provider/model-new');
     assert.deepEqual((await sessions.models()).map(model=>model.model),['opencode::default','opencode::provider/model-new']);
-    assert.equal(reads,2);
+    assert(settledReads>=2,'the changed config must be re-read');
+    assert.equal(reads,settledReads,'settled validation must reuse the current config catalog');
   }finally{
     for(const key of keys)if(saved[key]===undefined)delete process.env[key];else process.env[key]=saved[key];
     assert(path.resolve(folder).startsWith(path.resolve(os.tmpdir())+path.sep));rmSync(folder,{recursive:true,force:true});
@@ -287,11 +345,12 @@ test('OpenCode validation completes from its own settled read without waiting fo
 });
 
 test('OpenCode stale native catalogs refresh once before discovery and respect explicit refresh',async()=>{
-  const keys=['XDG_CACHE_HOME','OPENCODE_MODELS_PATH','OPENCODE_MODELS_URL','OPENCODE_DISABLE_MODELS_FETCH','npm_config_cache','NPM_CONFIG_CACHE'];
+  const keys=['XDG_CACHE_HOME','OPENCODE_MODELS_PATH','OPENCODE_MODELS_URL','OPENCODE_DISABLE_MODELS_FETCH','npm_config_cache','NPM_CONFIG_CACHE','CODEX_MOBILE_CONTROL_OPENCODE_DIALECT'];
   const saved=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
   const folder=mkdtempSync(path.join(os.tmpdir(),'cmc-opencode-refresh-')),cache=path.join(folder,'opencode','models.json');
   try{
     process.env.XDG_CACHE_HOME=folder;for(const key of keys.slice(1))delete process.env[key];
+    process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT='v1';
     mkdirSync(path.dirname(cache));writeFileSync(cache,'{}');const old=new Date(Date.now()-600000);utimesSync(cache,old,old);
     assert.equal(opencodeAcpEnvironment().OPENCODE_DISABLE_MODELS_FETCH,'false');
     assert.equal(opencodeAcpEnvironment().npm_config_cache,path.join(folder,'opencode','npm'));
@@ -303,6 +362,36 @@ test('OpenCode stale native catalogs refresh once before discovery and respect e
     await refreshOpencodeModels('fixture',folder,launch);assert.equal(refreshes,1);
     await refreshOpencodeModels('fixture',folder,launch,true);assert.equal(refreshes,2);
     process.env.OPENCODE_DISABLE_MODELS_FETCH='true';await refreshOpencodeModels('fixture',folder,launch,true);assert.equal(refreshes,2);
+  }finally{
+    for(const key of keys)if(saved[key]===undefined)delete process.env[key];else process.env[key]=saved[key];
+    assert(path.resolve(folder).startsWith(path.resolve(os.tmpdir())+path.sep));rmSync(folder,{recursive:true,force:true});
+  }
+});
+
+test('OpenCode dialect follows the CLI version banner',()=>{
+  // `opencode v2.2.7` must not hide its major behind the version prefix.
+  assert.equal(parseOpencodeDialect('opencode v2.2.7'),'v2');
+  assert.equal(parseOpencodeDialect('2.0.0'),'v2');
+  assert.equal(parseOpencodeDialect('opencode 1.19.5'),'v1');
+  assert.equal(parseOpencodeDialect(''),undefined);
+});
+
+test('OpenCode 2 catalog refresh lists through a private server and caches the result',async()=>{
+  const keys=['OPENCODE_DISABLE_MODELS_FETCH','OPENCODE_MODELS_PATH','CODEX_MOBILE_CONTROL_OPENCODE_DIALECT'];
+  const saved=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+  const folder=mkdtempSync(path.join(os.tmpdir(),'cmc-opencode-v2-refresh-'));
+  try{
+    for(const key of keys)delete process.env[key];
+    process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT='v2';
+    let refreshes=0;
+    const launch=async(command,args)=>{assert.equal(command,'fixture');assert.deepEqual(args,['models','--standalone']);refreshes++;return {exitCode:0,stdout:'opencode/gpt-5.5\nopencode/glm-5.3\n'};};
+    await Promise.all([refreshOpencodeModels('fixture',folder,launch),refreshOpencodeModels('fixture',folder,launch)]);assert.equal(refreshes,1);
+    await refreshOpencodeModels('fixture',folder,launch);assert.equal(refreshes,1);
+    await refreshOpencodeModels('fixture',folder,launch,true);assert.equal(refreshes,2);
+    const empty=async()=>({exitCode:0,stdout:''});
+    await assert.rejects(refreshOpencodeModels('fixture',folder,empty,true),/模型目录为空/);
+    const failing=async()=>({exitCode:3,stdout:''});
+    await assert.rejects(refreshOpencodeModels('fixture',folder,failing,true),/退出码 3/);
   }finally{
     for(const key of keys)if(saved[key]===undefined)delete process.env[key];else process.env[key]=saved[key];
     assert(path.resolve(folder).startsWith(path.resolve(os.tmpdir())+path.sep));rmSync(folder,{recursive:true,force:true});

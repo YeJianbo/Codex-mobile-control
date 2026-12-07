@@ -40,7 +40,7 @@ class NativeAccountsCloseUiTest {
     @Test fun accountSwitchRequiresExplicitConfirmationAndUsesThePreviewIdentity(){
         val actions=mutableListOf<Pair<String,JSONObject>>()
         val preview=JSONObject().put("id","saved-account").put("label","目标账号").put("canSwitch",true).put("planId","00000000-0000-4000-8000-000000000004")
-        ui.setContent{MaterialTheme{NativeAccountsContent(NativeAccountsState(service="codex",confirmation=preview),"codex",true,{},{},{},{action,body->actions.add(action to body)},{})}}
+        ui.setContent{MaterialTheme{NativeAccountsContent(NativeAccountsState(service="codex",confirmation=preview),"codex",true,{},{},{},{action,body->actions.add(action to body)},dismissConfirmation={})}}
         ui.runOnIdle{assertTrue(actions.isEmpty())}
         ui.onNodeWithTag("confirmAccountSwitch").performClick()
         ui.runOnIdle{assertEquals("switch",actions.single().first);assertEquals("saved-account",actions.single().second.getString("id"));assertEquals(preview.getString("planId"),actions.single().second.getString("planId"))}
@@ -49,7 +49,7 @@ class NativeAccountsCloseUiTest {
     @Test fun accountRefreshAndActionFeedbackKeepExistingContentInPlace(){
         val accounts=org.json.JSONArray().apply{repeat(6){put(JSONObject().put("id","saved-$it").put("alias","固定账号 $it").put("active",true))}}
         val state=mutableStateOf(NativeAccountsState(service="codex",data=JSONObject().put("items",accounts)))
-        ui.setContent{MaterialTheme{NativeAccountsContent(state.value,"codex",true,{},{},{},{_,_->},{})}}
+        ui.setContent{MaterialTheme{NativeAccountsContent(state.value,"codex",true,{},{},{},{_,_->},dismissConfirmation={})}}
         val card=ui.onNodeWithText("固定账号 5 · 当前")
         card.performScrollTo()
         val original=card.fetchSemanticsNode().boundsInRoot
@@ -68,7 +68,7 @@ class NativeAccountsCloseUiTest {
 
     @Test fun accountServiceDoesNotShowAnotherServicesFeedbackOrPreview(){
         val stale=NativeAccountsState(service="codex",error="旧服务错误",message="旧服务消息",confirmation=JSONObject().put("canSwitch",true).put("planId","old-preview"))
-        ui.setContent{MaterialTheme{NativeAccountsContent(stale,"claude",true,{},{},{},{_,_->},{})}}
+        ui.setContent{MaterialTheme{NativeAccountsContent(stale,"claude",true,{},{},{},{_,_->},dismissConfirmation={})}}
         ui.onNodeWithText("正在读取…").assertIsDisplayed()
         ui.onNodeWithText("旧服务错误").assertDoesNotExist()
         ui.onNodeWithText("旧服务消息").assertDoesNotExist()
@@ -99,7 +99,7 @@ class NativeAccountsCloseUiTest {
         val actions=mutableListOf<Pair<String,JSONObject>>()
         val data=JSONObject().put("items",org.json.JSONArray().put(JSONObject().put("id","one").put("alias","测试账号").put("active",true)))
         ui.setContent{CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density,1.6f)){MaterialTheme{
-            Box(Modifier.width(320.dp)){NativeAccountsContent(NativeAccountsState(service="agy",data=data),"agy",true,{},{},{},{name,body->actions.add(name to body)},{})}
+            Box(Modifier.width(320.dp)){NativeAccountsContent(NativeAccountsState(service="agy",data=data),"agy",true,{},{},{},{name,body->actions.add(name to body)},dismissConfirmation={})}
         }}}
         listOf("从 Tools 导入","保存当前账号","1天","7天","30天","90天").forEach(::readableButton)
         ui.onNodeWithText("90天").performClick()
@@ -110,7 +110,7 @@ class NativeAccountsCloseUiTest {
     @Test fun claudeLongActionsStayReadableAndDispatchOnNarrowLargeText(){
         val actions=mutableListOf<Pair<String,JSONObject>>()
         ui.setContent{CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density,1.6f)){MaterialTheme{
-            Box(Modifier.width(320.dp)){NativeAccountsContent(NativeAccountsState(service="claude",data=JSONObject()),"claude",true,{},{},{},{name,body->actions.add(name to body)},{})}
+            Box(Modifier.width(320.dp)){NativeAccountsContent(NativeAccountsState(service="claude",data=JSONObject()),"claude",true,{},{},{},{name,body->actions.add(name to body)},dismissConfirmation={})}
         }}}
         listOf("保存当前账号","导入账号","刷新当前额度","当前账号历史").forEach(::readableButton)
         ui.onNodeWithText("刷新当前额度").performScrollTo().performClick()

@@ -81,7 +81,7 @@ test('current conversation restores while sidebar requests are still waiting',as
  threads.resolve();projects.resolve();await work;
 });
 
-function connectionFixture(){
+function connectionFixture({address='t'}={}){
  const history=deferred(),auxiliary=deferred(),calls=[];
  const context=vm.createContext({state:{generation:0,token:'token',threadId:'t',hydrating:new Map(),historyLoading:new Set(),historyErrors:new Map()},
   clearTimeout,desktopRefreshTimer:null,outputImageGrants:new Map(),outputImageDimensions:new Map(),
@@ -89,6 +89,8 @@ function connectionFixture(){
   updateConnection:()=>{},renderProjects:()=>{},safeWrite:()=>{},$:()=>({}),closeDialog:()=>{},
   api:async path=>path==='/health'?{ok:true,protocolVersion:1,minAndroidProtocolVersion:1}:{projects:[]},
   connectSocket:async()=>{context.state.connected=true;},
+  readConversationAddress:()=>address,
+  restoreConversationAddress:async()=>{calls.push('address:'+address);context.state.threadId=address;context.state.selection=(context.state.selection||0)+1;},
   loadThread:id=>{calls.push('history:'+id);return history.promise;},
   recoverLocalSubmission:async()=>{calls.push('receipt');},
   refreshProjects:()=>{calls.push('projects');return auxiliary.promise;},refreshThreads:()=>auxiliary.promise,
@@ -125,10 +127,20 @@ test('an old connection cannot start receipt recovery after its history complete
  auxiliary.resolve();await work;
 });
 
+test('a different address waits for the sidebar and recovers the newly selected conversation receipt',async()=>{
+ const {context,auxiliary,calls}=connectionFixture({address:'linked'});
+ const work=context.connect();await tick();
+ assert.deepEqual(calls,['projects']);
+ auxiliary.resolve();await work;
+ assert.deepEqual(calls,['projects','address:linked','receipt']);
+ assert.equal(context.state.threadId,'linked');
+});
+
 function modelFixture(){
  const nodes=new Map(),listeners=new Map(),stored=new Map(),catalog=deferred();let controls=0,renders=0;
  const node=id=>{if(!nodes.has(id))nodes.set(id,{value:'',options:[],addEventListener:(event,listener)=>listeners.set(id,listener)});return nodes.get(id);};
- const context=vm.createContext({clearTimeout,setTimeout,conversationGeneration:1,state:{threadId:'t',generation:1,selection:1,chatModelRevision:0,models:[],harness:'codex',
+ const context=vm.createContext({clearTimeout,setTimeout,conversationGeneration:1,extHydrating:new Set(),extDuringHydration:new Map(),readableResult:null,
+  drainExtDuringHydration:()=>{},scheduleResultRead:()=>{},state:{threadId:'t',generation:1,selection:1,chatModelRevision:0,models:[],harness:'codex',
    hydrating:new Map(),historyCount:new Map(),historyMore:new Map(),historyErrors:new Map(),events:new Map(),threads:[],historyLoading:new Set()},
   $:node,safeWrite:(key,value)=>stored.set(key,value),api:async path=>path.startsWith('/api/models')?catalog.promise:{events:[],settings:{model:'desktop',effort:'high'}},
   fillChatEfforts:()=>{node('chatEffort').options=[{value:'low'},{value:'high'}];node('chatEffort').value='low';},

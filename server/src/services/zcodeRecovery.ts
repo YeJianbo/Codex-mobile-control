@@ -10,6 +10,7 @@ export function isZcodeRecoveryInput(message:any){
 }
 export function isZcodeBusyError(error:unknown){
   const text=error instanceof Error?error.message:typeof error==='string'?error:JSON.stringify(error??{});
+  if(/unusual activity|coding_plan_security_verification_required|captcha/i.test(text))return false;
   return /Start Plan is busy|startPlanBusyAutoRetryExhausted|\bat[ _-]*capacity\b|server[ _-]*overloaded|model.{0,40}(?:temporarily )?overloaded|模型.{0,12}(?:容量不足|繁忙|过载)/i.test(text);
 }
 export async function zcodeRecoveryEnabled(){

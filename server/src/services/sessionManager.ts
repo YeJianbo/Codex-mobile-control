@@ -2,6 +2,9 @@ import {CommandReceipts,SubmissionNotStartedError} from './commandReceipts.js';
 import {stripSessionInstructionPrefix} from './agentInstructions.js';
 import {deepseekNativeSessions} from './deepseekNativeSessions.js';
 import {zcodeNativeSessions} from './zcodeNativeSessions.js';
+import {claudeDesktopSessions} from './claudeDesktopSessions.js';
+import {agyDesktopSessions} from './agyDesktopSessions.js';
+import {agyDesktopHost,agyDesktopRunning} from './agyDesktopSend.js';
 import {zcodeDesktopSteer} from './zcodeDesktopSteer.js';
 import {assertControllableThread} from './cloudSnapshots.js';
 import {historyToolPresentation,invalidateCodexHistory,desktopAsyncQuestionEvent,splitDesktopAttachments} from './codexSessions.js';
@@ -13,6 +16,10 @@ import type { StateStore } from "./stateStore.js";
 import {readModelCatalog,consoleModelOverrides} from './modelCatalog.js';
 import {desktopThreadSettings} from './desktopSidebar.js';
 import {readUserSettings,readCustomPermissions} from './codexSettings.js';
+import {nativeSubagentAccess,type SubagentPolicy} from './subagentPolicy.js';
+import {subagentMcpServers} from './harnessAcp.js';
+import {forkPiSession,piSessionEntries} from './piSessionFork.js';
+import {appHome} from './paths.js';
 import {isWriterOccupied} from './userFacingError.js';
 import {AgentSessions,type AgentSessionPort} from './agentSessions.js';
 import {modelAgent,threadAgent,publicAgentAllowed} from './agentProtocol.js';
@@ -24,7 +31,8 @@ import {codexErrorPresentation,isCapacityError} from './codexError.js';
 import {LoadedThreadSubscriptions} from './loadedThreadSubscriptions.js';
 import {mcpElicitationMethod,elicitationPrompt,elicitationDecision,elicitationAnswer,confirmationElicitation,elicitationParams} from './mcpElicitation.js';
 import type {CodexGoal} from './codexGoals.js';
-import {CodexCommandOutput} from './codexCommandOutput.js';
+import {CodexCommandOutput,commandOutputPreview} from './codexCommandOutput.js';
+import {codexGoalSnapshot} from './codexGoalSnapshot.js';
 
 type ThreadStartResult = {
   thread?: {
@@ -97,7 +105,7 @@ export type ClientCommand = (
   | { type: "turn.start"; requestId?: string; threadId: string; projectPath?: string; model?: string; effort?:string; mode?:"plan"|"default"; fast?:boolean; permission?:"ask"|"auto"|"full"|"custom"; text: string; images?: ImageAttachment[]; files?:FileAttachment[]; continueGoal?:boolean; replaceTurnId?:string; keepAttachmentPaths?:string[] }
   | { type: "turn.interrupt"; requestId?: string; threadId: string }
   | { type: "approval.resolve"; requestId?: string; approvalId: string; decision: "accept" | "decline" }
-  | { type: "debug.echo"; requestId?: string; threadId?: string; text: string; images?: ImageAttachment[] }) & {agentTransport?:'acp'};
+  | { type: "debug.echo"; requestId?: string; threadId?: string; text: string; images?: ImageAttachment[] }) & {agentTransport?:'acp';subagentPolicy?:SubagentPolicy;execution?:'direct'|'native-schedule'};
 
 async function permissionOverrides(permission:"ask"|"auto"|"full"|"custom") {
   if(permission === "custom") return readCustomPermissions();
@@ -111,16 +119,21 @@ function mirroredApproval(left:Pick<PendingApproval,'rpcId'|'method'|'threadId'|
   const a=source(left.rpcId),b=source(right.rpcId);
   // Only compare the direct and bridge copies of one operation. Distinct
   // desktop connections can reuse RPC IDs and must remain independent.
-  return Boolean(a)!==Boolean(b)&&(a??String(left.rpcId))===(b??String(right.rpcId))
-    &&left.method===right.method&&left.threadId===right.threadId&&Boolean(left.itemId)&&left.itemId===right.itemId
-    &&left.turnId===right.turnId&&left.approvalId===right.approvalId;
+  const sameRequest=Boolean(a)!==Boolean(b)&&(a??String(left.rpcId))===(b??String(right.rpcId))
+    &&left.method===right.method&&left.threadId===right.threadId&&left.turnId===right.turnId;
+  if(!sameRequest)return false;
+  if(left.method===mcpElicitationMethod)return Boolean(left.threadId&&left.threadId!=='unknown'&&left.turnId);
+  return Boolean(left.itemId)&&left.itemId===right.itemId&&left.approvalId===right.approvalId;
 }
 
 export class SessionManager {
   private readonly commandOutput=new CodexCommandOutput(event=>this.hub.publish(event));
+  private readonly agentMessagePhases=new Map<string,"commentary"|"final_answer">();
   readonly agents:AgentSessionPort;
   readonly receipts=new CommandReceipts();
   private reconcilingApprovalMirrors?:Promise<void>;
+  private readonly preparingAutoApprovals=new Set<string>();
+  isApprovalBeingPrepared(id:string){return this.preparingAutoApprovals.has(id);}
   private readonly compactionOutputs=new Map<string,{itemId?:string;parts:string[]}>();
 
   private readonly publicActiveTurns = new Set<string>();
@@ -285,16 +298,45 @@ export class SessionManager {
     if(this.capacityRetries.has(threadId))return 'running';
     const savedStatus=()=>this.store.threads.find(thread=>thread.id===threadId)?.status||(this.ownsThread(threadId)?'running':'idle');
     if(this.agents.owns(threadId)||this.startingTurns.has(threadId))return 'running';
+    if(threadId.startsWith('claude-desktop-')){const native=await claudeDesktopSessions.find(threadId);if(native)return native.thread.status;}
     if(threadId.startsWith('zcode-')){
       const native=(await zcodeNativeSessions.list()).find(session=>session.thread.id===threadId);if(native)return native.thread.status;
     }
     if(threadId.startsWith('deepseek-')){
-      const native=await deepseekNativeSessions.read(threadId);if(native)return native.thread.status;
+      const native=(await deepseekNativeSessions.list()).find(session=>session.thread.id===threadId);if(native)return native.thread.status;
+    }
+    if(threadId.startsWith('antigravity-')){
+      // Desktop conversations own their turns: the language server that runs
+      // them is the live authority, and a replayed turn.started from an old
+      // probe must not pin a finished or deleted conversation as running
+      // forever. Gateway-owned CLI sessions already returned above, so their
+      // ledger state is never overridden here.
+      const saved=this.store.threads.find(thread=>thread.id===threadId);
+      const native=agyDesktopSessions.summary(threadId);
+      // The summaries index is written after the fact and lags by seconds: it
+      // reads idle while a fresh send is already executing and running after
+      // the turn ended. The host answers directly, so ask it first and keep the
+      // index as the fallback for an older or unreachable desktop.
+      const host=saved&&!this.agents.owns(threadId)?agyDesktopHost():null;
+      const live=host?await agyDesktopRunning(threadId.slice('antigravity-'.length),host):null;
+      if(live===true)return 'running';
+      if(live===false)return native?.status&&native.status!=='running'?native.status:'idle';
+      if(native?.status==='running')return 'running';
+      // A just-accepted desktop send flips the summaries row moments later; the
+      // fresh receipt keeps the turn running until then. An old running record
+      // with no live native row (deleted conversation) must not survive it.
+      if(saved?.status==='running'&&Date.now()-Date.parse(saved.updatedAt||'')<120000)return 'running';
+      if(native)return native.status;
+      return saved?.status&&saved.status!=='running'?saved.status:'idle';
     }
     const trackedTurn=this.activeTurns.get(threadId);
     const lifecycle=latestMobileThreadLifecycle(events,this.store.recentEventsForThread(threadId));
     const historicalStatus=lifecycle?(lifecycle.type==='turn.started'?'running':lifecycle.status):savedStatus();
-    const saved=this.store.threads.find(thread=>thread.id===threadId);
+    // A Pi host can settle its SQLite row while the gateway is disconnected.
+    // Refresh the row when the gateway has only a historical start and no owner.
+    const saved=threadAgent(threadId)==='pi'&&historicalStatus==='running'
+      ?this.store.refreshThreadProjection(threadId)
+      :this.store.threads.find(thread=>thread.id===threadId);
     // The event replay ring can evict a recovery event. The persisted thread
     // status still records that this older turn has already ended.
     const recordedTerminal=saved&&['interrupted','error','completed'].includes(saved.status)
@@ -348,18 +390,45 @@ export class SessionManager {
     const turn=turns.map(readRecord).find(item=>item?.status==='inProgress');
     return this.activeTurns.get(threadId)||(turn&&readString(turn.id));
   }
-  canSteer(threadId:string):boolean { return this.activeTurns.has(threadId)||threadAgent(threadId)==='zcode'&&this.agents.owns(threadId); }
+  canSteer(threadId:string):boolean { return this.activeTurns.has(threadId)||['zcode','pi'].includes(threadAgent(threadId))&&this.agents.owns(threadId); }
   canSteerPublic(threadId:string):boolean { return this.publicActiveTurns.has(threadId)&&this.activeTurns.has(threadId); }
+  async guideCallback(threadId:string,text:string,requestId:string):Promise<boolean> {
+    const agent=threadAgent(threadId);
+    let turnId:string|undefined;
+    if(agent==='codex'){
+      turnId=await this.currentTurnId(threadId);
+      if(!turnId)return false;
+    }else if(agent==='deepseek'){
+      if(!await this.agents.deepseekSteerable?.(threadId))return false;
+    }else if(agent==='zcode'&&!this.agents.owns(threadId)){
+      if(!await zcodeDesktopSteer.canSteer(threadId))return false;
+    }else if(['antigravity','zcode','pi'].includes(agent)){
+      if(!(await this.agents.settings(threadId)).canSteer)return false;
+    }else return false;
+    await this.steer(threadId,text,[],[],turnId,requestId);
+    return true;
+  }
   async interrupt(threadId:string,desktopTurnId?:string,requestId?:string):Promise<void> {
     this.explicitlyStopped.add(threadId);
     const waiting=this.capacityRetries.has(threadId);await this.cancelCapacityWork(threadId);
     this.explicitlyStopped.add(threadId);
     const turnId=this.activeTurns.get(threadId)||desktopTurnId;
+    // A desktop-owned DSH turn has no turn id in this ledger; the host process
+    // stops it through the same controller that started it.
+    if(!turnId&&threadAgent(threadId)==='deepseek'&&!this.agents.owns(threadId)&&this.agents.interruptDesktop){
+      await this.agents.interruptDesktop(threadId);
+      this.hub.publish({type:'turn.completed',threadId,requestId,status:'interrupted'});
+      await this.pauseInterruptedGoal(threadId,'interrupted');
+      return;
+    }
     if(waiting&&!turnId){await this.store.upsertThread({id:threadId,status:'interrupted'});this.hub.publish({type:'turn.completed',threadId,requestId,status:'interrupted'});await this.pauseInterruptedGoal(threadId,'interrupted');return;}
     if(!turnId)throw new Error("当前会话没有正在运行的任务");
     // Pause the goal before interrupting its turn so the goal scheduler cannot
     // start another turn between completion and the status reconciliation.
-    if(this.goals().get(threadId)?.status==='active')await this.codex.request('thread/goal/set',{threadId,status:'paused'});
+    if(this.goals().get(threadId)?.status==='active'){
+      await this.codex.request('thread/goal/set',{threadId,status:'paused'});
+      codexGoalSnapshot.invalidate();
+    }
     await this.codex.request("turn/interrupt", {threadId,turnId});
     // A queued turn can start while the interrupt reply is on its way back.
     const current=this.activeTurns.get(threadId);
@@ -370,15 +439,34 @@ export class SessionManager {
     this.hub.publish({type:"turn.completed",threadId,requestId,status:"interrupted"});
     await this.pauseInterruptedGoal(threadId,'interrupted');
   }
-  async steer(threadId:string,text:string,images:ImageAttachment[]=[],files:FileAttachment[]=[],desktopTurnId?:string):Promise<void> {
-    if(threadAgent(threadId)==='zcode'&&!this.agents.owns(threadId))return zcodeDesktopSteer.steer(threadId,text,images,files);
-    if(['antigravity','zcode'].includes(threadAgent(threadId)))return this.agents.steer(threadId,text,images,files);
+  async steer(threadId:string,text:string,images:ImageAttachment[]=[],files:FileAttachment[]=[],desktopTurnId?:string,requestId?:string,permission?:string,model?:string,effort?:string):Promise<{delivery:'guide'|'queue'}> {
+    if(threadAgent(threadId)==='zcode'&&!this.agents.owns(threadId)){
+      // The desktop session owns this turn, so the guidance goes out over its RPC
+      // rather than through this process's event loop. Echo the receipts here:
+      // without them the phone showed the turn ending with no bubble of its own
+      // until the next history sync brought one in.
+      const delivery=await zcodeDesktopSteer.steer(threadId,text,images,files,requestId,model,effort);
+      // A guide that ZCode admits to its own queue is promoted with sendQueuedNow,
+      // which preempts the turn and starts the text as the next turn. That is a
+      // real send, so its bubble must not claim to be "并入当前回复" or "已排队".
+      this.hub.publish({type:'user.message',threadId,text,images,files,...(requestId?{requestId}:{}),
+        ...(delivery.delivery==='queue'?{status:'queued' as const,canSendNow:true as const}:delivery.delivery==='guide'?{steer:true as const}:{})});
+      return {delivery:delivery.delivery==='queue'?'queue':'guide'};
+    }
+    // A desktop-owned DSH turn is not in this ledger: hand the text to the host
+    // process that actually owns the Agent instead of asking for a turn id here.
+    if(threadAgent(threadId)==='deepseek'){await this.agents.steer(threadId,text,images,files,requestId,permission);return {delivery:'guide'};}
+    if(['antigravity','zcode','pi'].includes(threadAgent(threadId))){
+      const result=await this.agents.steer(threadId,text,images,files,requestId,permission,model,effort);
+      return {delivery:result?.delivery==='queue'?'queue':'guide'};
+    }
     const expectedTurnId=this.activeTurns.get(threadId)||desktopTurnId;
     if(!expectedTurnId)throw new Error('当前没有可引导的运行轮次，消息已保留在队列中');
     const resolved=await resolveFiles(files);const prompt=codexFilePrompt(text,resolved);
     const input=[...(prompt.trim()?[{type:'text',text:prompt,text_elements:[]}]:[]),...await codexImageInputs(images)];
     await this.codex.request('turn/steer',{threadId,expectedTurnId,input});
     this.hub.publish({type:'user.message',threadId,text,images,files});
+    return {delivery:'guide'};
   }
 
   async handleClientCommand(command: ClientCommand,viaPublic=false,consumeQueued=false,identity:ClientCommand=structuredClone(command)): Promise<void> {
@@ -429,6 +517,22 @@ export class SessionManager {
     if(command.type==='thread.start'&&!command.projectPath&&this.defaultWorkspace){
       command={...command,projectPath:await this.defaultWorkspace(goalObjective||command.initialText)};
     }
+    if(command.type==='turn.start'&&threadAgent(command.threadId)==='zcode'&&!command.subagentPolicy&&!this.store.readAgentMeta(command.threadId)?.subagentPolicy&&!this.agents.owns(command.threadId)){
+      // Deliver through the desktop runtime when it serves this session: its
+      // admission decides queueing itself, so a live turn can never be raced
+      // by a spawned CLI child (-32010). No runtime means the desktop app is
+      // closed and nothing can be running — the child path is safe there.
+      const delivered=await zcodeDesktopSteer.deliver(command.threadId,command.text,command.images,command.files,command.requestId,command.model,command.effort,
+        // Routing a send through the runtime makes this gateway the session's
+        // owner, so the turn's questions and approvals arrive as reverse RPC.
+        // Forward them to the same phone surfaces a gateway-owned run uses.
+        {ask:params=>this.agents.askQuestionsPublic(command.threadId,params),approve:params=>this.agents.approveToolCallPublic(command.threadId,params)});
+      if(delivered){
+        this.hub.publish({type:'user.message',threadId:command.threadId,text:command.text,images:command.images,files:command.files,...(command.requestId?{requestId:command.requestId}:{}),
+          ...(delivered.delivery==='queue'?{status:'queued' as const,canSendNow:true as const}:delivered.delivery==='guide'?{steer:true as const}:{})});
+        return;
+      }
+    }
     if(('threadId' in command&&threadAgent(command.threadId)!=='codex')||(command.type==='thread.start'&&modelAgent(command.model)!=='codex')){await this.agents.handle(command);return;}
 
     if (command.type === "debug.echo") {
@@ -437,16 +541,19 @@ export class SessionManager {
     }
 
     if (command.type === "thread.start") {
-      const access=command.permission?await permissionOverrides(command.permission):undefined;
+      const access=command.subagentPolicy?nativeSubagentAccess(command.subagentPolicy):command.permission?await permissionOverrides(command.permission):undefined;
       const route=await consoleModelOverrides(this.codex,command.model);
+      const bridge=command.subagentPolicy&&command.requestId?subagentMcpServers('pending',true)[0]:undefined;
       const result = (await this.codex.request("thread/start", {
         ...route,
+        ...(bridge?{config:{...route.config,'mcp_servers.codex_mobile_control_subagents':{command:bridge.command,args:bridge.args,env:{CODEX_MOBILE_CONTROL_HOME:appHome(),CODEX_MOBILE_CONTROL_PARENT_REQUEST_ID:command.requestId}}}}:{}),
         ...(command.fast!==undefined?{serviceTier:command.fast?'fast':'default'}:{}),
         cwd: command.projectPath || undefined,
         model: command.model || undefined,
         ...(access ? {approvalPolicy:access.approvalPolicy,approvalsReviewer:access.approvalsReviewer,sandbox:access.sandbox} : {}),
       })) as ThreadStartResult;
       const threadId = result.thread?.id ?? "unknown";
+      if(command.subagentPolicy)this.store.writeAgentMeta(threadId,{...(this.store.readAgentMeta(threadId)||{}),subagentPolicy:command.subagentPolicy});
 
       await this.receipts.noteThread(command.requestId,threadId);
       this.activeThreads.add(threadId);
@@ -465,7 +572,7 @@ export class SessionManager {
         return;
       }
       if (command.initialText?.trim() || command.images?.length || command.files?.length) {
-        await this.startTurn(threadId, command.initialText || "", {model:command.model,projectPath:command.projectPath,images:command.images,files:command.files,effort:command.effort,mode:command.mode,fast:command.fast,requestId:command.requestId,permission:command.permission});
+        await this.startTurn(threadId, command.initialText || "", {model:command.model,projectPath:command.projectPath,images:command.images,files:command.files,effort:command.effort,mode:command.mode,fast:command.fast,requestId:command.requestId,permission:command.permission,subagentPolicy:command.subagentPolicy});
         if(viaPublic&&this.activeTurns.has(threadId))this.publicActiveTurns.add(threadId);
       }
       return;
@@ -486,7 +593,7 @@ export class SessionManager {
         model: command.model,
       });
       if(goalObjective)await this.startGoalCommand(command.threadId,goalObjective,command);
-      else await this.startTurn(command.threadId, command.text, { replaceTurnId:command.replaceTurnId,keepAttachmentPaths:command.keepAttachmentPaths,continueGoal:command.continueGoal,images:command.images,files:command.files,effort:command.effort,mode:command.mode,fast:command.fast,requestId:command.requestId,permission:command.permission,
+      else await this.startTurn(command.threadId, command.text, { replaceTurnId:command.replaceTurnId,keepAttachmentPaths:command.keepAttachmentPaths,continueGoal:command.continueGoal,images:command.images,files:command.files,effort:command.effort,mode:command.mode,fast:command.fast,requestId:command.requestId,permission:command.permission,subagentPolicy:command.subagentPolicy,
         projectPath: command.projectPath,
         model: command.model,
       });
@@ -507,8 +614,11 @@ export class SessionManager {
 
   async forkThread(threadId:string,options:{ephemeral:boolean;lastTurnId?:string;beforeTurnId?:string}){
     assertControllableThread(threadId);
-    if(threadAgent(threadId)!=='codex')throw Error('此助手暂不支持上下文分支');
     if(options.lastTurnId&&options.beforeTurnId)throw Error('只能选择一个分支位置');
+    // Pi branches through Pi's own session store. Routing it to Codex would
+    // either fail ("unknown thread") or, worse, fork an unrelated Codex thread.
+    if(threadAgent(threadId)==='pi')return this.forkPiThread(threadId,options);
+    if(threadAgent(threadId)!=='codex')throw Error('此助手暂不支持上下文分支');
     const source=this.store.threads.find(thread=>thread.id===threadId);
     const result=readRecord(await this.codex.request('thread/fork',{threadId,...options,excludeTurns:true,...(!options.ephemeral?{deferGoalContinuation:true}:{})}));
     const native=readRecord(result?.thread),id=readString(native?.id);
@@ -524,14 +634,61 @@ export class SessionManager {
     this.hub.publish({type:'thread.started',threadId:id,thread});
     return {thread,model:result?.model,effort:result?.reasoningEffort};
   }
+
+  /**
+   * Fork a Pi conversation inside Pi's own session tree.
+   *
+   * The new session keeps the model/effort of the source and gets its own
+   * gateway thread id (`pi-<native id>`), so the two conversations never share a
+   * process, queue or model state. The original session file is untouched:
+   * createBranchedSession writes a new file.
+   */
+  private async forkPiThread(threadId:string,options:{ephemeral:boolean;lastTurnId?:string;beforeTurnId?:string}){
+    const source=this.store.threads.find(thread=>thread.id===threadId);
+    const meta=this.store.readAgentMeta(threadId)||{};
+    const nativeSession=meta.session||threadId.replace(/^pi-/,'');
+    if(!nativeSession)throw Error('这个 Pi 会话还没有原生会话标识，无法创建分支');
+    // lastTurnId/beforeTurnId carry a gateway turn id; Pi branches from its own
+    // entry ids, which the tree route exposes. A turn id here is a mistake the
+    // caller must see rather than a silent fork from the tip.
+    if(options.beforeTurnId)throw Error('Pi 分支需要原生 entry 标识，请从会话树选择消息');
+    const branch=await forkPiSession(nativeSession,options.lastTurnId,source?.projectPath);
+    const id=`pi-${branch.sessionId}`;
+    // A fresh branch starts with no extension surfaces: the parent statuses
+    // describe the parent conversation, not this one.
+    this.store.writeAgentMeta(id,{...meta,session:branch.sessionId,extUi:undefined});
+    const thread=await this.store.upsertThread({id,ephemeral:options.ephemeral,forkedFromId:threadId,
+      projectPath:source?.projectPath,title:options.ephemeral?'侧聊':`${source?.title||'会话'} · 分支`,status:'idle'});
+    this.hub.publish({type:'thread.started',threadId:id,thread});
+    return {thread,model:meta.model,effort:meta.effort};
+  }
+
+  /** Entries a client can branch a Pi conversation from. */
+  async piBranchEntries(threadId:string){
+    if(threadAgent(threadId)!=='pi')throw Error('此操作仅用于 Pi 会话');
+    const meta=this.store.readAgentMeta(threadId)||{};
+    const session=meta.session||threadId.replace(/^pi-/,'');
+    const projectPath=this.store.threads.find(thread=>thread.id===threadId)?.projectPath;
+    return piSessionEntries(session,projectPath);
+  }
   async closeSideThread(threadId:string){
-    if(!this.store.isEphemeral(threadId))throw Error('此操作仅用于临时侧聊');
+    if(!this.store.isEphemeral(threadId)&&!this.store.sideParent(threadId))throw Error('此操作仅用于侧聊');
+    // A Pi side chat owns no Codex subscription; closing it must not send
+    // thread/unsubscribe for a thread Codex has never seen.
+    if(threadAgent(threadId)==='pi'){
+      this.activeThreads.delete(threadId);this.activeTurns.delete(threadId);this.relayThreads.delete(threadId);
+      if(this.store.isEphemeral(threadId))this.store.dropEphemeral(threadId);
+      else this.store.closeSideChat(threadId);
+      return;
+    }
+    if(!this.store.isEphemeral(threadId)&&!this.activeThreads.has(threadId))await this.resumeThread(threadId);
     await this.cancelCapacityWork(threadId);
     const active=this.activeTurns.get(threadId);
     if(active)await this.codex.request('turn/interrupt',{threadId,turnId:active});
     await this.codex.request('thread/unsubscribe',{threadId});
     this.activeThreads.delete(threadId);this.activeTurns.delete(threadId);this.relayThreads.delete(threadId);
-    this.store.dropEphemeral(threadId);
+    if(this.store.isEphemeral(threadId))this.store.dropEphemeral(threadId);
+    else this.store.closeSideChat(threadId);
   }
 
   requiresNewThreadForModel(threadId:string,model:string):boolean {
@@ -598,7 +755,12 @@ export class SessionManager {
     await this.startTurn(threadId,'',{...options,continueGoal:true});
   }
 
-  private async startTurn(threadId: string, text: string, options: { replaceTurnId?:string; keepAttachmentPaths?:string[];continueGoal?:boolean;projectPath?: string; model?: string; effort?:string; mode?:"plan"|"default"; fast?:boolean; requestId?:string; permission?:"ask"|"auto"|"full"|"custom"; images?:ImageAttachment[]; files?:FileAttachment[] } = {}): Promise<void> {
+  private async startTurn(threadId: string, text: string, options: { subagentPolicy?:SubagentPolicy;replaceTurnId?:string; keepAttachmentPaths?:string[];continueGoal?:boolean;projectPath?: string; model?: string; effort?:string; mode?:"plan"|"default"; fast?:boolean; requestId?:string; permission?:"ask"|"auto"|"full"|"custom"; images?:ImageAttachment[]; files?:FileAttachment[] } = {}): Promise<void> {
+    const boundPolicy=this.store.readAgentMeta?.(threadId)?.subagentPolicy as SubagentPolicy|undefined;
+    if(boundPolicy||options.subagentPolicy){
+      options={...options,subagentPolicy:options.subagentPolicy??boundPolicy};
+      this.store.writeAgentMeta(threadId,{...(this.store.readAgentMeta(threadId)||{}),subagentPolicy:options.subagentPolicy});
+    }
     if(options.model&&this.relayThreads.has(threadId)&&this.relayThreads.get(threadId)!==options.model.includes('::'))throw new Error('请新建会话选择另一类模型；现有会话保留原来的官方或中转接口');
     const previous=this.store.threads.find((thread) => thread.id === threadId);
     if(options.continueGoal&&this.activeTurns.has(threadId)&&!this.startingTurns.has(threadId)){
@@ -638,7 +800,7 @@ export class SessionManager {
       if(options.effort && !model?.supportedReasoningEfforts.some(e=>e.reasoningEffort===options.effort)) throw new Error("当前模型不支持所选思考等级，请重新选择");
       effort=model?.supportedReasoningEfforts.some(e=>e.reasoningEffort===saved)?saved:model?.defaultReasoningEffort;
     }
-    const access=options.permission?await permissionOverrides(options.permission):undefined;
+    const access=options.subagentPolicy?nativeSubagentAccess(options.subagentPolicy):options.permission?await permissionOverrides(options.permission):undefined;
     const params = {
       threadId,
       input: [...(text||resolvedFiles.length||options.keepAttachmentPaths?.length?[{ type: "text", text:codexFilePrompt(text,resolvedFiles), text_elements: [] }]:[]),...inputImages],
@@ -840,15 +1002,21 @@ export class SessionManager {
     if(method===mcpElicitationMethod){
       const prompt=elicitationPrompt(params),id=`${prompt.question?'question-':''}mcp-${String(rpcId)}`;
       console.info('MCP elicitation received',JSON.stringify({mode:['form','openai/form','openaiForm','url','openai/userVerification'].includes(String(params.mode))?params.mode:'unknown',confirmation:confirmationElicitation(params)}));
-      if(this.store.approvals.some(row=>row.id===id&&row.status!=='expired'))return;
-      const approval=await this.store.addApproval({id,rpcId,method,threadId:readString(params.threadId)||'unknown',turnId:readString(params.turnId),
-        approvalType:prompt.question?'question':'permission',title:prompt.title,detail:prompt.detail});
-      if(!prompt.question&&confirmationElicitation(params)&&await readRemoteAutoApproval()){
-        try{await this.resolveApproval(id,'accept');}catch{}
-        return;
-      }
-      this.hub.publish({type:'approval.requested',threadId:approval.threadId,turnId:approval.turnId,approvalId:id,
-        approvalType:approval.approvalType,title:approval.title,detail:approval.detail});
+      const candidate:Omit<PendingApproval,'status'|'createdAt'>={id,rpcId,method,threadId:readString(params.threadId)||'unknown',turnId:readString(params.turnId),
+        approvalType:prompt.question?'question':'permission',title:prompt.title,detail:prompt.detail};
+      if(this.store.approvals.some(row=>row.status!=='expired'&&(row.id===id||mirroredApproval(row,candidate))))return;
+      const canAutoApprove=!prompt.question&&confirmationElicitation(params);
+      if(canAutoApprove)this.preparingAutoApprovals.add(id);
+      try{
+        const approval=await this.store.addApproval(candidate);
+        if(canAutoApprove&&await readRemoteAutoApproval()){
+          try{await this.resolveApproval(id,'accept');return;}catch{
+            if(approval.status!=='pending')return;
+          }
+        }
+        this.hub.publish({type:'approval.requested',threadId:approval.threadId,turnId:approval.turnId,approvalId:id,
+          approvalType:approval.approvalType,title:approval.title,detail:approval.detail});
+      }finally{this.preparingAutoApprovals.delete(id);}
       return;
     }
     if(method === "item/tool/requestUserInput") {
@@ -1006,7 +1174,19 @@ export class SessionManager {
       if (text) {
         const compact=this.compactionOutputs.get(threadId);
         if(compact){compact.parts.push(text);return;}
-        this.hub.publish({ type: "message.delta", threadId, text, itemId: readString(params.itemId), turnId: readString(params.turnId) });
+        const itemId = readString(params.itemId);
+        const phaseKey = itemId ? `${threadId}\0${itemId}` : undefined;
+        const explicitPhase = messagePhase(params.phase);
+        if (phaseKey && explicitPhase) this.agentMessagePhases.set(phaseKey, explicitPhase);
+        const phase = explicitPhase ?? (phaseKey ? this.agentMessagePhases.get(phaseKey) : undefined);
+        this.hub.publish({
+          type: "message.delta",
+          threadId,
+          text,
+          itemId,
+          turnId: readString(params.turnId),
+          ...(phase ? { phase } : {}),
+        });
       }
       return;
     }
@@ -1030,6 +1210,7 @@ export class SessionManager {
     }
 
     if (event.method === "turn/completed") {
+      this.commandOutput.finishThread(threadId);
       const recorded=this.capacityErrors.get(threadId);
       const turnId=readNestedString(params,["turn","id"])??readString(params.turnId)??recorded?.turnId??this.activeTurns.get(threadId);
       if(turnId)this.completedDuringStart.get(threadId)?.add(turnId);
@@ -1037,6 +1218,9 @@ export class SessionManager {
       if(turnId&&activeTurnId&&turnId!==activeTurnId)return;
       this.activeTurns.delete(threadId);
       this.publicActiveTurns.delete(threadId);
+      for (const key of this.agentMessagePhases.keys()) {
+        if (key.startsWith(`${threadId}\0`)) this.agentMessagePhases.delete(key);
+      }
       const status = readString(params.status) ?? readNestedString(params, ["turn", "status"]) ?? "completed";
       const mappedStatus = mapCodexThreadStatus(status);
       const terminalError=readRecord(readRecord(params.turn)?.error)??readRecord(params.error);
@@ -1150,13 +1334,24 @@ export class SessionManager {
         this.hub.publish({type:"context.compaction",threadId,itemId:readString(item?.id),title:"压缩上下文",status:"running"});
         return;
       }
-      if (["userMessage", "agentMessage", "reasoning"].includes(itemType)) return;
+      if (["userMessage", "reasoning"].includes(itemType)) return;
+      if (itemType === "agentMessage") {
+        const itemId = readString(item?.id);
+        const phase = messagePhase(item?.phase);
+        if (itemId && phase) this.agentMessagePhases.set(`${threadId}\0${itemId}`, phase);
+        return;
+      }
       this.hub.publish({
         type: "tool.started",
         threadId,
         itemId: readString(item?.id),
         title: toolTitle(item),
-        detail: itemType === "imageView" ? historyToolPresentation("imageView",JSON.stringify(item)).detail : itemType,
+        toolName:readString(item?.tool)??readString(item?.name)??({commandExecution:'exec_command',fileChange:'apply_patch',webSearch:'web_search',imageView:'view_image'} as Record<string,string>)[itemType]??itemType,
+        toolKind:itemType,
+        detail: itemType === "imageView" ? historyToolPresentation("imageView",JSON.stringify(item)).detail :
+          itemType==='commandExecution'?JSON.stringify({command:item?.command,cwd:item?.cwd}):
+          item?.arguments!=null?(typeof item.arguments==='string'?item.arguments:JSON.stringify(item.arguments)):
+          item?.input!=null?(typeof item.input==='string'?item.input:JSON.stringify(item.input)):itemType==='webSearch'?JSON.stringify({query:item?.query}):itemType,
       });
       return;
     }
@@ -1172,11 +1367,34 @@ export class SessionManager {
         this.finishCompaction(threadId,itemStatus(item),readString(item?.id));
         return;
       }
-      if (itemType && ["userMessage", "agentMessage", "reasoning"].includes(itemType)) return;
+      if (itemType === "agentMessage") {
+        const itemId = readString(item?.id);
+        const phaseKey = itemId ? `${threadId}\0${itemId}` : undefined;
+        const phase = messagePhase(item?.phase) ?? (phaseKey ? this.agentMessagePhases.get(phaseKey) : undefined);
+        if (phaseKey) this.agentMessagePhases.delete(phaseKey);
+        if (this.compactionOutputs.has(threadId)) return;
+        const text = readString(item?.text);
+        const turnId = readString(params.turnId) ?? readString(item?.turnId);
+        if (text) {
+          this.hub.publish({
+            type: "message.delta",
+            threadId,
+            text,
+            itemId,
+            turnId,
+            ...(phase ? { phase } : {}),
+            textComplete: true,
+            textSnapshot: true,
+          });
+        }
+        return;
+      }
+      if (itemType && ["userMessage", "reasoning"].includes(itemType)) return;
       if (itemType === "commandExecution") {
+        this.commandOutput.finish(threadId,readString(item?.id));
         const output = readString(item?.aggregatedOutput);
         if (output) {
-          this.hub.publish({ type: "terminal.output", threadId, stream: "stdout", text: output });
+          this.hub.publish({ type: "terminal.output", threadId, stream: "stdout", text: commandOutputPreview(output) });
         }
       }
       if (itemType === "fileChange") {
@@ -1195,7 +1413,12 @@ export class SessionManager {
         threadId,
         itemId: readString(item?.id),
         status: itemStatus(item),
-        detail: itemType === "imageView" ? historyToolPresentation("imageView",JSON.stringify(item)).detail : toolTitle(item),
+        ...(typeof item?.exitCode==='number'?{exitCode:item.exitCode}:{}),
+        ...(typeof item?.durationMs==='number'?{durationMs:item.durationMs}:{}),
+        detail: itemType === "imageView" ? historyToolPresentation("imageView",JSON.stringify(item)).detail :
+          item?.error!=null?(typeof item.error==='string'?item.error:JSON.stringify(item.error)):
+          item?.result!=null?(typeof item.result==='string'?item.result:JSON.stringify(item.result)):
+          itemType==='commandExecution'?undefined:toolTitle(item),
       });
       return;
     }
@@ -1251,6 +1474,11 @@ function approvalTitle(method: string, params: Record<string, unknown>): string 
 
 function readString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function messagePhase(value: unknown): "commentary" | "final_answer" | undefined {
+  const phase = readString(value);
+  return phase === "commentary" || phase === "final_answer" ? phase : undefined;
 }
 
 function nowIso(): string {

@@ -20,6 +20,10 @@ static class Program {
  public static string Quote(string value){var b=new StringBuilder("\"");int n=0;foreach(char c in value){if(c=='\\'){n++;continue;}b.Append('\\',c=='"'?n*2+1:n);b.Append(c);n=0;}b.Append('\\',n*2);return b.Append('"').ToString();}
  public static string Run(string exe,string args,string input=null){
   var p=new ProcessStartInfo(exe,args){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,RedirectStandardInput=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
+  // Setup may inherit a stripped PATH from Desktop or an updater. Child
+  // installers still invoke Windows utilities, so restore the system tools.
+  string system=Environment.GetFolderPath(Environment.SpecialFolder.System);
+  p.EnvironmentVariables["PATH"]=system+";"+(Environment.GetEnvironmentVariable("PATH")??"");
   using(var child=Process.Start(p)){
    var output=new StringBuilder();var error=new StringBuilder();var outputClosed=new TaskCompletionSource<bool>();var errorClosed=new TaskCompletionSource<bool>();
    child.OutputDataReceived+=(s,e)=>{if(e.Data==null)outputClosed.TrySetResult(true);else lock(output)output.AppendLine(e.Data);};

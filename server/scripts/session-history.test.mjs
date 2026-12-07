@@ -3,7 +3,43 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {EventEmitter} from 'node:events';
 import {formatDesktopQuestionReply,pendingDesktopQuestions,readCodexThreadEvents,readCodexQuestionEvents,readRecentSearchEvents,selectConversationWindow,selectConversationPage,historyToolPresentation,visibleThreadTitle,splitDesktopAttachments,selectConversationTurns,readCodexConversationEvents,readCodexActivityEventById} from '../src/services/codexSessions.ts';
+import {SessionManager} from '../src/services/sessionManager.ts';
+import {conversationBlocks,groupToolActivity} from '../public/console-core.js';
+
+test('native heartbeat starts a new process group without extending the previous reply',async()=>{
+ const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-heartbeat-duration-')),previous=process.env.CODEX_HOME;
+ const id='66666666-6666-6666-6666-666666666666';
+ const row=(timestamp,type,payload)=>({timestamp,type,payload});
+ const event=(timestamp,type,payload)=>row(timestamp,'event_msg',{type,...payload});
+ const message=(timestamp,role,text)=>row(timestamp,'response_item',{type:'message',role,
+  ...(role==='assistant'?{phase:'final_answer'}:{}),content:[{type:role==='user'?'input_text':'output_text',text}]});
+ const rows=[
+  event('2026-12-06T14:05:18.996Z','task_started',{turn_id:'original'}),
+  message('2026-12-06T14:05:18.997Z','user','original question'),
+  event('2026-12-06T14:05:25.000Z','exec_command_begin',{call_id:'work',command:['read']}),
+  message('2026-12-06T14:11:33.058Z','assistant','original answer'),
+  event('2026-12-06T14:11:33.110Z','task_complete',{turn_id:'original'}),
+  event('2026-12-07T00:09:46.272Z','task_started',{turn_id:'wake',
+   turn_attribution:{turn_id:'wake',root_turn_id:'wake',turn_trigger:'automation_heartbeat_scheduled'}}),
+  event('2026-12-07T00:09:50.000Z','exec_command_begin',{call_id:'check',command:['check']}),
+  message('2026-12-07T00:10:43.429Z','assistant','scheduled result'),
+  event('2026-12-07T00:10:43.458Z','task_complete',{turn_id:'wake'}),
+ ];
+ try{
+  process.env.CODEX_HOME=home;await fs.mkdir(path.join(home,'sessions'));
+  await fs.writeFile(path.join(home,'sessions',`rollout-${id}.jsonl`),rows.map(JSON.stringify).join('\n')+'\n');
+  const events=await readCodexThreadEvents(id,50);
+  const start=events.findIndex(e=>e.type==='turn.started'&&e.turnId==='wake');
+  assert.deepEqual(events[start].messageSource,{kind:'schedule',name:'定时任务'});
+  events.splice(start,0,{...events[start],eventId:'live:wake',messageSource:undefined});
+  const blocks=groupToolActivity(conversationBlocks(events,id));
+  assert.deepEqual(blocks.filter(e=>e.type==='process.completed').map(e=>e.title),['用时 6分 14秒','用时 57秒']);
+  const replies=blocks.filter(e=>e.type==='message.delta');
+  assert.notEqual(replies[0].replyGroupId,replies[1].replyGroupId);
+ }finally{if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
+});
 
 test('ten-turn pagination counts exchanges independently of command traffic',()=>{
  const rows=Array.from({length:12},(_,turn)=>[{type:'user.message',text:`question ${turn}`},...Array.from({length:80},(_,n)=>({type:'tool.completed',itemId:`${turn}-${n}`})),{type:'message.delta',text:`answer ${turn}`},{type:'turn.completed'}]).flat();
@@ -134,15 +170,17 @@ test('history unwraps command display without executing tool input and cleans ge
   assert.equal(visibleThreadTitle('普通会话'),'普通会话');
 });
 
-test('compacted rollout records remain visible without exposing retained context',async()=>{
+test('compacted rollout keeps its generated summary inside the fold without exposing replacement history',async()=>{
   const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-compacted-')),previous=process.env.CODEX_HOME;
   const id='44444444-4444-4444-4444-444444444444',dir=path.join(home,'sessions');
   try{
     process.env.CODEX_HOME=home;await fs.mkdir(dir,{recursive:true});
-    await fs.writeFile(path.join(dir,`rollout-${id}.jsonl`),JSON.stringify({type:'compacted',payload:{message:'private retained context'}})+'\n');
+    await fs.writeFile(path.join(dir,`rollout-${id}.jsonl`),JSON.stringify({type:'compacted',payload:{message:'generated compact summary',replacement_history:[{message:'private retained context'}]}})+'\n');
     const events=await readCodexThreadEvents(id);
     assert.equal(events.at(-1).type,'context.compaction');
     assert.equal(events.at(-1).status,'ok');
+    assert.equal(events.at(-1).text,'generated compact summary');
+    assert(!events.some(event=>event.type==='message.delta'));
     assert(!JSON.stringify(events).includes('private retained context'));
   }finally{if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
 });
@@ -327,4 +365,66 @@ test('resumed rollout updates the same thread without inventing an approval from
     if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;
     await fs.rm(home,{recursive:true,force:true});
   }
+});
+
+test('history and live assistant messages preserve real phase, id, and turnId without duplicating snapshot prose',async()=>{
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-phase-history-'));
+  const previous=process.env.CODEX_HOME;
+  const id='33333333-3333-3333-3333-333333333333';
+  const dir=path.join(home,'sessions','2026','11','13');
+  await fs.mkdir(dir,{recursive:true});
+  const rollout=path.join(dir,`rollout-2026-11-13-${id}.jsonl`);
+  const line=(stamp,type,payload)=>JSON.stringify({timestamp:stamp,type,payload})+'\n';
+  try{
+    process.env.CODEX_HOME=home;
+    await fs.writeFile(rollout,
+      line('2026-11-13T10:00:00Z','event_msg',{type:'task_started',turn_id:'turn-1'})+
+      line('2026-11-13T10:00:01Z','response_item',{type:'message',role:'user',content:[{type:'input_text',text:'检查阶段'}],internal_chat_message_metadata_passthrough:{content_item_kinds:['user.text']}})+
+      line('2026-11-13T10:00:02Z','response_item',{type:'message',id:'msg-c1',turn_id:'turn-1',role:'assistant',phase:'commentary',content:[{type:'output_text',text:'先核对配置'}]})+
+      line('2026-11-13T10:00:03Z','response_item',{type:'message',id:'msg-f1',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'配置正常'}]})+
+      line('2026-11-13T10:00:04Z','response_item',{type:'message',id:'msg-legacy',role:'assistant',content:[{type:'output_text',text:'无 phase 历史'}]})+
+      line('2026-11-13T10:00:05Z','event_msg',{type:'task_complete',turn_id:'turn-1'})
+    );
+    const history=await readCodexThreadEvents(id);
+    const deltas=history.filter(e=>e.type==='message.delta');
+    assert.deepEqual(deltas.map(e=>({itemId:e.itemId,phase:e.phase,turnId:e.turnId,text:e.text})),[
+      {itemId:'msg-c1',phase:'commentary',turnId:'turn-1',text:'先核对配置'},
+      {itemId:'msg-f1',phase:'final_answer',turnId:undefined,text:'配置正常'},
+      {itemId:'msg-legacy',phase:undefined,turnId:undefined,text:'无 phase 历史'},
+    ]);
+  }finally{
+    if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;
+    await fs.rm(home,{recursive:true,force:true});
+  }
+
+  const codex=new EventEmitter(),live=[];
+  const store={threads:[],approvals:[],upsertThread(){},listThreadSettings(){return [];}};
+  new SessionManager(codex,{publish:event=>live.push(event)},store);
+  const emit=(method,params)=>codex.emit('notification',{method,params});
+  emit('turn/started',{threadId:'live-t',turn:{id:'turn-live'}});
+  emit('item/started',{threadId:'live-t',turnId:'turn-live',item:{type:'agentMessage',id:'m-1',phase:'commentary'}});
+  emit('turn/started',{threadId:'live-other',turn:{id:'turn-other'}});
+  emit('item/started',{threadId:'live-other',turnId:'turn-other',item:{type:'agentMessage',id:'m-1',phase:'final_answer'}});
+  emit('item/agentMessage/delta',{threadId:'live-t',turnId:'turn-live',itemId:'m-1',delta:'过程片段',phase:undefined});
+  emit('item/agentMessage/delta',{threadId:'live-other',turnId:'turn-other',itemId:'m-1',delta:'另一线程正文',phase:undefined});
+  emit('item/completed',{threadId:'live-t',turnId:'turn-live',item:{type:'agentMessage',id:'m-1',text:'过程片段完整',phase:'commentary'}});
+  emit('item/completed',{threadId:'live-other',turnId:'turn-other',item:{type:'agentMessage',id:'m-1',text:'另一线程正文',phase:'final_answer'}});
+  emit('turn/completed',{threadId:'live-other',turn:{id:'turn-other',status:'completed'}});
+  emit('item/started',{threadId:'live-t',turnId:'turn-live',item:{type:'agentMessage',id:'m-2'}});
+  emit('item/agentMessage/delta',{threadId:'live-t',turnId:'turn-live',itemId:'m-2',delta:'最终答案'});
+  emit('item/completed',{threadId:'live-t',turnId:'turn-live',item:{type:'agentMessage',id:'m-2',text:'最终答案',phase:'final_answer'}});
+  emit('item/completed',{threadId:'live-t',turnId:'turn-live',item:{type:'agentMessage',id:'m-3',text:'无阶段答案'}});
+  emit('turn/completed',{threadId:'live-t',turn:{id:'turn-live',status:'completed'}});
+
+  const liveDeltas=live.filter(e=>e.type==='message.delta'&&e.threadId==='live-t');
+  assert.equal(liveDeltas.find(e=>e.itemId==='m-1'&&!e.textSnapshot)?.phase,'commentary');
+  assert.equal(liveDeltas.find(e=>e.itemId==='m-1'&&e.textSnapshot)?.phase,'commentary');
+  assert.equal(live.find(e=>e.threadId==='live-other'&&e.type==='message.delta'&&!e.textSnapshot)?.phase,'final_answer');
+  assert.equal(liveDeltas.find(e=>e.itemId==='m-2'&&e.textSnapshot)?.phase,'final_answer');
+  assert.equal(liveDeltas.find(e=>e.itemId==='m-3')?.phase,undefined);
+  const rendered=conversationBlocks(live,'live-t').filter(b=>b.type==='message.delta');
+  assert.deepEqual(rendered.map(b=>({itemId:b.itemId,phase:b.phase,turnId:b.turnId,text:b.text})),[
+    {itemId:'m-1',phase:'commentary',turnId:'turn-live',text:'过程片段完整'},
+    {itemId:'m-2',phase:'final_answer',turnId:'turn-live',text:'最终答案\n\n无阶段答案'},
+  ]);
 });

@@ -36,7 +36,7 @@ Web 继续使用原有草稿与待发队列，另存原始提交命令，重连�
 | `GET /api/threads/:id/submission?requestId=` | 既有原生确认接口；创建前使用 `_new` |
 
 ```json
-{"requestId":"调用端持久保存的唯一ID","projectPath":"F:/Code/Codex-mobile-control","text":"用户授权的任务","model":"gpt-6-sol","effort":"high"}
+{"requestId":"调用端持久保存的唯一ID","projectPath":"C:/Projects/Codex-mobile-control","text":"用户授权的任务","model":"gpt-6-sol","effort":"high"}
 ```
 
 ## 交付和更新
@@ -45,4 +45,4 @@ Web 继续使用原有草稿与待发队列，另存原始提交命令，重连�
 
 APK 单独不能启用新网关功能。实体手机未安装、数据未清除；没有向真实模型发送测试任务。验证采用隔离模拟网关、Chrome 及独立包名的 Android 模拟器。实际运行报告见 `deliverables/verification-summary-0.6.126.json`。
 
-内网配对查看当前助手回复中的文件链接无需登记项目，详情见 [0.6.128 验证与交付](verification-0.6.128.md)。
+内网配对查看当前助手回复中的文件链接无需登记项目，详情见 0.6.128 验证与交付。

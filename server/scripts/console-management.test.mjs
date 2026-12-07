@@ -24,4 +24,10 @@ test('management UI has no embedded credentials and API requests keep device aut
 test('management forwarding allows only the console operations and supported HTTP methods',()=>{
   assert.equal(consoleManagementAllowed('POST','access/pair'),true);assert.equal(consoleManagementAllowed('GET','access/channels'),true);
   for(const [method,route]of [['DELETE','state'],['POST','http://other.example'],['GET','../auth.json'],['GET','access//channels'],['GET','access/%2e%2e']])assert.equal(consoleManagementAllowed(method,route),false);
+  for(const route of ['models','roles','overview'])assert.equal(consoleManagementAllowed('GET','subagent-management/'+route),true);
+  assert.equal(consoleManagementAllowed('POST','subagent-management/roles'),true);
+  assert.equal(consoleManagementAllowed('POST','subagent-management/tasks/12345678-1234/stop'),true);
+  assert.equal(consoleManagementAllowed('POST','subagent-management/tasks/12345678-1234/archive'),true);
+  assert.equal(consoleManagementAllowed('POST','subagent-management/models'),false);
+  assert.equal(consoleManagementAllowed('POST','subagent-management/tasks/12345678-1234/delete'),false);
 });

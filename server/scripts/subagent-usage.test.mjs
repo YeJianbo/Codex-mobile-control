@@ -8,6 +8,23 @@ import path from 'node:path';
 import {SessionTokenLedger} from '../src/services/sessionTokenLedger.ts';
 import {UsageReader} from '../src/services/usage.ts';
 
+test('unchanged and older usage polling does not acquire the agent host writer lock',async()=>{
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-ledger-lock-')),file=path.join(home,'state.sqlite');
+  const db=new DatabaseSync(file);db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=0');
+  const ledger=new SessionTokenLedger(db),other=new DatabaseSync(file);
+  try{
+    ledger.relate('child','parent','worker');
+    ledger.record('child',{input:40,output:10,total:50},'2026-11-04T00:00:00Z');
+    other.exec('BEGIN IMMEDIATE');
+    assert.doesNotThrow(()=>{
+      ledger.relate('child','parent','worker');
+      ledger.relateMany([{threadId:'child',parentThreadId:'parent',name:'worker',agent:'codex'}]);
+      ledger.record('child',{input:40,output:10,total:50},'2026-11-04T00:00:00Z');
+      ledger.record('child',{input:1,output:1,total:2},'2026-11-03T00:00:00Z');
+    });
+  }finally{other.exec('ROLLBACK');other.close();db.close();await fs.rm(home,{recursive:true,force:true});}
+});
+
 test('family totals count each descendant once and leave parent context unchanged',()=>{
   const db=new DatabaseSync(':memory:'),ledger=new SessionTokenLedger(db);
   try{
@@ -36,7 +53,8 @@ test('missing child usage stays unknown and has a separate partial marker',()=>{
     assert.equal(value.subagents.threads[0].total,null);
     ledger.record('pending',{total:50},new Date().toISOString());
     const knownTotal=ledger.combine('root',{input:90,cached:80,output:10,total:100});
-    assert.equal(knownTotal.total,150);assert.equal(knownTotal.input,null);assert.equal(knownTotal.cached,null);
+    assert.equal(knownTotal.total,150);assert.equal(knownTotal.input,90);assert.equal(knownTotal.cached,80);
+    assert(knownTotal.partialFields.includes('input'));assert(knownTotal.partialFields.includes('cached'));
   }finally{db.close();}
 });
 

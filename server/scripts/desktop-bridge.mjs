@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {createRequire} from 'node:module';
 import readline from 'node:readline';
@@ -10,7 +11,7 @@ const [configPath,...args]=process.argv.slice(2);
 const config=JSON.parse(await fs.readFile(configPath,'utf8'));
 const commandIndex=args.indexOf('app-server');
 const subcommands=new Set(['daemon','proxy','generate-ts','generate-json-schema','help']);
-if(commandIndex<0||subcommands.has(args[commandIndex+1])||args.includes('--help')||args.includes('-h')) {
+if(commandIndex<0||subcommands.has(args[commandIndex+1])||args.includes('--print-startup-config')||args.includes('--startup-oauth')||args.includes('--startup-sign-out')||args.includes('--help')||args.includes('-h')) {
   const realCli=await resolveDesktopCli(config.realCli);
   const child=spawn(realCli,args,{stdio:'inherit',windowsHide:true,env:{...process.env,CODEX_CLI_PATH:realCli,PATH:path.dirname(realCli)+path.delimiter+(process.env.PATH||'')}});
   child.once('error',error=>{process.stderr.write(error.message+'\n');process.exitCode=1;});
@@ -18,7 +19,23 @@ if(commandIndex<0||subcommands.has(args[commandIndex+1])||args.includes('--help'
 } else {
   // Desktop is a client. Closing its stdin must never terminate the shared engine.
   const directory=path.dirname(configPath);
-  await fs.writeFile(path.join(directory,'startup-args.json'),JSON.stringify(args),{mode:0o600});
+  // Desktop reconnects replace this record. Keep the backend's hidden relay
+  // metadata instead of restoring the official-only startup directory.
+  const home=config.env?.CODEX_HOME||process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
+  const catalog=path.join(home,'codexmate','local-console','backend-model-catalog.json');
+  const startup=[];
+  for(let i=0;i<args.length;i++){
+    if(args[i]==='-c'&&args[i+1]?.startsWith('model_catalog_json=')){i++;continue;}
+    startup.push(args[i]);
+  }
+  try{await fs.access(catalog);startup.splice(startup.indexOf('app-server'),0,'-c','model_catalog_json='+JSON.stringify(catalog));}
+  catch(error){if(error.code!=='ENOENT')throw error;else startup.splice(0,startup.length,...args);}
+  const temporary=path.join(directory,'startup-args.json.'+process.pid+'.tmp');
+  // Policy probes are one-shot helpers; persisting their flags breaks backend restarts.
+  if(!args.some(arg=>arg==='--print-startup-config'||arg==='--startup-oauth'||arg==='--startup-sign-out')){
+    await fs.writeFile(temporary,JSON.stringify(startup),{mode:0o600});
+    await fs.rename(temporary,path.join(directory,'startup-args.json'));
+  }
   const endpoint=await ensureSharedBackend(configPath);
   const WebSocket=createRequire(path.join(config.gatewayRoot,'package.json'))('ws');
   const socket=new WebSocket(endpoint.desktopUrl||endpoint.url,{headers:{Authorization:`Bearer ${endpoint.token}`},handshakeTimeout:5000});
@@ -27,7 +44,29 @@ if(commandIndex<0||subcommands.has(args[commandIndex+1])||args.includes('--help'
   const reader=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
   reader.on('line',line=>{if(socket.readyState===WebSocket.OPEN)socket.send(line);});
   socket.on('message',data=>process.stdout.write(data.toString()+'\n'));
-  let expectedClose=false;
-  process.stdin.once('end',()=>{expectedClose=true;reader.close();socket.close();});
-  socket.once('close',()=>{reader.close();process.exit(expectedClose?0:1);});
+  let expectedClose=false,checkingEndpoint=false;
+  // An owner can survive several CLI generations. A lingering WebSocket must
+  // not leave Desktop dispatching to the previous CLI until each RPC times out.
+  const generation=value=>JSON.stringify([value.bridgePid,value.serverPid,value.url,value.desktopUrl,value.startedAt]);
+  const initialGeneration=generation(endpoint);
+  const endpointWatch=setInterval(async()=>{
+    if(checkingEndpoint||expectedClose)return;
+    checkingEndpoint=true;
+    try{
+      const current=JSON.parse(await fs.readFile(path.join(directory,'endpoint.json'),'utf8'));
+      if(generation(current)!==initialGeneration){
+        process.stderr.write('[desktop bridge] shared backend generation changed; reconnecting without replay\n');
+        reader.close();socket.terminate();process.exit(1);
+      }
+    }catch(error){
+      // Endpoint publication is atomic; removal while the CLI restarts is normal.
+      if(error.code!=='ENOENT'){
+        process.stderr.write('[desktop bridge] cannot read shared backend endpoint: '+error.message+'\n');
+        reader.close();socket.terminate();process.exit(1);
+      }
+    }finally{checkingEndpoint=false;}
+  },1000);
+  endpointWatch.unref();
+  process.stdin.once('end',()=>{expectedClose=true;clearInterval(endpointWatch);reader.close();socket.close();});
+  socket.once('close',()=>{clearInterval(endpointWatch);reader.close();process.exit(expectedClose?0:1);});
 }

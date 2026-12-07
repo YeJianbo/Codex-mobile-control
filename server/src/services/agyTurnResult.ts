@@ -1,9 +1,122 @@
-import {DatabaseSync} from 'node:sqlite';
+import {DatabaseSync,type StatementSync} from 'node:sqlite';
 import path from 'node:path';
 import os from 'node:os';
 import {agyNativeFields} from './agyGenerationUsage.js';
 
 export type AgyTurnCursor={session:string;file:string;step:number;executor:number};
+export type AgyTurnThinkingChunk={stepIndex:number;text:string;snapshot:boolean;done:boolean};
+export const agyThinkingReaderStats={opens:0,versionChecks:0,stepQueries:0};
+
+/** Active-turn SQLite thinking reader reusing one connection, statements and step cursors. */
+export class AgyTurnThinkingReader {
+  private db?:DatabaseSync;
+  private versionStmt?:StatementSync;
+  private newStepsStmt?:StatementSync;
+  private pendingStepStmt?:StatementSync;
+  private closed=false;
+  private lastDataVersion=-1;
+  private scanFromStep:number;
+  private pendingSteps=new Set<number>();
+  private emitted=new Map<number,string>();
+  private nativeSteps=new Set<number>();
+
+  constructor(readonly file:string,initialStep:number,externalEmitted?:Map<number,string>){
+    this.scanFromStep=initialStep;
+    if(externalEmitted)this.emitted=externalEmitted;
+  }
+
+  markNativeStep(stepIndex:number,full?:string,delta?:string){
+    this.nativeSteps.add(stepIndex);
+    if(full)this.emitted.set(stepIndex,full);
+    else if(delta)this.emitted.set(stepIndex,(this.emitted.get(stepIndex)||'')+delta);
+  }
+
+  hasNativeStep(stepIndex:number):boolean{return this.nativeSteps.has(stepIndex);}
+
+  private ensureOpen():boolean{
+    if(this.closed)return false;
+    if(this.db)return true;
+    try{
+      this.db=new DatabaseSync(this.file,{readOnly:true});
+      this.db.exec('PRAGMA busy_timeout=5');
+      this.versionStmt=this.db.prepare('PRAGMA data_version');
+      this.newStepsStmt=this.db.prepare('SELECT idx,status,step_payload FROM steps WHERE step_type=15 AND idx>? ORDER BY idx ASC');
+      this.pendingStepStmt=this.db.prepare('SELECT status,step_payload FROM steps WHERE idx=? AND step_type=15');
+      agyThinkingReaderStats.opens++;
+      return true;
+    }catch{
+      this.closeDb();
+      return false;
+    }
+  }
+
+  private diffChunk(idx:number,status:number,stepPayload:Uint8Array):AgyTurnThinkingChunk|undefined{
+    if(this.nativeSteps.has(idx))return;
+    const thinking=nested(nested(stepPayload,20),3)?.toString('utf8');
+    if(!thinking)return;
+    const previous=this.emitted.get(idx)||'';
+    if(thinking===previous)return;
+    const append=!previous||thinking.startsWith(previous);
+    const text=append?thinking.slice(previous.length):thinking;
+    if(!text)return;
+    this.emitted.set(idx,thinking);
+    return {stepIndex:idx,text,snapshot:!append,done:status===3};
+  }
+
+  read(force=false):AgyTurnThinkingChunk[]{
+    if(this.closed||!this.ensureOpen())return [];
+    try{
+      agyThinkingReaderStats.versionChecks++;
+      const versionRow=this.versionStmt!.get() as {data_version?:number}|undefined;
+      const version=typeof versionRow?.data_version==='number'?versionRow.data_version:undefined;
+      if(!force&&version!==undefined&&this.lastDataVersion!==-1&&version===this.lastDataVersion)return [];
+      if(version!==undefined)this.lastDataVersion=version;
+      const chunks:AgyTurnThinkingChunk[]=[];
+      for(const idx of [...this.pendingSteps]){
+        agyThinkingReaderStats.stepQueries++;
+        const row=this.pendingStepStmt!.get(idx) as {status:number;step_payload:Uint8Array}|undefined;
+        if(!row){this.pendingSteps.delete(idx);continue;}
+        if(row.status===3)this.pendingSteps.delete(idx);
+        const chunk=this.diffChunk(idx,row.status,row.step_payload);
+        if(chunk)chunks.push(chunk);
+      }
+      agyThinkingReaderStats.stepQueries++;
+      const rows=this.newStepsStmt!.all(this.scanFromStep) as {idx:number;status:number;step_payload:Uint8Array}[];
+      for(const row of rows){
+        if(row.idx>this.scanFromStep)this.scanFromStep=row.idx;
+        if(this.nativeSteps.has(row.idx))continue;
+        if(row.status!==3)this.pendingSteps.add(row.idx);
+        const chunk=this.diffChunk(row.idx,row.status,row.step_payload);
+        if(chunk)chunks.push(chunk);
+      }
+      return chunks;
+    }catch{
+      // Transient lock contention or uninitialized tables: retry next beat without blocking stdout.
+      this.lastDataVersion=-1;
+      return [];
+    }
+  }
+
+  private closeDb(){
+    this.versionStmt=undefined;this.newStepsStmt=undefined;this.pendingStepStmt=undefined;
+    try{this.db?.close();}catch{}
+    this.db=undefined;
+  }
+
+  close(){
+    if(this.closed)return;
+    this.closed=true;
+    this.pendingSteps.clear();
+    this.closeDb();
+  }
+}
+
+export function readAgyTurnThinking(before?:AgyTurnCursor,emitted?:Map<number,string>):AgyTurnThinkingChunk[]{
+  if(!before)return [];
+  const reader=new AgyTurnThinkingReader(before.file,before.step,emitted);
+  try{return reader.read(true);}
+  finally{reader.close();}
+}
 export function readAgyTurnCursor(session?:string):AgyTurnCursor|undefined{
   if(!session||!/^[a-zA-Z0-9_-]{1,100}$/.test(session))return;
   for(const name of ['antigravity-cli','antigravity']){

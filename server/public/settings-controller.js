@@ -69,8 +69,22 @@ export function createSettingsController({
     networkAccess: "settingNetwork",
     disableResponseStorage: "settingStorage",
   };
+  // modelProvider/providerBaseUrl are dead display fields: readSettingsForm
+  // never submits them (they are only writable via the raw config editor), so
+  // stop filling them and hide the labels instead of showing values that look
+  // editable but are not.
+  for (const id of [settingsFields.modelProvider, settingsFields.providerBaseUrl]) {
+    const field = $(id);
+    if (field) {
+      // Test DOM doubles stub fields without closest(); the real DOM always
+      // has it, so guard instead of assuming.
+      if (typeof field.closest === "function") field.closest("label").hidden = true;
+      field.tabIndex = -1;
+    }
+  }
   function fillSettings() {
     for (const [key, id] of Object.entries(settingsFields)) {
+      if (key === "modelProvider" || key === "providerBaseUrl") continue;
       const field = $(id);
       if (field.type === "checkbox") field.checked = Boolean(state.settings[key]);
       else {
@@ -143,5 +157,75 @@ export function createSettingsController({
   $("saveRawBtn").onclick = () =>
     run(saveRawConfig, $("saveRawBtn"));
 
+  initSettingsNav();
+
   return {loadSettings, saveSettings, saveRawConfig};
+}
+
+/** Left group navigation for the settings page: click scrolls, scrollspy highlights. */
+function initSettingsNav() {
+  const page = document.getElementById('settingsPage');
+  const nav = page?.querySelector('.settings-nav');
+  if (!page || !nav || nav.dataset.navBound) return;
+  nav.dataset.navBound = '1';
+  let buttons = [...nav.querySelectorAll('[data-settings-nav]')];
+  if (!buttons.length) return;
+  const setActive = (id) => {
+    for (const button of buttons) {
+      const on = button.dataset.settingsNav === id;
+      button.classList.toggle('active', on);
+      if (on) button.setAttribute('aria-current', 'true');
+      else button.removeAttribute('aria-current');
+    }
+  };
+  // After click navigation, keep the clicked section highlighted until the
+  // user scrolls manually — short sections otherwise hand the highlight to
+  // the next section while the smooth scroll is still settling.
+  let pinnedId = '';
+  const clearPin = () => { pinnedId = ''; };
+  // Sections can be added later (model-config mounts its own entry), so the
+  // button list, click handlers and section list are rebuilt on nav changes.
+  let sections = [];
+  const bind = () => {
+    buttons = [...nav.querySelectorAll('[data-settings-nav]')];
+    for (const button of buttons)
+      button.onclick = () => {
+        const target = document.getElementById(button.dataset.settingsNav);
+        if (!target) return;
+        pinnedId = button.dataset.settingsNav;
+        setActive(button.dataset.settingsNav);
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+    sections = buttons.map((button) => document.getElementById(button.dataset.settingsNav)).filter(Boolean);
+    update();
+  };
+  page.addEventListener('wheel', clearPin, { passive: true });
+  page.addEventListener('touchmove', clearPin, { passive: true });
+  // Deterministic scrollspy: the current section is the last one whose top has
+  // reached the highlight band. A scroll listener (rAF-throttled) stays correct
+  // during smooth scroll navigation, where intersection callbacks arrive late.
+  let ticking = false;
+  const update = () => {
+    ticking = false;
+    if (pinnedId) { setActive(pinnedId); return; }
+    const band = page.clientHeight * 0.45;
+    let best = sections[0];
+    for (const section of sections) {
+      if (section.getBoundingClientRect().top <= band) best = section;
+      else break;
+    }
+    setActive(best.id);
+  };
+  page.addEventListener('scroll', () => {
+    if (!ticking) { ticking = true; requestAnimationFrame(update); }
+  }, { passive: true });
+  bind();
+  // initSettingsNav runs while the page can still be hidden (all section tops
+  // collapse to 0), so re-run whenever the page becomes visible again.
+  if ('MutationObserver' in window) {
+    const visibility = new MutationObserver(() => { if (!page.hidden) update(); });
+    visibility.observe(page, { attributes: true, attributeFilter: ['hidden'] });
+    // Later-added nav entries (e.g. the model-config section) join the spy.
+    new MutationObserver(() => bind()).observe(nav, { childList: true });
+  }
 }

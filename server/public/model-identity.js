@@ -1,8 +1,8 @@
 const harnessNames = {
-  codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', grok: 'Grok Build',
-  deepseek: 'DeepSeek Harness', hermes: 'Hermes', opencode: 'OpenCode', zcode: 'ZCode', pi: 'Pi', acp:'自定义 ACP',
+  codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity Cli', 'agy-desktop':'Antigravity', grok: 'Grok Build',
+  deepseek: 'DeepSeek Harness', hermes: 'Hermes', opencode: 'OpenCode', zcode: 'ZCode', pi: 'Pi', commandcode:'Command Code', acp:'自定义 ACP',
 };
-const ownBrands = {codex:'gpt', claude:'claude', antigravity:'gemini', grok:'grok', deepseek:'deepseek', hermes:'hermes'};
+const ownBrands = {codex:'gpt', claude:'claude', antigravity:'gemini','agy-desktop':'gemini', grok:'grok', deepseek:'deepseek', hermes:'hermes'};
 const brandPrefix = /^(gpt|claude|gemini|grok|deepseek|qwen)(?=[-\s]|\d|[vr]\d)/i;
 const familyPrefix = /^(opus|sonnet|haiku|hermes|llama|kimi|glm|mistral)(?=[-\s]|\d|$)/i;
 const words = /\b(gpt|claude|gemini|grok|deepseek|qwen|astra|sol|luna|codex|spark|pro|mini|nano|turbo|opus|sonnet|haiku|flash|next|thinking|chat|coder|free|preview|instruct|hermes|llama|kimi|mistral)\b/gi;
@@ -10,9 +10,11 @@ const wordLabels = {gpt:'GPT',deepseek:'DeepSeek'};
 
 export function modelHarness(model = '') {
   if (typeof model === 'object') {
-    if (Object.hasOwn(harnessNames, model.harness)) return model.harness;
+    if (Object.hasOwn(harnessNames, model.harness) && !model.model?.startsWith('antigravity::')) return model.harness;
     model = model.model || '';
   }
+  if(model.startsWith('antigravity::desktop/'))return 'agy-desktop';
+  if(model.startsWith('antigravity::acp/'))return 'antigravity';
   const prefix = model.split('::')[0];
   return Object.hasOwn(harnessNames, prefix) ? prefix : 'codex';
 }

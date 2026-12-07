@@ -80,7 +80,7 @@ import java.net.URLEncoder
             if(notice.isNotBlank())Text(notice,color=NativeMuted,fontSize=13.sp)
             Box(Modifier.fillMaxWidth().weight(1f).clip(Radius.Field).background(NativeWash).padding(14.dp)){
                 if(content.isEmpty())Text("输入 Markdown 指令",color=NativeMuted,fontSize=15.sp)
-                BasicTextField(value=content,onValueChange={content=it;notice=""},modifier=Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("agentInstructionsEditor"),enabled=!loading&&revision.isNotBlank(),textStyle=LocalTextStyle.current.copy(color=NativeInk,fontSize=15.sp),cursorBrush=SolidColor(MaterialTheme.colors.primary))
+                BasicTextField(value=content,onValueChange={content=it;notice=""},modifier=Modifier.fillMaxSize().testTag("agentInstructionsEditor"),enabled=!loading&&revision.isNotBlank(),textStyle=LocalTextStyle.current.copy(color=NativeInk,fontSize=15.sp),cursorBrush=SolidColor(MaterialTheme.colors.primary),maxLines=Int.MAX_VALUE)
             }
         }
     }

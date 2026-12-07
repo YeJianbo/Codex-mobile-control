@@ -3,21 +3,41 @@ import {PassThrough} from 'node:stream';
 import {createInterface} from 'node:readline';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
 import os from 'node:os';
 import {acpFileChanges,editedFilePaths} from './agentFileChanges.js';
+import {agentChildEnvironment} from './agentChildEnv.js';
 import {agentNames} from './agentProtocol.js';
+import {appHome} from './paths.js';
 import type {PickerModel} from './modelCatalog.js';
-import {deepseekDesktopProviderPatch,deepseekDesktopReasoningModels,canonicalDeepseekModel} from './deepseekDesktopConfig.js';
+import {deepseekDesktopProviderPatch,deepseekDesktopReasoningModels,deepseekDesktopConfiguredModels,deepseekDesktopProviderIds,canonicalDeepseekModel} from './deepseekDesktopConfig.js';
 import {opencodeAcpEnvironment,refreshOpencodeModels} from './opencodeConfig.js';
 import {createOpencodePolicy,type OpencodePolicy} from './opencodePolicy.js';
 import {piEcnuEnvironment} from './piEcnu.js';
 
-type Harness='deepseek'|'hermes'|'opencode'|'pi'|'acp';
+type Harness='deepseek'|'hermes'|'opencode'|'pi'|'commandcode'|'acp';
 const scripts=fileURLToPath(new URL('../../scripts/',import.meta.url));
+const subagentMcpScript=path.join(scripts,'cross-harness-mcp.mjs');
+export type AcpMcpServer={name:string;command:string;args:string[];env:{name:string;value:string}[]};
+// Initiating-side MCP access is opt-in: server.json `crossHarnessMcp:true` or
+// CODEX_MOBILE_CONTROL_SUBAGENT_MCP=1. Default off leaves existing sessions untouched.
+// The raw file is read (loadServerConfig drops unknown keys) and resolved at call
+// time so env overrides and config edits apply immediately.
+export function subagentMcpEnabled():boolean{
+  if(process.env.CODEX_MOBILE_CONTROL_SUBAGENT_MCP==='1')return true;
+  try{return JSON.parse(readFileSync(path.join(appHome(),'server.json'),'utf8'))?.crossHarnessMcp===true;}catch{return false;}
+}
+// Shared by harnessAcp/claudeAcp/grokAcp session/new|load. Without a trusted
+// parent thread identity the gateway MCP server refuses dispatch anyway, so no
+// session id means no injection.
+export function subagentMcpServers(parentThreadId?:string,explicitTask=false):AcpMcpServer[]{
+  if(!parentThreadId||!explicitTask&&!subagentMcpEnabled())return [];
+  return [{name:'codex-mobile-control-subagents',command:process.execPath,args:[subagentMcpScript],env:[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:parentThreadId}]}];
+}
 function launchSettings(agent:Harness,permission?:string,catalog=false,customArgs:string[]=[]){
   if(agent==='acp')return {args:customArgs,env:{}};
   if(agent==='pi')return {args:[],env:{}};
+  if(agent==='commandcode')return {args:['acp','--no-auto-update'],env:{PATH:[path.dirname(process.execPath),process.env.PATH].filter(Boolean).join(path.delimiter)}};
   if(agent==='opencode')return {args:['acp'],env:opencodeAcpEnvironment()};
   if(agent==='hermes')return {args:['acp'],env:{CMC_HERMES_ACP_EXTENSION:'1',PYTHONPATH:[path.join(scripts,'hermes-mobile-acp'),process.env.PYTHONPATH].filter(Boolean).join(path.delimiter)}};
   const preset=permission==='full'?'danger-full-access':'workspace-write';
@@ -46,12 +66,22 @@ class AcpConnection {
   onRequest:(message:any)=>void=message=>this.send({id:message.id,error:{code:-32601,message:'Client method not supported'}});
   onPolicyRequest:(params:any)=>Promise<boolean>=async()=>false;
   onUpdate:(params:any)=>void=()=>{};
-  constructor(readonly agent:Harness,command:string,cwd:string,launch:typeof execa,private terminate:typeof execa=execa,permission?:string,catalog=false,customArgs:string[]=[]){
+  readonly commandsBySession=new Map<string,string[]>();
+  private commandWaiters=new Map<string,()=>void>();
+  async commands(sessionId:string){
+    if(!this.commandsBySession.has(sessionId))await new Promise<void>(resolve=>{
+      const done=()=>{clearTimeout(timer);this.commandWaiters.delete(sessionId);resolve();};
+      const timer=setTimeout(done,1500);this.commandWaiters.set(sessionId,done);
+    });
+    return this.commandsBySession.get(sessionId)||[];
+  }
+  constructor(readonly agent:Harness,command:string,cwd:string,launch:typeof execa,private terminate:typeof execa=execa,permission?:string,catalog=false,customArgs:string[]=[],parentThreadId?:string){
     const settings=launchSettings(agent,permission,catalog,customArgs);
     if(agent==='pi')settings.env={...settings.env,PATH:[path.dirname(command),process.env.PATH].filter(Boolean).join(path.delimiter)};
+    if(parentThreadId)settings.env={...settings.env,CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:parentThreadId};
     this.patchDirectory='patchDirectory' in settings?settings.patchDirectory:undefined;
     const start=(env:Record<string,string>)=>{
-      this.child=launch(command,settings.args,{cwd,env,windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
+      this.child=launch(command,settings.args,{cwd,env:agentChildEnvironment(this.agent,env),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
       this.child.stderr?.on('data',(chunk:Buffer)=>{this.stderr=(this.stderr+chunk.toString()).slice(-6000);if(this.stderr.includes('CMC_DSH_PERMISSION_ADAPTER_READY'))this.permissionAdapterReady=true;});
       this.reader=createInterface({input:this.child.stdout});
       this.reader.on('line',line=>{
@@ -59,15 +89,24 @@ class AcpConnection {
         if(message.id!==undefined&&!message.method){
           const waiter=this.pending.get(message.id);if(!waiter)return;
           this.pending.delete(message.id);clearTimeout(waiter.timer);
-          if(message.error)waiter.reject(Error([message.error.message,typeof message.error.data==='string'?message.error.data:message.error.data?.message||message.error.data?.details].filter(Boolean).join('：')||'ACP 请求失败'));
+          if(message.error){
+            const detail=[message.error.message,typeof message.error.data==='string'?message.error.data:message.error.data?.message||message.error.data?.details].filter(Boolean).join('：')||'ACP 请求失败';
+            waiter.reject(Error(this.agent==='commandcode'&&/not authenticated|auth_required/i.test(detail)?'Command Code 尚未登录，请在电脑运行 command-code login 后刷新模型目录':detail));
+          }
           else waiter.resolve(message.result);return;
         }
         if(message.id!==undefined&&message.method)this.onRequest(message);
-        else if(message.method==='session/update')this.onUpdate(message.params);
+        else if(message.method==='session/update'){
+          if(message.params?.update?.sessionUpdate==='available_commands_update'){
+            this.commandsBySession.set(message.params.sessionId,(message.params.update.availableCommands||[]).filter((entry:any)=>typeof entry.name==='string').map((entry:any)=>entry.name));
+            this.commandWaiters.get(message.params.sessionId)?.();
+          }
+          this.onUpdate(message.params);
+        }
       });
       void Promise.resolve(this.child).then(result=>this.exited(`进程已退出（${result.exitCode}）`),error=>this.exited(error.message));
     };
-    if(agent==='opencode'&&permission)this.ready=createOpencodePolicy(params=>this.onPolicyRequest(params)).then(policy=>{this.opencodePolicy=policy;start({...settings.env,...policy.env});});
+    if(agent==='opencode'&&permission)this.ready=createOpencodePolicy(params=>this.onPolicyRequest(params),command).then(policy=>{this.opencodePolicy=policy;start({...settings.env,...policy.env});});
     else if(agent==='pi')this.ready=piEcnuEnvironment().then(env=>{start({...settings.env,...env});});
     else{start(settings.env);this.ready=Promise.resolve();}
   }
@@ -121,6 +160,17 @@ class AcpConnection {
 }
 
 function selectOptions(options:any[]):any[]{return options.flatMap(option=>Array.isArray(option.options)?selectOptions(option.options):[option]);}
+function deepseekProviderId(entry:any):string{
+  try{const tuple=JSON.parse(String(entry?.value??''));if(Array.isArray(tuple)&&tuple.length===2&&typeof tuple[0]==='string')return tuple[0];}catch{}
+  return '';
+}
+function deepseekModelEntries(options:any[]):any[]{
+  return options.flatMap(option=>{
+    if(!Array.isArray(option?.options)){const providerId=deepseekProviderId(option);return [{...option,providerId,providerName:providerId,shortName:option.name||option.value}];}
+    const providerId=String(option.group||option.name||'');
+    return deepseekModelEntries(option.options).map(entry=>({...entry,providerId:entry.providerId||providerId,providerName:String(option.name||option.group||providerId),shortName:entry.name||entry.value}));
+  });
+}
 function modelOptions(options:any[],providerName?:string):any[]{return options.flatMap(option=>Array.isArray(option.options)?modelOptions(option.options,option.name||providerName):[{...option,...(providerName?{providerName}:{})}]);}
 function opencodeModelLabels(entry:any){
   const id=String(entry.value),separator=id.indexOf('/'),providerId=separator>0?id.slice(0,separator):undefined;
@@ -130,6 +180,32 @@ function opencodeModelLabels(entry:any){
   return {...(providerId?{providerId}:{}),...(providerName?{providerName}:{}),shortName};
 }
 function compareOpencodeModels(a:PickerModel,b:PickerModel){return (a.providerId||'').localeCompare(b.providerId||'')||(a.model==='opencode::default'?-1:b.model==='opencode::default'?1:0)||(a.shortName||a.displayName).localeCompare(b.shortName||b.displayName);}
+// Pi's ACP session advertises a built-in catalog, but only the providers listed in
+// ~/.pi/agent/models.json have credentials behind them. Probing an unconfigured
+// provider would spend the disposable catalog session's budget on models that
+// cannot run, so the effort sweep stays inside the configured set.
+function piConfiguredProviders():Set<string>{
+  try{
+    const file=path.join(process.env.PI_CODING_AGENT_DIR||path.join(os.homedir(),'.pi','agent'),'models.json');
+    const providers=JSON.parse(readFileSync(file,'utf8'))?.providers;
+    return new Set(Object.keys(providers||{}));
+  }catch{return new Set(['ecnu']);}
+}
+function piModelConfigured(value:string,providers=piConfiguredProviders()){
+  const separator=value.indexOf('/');
+  if(separator<=0)return false;
+  return providers.has(value.slice(0,separator));
+}
+function pickerLabels(agent:Harness,entry:any):Pick<PickerModel,'providerId'|'providerName'|'shortName'>{
+  if(agent==='opencode')return opencodeModelLabels(entry);
+  if(agent==='deepseek'){const providerId=entry?.providerId||deepseekProviderId(entry);return {...(providerId?{providerId}:{}),...(entry?.providerName?{providerName:String(entry.providerName)}:{}),...(entry?.shortName?{shortName:String(entry.shortName)}:{})};}
+  return {};
+}
+function deepseekMissingProviders(state:any):string[]{
+  const model=configOption(state,'model');
+  const present=new Set(selectOptions(model?.options||[]).map(deepseekProviderId).filter(Boolean));
+  return deepseekDesktopProviderIds().filter(provider=>!present.has(provider));
+}
 function configOption(state:any,category:string,id=category):any{return (state?.configOptions||[]).find((option:any)=>option.category===category||option.id===id);}
 function sessionModes(state:any):string[]{
   const option=configOption(state,'mode');
@@ -137,7 +213,7 @@ function sessionModes(state:any):string[]{
     :(state?.modes?.availableModes||[]).map((entry:any)=>entry.id).filter((value:any)=>typeof value==='string');
 }
 
-async function opencodeReasoningCatalog(connection:AcpConnection,state:any,sessionId:string,agent:Harness='opencode'){
+async function readReasoningCatalog(connection:AcpConnection,state:any,sessionId:string,agent:Harness='opencode'){
   const model=configOption(state,'model');
   if(!model||typeof model.currentValue!=='string')return state;
   const originalEffort=configOption(state,'thought_level','reasoning_effort')?.currentValue;
@@ -155,7 +231,7 @@ async function opencodeReasoningCatalog(connection:AcpConnection,state:any,sessi
   try{
     for(const entry of selectOptions(model.options||[])){
       if(typeof entry.value!=='string'||entry.value===model.currentValue)continue;
-      if(agent==='pi'&&!/^ecnu\/ecnu-(max|plus)$/.test(entry.value))continue;
+      if(agent==='pi'&&!piModelConfigured(entry.value))continue;
       const remaining=deadline-Date.now();if(remaining<=0)break;
       try{
         selected=true;
@@ -166,12 +242,12 @@ async function opencodeReasoningCatalog(connection:AcpConnection,state:any,sessi
   }finally{
     if(selected){
       const restored=await connection.request('session/set_config_option',{sessionId,configId:model.id,value:model.currentValue},3000);
-      if(configOption(restored,'model')?.currentValue!==model.currentValue)throw Error('OpenCode 目录探测后未能恢复原模型');
+      if(configOption(restored,'model')?.currentValue!==model.currentValue)throw Error(`${agentNames[agent]} 目录探测后未能恢复原模型`);
       if(typeof originalEffort==='string'){
         const option=configOption(restored,'thought_level','reasoning_effort');
-        if(!option)throw Error('OpenCode 目录探测后未能恢复原思考强度');
+        if(!option)throw Error(`${agentNames[agent]} 目录探测后未能恢复原思考强度`);
         const restoredEffort=await connection.request('session/set_config_option',{sessionId,configId:option.id,value:originalEffort},3000);
-        if(configOption(restoredEffort,'thought_level','reasoning_effort')?.currentValue!==originalEffort)throw Error('OpenCode 目录探测后未能恢复原思考强度');
+        if(configOption(restoredEffort,'thought_level','reasoning_effort')?.currentValue!==originalEffort)throw Error(`${agentNames[agent]} 目录探测后未能恢复原思考强度`);
       }
     }
   }
@@ -181,27 +257,54 @@ function catalogFromSession(agent:Harness,state:any):PickerModel[]{
   const options=state?.configOptions||[],modelOption=options.find((o:any)=>o.category==='model'||o.id==='model');
   const reasoning=options.find((o:any)=>o.category==='thought_level'||o.id==='reasoning_effort');
   const current=agent==='deepseek'?canonicalDeepseekModel(modelOption?.currentValue||state?.models?.currentModelId||''):modelOption?.currentValue||state?.models?.currentModelId;
-  const rawEntries:any[]=modelOption?(agent==='opencode'?modelOptions(modelOption.options||[]):selectOptions(modelOption.options||[])):(state?.models?.availableModels||[]).map((m:any)=>({value:m.modelId,name:m.name}));
-  const entries=[...new Map(rawEntries.map(e=>{const value=agent==='deepseek'?canonicalDeepseekModel(e.value):e.value;return [value,{...e,value}];})).values()];
+  const rawEntries:any[]=modelOption?(agent==='opencode'?modelOptions(modelOption.options||[]):agent==='deepseek'?deepseekModelEntries(modelOption.options||[]):selectOptions(modelOption.options||[])):(state?.models?.availableModels||[]).map((m:any)=>({value:m.modelId,name:m.name}));
+  const configured=agent==='deepseek'?deepseekDesktopConfiguredModels():[];
+  const configuredProviderNames=new Map(configured.map(model=>[model.providerId,model.providerName]));
+  const entries:any[]=[];const emitted=new Set<string>();
+  for(const entry of rawEntries){
+    const raw=String(entry.value);
+    const value=agent==='deepseek'?canonicalDeepseekModel(raw):entry.value;
+    if(emitted.has(value))continue;
+    // Prefer the route that already carries the canonical provider tuple. A
+    // legacy deepseek-official ecnu-max must not overwrite the ecnu route.
+    const chosen=agent==='deepseek'?rawEntries.find(candidate=>String(candidate.value)===value)??entry:entry;
+    emitted.add(value);
+    if(agent==='deepseek'&&String(chosen.value)!==value){
+      let providerId=chosen.providerId;
+      try{const tuple=JSON.parse(value);if(Array.isArray(tuple)&&typeof tuple[0]==='string')providerId=tuple[0];}catch{}
+      entries.push({...chosen,value,...(providerId?{providerId,providerName:configuredProviderNames.get(providerId)||chosen.providerName||providerId}:{})});
+    }else entries.push({...chosen,value});
+  }
   const efforts=selectOptions(reasoning?.options||[]).filter(o=>typeof o.value==='string'&&o.value).map(o=>({reasoningEffort:o.value}));
   const label=(entry:any)=>agent==='hermes'?String(entry.name||entry.value).split(' · ').at(-1):entry.name||entry.value;
   const perModel=state?._meta?.reasoningModels||[];
   // DeepSeek's ACP advertises thought levels only for its current model. The
   // desktop's explicit declarations also describe the other configured routes.
   const declared=agent==='deepseek'?deepseekDesktopReasoningModels():new Map<string,{efforts:string[];defaultEffort?:string}>();
-  const modelEfforts=(value:string)=>perModel.find((m:any)=>m.modelId===value)?.efforts?.map((level:string)=>({reasoningEffort:level}))||declared.get(value)?.efforts.map(reasoningEffort=>({reasoningEffort}))||(value===current?efforts:[]);
+  const modelEfforts=(value:string)=>perModel.find((m:any)=>m.modelId===value)?.efforts?.map((level:string)=>({reasoningEffort:level}))||(value===current&&reasoning?efforts:declared.get(value)?.efforts.map(reasoningEffort=>({reasoningEffort})))||[];
   const models:PickerModel[]=entries.filter(e=>typeof e.value==='string'&&e.value).map(e=>{
-    const defaultEffort=declared.get(e.value)?.defaultEffort||perModel.find((entry:any)=>entry.modelId===e.value)?.defaultEffort||(e.value===current?reasoning?.currentValue:agent==='hermes'&&modelEfforts(e.value).length?'default':undefined);
-    return {model:`${agent}::${e.value}`,displayName:`${agentNames[agent]} · ${label(e)}`,...(agent==='opencode'?opencodeModelLabels(e):{}),supportedReasoningEfforts:modelEfforts(e.value),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})};
+    const defaultEffort=perModel.find((entry:any)=>entry.modelId===e.value)?.defaultEffort||(e.value===current?reasoning?.currentValue:undefined)||declared.get(e.value)?.defaultEffort;
+    return {model:`${agent}::${e.value}`,displayName:`${agentNames[agent]} · ${label(e)}`,...pickerLabels(agent,e),supportedReasoningEfforts:modelEfforts(e.value),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})};
   });
   const selected=entries.find(e=>e.value===current);
-  const defaultEffort=declared.get(current)?.defaultEffort||reasoning?.currentValue;
-  const defaultLabels=agent==='opencode'&&selected?opencodeModelLabels(selected):undefined;
-  models.unshift({model:`${agent}::default`,displayName:`${agentNames[agent]} · ${selected?`${label(selected)}（默认）`:'默认模型'}`,...(defaultLabels?{...defaultLabels,shortName:defaultLabels.shortName+'（默认）'}:{}),supportedReasoningEfforts:modelEfforts(current),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})});
+  const defaultEffort=reasoning?.currentValue||declared.get(current)?.defaultEffort;
+  const defaultLabels=selected?pickerLabels(agent,selected):undefined;
+  models.unshift({model:`${agent}::default`,displayName:`${agentNames[agent]} · ${selected?`${label(selected)}（默认）`:'默认模型'}`,...(defaultLabels?{...defaultLabels,...(defaultLabels.shortName?{shortName:defaultLabels.shortName+'（默认）'}:{})}:{}),supportedReasoningEfforts:modelEfforts(current),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})});
+  if(agent==='deepseek'){
+    const presentProviders=new Set(entries.map(deepseekProviderId).filter(Boolean));
+    for(const configuredModel of configured){
+      if(presentProviders.has(configuredModel.providerId))continue;
+      const id=`deepseek::${configuredModel.modelId}`;
+      if(models.some(model=>model.model===id))continue;
+      models.push({model:id,displayName:`${agentNames[agent]} · ${configuredModel.name}`,providerId:configuredModel.providerId,providerName:configuredModel.providerName,shortName:configuredModel.name,
+        supportedReasoningEfforts:configuredModel.efforts.map(reasoningEffort=>({reasoningEffort})),...(configuredModel.defaultEffort?{defaultReasoningEffort:configuredModel.defaultEffort}:{}),
+        ...(configuredModel.contextWindow?{contextWindow:configuredModel.contextWindow}:{}),...(configuredModel.maxOutputTokens?{maxOutputTokens:configuredModel.maxOutputTokens}:{}),...(configuredModel.inputModalities?{inputModalities:configuredModel.inputModalities}:{})});
+    }
+  }
   return agent==='opencode'?models.sort(compareOpencodeModels):models;
 }
 
-export async function readHarnessCatalog(agent:Harness,command:string,cwd:string,launch:typeof execa=execa,refresh=false,customArgs:string[]=[]){
+export async function readHarnessCatalog(agent:Harness,command:string,cwd:string,launch:typeof execa=execa,refresh=false,customArgs:string[]=[],targetModel?:string){
   if(agent==='opencode')await refreshOpencodeModels(command,cwd,launch,refresh);
   const connection=new AcpConnection(agent,command,cwd,launch,execa,undefined,true,customArgs);
   let session:string|undefined,canClose=false;
@@ -210,16 +313,42 @@ export async function readHarnessCatalog(agent:Harness,command:string,cwd:string
     canClose=init.agentCapabilities?.sessionCapabilities?.close!=null;
     // Standard ACP catalogs are session-scoped; this creates no prompt or model invocation.
     let state=await connection.request('session/new',{cwd,mcpServers:[]},20000);session=state.sessionId;
-    if((agent==='opencode'||agent==='pi')&&session)state=await opencodeReasoningCatalog(connection,state,session,agent);
-    return {models:catalogFromSession(agent,state),supportsImages:init.agentCapabilities?.promptCapabilities?.image===true,supportsPlanMode:sessionModes(state).includes('plan')};
+    if(agent==='deepseek'&&session){
+      // pi-ai providers can finish registering after the first session is
+      // created. Re-open only when a desktop-configured provider is absent;
+      // an unchanged or provider-less configuration pays no delay.
+      for(let attempt=0;attempt<2;attempt++){
+        if(!deepseekMissingProviders(state).length)break;
+        await new Promise(resolve=>setTimeout(resolve,attempt?1200:600));
+        try{
+          const retry=await connection.request('session/new',{cwd,mcpServers:[]},20000);
+          if(!retry?.sessionId)break;
+          if(canClose&&session)await connection.request('session/close',{sessionId:session},3000).catch(()=>{});
+          state=retry;session=retry.sessionId;
+        }catch{break;}
+      }
+    }
+    if(targetModel&&targetModel!=='default'&&session){
+      const model=configOption(state,'model');
+      if(model){
+        if(!selectOptions(model.options||[]).some(entry=>entry.value===targetModel))throw Error('所选模型已不在原生目录中，请刷新模型列表');
+        state=await connection.request('session/set_config_option',{sessionId:session,configId:model.id,value:targetModel});
+      }else{
+        await connection.request('session/set_model',{sessionId:session,modelId:targetModel});
+        state=await connection.request('session/load',{sessionId:session,cwd,mcpServers:[]});
+      }
+      if((configOption(state,'model')?.currentValue||state?.models?.currentModelId)!==targetModel)throw Error('原生助手未确认所选模型，未采用其他模型的思考强度');
+    }
+    if(!targetModel&&(agent==='opencode'||agent==='pi'||agent==='commandcode')&&session)state=await readReasoningCatalog(connection,state,session,agent);
+    return {models:catalogFromSession(agent,state),supportsImages:init.agentCapabilities?.promptCapabilities?.image===true,supportsPlanMode:sessionModes(state).includes('plan'),supportedCommands:session?await connection.commands(session):[]};
   }finally{
     if((agent==='deepseek'||canClose)&&session)await connection.request('session/close',{sessionId:session},3000).catch(()=>{});
     await connection.close();
   }
 }
 
-export function harnessAcp(options:{agent:Harness;command:string;cwd:string;session?:string;model?:string;effort?:string;mode?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>;customArgs?:string[]},launch:typeof execa=execa,terminate:typeof execa=execa){
-  const connection=new AcpConnection(options.agent,options.command,options.cwd,launch,terminate,options.permission||'ask',false,options.customArgs);
+export function harnessAcp(options:{agent:Harness;command:string;cwd:string;session?:string;model?:string;effort?:string;mode?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>;ask?:(params:any)=>Promise<Record<string,string>|null>;customArgs?:string[];parentThreadId?:string;subagentMcp?:boolean;controlCommand?:'compact'},launch:typeof execa=execa,terminate:typeof execa=execa){
+  const connection=new AcpConnection(options.agent,options.command,options.cwd,launch,terminate,options.permission||'ask',false,options.customArgs,options.parentThreadId);
   const stdout=new PassThrough(),stderr=new PassThrough();
   let session=options.session,promptStarted=false,stopped=false,settled=false,contextWindow:number|undefined,contextUsed:number|undefined,actualModel:string|undefined;
   let dispatchPhase:'written'|'not_started'|'uncertain'='not_started',dispatchError:unknown;
@@ -254,19 +383,86 @@ export function harnessAcp(options:{agent:Harness;command:string;cwd:string;sess
   connection.onPolicyRequest=data=>decidePermission(enrichPermission(data));
   connection.onRequest=message=>{
     if(message.method!=='session/request_permission'){connection.send({id:message.id,error:{code:-32601,message:'Client method not supported'}});return;}
+    // pi-acp transports Pi extension select/confirm dialogs as permission requests
+    // carrying a synthetic `pi-ui-` tool call. Those are user questions, not tool
+    // approvals: full access must not answer them automatically, so route them to
+    // the question channel and map the answer back onto the permission options.
+    const uiCall=message.params?.toolCall;
+    if(options.agent==='pi'&&typeof uiCall?.toolCallId==='string'&&uiCall.toolCallId.startsWith('pi-ui-')&&!stopped){
+      const uiMethod=typeof uiCall.rawInput?.method==='string'?uiCall.rawInput.method:'ui';
+      const title=typeof uiCall.title==='string'?uiCall.title:'Pi 提问';
+      const choices:Array<{optionId:string;name:string}>=(Array.isArray(message.params.options)?message.params.options:[]).filter((entry:any)=>entry&&typeof entry.optionId==='string'&&typeof entry.name==='string');
+      if(!choices.length){connection.send({id:message.id,result:{outcome:{outcome:'cancelled'}}});return;}
+      const question=uiMethod==='confirm'?`${title}（请确认）`:`${title}（${uiMethod}）`;
+      const answer=options.ask&&!stopped?options.ask({questions:[{question,header:'提问',options:choices.map(choice=>({label:choice.name,description:''}))}]}):Promise.resolve(null);
+      void answer.then(answers=>{
+        const picked=!stopped&&choices.find(choice=>choice.name===answers?.[question]);
+        connection.send({id:message.id,result:{outcome:picked?{outcome:'selected',optionId:picked.optionId}:{outcome:'cancelled'}}});
+      },()=>connection.send({id:message.id,result:{outcome:{outcome:'cancelled'}}}));
+      return;
+    }
+    // Command Code transports clarifying choices over the permission method.
+    // A full tool grant must never silently select an answer to a user question.
+    const question=message.params?.toolCall?.rawInput?.question;
+    if(options.agent==='commandcode'&&typeof question==='string'&&Array.isArray(message.params.options)){
+      const choices=message.params.options;
+      const answer=options.ask&&!stopped?options.ask({questions:[{question,header:'提问',options:choices.map((choice:any)=>({label:choice.name,description:''}))}]}):Promise.resolve(null);
+      void answer.then(answers=>{
+        const choice=!stopped&&choices.find((entry:any)=>entry.name===answers?.[question]);
+        connection.send({id:message.id,result:{outcome:choice?{outcome:'selected',optionId:choice.optionId}:{outcome:'cancelled'}}});
+      },()=>connection.send({id:message.id,result:{outcome:{outcome:'cancelled'}}}));
+      return;
+    }
     const params=enrichPermission(message.params);
     const respond=(accepted:boolean)=>{const choices=message.params.options||[],choice=choices.find((o:any)=>o.kind===(accepted?'allow_once':'reject_once'))||choices.find((o:any)=>String(o.kind).startsWith(accepted?'allow':'reject'));connection.send({id:message.id,result:{outcome:choice?{outcome:'selected',optionId:choice.optionId}:{outcome:'cancelled'}}});};
     void decidePermission(params).then(respond,()=>respond(false));
   };
+  // pi-acp 0.0.34 announces Pi auto-retry/auto-compaction as bare English chat
+  // chunks (handlePiEvent auto_* cases carry no structured field). Turn them into
+  // the states the gateway already renders — a retry status event and a compaction
+  // tool card — instead of leaking adapter prose into the reply timeline.
+  let piCompactionSeq=0,piOpenCompaction:string|undefined;
+  const piNotice=(text:string)=>{
+    if(options.agent!=='pi')return false;
+    const retry=/^Retrying(?: \(attempt (\d+)\/(\d+), waiting (\d+)s\)\.\.\.)?$/.exec(text);
+    if(retry){
+      const [attempt,max,delay]=[retry[1],retry[2],retry[3]].map(Number);
+      const detail=Number.isFinite(attempt)&&Number.isFinite(max)?`（第 ${attempt}/${max} 次${Number.isFinite(delay)&&delay>0?`，等待 ${delay} 秒`:''}）`:'';
+      emit({type:'system',subtype:'api_retry',...(Number.isFinite(attempt)?{attempt}:{}),message:detail?`模型请求失败，正在自动重试${detail}`:text});
+      return true;
+    }
+    if(text==='Retry finished, resuming.')return true;
+    if(text==='Context nearing limit, running automatic compaction...'){
+      piOpenCompaction=`pi-auto-compaction-${++piCompactionSeq}`;
+      emit({type:'assistant',message:{content:[{type:'tool_use',id:piOpenCompaction,name:'上下文压缩',input:{}}]}});
+      return true;
+    }
+    if(text==='Automatic compaction finished; context was summarized to continue the session.'){
+      if(piOpenCompaction)emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:piOpenCompaction,content:'上下文已压缩，已用摘要继续会话',is_error:false}]}});
+      piOpenCompaction=undefined;
+      return true;
+    }
+    return false;
+  };
   connection.onUpdate=params=>{
     if(params?.sessionId===session&&params?.update?.sessionUpdate==='config_option_update')config=params.update.configOptions||[];
+    if(params?.sessionId===session&&params?.update?.sessionUpdate==='session_info_update'&&typeof params.update.title==='string'&&!params?._meta?.isReplay&&!params.update?._meta?.isReplay)emit({type:'system',session_title:params.update.title});
     if(!promptStarted||params?.sessionId!==session||params?._meta?.isReplay||params?.update?._meta?.isReplay)return;
     const update=params?.update;if(!update)return;
     if(update.sessionUpdate==='plan')emit({type:'plan',entries:update.entries});
-    if(update.sessionUpdate==='agent_message_chunk'&&update.content?.type==='text')emit({type:'assistant',message:{id:update.messageId||'reply',content:[{type:'text',text:update.content.text}]}});
+    if(update.sessionUpdate==='agent_message_chunk'&&update.content?.type==='text'&&!piNotice(update.content.text))emit({type:'assistant',message:{id:update.messageId||'reply',content:[{type:'text',text:update.content.text}]}});
+    // pi-acp maps Pi's thinking deltas to the standard ACP thought chunk; without
+    // this branch the model's reasoning stream is silently dropped for Pi turns.
+    if(update.sessionUpdate==='agent_thought_chunk'&&update.content?.type==='text')emit({type:'assistant',message:{id:update.messageId||'reasoning',content:[{type:'thinking',thinking:update.content.text}]}});
     if(update.sessionUpdate==='usage_update'){contextWindow=Number.isFinite(update.size)?update.size:contextWindow;contextUsed=Number.isFinite(update.used)?update.used:contextUsed;}
     if(update.sessionUpdate==='tool_call'||update.sessionUpdate==='tool_call_update'){
       const id=update.toolCallId,previous=tools.get(id),tool={...previous,...update};tools.set(id,tool);
+      // pi-acp streams bash output only through tool_call_update `_meta.terminal_output`
+      // (snapshot deltas) and puts no text into the final tool_call content — without
+      // forwarding these deltas the bash card stays empty for the whole run. Emit each
+      // delta on the same toolCall id so it merges into that card as tool.output.
+      const terminalOutput=update._meta?.terminal_output;
+      if(options.agent==='pi'&&typeof terminalOutput?.data==='string'&&terminalOutput.data)emit({type:'tool_output',id,text:terminalOutput.data});
       if(!previous||JSON.stringify([previous.title,previous.kind,previous.rawInput])!==JSON.stringify([tool.title,tool.kind,tool.rawInput]))emit({type:'assistant',message:{content:[{type:'tool_use',id,name:tool.title||tool.kind||'工具',input:tool.rawInput||{}}]}});
       if(['completed','failed'].includes(tool.status)&&!completed.has(id)){
         permissionDecisions.delete(`${params.sessionId}\0${id}`);
@@ -281,10 +477,10 @@ export function harnessAcp(options:{agent:Harness;command:string;cwd:string;sess
     try{
       const init=await connection.request('initialize',initialize);
       if(options.content.some(c=>c.type==='image')&&init.agentCapabilities?.promptCapabilities?.image!==true)throw Error(`${agentNames[options.agent]} 当前模型不支持图片消息`);
-      const canResume=options.agent==='deepseek'||(options.agent==='opencode'||options.agent==='pi'||options.agent==='acp')&&init.agentCapabilities?.sessionCapabilities?.resume!=null;
-      if((options.agent==='pi'||options.agent==='acp')&&session&&!canResume&&init.agentCapabilities?.loadSession!==true)throw Error(`${agentNames[options.agent]} 未声明恢复会话能力，未创建替代会话`);
+      const canResume=options.agent==='deepseek'||(options.agent==='opencode'||options.agent==='pi'||options.agent==='commandcode'||options.agent==='acp')&&init.agentCapabilities?.sessionCapabilities?.resume!=null;
+      if((options.agent==='pi'||options.agent==='commandcode'||options.agent==='acp')&&session&&!canResume&&init.agentCapabilities?.loadSession!==true)throw Error(`${agentNames[options.agent]} 未声明恢复会话能力，未创建替代会话`);
       if(options.agent==='opencode'&&session&&!canResume&&init.agentCapabilities?.loadSession!==true)throw Error('OpenCode ACP 未声明恢复会话能力，未创建替代会话');
-      const state=await connection.request(session?(canResume?'session/resume':'session/load'):'session/new',{...(session?{sessionId:session}:{}),cwd:options.cwd,mcpServers:[]});
+      const state=await connection.request(session?(canResume?'session/resume':'session/load'):'session/new',{...(session?{sessionId:session}:{}),cwd:options.cwd,mcpServers:subagentMcpServers(options.parentThreadId,options.subagentMcp)});
       if(options.agent==='deepseek'&&session&&state?.sessionId&&state.sessionId!==session)throw Error('DeepSeek 恢复会话返回了不同的会话编号，请检查原会话后重试');
       session=session||state?.sessionId;if(!session)throw Error('ACP 未返回会话编号');
       // Save the native identity before configuration can fail, so a retry resumes
@@ -294,31 +490,34 @@ export function harnessAcp(options:{agent:Harness;command:string;cwd:string;sess
       config=state?.configOptions||[];
       const requestedModel=options.agent==='deepseek'?canonicalDeepseekModel(options.model&&options.model!=='default'?options.model:config.find((o:any)=>o.id==='model'||o.category==='model')?.currentValue||state?.models?.currentModelId||''):options.model;
       if(requestedModel&&requestedModel!=='default'){
-        if(options.agent==='deepseek'||(options.agent==='opencode'||options.agent==='pi'||options.agent==='acp')&&configOption({configOptions:config},'model')){
+        if(options.agent==='deepseek'||(options.agent==='opencode'||options.agent==='pi'||options.agent==='commandcode'||options.agent==='acp')&&configOption({configOptions:config},'model')){
           const modelOption=configOption({configOptions:config},'model');
           if(options.agent==='opencode'&&!selectOptions(modelOption.options||[]).some(entry=>entry.value===requestedModel))throw Error('模型已不在当前可用目录，请重新选择');
           const configId=options.agent==='deepseek'?'model':modelOption.id;
           config=(await connection.request('session/set_config_option',{sessionId:session,configId,value:requestedModel})).configOptions||[];
-          if((options.agent==='opencode'||options.agent==='pi'||options.agent==='acp')&&configOption({configOptions:config},'model')?.currentValue!==requestedModel)throw Error(`${agentNames[options.agent]} 未确认所选模型已应用`);
+          if((options.agent==='opencode'||options.agent==='pi'||options.agent==='commandcode'||options.agent==='acp')&&configOption({configOptions:config},'model')?.currentValue!==requestedModel)throw Error(`${agentNames[options.agent]} 未确认所选模型已应用`);
         }
         else {
           const changed=await connection.request('session/set_model',{sessionId:session,modelId:options.model});
           if(changed?.configOptions)config=changed.configOptions;
-          else if(options.agent==='hermes'&&options.effort&&options.effort!=='default')config=(await connection.request('session/load',{sessionId:session,cwd:options.cwd,mcpServers:[]})).configOptions||[];
+          else if(options.agent==='hermes'&&options.effort&&options.effort!=='default')config=(await connection.request('session/load',{sessionId:session,cwd:options.cwd,mcpServers:subagentMcpServers(options.parentThreadId,options.subagentMcp)})).configOptions||[];
         }
       }
       if(options.effort){
         const option=config.find((o:any)=>o.id==='reasoning_effort'||o.category==='thought_level');
         if(!option&&options.effort!=='default')throw Error(`${agentNames[options.agent]} 当前模型未提供推理强度切换`);
         if(option){
-          if(options.agent==='opencode'&&!selectOptions(option.options||[]).some(entry=>entry.value===options.effort))throw Error('OpenCode 当前模型不支持所选推理强度');
+          if(!selectOptions(option.options||[]).some(entry=>entry.value===options.effort))throw Error(`${agentNames[options.agent]} 当前模型不支持所选思考强度`);
           const changed=await connection.request('session/set_config_option',{sessionId:session,configId:option.id,value:options.effort});
           if(changed?.configOptions?.find((o:any)=>o.id===option.id)?.currentValue!==options.effort)throw Error(`${agentNames[options.agent]} 未确认思考强度已应用`);
         }
       }
       // Reset the session policy explicitly, including on resume; do not inherit a prior grant.
       if(options.agent==='hermes')await connection.request('session/set_mode',{sessionId:session,modeId:options.permission==='full'?'dont_ask':options.permission==='auto'?'accept_edits':'default'});
-      if(options.agent!=='opencode'&&options.mode==='plan'){
+      // Keep native default rules and route new tool decisions through ACP. Full
+      // access is already authorized by the caller, so use the native bypass mode.
+      if(options.agent==='commandcode')await connection.request('session/set_mode',{sessionId:session,modeId:options.mode==='plan'?'plan':options.permission==='full'?'bypass':'default'});
+      if(options.agent!=='opencode'&&options.agent!=='commandcode'&&options.mode==='plan'){
         if(!sessionModes({...state,configOptions:config}).includes('plan'))throw Error(`${agentNames[options.agent]} 当前配置未提供计划模式`);
         await connection.request('session/set_mode',{sessionId:session,modeId:'plan'});
       }
@@ -333,15 +532,19 @@ export function harnessAcp(options:{agent:Harness;command:string;cwd:string;sess
       actualModel=requestedModel&&requestedModel!=='default'?requestedModel:config.find((o:any)=>o.id==='model'||o.category==='model')?.currentValue||state?.models?.currentModelId;
       emit({type:'system',session_id:session,model:actualModel});
       if(stopped)return {exitCode:0};
+      const compactCommand=options.controlCommand?(await connection.commands(session)).find(command=>command==='compact'||command==='compress'):undefined;
+      if(options.controlCommand&&!compactCommand)throw Error(`${agentNames[options.agent]} 当前会话未提供 /${options.controlCommand} 命令`);
       promptStarted=true;
-      const prompt=options.content.map(c=>c.type==='image'?{type:'image',mimeType:c.source.media_type,data:c.source.data}:c);
+      const prompt=compactCommand?[{type:'text',text:'/'+compactCommand}]:options.content.map(c=>c.type==='image'?{type:'image',mimeType:c.source.media_type,data:c.source.data}:c);
       const attempt=connection.attempt('session/prompt',{sessionId:session,prompt},0);
       dispatchPhase=attempt.write;if(attempt.error)dispatchError=attempt.error;
       settleDispatch();
       const result=await attempt.request;
-      const u=result?.usage||result?._meta?.usage;
+      // Command Code's top-level usage is cumulative for the native session.
+      // Its metadata reports this turn, with different cache field names.
+      const u=options.agent==='commandcode'?result?._meta?.usage:result?.usage||result?._meta?.usage;
       if(result?.stopReason==='cancelled'&&!stopped)throw Error('任务被助手取消');
-      emit({type:'result',session_id:session,model:actualModel,is_error:false,result:'',usage:u||contextWindow?{...(u?{input_tokens:u.inputTokens,output_tokens:u.outputTokens,total_tokens:u.totalTokens,cache_read_input_tokens:u.cachedReadTokens,thinking_tokens:u.thoughtTokens}:{}),context_window:contextWindow,context_used:contextUsed}:undefined});
+      emit({type:'result',session_id:session,model:actualModel,is_error:false,result:'',usage:u||contextWindow?{...(u?{input_tokens:u.inputTokens,output_tokens:u.outputTokens,total_tokens:u.totalTokens,cache_read_input_tokens:options.agent==='commandcode'?u.cacheReadTokens:u.cachedReadTokens,cache_creation_input_tokens:options.agent==='commandcode'?u.cacheWriteTokens:u.cachedWriteTokens,thinking_tokens:u.thoughtTokens}:{}),context_window:contextWindow,context_used:contextUsed}:undefined});
       return {exitCode:0};
     }catch(error){
       if(!stopped&&dispatchPhase!=='written'&&!dispatchError)dispatchError=error;

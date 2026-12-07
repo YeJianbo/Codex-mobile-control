@@ -1,22 +1,54 @@
+import {threadAgent} from './agentProtocol.js';
 import {mobileDeferredActivityTypes} from './mobileActivityDetails.js';
 import { createReadStream, promises as fs } from "node:fs";
 import {isMainThread} from 'node:worker_threads';
-import {historyWorkerCall} from './historyWorkers.js';
+import {historyWorkerCall,metadataWorkerCall} from './historyWorkers.js';
 import {HistoryOffsetIndex} from './historyOffsets.js';
 import os from "node:os";
 import path from "node:path";
 import type { GatewayEvent, PendingApproval, ThreadRecord } from "../types.js";
-import {desktopSidebar} from './desktopSidebar.js';
+import {desktopSidebar,desktopThreadRollout,resetDesktopSidebarCache} from './desktopSidebar.js';
 import {subagentMetadata} from './subagentThreads.js';
 import {delegatedMessage,subagentNotificationEvent} from './messageSource.js';
 import {summarizeFileChanges,confirmedToolChanges} from './fileChanges.js';
 import {deferMobileActivityDetails,isVisibleMobileThreadEvent} from './mobileActivityDetails.js';
 import {readTokenSnapshot} from './codexTokenUsage.js';
-import {canonicalRollout,rolloutChunks,compressedRolloutTail} from './rolloutReader.js';
+import {canonicalRollout,resolveRollout,rolloutChunks,compressedRolloutTail} from './rolloutReader.js';
 import {deepseekNativeSessions} from './deepseekNativeSessions.js';
 import {zcodeNativeSessions} from './zcodeNativeSessions.js';
+import {claudeDesktopSessions} from './claudeDesktopSessions.js';
+import {agyDesktopSessions} from './agyDesktopSessions.js';
+import {storedOutputMessage} from './threadOutputFiles.js';
 import {compactionSummary,foldCompactionSummaries} from './contextCompaction.js';
 import {resolveHistoryImage,isHistoryClipboardImage} from './historyImages.js';
+import {BoundedSourceCache,type BoundedSourceResult,type SourceState} from './sourceSnapshotCache.js';
+
+const threadSourcesCache=new BoundedSourceCache<any>();
+type MergedThreadsMemo={
+  storedRef:ThreadRecord[];
+  activeKey:string;
+  nativeKey:string;
+  desktopRef:unknown;
+  codexIndexRef:unknown;
+  deepseekRef:unknown;
+  zcodeRef:unknown;
+  claudeRef:unknown;
+  sourceSig:string;
+  result:{threads:ThreadRecord[];sourceStates:Record<string,SourceState>};
+};
+let mergedThreadsMemo:MergedThreadsMemo|undefined;
+export function resetThreadSourcesCache(){threadSourcesCache.clear();mergedThreadsMemo=undefined;resetDesktopSidebarCache();}
+const DEFAULT_THREAD_SOURCE_BUDGET_MS=Number(process.env.CODEX_MOBILE_CONTROL_SOURCE_BUDGET_MS)>0?Number(process.env.CODEX_MOBILE_CONTROL_SOURCE_BUDGET_MS):400;
+
+export type ThreadSourcesOverride={
+  budgetMs?:number;
+  desktop?:()=>Promise<Awaited<ReturnType<typeof desktopSidebar>>>;
+  codexIndex?:(knownThreads:any[],archived:ReadonlySet<string>)=>Promise<ThreadRecord[]>;
+  deepseek?:()=>Promise<{thread:ThreadRecord}[]>;
+  zcode?:()=>Promise<{thread:ThreadRecord}[]>;
+  claude?:()=>Promise<{thread:ThreadRecord}[]>;
+  onBackgroundReady?:(source:string)=>void;
+};
 
 type CodexSessionIndexEntry = {
   id?: string;
@@ -35,40 +67,165 @@ type CodexSessionMeta = {
 };
 
 const MAX_INDEXED_THREADS = 300;
+const EMPTY_DESKTOP_SNAPSHOT={pinned:[] as string[],threads:[] as any[],projects:[] as any[],archived:[] as string[],threadsLoaded:false,pinsAuthoritative:false};
+// Disabled native agents must share one reference; a fresh [] per call made the
+// merged-thread memo miss on every sidebar poll.
+const EMPTY_NATIVE_THREADS:{thread:ThreadRecord}[]=[];
+const sameSubagent=(a:unknown,b:unknown)=>a===b||JSON.stringify(a??null)===JSON.stringify(b??null);
+function sameThreadSnapshot(a:ThreadRecord|undefined,b:ThreadRecord|undefined):boolean{
+  if(a===b)return true;
+  if(!a||!b)return false;
+  return a.id===b.id&&a.title===b.title&&a.goal===b.goal&&a.status===b.status
+    &&a.projectPath===b.projectPath&&a.createdAt===b.createdAt&&a.updatedAt===b.updatedAt
+    &&sameSubagent(a.subagent,b.subagent);
+}
+/** Source refresh replaces its array every TTL even when nothing changed.
+ * Keeping the previous reference lets mergedThreadsMemo survive the poll and
+ * avoids waking clients with a thread.read-state.changed that has no changes. */
+function sameThreadSnapshots(a:readonly {thread:ThreadRecord}[]|undefined,b:readonly {thread:ThreadRecord}[]|undefined):boolean{
+  if(a===b)return true;
+  if(!a||!b||a.length!==b.length)return false;
+  for(let index=0;index<a.length;index++)if(!sameThreadSnapshot(a[index].thread,b[index].thread))return false;
+  return true;
+}
+function sameCodexIndex(a:ThreadRecord[]|undefined,b:ThreadRecord[]|undefined):boolean{
+  if(a===b)return true;
+  if(!a||!b||a.length!==b.length)return false;
+  for(let index=0;index<a.length;index++)if(!sameThreadSnapshot(a[index],b[index]))return false;
+  return true;
+}
+function sameDesktopSnapshot(a:any,b:any):boolean{
+  if(a===b)return true;
+  if(!a||!b)return false;
+  return a.threadsLoaded===b.threadsLoaded&&a.pinsAuthoritative===b.pinsAuthoritative
+    &&JSON.stringify(a.pinned)===JSON.stringify(b.pinned)
+    &&JSON.stringify(a.archived)===JSON.stringify(b.archived)
+    &&JSON.stringify(a.threads)===JSON.stringify(b.threads);
+}
+const memoStatus=(status:string)=>status==='fresh'||status==='stale'?'ready':status;
 
-export async function listThreadsWithCodexHistory(storedThreads: ThreadRecord[], refresh = false, activeIds:string[]=[],nativeAgents:readonly ('deepseek'|'zcode')[]=['deepseek','zcode']): Promise<ThreadRecord[]> {
-  storedThreads=storedThreads.filter(thread=>!thread.ephemeral);
-  if (refresh) fileInventories.delete(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'));
-  const desktop=await desktopSidebar();
-  const [indexedThreads,nativeDeepSeek,nativeZcode]=await Promise.all([
-    listCodexIndexedThreads(desktop.threads,new Set(desktop.archived)),
-    nativeAgents.includes('deepseek')?deepseekNativeSessions.list():Promise.resolve([]),
-    nativeAgents.includes('zcode')?zcodeNativeSessions.list():Promise.resolve([]),
+export async function listThreadsWithSources(
+  storedThreads: ThreadRecord[],
+  refresh = false,
+  activeIds:string[]=[],
+  nativeAgents:readonly ('claude'|'deepseek'|'zcode')[]=['claude','deepseek','zcode'],
+  override:ThreadSourcesOverride={},
+): Promise<{threads:ThreadRecord[];sourceStates:Record<string,SourceState>}> {
+  const budgetMs=override.budgetMs??DEFAULT_THREAD_SOURCE_BUDGET_MS;
+  if (refresh) {
+    fileInventories.delete(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'));
+    indexedThreadsCache.clear();
+  }
+  const sourceStates:Record<string,SourceState>={};
+  const desktopLoader=override.desktop??(()=>desktopSidebar(budgetMs));
+  const [desktopRes,nativeDeepSeekRes,nativeZcodeRes,nativeClaudeRes]=await Promise.all([
+    threadSourcesCache.read('desktop',desktopLoader,{
+      fallbackEmpty:EMPTY_DESKTOP_SNAPSHOT,
+      budgetMs,
+      ttlMs:refresh?0:2000,
+      force:refresh,
+      reuse:sameDesktopSnapshot,
+      onSettled:()=>override.onBackgroundReady?.('codex'),
+    }),
+    nativeAgents.includes('deepseek')
+      ?threadSourcesCache.read('deepseek',override.deepseek??(()=>deepseekNativeSessions.list()),{
+          fallbackEmpty:[] as {thread:ThreadRecord}[],
+          budgetMs,
+          ttlMs:refresh?0:2000,
+          force:refresh,
+          reuse:sameThreadSnapshots,
+          onSettled:()=>override.onBackgroundReady?.('deepseek'),
+        })
+      :Promise.resolve({value:EMPTY_NATIVE_THREADS,status:'fresh' as const} as BoundedSourceResult<{thread:ThreadRecord}[]>),
+    nativeAgents.includes('zcode')
+      ?threadSourcesCache.read('zcode',override.zcode??(()=>zcodeNativeSessions.list()),{
+          fallbackEmpty:[] as {thread:ThreadRecord}[],
+          budgetMs,
+          ttlMs:refresh?0:2000,
+          force:refresh,
+          reuse:sameThreadSnapshots,
+          onSettled:()=>override.onBackgroundReady?.('zcode'),
+        })
+      :Promise.resolve({value:EMPTY_NATIVE_THREADS,status:'fresh' as const} as BoundedSourceResult<{thread:ThreadRecord}[]>),
+    nativeAgents.includes('claude')
+      ?threadSourcesCache.read('claude',override.claude??(()=>claudeDesktopSessions.list()),{
+          fallbackEmpty:[] as {thread:ThreadRecord}[],
+          budgetMs,
+          ttlMs:refresh?0:2000,
+          force:refresh,
+          reuse:sameThreadSnapshots,
+          onSettled:()=>override.onBackgroundReady?.('claude'),
+        })
+      :Promise.resolve({value:EMPTY_NATIVE_THREADS,status:'fresh' as const} as BoundedSourceResult<{thread:ThreadRecord}[]>),
   ]);
-  indexedThreads.push(...nativeDeepSeek.map(session=>session.thread));
-  indexedThreads.push(...nativeZcode.map(session=>session.thread));
+
+  const desktop=desktopRes.value;
+  const archivedSet=new Set(desktop.archived);
+  const indexLoader=override.codexIndex??((known,archived)=>listCodexIndexedThreads(known,archived));
+  const codexIndexRes:BoundedSourceResult<ThreadRecord[]>=await threadSourcesCache.read(
+    'codex-index',
+    ()=>indexLoader(desktop.threads,archivedSet),
+    {fallbackEmpty:[] as ThreadRecord[],budgetMs,ttlMs:refresh?0:2000,force:refresh,reuse:sameCodexIndex,onSettled:()=>override.onBackgroundReady?.('codex')},
+  );
+
+  // Merge Codex desktop status (cold unavailable desktop leaves codex status refreshing unless index succeeded).
+  const codexStatus=desktopRes.status==='fresh'||desktopRes.status==='stale'
+    ?(desktop.threadsLoaded?desktopRes.status:(codexIndexRes.status==='fresh'?'stale':desktopRes.status))
+    :desktopRes.status;
+  sourceStates.codex={status:codexStatus,...(desktopRes.updatedAt?{updatedAt:desktopRes.updatedAt}:{}),...(desktopRes.error?{error:desktopRes.error}:{})};
+  if(nativeAgents.includes('deepseek'))sourceStates.deepseek={status:nativeDeepSeekRes.status,...(nativeDeepSeekRes.updatedAt?{updatedAt:nativeDeepSeekRes.updatedAt}:{}),...(nativeDeepSeekRes.error?{error:nativeDeepSeekRes.error}:{})};
+  if(nativeAgents.includes('zcode'))sourceStates.zcode={status:nativeZcodeRes.status,...(nativeZcodeRes.updatedAt?{updatedAt:nativeZcodeRes.updatedAt}:{}),...(nativeZcodeRes.error?{error:nativeZcodeRes.error}:{})};
+  if(nativeAgents.includes('claude'))sourceStates.claude={status:nativeClaudeRes.status,...(nativeClaudeRes.updatedAt?{updatedAt:nativeClaudeRes.updatedAt}:{}),...(nativeClaudeRes.error?{error:nativeClaudeRes.error}:{})};
+
+  const activeKey=activeIds.join('\0');
+  const nativeKey=nativeAgents.join(',');
+  const sourceSig=`${memoStatus(codexStatus)}|${memoStatus(sourceStates.deepseek?.status||'')}|${memoStatus(sourceStates.zcode?.status||'')}|${memoStatus(sourceStates.claude?.status||'')}`;
+  if(!refresh&&mergedThreadsMemo
+    &&mergedThreadsMemo.storedRef===storedThreads
+    &&mergedThreadsMemo.activeKey===activeKey
+    &&mergedThreadsMemo.nativeKey===nativeKey
+    &&mergedThreadsMemo.desktopRef===desktopRes.value
+    &&mergedThreadsMemo.codexIndexRef===codexIndexRes.value
+    &&mergedThreadsMemo.deepseekRef===nativeDeepSeekRes.value
+    &&mergedThreadsMemo.zcodeRef===nativeZcodeRes.value
+    &&mergedThreadsMemo.claudeRef===nativeClaudeRes.value
+    &&mergedThreadsMemo.sourceSig===sourceSig){
+    return mergedThreadsMemo.result;
+  }
+
+  const indexedThreads=[...codexIndexRes.value];
+  for(const session of nativeDeepSeekRes.value)indexedThreads.push(session.thread);
+  for(const session of nativeZcodeRes.value)indexedThreads.push(session.thread);
+  for(const session of nativeClaudeRes.value)indexedThreads.push(session.thread);
   const active=new Set(activeIds);
   const pinned=new Map<string,number>();
-  desktop.pinned.forEach((id,index)=>{if(!pinned.has(id))pinned.set(id,index+1);});
-  // Keep the same first-match title and pin order without scanning either
-  // source again for every desktop conversation.
+  desktop.pinned.forEach((id:string,index:number)=>{if(!pinned.has(id))pinned.set(id,index+1);});
+  // Keep first-match title lookup and merged state in a single pass.
   const indexedById=new Map<string,ThreadRecord>();
-  for(const thread of indexedThreads)if(!indexedById.has(thread.id))indexedById.set(thread.id,thread);
   const merged = new Map<string, ThreadRecord>();
-
   for (const thread of indexedThreads) {
+    if(!indexedById.has(thread.id))indexedById.set(thread.id,thread);
     merged.set(thread.id, thread);
   }
+  const claudeAuthoritative=nativeAgents.includes('claude')&&(nativeClaudeRes.status==='fresh'||nativeClaudeRes.status==='stale');
+  const deepseekAuthoritative=nativeAgents.includes('deepseek')&&(nativeDeepSeekRes.status==='fresh'||nativeDeepSeekRes.status==='stale');
+  const zcodeAuthoritative=nativeAgents.includes('zcode')&&(nativeZcodeRes.status==='fresh'||nativeZcodeRes.status==='stale');
+
   for (const thread of storedThreads) {
+    if (thread.ephemeral) continue;
     const indexed = merged.get(thread.id);
-    if(thread.id.startsWith('deepseek-')&&!indexed&&!active.has(thread.id)&&deepseekNativeSessions.isAliasedThread(thread.id))continue;
-    if(thread.id.startsWith('zcode-')&&!indexed&&!active.has(thread.id)&&zcodeNativeSessions.isAliasedThread(thread.id))continue;
+    // Only prune cached SQLite rows when that native index finished loaded; cold/slow
+    // sources fall back to SQLite pre-cache so lists never drop existing entries.
+    if(thread.id.startsWith('claude-desktop-')&&claudeAuthoritative&&!indexed&&!active.has(thread.id))continue;
+    if(thread.id.startsWith('deepseek-')&&deepseekAuthoritative&&!indexed&&!active.has(thread.id)&&deepseekNativeSessions.isAliasedThread(thread.id))continue;
+    if(thread.id.startsWith('zcode-')&&zcodeAuthoritative&&!indexed&&!active.has(thread.id)&&zcodeNativeSessions.isAliasedThread(thread.id))continue;
     merged.set(thread.id, {
       ...thread,
-      ...(/^(deepseek|zcode)-/.test(thread.id)&&indexed?{status:active.has(thread.id)?thread.status:indexed.status}:{}),
+        goal:/^(deepseek|zcode)-/.test(thread.id)&&indexed?indexed.goal:thread.goal,
+      ...(/^(deepseek|zcode|claude-desktop)-/.test(thread.id)&&indexed?{status:active.has(thread.id)?thread.status:indexed.status}:{}),
       subagent:thread.subagent??indexed?.subagent,
       projectPath: thread.projectPath || indexed?.projectPath,
-      title: /^(deepseek|zcode)-/.test(thread.id)&&indexed?indexed.title:meaningfulStoredTitle(thread.title) ? thread.title : indexed?.title ?? thread.title,
+      title: /^(deepseek|zcode|claude-desktop)-/.test(thread.id)&&indexed?indexed.title:meaningfulStoredTitle(thread.title) ? thread.title : indexed?.title ?? thread.title,
       createdAt: thread.id.startsWith('zcode-')&&indexed?indexed.createdAt:thread.createdAt || indexed?.createdAt || thread.updatedAt,
       updatedAt: thread.id.startsWith('zcode-')&&indexed&&!active.has(thread.id)?indexed.updatedAt:latestIso(thread.updatedAt, indexed?.updatedAt),
     });
@@ -92,21 +249,46 @@ export async function listThreadsWithCodexHistory(storedThreads: ThreadRecord[],
       pinnedIndex:pinned.get(row.id)??(!desktop.pinsAuthoritative&&row.is_pinned?desktop.pinned.length+Number(row.section_position||0)+1:undefined),
     });
   }
-  for(const [id,thread] of merged){
-    if(pinned.has(id))thread.pinnedIndex=pinned.get(id);
-    else if(desktop.pinsAuthoritative&&!/^(claude|antigravity|grok|deepseek|hermes|opencode|zcode|pi|acp)-/.test(id))delete thread.pinnedIndex;
-  }
   for(const id of desktop.archived)merged.delete(id);
-  if(desktop.threadsLoaded){
-    const present=new Set(desktop.threads.map(row=>row.id));
-    for(const [id,thread] of merged){
-      // The desktop database is authoritative once read successfully. Allow a
-      // new turn time to reach the index, but never revive a deleted old row.
-      if(/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(id)&&!present.has(id)&&!active.has(id)&&thread.source!=='localCodex'&&Date.now()-Date.parse(thread.createdAt||thread.updatedAt)>120000)merged.delete(id);
+  const present=desktop.threadsLoaded?new Set(desktop.threads.map((row:any)=>row.id)):undefined;
+  const staleCutoff=Date.now()-120000;
+  const threads:ThreadRecord[]=[];
+  for(const [id,thread] of merged){
+    if(present&&/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(id)&&!present.has(id)&&!active.has(id)&&thread.source!=='localCodex'&&Date.parse(thread.createdAt||thread.updatedAt)<staleCutoff){
+      continue;
     }
+    let nextThread=thread;
+    const cleanedTitle=visibleThreadTitle(thread.title);
+    const nextPin=pinned.has(id)?pinned.get(id):(desktop.pinsAuthoritative&&threadAgent(id)==='codex'?undefined:thread.pinnedIndex);
+    if(cleanedTitle!==thread.title||nextPin!==thread.pinnedIndex){
+      nextThread={...thread,title:cleanedTitle};
+      if(nextPin===undefined)delete nextThread.pinnedIndex;
+      else nextThread.pinnedIndex=nextPin;
+    }
+    threads.push(nextThread);
   }
+  threads.sort((a,b)=>(b.updatedAt<a.updatedAt?-1:b.updatedAt>a.updatedAt?1:0));
 
-  return [...merged.values()].map(thread=>({...thread,title:visibleThreadTitle(thread.title)})).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const result={threads,sourceStates};
+  if(!refresh){
+    mergedThreadsMemo={
+      storedRef:storedThreads,
+      activeKey,
+      nativeKey,
+      desktopRef:desktopRes.value,
+      codexIndexRef:codexIndexRes.value,
+      deepseekRef:nativeDeepSeekRes.value,
+      zcodeRef:nativeZcodeRes.value,
+      claudeRef:nativeClaudeRes.value,
+      sourceSig,
+      result,
+    };
+  }
+  return result;
+}
+
+export async function listThreadsWithCodexHistory(storedThreads: ThreadRecord[], refresh = false, activeIds:string[]=[],nativeAgents:readonly ('claude'|'deepseek'|'zcode')[]=['claude','deepseek','zcode']): Promise<ThreadRecord[]> {
+  return (await listThreadsWithSources(storedThreads,refresh,activeIds,nativeAgents)).threads;
 }
 
 export function visibleThreadTitle(input:string):string {
@@ -122,6 +304,7 @@ export async function listCodexSessionProjectPaths(): Promise<string[]> {
   const threads = await listCodexIndexedThreads();
   threads.push(...(await deepseekNativeSessions.list()).map(session=>session.thread));
   threads.push(...(await zcodeNativeSessions.list()).map(session=>session.thread));
+  threads.push(...(await claudeDesktopSessions.list()).map(session=>session.thread));
   const seen = new Set<string>();
   const result: string[] = [];
   for (const thread of threads) {
@@ -148,19 +331,11 @@ export async function invalidateCodexHistory(threadId:string):Promise<void>{
   for(const file of historyCache.keys())if(path.basename(file).includes(threadId))historyCache.delete(file);
   for(const file of completionCache.keys())if(path.basename(file).includes(threadId))completionCache.delete(file);
 }
-// Completion identity comes from lifecycle timestamps, never title/sidebar updates.
-export async function readCodexThreadCompletion(threadId:string):Promise<number> {
-  if(threadId.startsWith('zcode-')){
-    return (await zcodeNativeSessions.list()).find(session=>session.thread.id===threadId)?.completedAt||0;
-  }
-  if(threadId.startsWith('deepseek-')){
-    const session=await deepseekNativeSessions.read(threadId);
-    const latest=session?.events.slice().reverse().find(event=>event.type==='turn.started'||event.type==='turn.completed');
-    return latest?.type==='turn.completed'&&latest.status==='completed'?Date.parse(latest.createdAt||'')||0:0;
-  }
-  const files=await findSessionFiles(process.env.CODEX_HOME||path.join(os.homedir(),'.codex'),threadId);
+async function readCompletionFromFiles(files:string[]):Promise<number>{
   for(const file of files.slice(-2).reverse()){
-    const stat=await fs.stat(file),cached=completionCache.get(file);
+    const stat=await fs.stat(file).catch(()=>null);
+    if(!stat)continue;
+    const cached=completionCache.get(file);
     if(cached&&cached.size===stat.size&&cached.mtime===stat.mtimeMs){if(cached.completedAt!==undefined)return cached.completedAt;continue;}
     let completedAt:number|undefined;
     if(file.endsWith('.jsonl.zst')){
@@ -170,10 +345,94 @@ export async function readCodexThreadCompletion(threadId:string):Promise<number>
       }
     }else completedAt=await readLatestCompletion(file,stat.size);
     completionCache.set(file,{size:stat.size,mtime:stat.mtimeMs,completedAt});
-    if(completionCache.size>600)completionCache.delete(completionCache.keys().next().value!);
+    if(completionCache.size>4000)completionCache.delete(completionCache.keys().next().value!);
     if(completedAt!==undefined)return completedAt;
   }
   return 0;
+}
+
+// Completion identity comes from lifecycle timestamps, never title/sidebar updates.
+export async function readCodexThreadCompletion(threadId:string):Promise<number> {
+  if(threadId.startsWith('zcode-')){
+    return (await zcodeNativeSessions.list()).find(session=>session.thread.id===threadId)?.completedAt||0;
+  }
+  if(threadId.startsWith('deepseek-')){
+    const session=(await deepseekNativeSessions.list()).find(session=>session.thread.id===threadId);
+    const latest=session?.events.slice().reverse().find(event=>event.type==='turn.started'||event.type==='turn.completed');
+    return latest?.type==='turn.completed'&&latest.status==='completed'?Date.parse(latest.createdAt||'')||0:0;
+  }
+  if(isMainThread)return metadataWorkerCall('readCodexThreadCompletion',[threadId]);
+  const files=await findSessionFiles(process.env.CODEX_HOME||path.join(os.homedir(),'.codex'),threadId);
+  return readCompletionFromFiles(files);
+}
+
+export async function readCodexThreadCompletions(threadIds:readonly string[]):Promise<Record<string,number>> {
+  const unique=[...new Set(threadIds)].filter(Boolean);
+  const out:Record<string,number>={};
+  if(!unique.length)return out;
+  const zcodeIds:string[]=[];
+  const deepseekIds:string[]=[];
+  const codexIds:string[]=[];
+  for(const id of unique){
+    if(id.startsWith('zcode-'))zcodeIds.push(id);
+    else if(id.startsWith('deepseek-'))deepseekIds.push(id);
+    else codexIds.push(id);
+  }
+  if(isMainThread){
+    const tasks:Promise<void>[]=[];
+    if(zcodeIds.length){
+      tasks.push(zcodeNativeSessions.list().then(list=>{
+        const byId=new Map(list.map(s=>[s.thread.id,s.completedAt||0]));
+        for(const id of zcodeIds)out[id]=byId.get(id)??0;
+      }).catch(()=>{for(const id of zcodeIds)out[id]=0;}));
+    }
+    if(deepseekIds.length){
+      tasks.push(deepseekNativeSessions.list().then(list=>{
+        const byId=new Map<string,number>();
+        for(const s of list){
+          const latest=s.events.slice().reverse().find(event=>event.type==='turn.started'||event.type==='turn.completed');
+          byId.set(s.thread.id,latest?.type==='turn.completed'&&latest.status==='completed'?Date.parse(latest.createdAt||'')||0:0);
+        }
+        for(const id of deepseekIds)out[id]=byId.get(id)??0;
+      }).catch(()=>{for(const id of deepseekIds)out[id]=0;}));
+    }
+    for(let i=0;i<codexIds.length;i+=512){
+      const chunk=codexIds.slice(i,i+512);
+      tasks.push(metadataWorkerCall<Record<string,number>>('readCodexThreadCompletions',[chunk]).then(res=>{
+        Object.assign(out,res);
+      }).catch(()=>{for(const id of chunk)out[id]=0;}));
+    }
+    await Promise.all(tasks);
+    return out;
+  }
+  const home=process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
+  const allFiles=await listSessionFiles(path.join(home,'sessions'));
+  const byUuid=new Map<string,string[]>();
+  for(const file of allFiles){
+    const uuid=rolloutThreadId.exec(path.basename(file))?.[0]?.toLowerCase();
+    if(uuid){
+      let list=byUuid.get(uuid);
+      if(!list){list=[];byUuid.set(uuid,list);}
+      list.push(file);
+    }
+  }
+  const resolveMatches=async(id:string):Promise<string[]>=>{
+    const hit=byUuid.get(id.toLowerCase());
+    const matches=hit??allFiles.filter(file=>path.basename(file).includes(id));
+    if(matches.length<=1)return matches;
+    const dated=await Promise.all(matches.map(async file=>({file,mtime:(await fs.stat(file).catch(()=>null))?.mtimeMs??0})));
+    return dated.sort((a,b)=>a.mtime-b.mtime).map(row=>row.file);
+  };
+  for(let i=0;i<unique.length;i+=16){
+    const batch=unique.slice(i,i+16);
+    await Promise.all(batch.map(async id=>{
+      try{
+        const files=await resolveMatches(id);
+        out[id]=files.length?await readCompletionFromFiles(files):0;
+      }catch{out[id]=0;}
+    }));
+  }
+  return out;
 }
 function completionFromLine(line:string):number|undefined{
   if(!line.includes('event_msg')||!/"(?:task_started|task_complete|task_completed|turn_aborted)"/.test(line))return;
@@ -211,7 +470,9 @@ async function readLatestCompletion(file:string,size:number):Promise<number|unde
 }
 // Search only recent text; a cold search must not parse entire multi-gigabyte rollouts.
 export async function readRecentSearchEvents(threadId:string,signal?:AbortSignal):Promise<GatewayEvent[]> {
-  if(threadId.startsWith('zcode-'))return (await zcodeNativeSessions.read(threadId))?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[];
+  if(threadId.startsWith('claude-desktop-'))return (await claudeDesktopSessions.read(threadId))?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[];
+  if(threadId.startsWith('zcode-'))return (await zcodeNativeSessions.read(threadId,{count:200}))?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[];
+  if(threadId.startsWith('antigravity-'))return Promise.resolve(agyDesktopSessions.read(threadId)).then(session=>session?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[]);
   if(isMainThread&&!threadId.startsWith('deepseek-'))return historyWorkerCall('readRecentSearchEvents',[threadId],'interactive',signal);
   if(threadId.startsWith('deepseek-'))return (await deepseekNativeSessions.read(threadId))?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[];
   const files=await findSessionFiles(process.env.CODEX_HOME||path.join(os.homedir(),'.codex'),threadId);
@@ -242,6 +503,14 @@ export async function readRecentSearchEvents(threadId:string,signal?:AbortSignal
   return events;
 }
 export async function readCodexThreadUsage(threadId:string){
+  if(isMainThread)return metadataWorkerCall<import('./codexTokenUsage.js').TokenSnapshot|null>('readCodexThreadUsage',[threadId]);
+  // The desktop index points at the current rollout. Routine quota polling must
+  // not walk every active and archived conversation directory to find one file.
+  const indexed=desktopThreadRollout(threadId);
+  if(indexed){
+    const current=await Promise.resolve().then(()=>readTokenSnapshot(resolveRollout(indexed))).catch(()=>null);
+    if(current)return current;
+  }
   const home=process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
   const files=[...await findSessionFiles(home,threadId),
     ...(await listSessionFiles(path.join(home,'archived_sessions'))).filter(file=>path.basename(file).includes(threadId))];
@@ -249,7 +518,9 @@ export async function readCodexThreadUsage(threadId:string){
   return snapshots.filter(value=>value!==null).sort((a,b)=>Date.parse(b.observedAt||b.updatedAt)-Date.parse(a.observedAt||a.updatedAt))[0]??null;
 }
 export function readCodexThreadEvents(threadId:string, count?:number,priority:'interactive'|'background'='interactive',signal?:AbortSignal):Promise<GatewayEvent[]> {
-  if(threadId.startsWith('zcode-'))return zcodeNativeSessions.read(threadId).then(session=>count?session?.events.slice(-count)||[]:session?.events||[]);
+  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.read(threadId).then(session=>count?session?.events.slice(-count)||[]:session?.events||[]);
+  if(threadId.startsWith('zcode-'))return zcodeNativeSessions.read(threadId,count!==undefined?{count}:undefined).then(session=>count?session?.events.slice(-count)||[]:session?.events||[]);
+  if(threadId.startsWith('antigravity-'))return Promise.resolve(agyDesktopSessions.read(threadId,count)).then(session=>session?.events||[]);
   if(isMainThread&&!threadId.startsWith('deepseek-'))return historyWorkerCall('readCodexThreadEvents',[threadId,count],priority,signal);
   if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.read(threadId).then(session=>count?session?.events.slice(-count)||[]:session?.events||[]);
   const key=threadId+':'+(count??'default');
@@ -286,14 +557,16 @@ export function selectConversationTurns(events:GatewayEvent[],turns:number):Gate
 export async function readCodexConversationPreview(threadId:string,turns:number,signal?:AbortSignal):Promise<GatewayEvent[]>{
   // Resolve ZCode's gateway-to-native session alias on the main thread. The
   // native transcript itself is still read by the history worker.
-  if(isMainThread&&!threadId.startsWith('zcode-'))return historyWorkerCall('readCodexConversationPreview',[threadId,turns],'interactive',signal);
+  if(isMainThread&&!threadId.startsWith('zcode-')&&!threadId.startsWith('claude-desktop-')&&!threadId.startsWith('antigravity-'))return historyWorkerCall('readCodexConversationPreview',[threadId,turns],'interactive',signal);
   return confirmedToolChanges((await readCodexConversationEvents(threadId,turns)).filter(isVisibleMobileThreadEvent)).map(event=>deferMobileActivityDetails(event) as GatewayEvent);
 }
 
 export function readCodexConversationEvents(threadId:string,turns:number,signal?:AbortSignal):Promise<GatewayEvent[]> {
-  if(threadId.startsWith('zcode-'))return zcodeNativeSessions.read(threadId).then(session=>selectConversationTurns(session?.events||[],turns+1));
+  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.read(threadId).then(session=>selectConversationTurns(session?.events||[],turns+1));
+  if(threadId.startsWith('zcode-'))return zcodeNativeSessions.read(threadId,{turns:turns+1}).then(session=>selectConversationTurns(session?.events||[],turns+1));
+  if(threadId.startsWith('antigravity-'))return Promise.resolve(agyDesktopSessions.read(threadId)).then(session=>selectConversationTurns(session?.events||[],turns+1));
   if(isMainThread&&!threadId.startsWith('deepseek-'))return historyWorkerCall('readCodexConversationEvents',[threadId,turns],'interactive',signal);
-  if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.read(threadId).then(session=>selectConversationTurns(session?.events||[],turns+1));
+  if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.read(threadId,{turns:turns+1}).then(session=>selectConversationTurns(session?.events||[],turns+1));
   const key=threadId+':turns:'+turns;
   const pending=historyReads.get(key);if(pending)return pending;
   const read=(async()=>{
@@ -331,6 +604,7 @@ async function readCodexThreadLineById(threadId:string,eventId:string):Promise<s
   return (await readHistoryLines(file,[lineNumber])).get(lineNumber)??null;
 }
 export async function readCodexThreadEventById(threadId:string,eventId:string,signal?:AbortSignal):Promise<GatewayEvent|null> {
+  if(threadId.startsWith('claude-desktop-'))return (await claudeDesktopSessions.read(threadId))?.events.find(event=>event.eventId===eventId&&event.type==='user.message')??null;
   if(threadId.startsWith('zcode-'))return (await zcodeNativeSessions.read(threadId))?.events.find(event=>event.eventId===eventId&&event.type==='user.message')??null;
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
   if(isMainThread)return historyWorkerCall('readCodexThreadEventById',[threadId,eventId],'interactive',signal);
@@ -339,6 +613,7 @@ export async function readCodexThreadEventById(threadId:string,eventId:string,si
   return event?.type==='user.message'?{...event,eventId}:null;
 }
 export async function readCodexOutputEventById(threadId:string,eventId:string,signal?:AbortSignal):Promise<GatewayEvent|null> {
+  if(threadId.startsWith('claude-desktop-'))return (await claudeDesktopSessions.read(threadId))?.events.find(event=>event.eventId===eventId&&event.type==='message.delta')??null;
   if(threadId.startsWith('zcode-'))return (await zcodeNativeSessions.read(threadId))?.events.find(event=>event.eventId===eventId&&event.type==='message.delta')??null;
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
   if(isMainThread)return historyWorkerCall('readCodexOutputEventById',[threadId,eventId],'interactive',signal);
@@ -347,7 +622,16 @@ export async function readCodexOutputEventById(threadId:string,eventId:string,si
   return event?.type==='message.delta'?{...event,eventId}:null;
 }
 export async function readCodexOutputSourceEventById(threadId:string,eventId:string,signal?:AbortSignal):Promise<GatewayEvent|null>{
-  if(threadId.startsWith('zcode-'))return (await zcodeNativeSessions.read(threadId))?.events.find(event=>event.eventId===eventId)??null;
+  const resolveNative=(events:GatewayEvent[]|undefined)=>{
+    if(!events?.length)return null;
+    const message=storedOutputMessage(events,eventId);
+    const direct=events.find(event=>event.eventId===eventId);
+    return (message&&direct?{...direct,text:message.text}:direct)??null;
+  };
+  if(threadId.startsWith('claude-desktop-'))return resolveNative((await claudeDesktopSessions.read(threadId))?.events);
+  if(threadId.startsWith('zcode-'))return resolveNative((await zcodeNativeSessions.read(threadId))?.events);
+  if(threadId.startsWith('deepseek-'))return resolveNative((await deepseekNativeSessions.read(threadId))?.events);
+  if(threadId.startsWith('antigravity-'))return resolveNative(agyDesktopSessions.read(threadId)?.events);
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
   if(isMainThread)return historyWorkerCall('readCodexOutputSourceEventById',[threadId,eventId],'interactive',signal);
   for(const cached of historyCache.values()){
@@ -365,7 +649,21 @@ export async function readCodexActivityEventById(threadId:string,eventId:string)
   return (await readCodexActivityEventsByIds(threadId,[eventId]))[0]??null;
 }
 export async function readCodexActivityEventsByIds(threadId:string,eventIds:string[],signal?:AbortSignal):Promise<(GatewayEvent|null)[]> {
-  if(threadId.startsWith('zcode-')){const events=new Map((await zcodeNativeSessions.read(threadId))?.events.map(event=>[event.eventId,event]));return eventIds.map(id=>events.get(id)??null);}
+  if(threadId.startsWith('claude-desktop-')){const events=new Map((await claudeDesktopSessions.read(threadId))?.events.map(event=>[event.eventId,event]));return eventIds.map(id=>events.get(id)??null);}
+  if(threadId.startsWith('deepseek-')){const events=new Map((await deepseekNativeSessions.read(threadId))?.events.map(event=>[event.eventId,event]));return eventIds.map(id=>events.get(id)??null);}
+  if(threadId.startsWith('antigravity-')){
+    const session=agyDesktopSessions.read(threadId);
+    if(session){const events=new Map(session.events.map(event=>[event.eventId,event]));return eventIds.map(id=>events.get(id)??null);}
+  }
+  if(threadId.startsWith('zcode-')){
+    const session=zcodeNativeSessions.find(threadId);
+    if(!session)return eventIds.map(()=>null);
+    // Decode only the turns owning the requested parts. The old path decoded
+    // the full transcript on the gateway thread, which cost ~1.2s the first
+    // time an operation card was expanded in a large session.
+    if(isMainThread)return historyWorkerCall<(GatewayEvent|null)[]>('readZcodeEventsByIds',[threadId,session.sessionId,session.thread.status,eventIds],'interactive',signal);
+    return zcodeNativeSessions.readEventsByIds(threadId,session.sessionId,session.thread.status,eventIds);
+  }
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
   if(!eventIds.length)return [];
   if(isMainThread)return historyWorkerCall('readCodexActivityEventsByIds',[threadId,eventIds],'interactive',signal);
@@ -477,6 +775,39 @@ async function readHistory(threadId:string,count?:number):Promise<GatewayEvent[]
   return count===undefined?selectConversationWindow(result):result.slice(Math.max(0,conversationPageStart(result,count)-1));
 }
 
+// Rollouts written before Codex recorded message phases have no way to tell a
+// progress update from the answer. Inside one turn the desktop emits progress
+// as ordinary assistant messages and only the last one is the answer. Infer
+// that phase so clients fold the progress instead of showing each update as a
+// separate reply.
+export function inferLegacyMessagePhases(events:GatewayEvent[]):GatewayEvent[] {
+  let changed=false;
+  const output=events.slice();
+  let start=0;
+  const finishTurn=(end:number)=>{
+    const unphased:number[]=[];
+    let hasFinal=false;
+    for(let i=start;i<end;i++){
+      const event=output[i];
+      if(event.type!=='message.delta')continue;
+      if(event.phase==='final_answer'){hasFinal=true;continue;}
+      if(event.phase)continue;
+      unphased.push(i);
+    }
+    if(!unphased.length||!hasFinal&&unphased.length===1)return;
+    const limit=hasFinal?unphased.length:unphased.length-1;
+    for(let i=0;i<limit;i++)output[unphased[i]]={...output[unphased[i]],phase:'commentary'} as GatewayEvent;
+    changed=true;
+  };
+  for(let i=0;i<events.length;i++){
+    if(events[i].type!=='turn.started'&&events[i].type!=='turn.completed')continue;
+    finishTurn(i);
+    start=i+1;
+  }
+  finishTurn(events.length);
+  return changed?output:events;
+}
+
 function conversationPageStart(events:GatewayEvent[],count:number):number {
   let start=Math.max(0,events.length-count);
   // Retain the last completed exchange even while a newer turn is still running.
@@ -546,7 +877,7 @@ async function readHistoryFile(file:string,threadId:string,limit:number,turns?:n
     if(lifecycle&&!result.includes(lifecycle))result.unshift(lifecycle);
     historyCache.set(file,{file,size:(await fs.stat(file)).size,mtime:0,line:tail.totalLines,tail:'',limit,omittedThrough:tail.startLine,events:[],transcript:[],fallback:[],hasResponse,lifecycle});
     if(historyCache.size>24)historyCache.delete(historyCache.keys().next().value!);
-    return foldCompactionSummaries(result);
+    return inferLegacyMessagePhases(foldCompactionSummaries(result));
   }
   // History and approval requests may arrive together and share the append cursor.
   while(fileReads.has(file))await fileReads.get(file);
@@ -694,23 +1025,31 @@ async function readHistoryFileExclusive(file:string,threadId:string,limit:number
     const row=parsedTail.row;
     if(row.type==='response_item'||!cached.hasResponse||!['user.message','message.delta'].includes(tailEvent.type))result.push({...tailEvent,eventId:'history:'+threadId+':'+path.basename(file)+':'+(cached.line+1),createdAt:row.timestamp});
   }
-  return foldCompactionSummaries(result);
+  return inferLegacyMessagePhases(foldCompactionSummaries(result));
 }
 
+// Parsing the whole session index on every sidebar refresh blocks the event
+// loop at thousands of sessions; reuse the sorted entries until the file changes.
+const indexedThreadsCache=new Map<string,{size:number;mtime:number;entries:CodexSessionIndexEntry[]}>();
 async function listCodexIndexedThreads(knownThreads:any[]=[],archived:ReadonlySet<string>=new Set()): Promise<ThreadRecord[]> {
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   const indexPath = path.join(codexHome, "session_index.jsonl");
-  let content = "";
+  let entries: CodexSessionIndexEntry[];
   try {
-    content = await fs.readFile(indexPath, "utf8");
+    const stat = await fs.stat(indexPath);
+    const cached = indexedThreadsCache.get(codexHome);
+    if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs) entries = cached.entries;
+    else {
+      entries = latestIndexEntries(await fs.readFile(indexPath, "utf8"))
+        .sort((a, b) => normalizeIso(b.updated_at).localeCompare(normalizeIso(a.updated_at)));
+      indexedThreadsCache.set(codexHome, { size: stat.size, mtime: stat.mtimeMs, entries });
+    }
   } catch {
     return [];
   }
 
-  const entries = latestIndexEntries(content)
-    .sort((a, b) => normalizeIso(b.updated_at).localeCompare(normalizeIso(a.updated_at)))
-    .slice(0, MAX_INDEXED_THREADS).filter(entry=>!entry.id||!archived.has(entry.id));
-  const ids = new Set(entries.map((entry) => entry.id?.trim()).filter((id): id is string => Boolean(id)));
+  const page = entries.slice(0, MAX_INDEXED_THREADS).filter(entry=>!entry.id||!archived.has(entry.id));
+  const ids = new Set(page.map((entry) => entry.id?.trim()).filter((id): id is string => Boolean(id)));
   // The desktop index already supplies these fields. Reopening hundreds of
   // rollout headers for every sidebar page delays even LAN requests.
   const metaById=new Map<string,CodexSessionMeta>(knownThreads.filter(row=>ids.has(row.id)).map(row=>[row.id,{
@@ -718,7 +1057,7 @@ async function listCodexIndexedThreads(knownThreads:any[]=[],archived:ReadonlySe
   }]));
   for(const [id,meta] of await readSessionMetadata(codexHome,new Set([...ids].filter(id=>!metaById.has(id)))))metaById.set(id,meta);
 
-  return entries
+  return page
     .filter((entry): entry is CodexSessionIndexEntry & { id: string } => Boolean(entry.id))
     .map((entry) => {
       const meta = metaById.get(entry.id);
@@ -764,12 +1103,20 @@ async function readSessionMetadata(codexHome: string, ids: Set<string>): Promise
   if (ids.size === 0) {
     return result;
   }
+  // Rollout names embed the thread UUID, and most ids are UUIDs. Ids that do
+  // not look like one can still name a rollout file verbatim (older and
+  // fixture sessions), so they keep the substring lookup instead of being
+  // silently dropped from the index.
+  const uuidIds = new Set([...ids].filter(id => rolloutThreadId.test(id)));
+  const otherIds = [...ids].filter(id => !rolloutThreadId.test(id));
   const files = await listSessionFiles(path.join(codexHome, "sessions"));
   for (const file of files) {
     if (result.size >= ids.size) {
       break;
     }
-    const id = [...ids].find((candidate) => file.includes(candidate));
+    const name = path.basename(file);
+    const uuid = rolloutThreadId.exec(name)?.[0];
+    const id = uuid && uuidIds.has(uuid) ? uuid : otherIds.find(candidate => name.includes(candidate));
     if (!id || result.has(id)) {
       continue;
     }
@@ -780,6 +1127,7 @@ async function readSessionMetadata(codexHome: string, ids: Set<string>): Promise
   }
   return result;
 }
+const rolloutThreadId=/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 async function findSessionFiles(codexHome: string, threadId: string): Promise<string[]> {
   const files = await listSessionFiles(path.join(codexHome, "sessions"));
@@ -896,17 +1244,32 @@ function eventFromCodexSessionLine(line: string, threadId: string, parsedRow?:un
     if (text && isInjectedContext(text)) {
       return null;
     }
-    return text ? { type: "message.delta", threadId, text, textComplete:true } : null;
+    const phase = messagePhase(payload.phase);
+    const itemId = readString(payload.id) ?? readString(payload.item_id);
+    const turnId = readString(payload.turn_id);
+    return text ? {
+      type: "message.delta",
+      threadId,
+      text,
+      textComplete: true,
+      ...(itemId ? { itemId } : {}),
+      ...(turnId ? { turnId } : {}),
+      ...(phase ? { phase } : {}),
+    } : null;
   }
 
   if(type==='event_msg') {
     const kind=readString(payload.type);
-    if(kind==='task_started') return {type:'turn.started',threadId,turnId:readString(payload.turn_id)};
+    if(kind==='task_started'){
+      const trigger=readString(readRecord(payload.turn_attribution)?.turn_trigger);
+      return {type:'turn.started',threadId,turnId:readString(payload.turn_id),
+        ...(trigger==='automation_heartbeat_scheduled'?{messageSource:{kind:'schedule',name:'定时任务'}}:{})};
+    }
     if(kind==='task_complete'||kind==='task_completed'||kind==='turn_aborted') return {type:'turn.completed',threadId,turnId:readString(payload.turn_id),status:kind==='turn_aborted'?'interrupted':'completed'};
     if(kind==='context_compacted'||kind==='context_compaction') return {type:'context.compaction',threadId,title:'压缩上下文',status:'ok'};
     if(kind==='context_compaction_started'||kind==='compaction_started')return {type:'context.compaction',threadId,title:'正在压缩上下文',status:'running'};
-    if(kind==='exec_command_begin') return {type:'tool.started',threadId,itemId:readString(payload.call_id),title:'执行命令',detail:Array.isArray(payload.command)?payload.command.join(' '):readString(payload.command)};
-    if(kind==='exec_command_end') return {type:'tool.completed',threadId,itemId:readString(payload.call_id),status:payload.exit_code===0?'ok':'error',detail:readString(payload.aggregated_output)?.slice(-12000)};
+    if(kind==='exec_command_begin') return {type:'tool.started',threadId,itemId:readString(payload.call_id),title:'执行命令',toolName:'exec_command',detail:Array.isArray(payload.command)?payload.command.join(' '):readString(payload.command)};
+    if(kind==='exec_command_end') return {type:'tool.completed',threadId,itemId:readString(payload.call_id),status:payload.exit_code===0?'ok':'error',...(typeof payload.exit_code==='number'?{exitCode:payload.exit_code}:{}),detail:readString(payload.aggregated_output)?.slice(-12000)};
   }
 
   if (type !== "response_item") {
@@ -917,7 +1280,7 @@ function eventFromCodexSessionLine(line: string, threadId: string, parsedRow?:un
     if(name.split(/[.:/]/).at(-1)==='request_user_input_async')return desktopAsyncQuestionEvent(threadId,payload)??null;
     const raw=readString(payload.arguments)||readString(payload.input)||'';
     const activity=historyToolPresentation(name,raw);
-    return {type:'tool.started',threadId,itemId:readString(payload.call_id),...activity};
+    return {type:'tool.started',threadId,itemId:readString(payload.call_id),toolName:name,...activity};
   }
   if(['function_call_output','custom_tool_call_output'].includes(String(payload.type))){
     const notification=subagentNotificationEvent(payload.output,threadId);if(notification)return notification;
@@ -956,7 +1319,18 @@ function eventFromCodexSessionLine(line: string, threadId: string, parsedRow?:un
   }
   if (!text || isInjectedContext(text)) return null;
   if (role === "assistant") {
-    return { type: "message.delta", threadId, text, textComplete:true };
+    const phase = messagePhase(payload.phase);
+    const itemId = readString(payload.id);
+    const turnId = readString(payload.turn_id);
+    return {
+      type: "message.delta",
+      threadId,
+      text,
+      textComplete: true,
+      ...(itemId ? { itemId } : {}),
+      ...(turnId ? { turnId } : {}),
+      ...(phase ? { phase } : {}),
+    };
   }
   return null;
 }
@@ -1051,7 +1425,7 @@ function desktopQuestionReply(input:string):{callId:string;text:string;replies?:
   }catch{return null;}
 }
 
-export function pendingDesktopQuestions(threadId:string,events:GatewayEvent[],storedEvents:GatewayEvent[]=[],resolvedApprovalIds:string[]=[]):PendingApproval[] {
+export function pendingDesktopQuestions(threadId:string,events:GatewayEvent[],resolvedApprovalIds:string[]=[]):PendingApproval[] {
   const resolved=new Set(resolvedApprovalIds);
   const open=new Map<string,Extract<GatewayEvent,{type:'approval.requested'}>>();
   for(const event of events){
@@ -1063,7 +1437,6 @@ export function pendingDesktopQuestions(threadId:string,events:GatewayEvent[],st
     }
     if(event.type==='approval.resolved')open.delete(event.approvalId);
   }
-  for(const event of storedEvents)if(event.type==='approval.resolved'&&!event.approvalId.startsWith('desktop-question:'))resolved.add(event.approvalId);
   return [...open.values()].filter(event=>!resolved.has(event.approvalId!))
     .map(event=>({id:event.approvalId!,rpcId:event.approvalId!,method:'desktop/request_user_input_async',threadId,approvalType:'question' as const,title:event.title,detail:event.detail,status:'pending' as const,createdAt:event.createdAt||new Date().toISOString()}));
 }
@@ -1196,4 +1569,9 @@ function readRecord(value: unknown): Record<string, unknown> | undefined {
 
 function readString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function messagePhase(value: unknown): "commentary" | "final_answer" | undefined {
+  const phase = readString(value);
+  return phase === "commentary" || phase === "final_answer" ? phase : undefined;
 }

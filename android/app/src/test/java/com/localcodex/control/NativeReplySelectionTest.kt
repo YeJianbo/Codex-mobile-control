@@ -6,6 +6,30 @@ import kotlinx.coroutines.runBlocking
 import androidx.compose.ui.text.TextRange
 
 class NativeReplySelectionTest {
+    @Test fun resumedSubagentCallbackSeparatesAnswersButActiveGuidanceDoesNot(){
+        fun events(resumed:Boolean)=buildList{
+            add(ChatEvent(type="user.message",threadId="t",eventId="u",text="问题"))
+            add(ChatEvent(type="turn.started",threadId="t",turnId="one",createdAt="2026-11-15T01:00:00Z"))
+            add(ChatEvent(type="message.delta",threadId="t",eventId="a",itemId="a",turnId="one",text="原回复",phase="final_answer"))
+            if(resumed){
+                add(ChatEvent(type="turn.completed",threadId="t",turnId="one",status="completed",createdAt="2026-11-15T01:00:01Z"))
+                add(ChatEvent(type="turn.started",threadId="t",turnId="two",createdAt="2026-11-15T01:00:02Z"))
+            }
+            add(ChatEvent(type="tool.completed",threadId="t",eventId="cb",itemId="subagent-notification:child",turnId=if(resumed)"two" else "one",steer=!resumed,
+                messageSource=NativeMessageSource(kind="thread",name="子代理",threadId="child",resumed=resumed),createdAt="2026-11-15T01:00:03Z"))
+            add(ChatEvent(type="message.delta",threadId="t",eventId="b",itemId="b",turnId=if(resumed)"two" else "one",text="后续回复",phase="final_answer"))
+            add(ChatEvent(type="turn.completed",threadId="t",turnId=if(resumed)"two" else "one",status="completed",createdAt="2026-11-15T01:00:04Z"))
+        }
+        val resumed=nativeTimeline(events(true),"t")
+        assertEquals(1,resumed.count{it.event.type=="subagent.resumed"})
+        assertEquals("原回复",nativeReplySelection(resumed,resumed.single{it.event.itemId=="a"}.key)?.document)
+        assertEquals("后续回复",nativeReplySelection(resumed,resumed.single{it.event.itemId=="b"}.key)?.document)
+        assertNull(resumed.single{it.event.itemId=="b"}.retryPrompt)
+        val active=nativeTimeline(events(false),"t")
+        assertFalse(active.any{it.event.type=="subagent.resumed"})
+        val ordinary=events(true).map{if(it.eventId=="cb")it.copy(itemId="other-thread",messageSource=NativeMessageSource(kind="thread",name="其他任务")) else it}
+        assertFalse(nativeTimeline(ordinary,"t").any{it.event.type=="subagent.resumed"})
+    }
     @Test fun preparationKeepsMarkdownAnchorsAndRepeatedSegmentOffsets()=runBlocking{
         val source="**重复正文**\n\n**重复正文**"
         val prepared=prepareNativeTextSelection(source,"**重复正文**","**重复正文**\n\n".length)
@@ -33,16 +57,16 @@ class NativeReplySelectionTest {
             event("message.delta","b1","第二轮正文"),event("turn.completed","e2")
         ),"t")
         val process=timeline.single{it.event.type=="process.completed"}
-        val first=process.children.single{it.event.itemId=="a1"}
+        val first=timeline.single{it.event.itemId=="a1"}
         val conclusion=timeline.single{it.event.itemId=="a2"}
         val next=timeline.single{it.event.itemId=="b1"}
         val chosen=checkNotNull(nativeReplySelection(timeline,conclusion.key))
         assertEquals("重复正文\n\n重复正文",chosen.document)
         assertEquals("重复正文".length+2,chosen.blockStart)
         assertEquals("重复正文",chosen.blockText)
-        val fromProcess=checkNotNull(nativeReplySelection(timeline,first.key))
-        assertEquals(chosen.document,fromProcess.document)
-        assertEquals(0,fromProcess.blockStart)
+        val fromFirst=checkNotNull(nativeReplySelection(timeline,first.key))
+        assertEquals(chosen.document,fromFirst.document)
+        assertEquals(0,fromFirst.blockStart)
         assertEquals("第二轮正文",nativeReplySelection(timeline,next.key)?.document)
         assertNull(nativeReplySelection(timeline,timeline.first().key))
         assertNull(nativeReplySelection(timeline,process.key))

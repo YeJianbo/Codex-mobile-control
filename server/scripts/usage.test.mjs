@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {quotaWindows,tokenCounts,UsageReader} from '../src/services/usage.ts';
+import {quotaWindows,tokenCounts,UsageReader,decimateTrend,TREND_MAX_POINTS} from '../src/services/usage.ts';
 import {UsageTrends} from '../src/services/usageTrends.ts';
 
 test('quota periods and missing values are preserved; percentages are remaining',()=>{
@@ -158,4 +158,26 @@ test('account switches invalidate cached quota and late RPCs cannot populate the
     if(previousApp===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previousApp;
     assert(path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep));await fs.rm(home,{recursive:true,force:true});
   }
+});
+
+test('trend decimation keeps endpoints, extremes and time order',()=>{
+  // 1,200 five-minute samples: the 7-day response used to ship all of them.
+  const rows=[];
+  // A dip to 5 and a jump to 95 inside one bucket, with 60 as the baseline.
+  for(let index=0;index<1200;index++)rows.push({at:index*300000,name:'Codex',durationMins:10080,remainingPercent:index===600?5:index===601?95:60});
+  const points=decimateTrend(rows,TREND_MAX_POINTS,row=>String(row.durationMins),row=>row.remainingPercent);
+  assert.ok(points.length<=TREND_MAX_POINTS,`expected <=${TREND_MAX_POINTS} points, got ${points.length}`);
+  assert.ok(points.length>0);
+  assert.equal(points[0].at,rows[0].at,'the oldest sample anchors the line');
+  assert.equal(points.at(-1).at,rows.at(-1).at,'the newest sample drives the current label');
+  const values=points.map(row=>row.remainingPercent);
+  assert.ok(values.includes(5)&&values.includes(95),'a spike and recovery inside one bucket must survive');
+  for(let index=1;index<points.length;index++)assert.ok(points[index].at>points[index-1].at,'points stay time-ordered and distinct');
+  // Each series gets its own budget, so a short series is never crowded out.
+  const mixed=[...rows,...rows.slice(-20).map(row=>({...row,durationMins:300,remainingPercent:40}))];
+  const both=decimateTrend(mixed,TREND_MAX_POINTS,row=>String(row.durationMins),row=>row.remainingPercent);
+  assert.ok(both.some(row=>row.durationMins===300),'the smaller series keeps its points');
+  assert.ok(both.some(row=>row.durationMins===10080));
+  // A short trend is returned untouched.
+  assert.equal(decimateTrend(rows.slice(0,10),TREND_MAX_POINTS,row=>String(row.durationMins),row=>row.remainingPercent).length,10);
 });

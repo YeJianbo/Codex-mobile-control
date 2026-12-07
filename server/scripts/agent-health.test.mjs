@@ -3,6 +3,25 @@ import assert from 'node:assert/strict';
 import {AgentSessions} from '../dist/services/agentSessions.js';
 import {AgentHealthMonitor} from '../dist/services/agentHealthMonitor.js';
 
+test('catalog timeouts do not disable a connected DSH desktop or retained ZCode models',()=>{
+ const agents=new AgentSessions({threads:[]},{publish(){}});
+ for(const agent of ['deepseek','zcode']){
+  agents.executables.set(agent,{command:agent,source:'path'});
+  agents.protocolErrors.set(agent,agent+' initialize 超时');
+ }
+ agents.dshBridge.available=()=>true;
+ agents.pickerSources.set('zcode',[{model:'zcode::retained'}]);
+ const rows=agents.backendSnapshot();
+ for(const agent of ['deepseek','zcode']){
+  const row=rows.find(r=>r.agent===agent);
+  assert.equal(row.available,true);assert.equal(row.reason,'');assert.match(row.catalogError,/超时/);
+ }
+ agents.dshBridge.available=()=>false;
+ assert.equal(agents.backendSnapshot().find(r=>r.agent==='deepseek').available,false);
+ agents.protocolErrors.set('zcode','not authenticated');
+ assert.equal(agents.backendSnapshot().find(r=>r.agent==='zcode').available,false,'retained models cannot hide expired authentication');
+});
+
 test('health samples processes while CLI checks are pending and returns complete results',async()=>{
  let releaseAgents,releaseSample,markSampleStarted;
  const agents=new Promise(resolve=>releaseAgents=resolve),sampleGate=new Promise(resolve=>releaseSample=resolve);

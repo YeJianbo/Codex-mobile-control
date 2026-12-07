@@ -22,15 +22,15 @@ export class GatewayAssistantAdapter {
 export class PersonalAssistant {
  constructor({directory,gateway,transport,adapters=[]}={}){
   this.file=path.join(directory,'personal-assistant.json');this.gateway=gateway;this.transport=transport||this.request.bind(this);this.busy=new Set();
-  this.adapters=new Map([['gateway',new GatewayAssistantAdapter(this.transport)]]);for(const adapter of adapters){if(!adapter.id||this.adapters.has(adapter.id))throw Error('执行器 ID 无效或重复');this.adapters.set(adapter.id,adapter);}
+  this.adapters=new Map([['gateway',new GatewayAssistantAdapter(this.transport)]]);for(const adapter of adapters){if(!adapter.id||this.adapters.has(adapter.id))throw Error('harness ID 无效或重复');this.adapters.set(adapter.id,adapter);}
   try{this.tasks=JSON.parse(fs.readFileSync(this.file,'utf8'));if(!Array.isArray(this.tasks))throw Error('助理任务文件格式无效');}catch(e){if(e.code!=='ENOENT')throw e;this.tasks=[];}
  }
  save(){fs.mkdirSync(path.dirname(this.file),{recursive:true});fs.writeFileSync(this.file+'.tmp',JSON.stringify(this.tasks,null,2),{mode:0o600});fs.renameSync(this.file+'.tmp',this.file);}
- request(route,body){
+ request(route,body,method=body===undefined?'GET':'POST'){
   const config=this.gateway.config(),url=new URL(route,this.gateway.origin());
   return new Promise((resolve,reject)=>{
    const bytes=body===undefined?undefined:Buffer.from(JSON.stringify(body));
-   const options={method:bytes?'POST':'GET',headers:{Authorization:'Bearer '+config.token,...(bytes?{'Content-Type':'application/json','Content-Length':bytes.length}:{})},...(url.protocol==='https:'?{ca:fs.readFileSync(config.https.certPath)}:{})};
+   const options={method,headers:{Authorization:'Bearer '+config.token,...(bytes?{'Content-Type':'application/json','Content-Length':bytes.length}:{})},...(url.protocol==='https:'?{ca:fs.readFileSync(config.https.certPath)}:{})};
    const req=(url.protocol==='https:'?https:http).request(url,options,res=>{let raw='';res.setEncoding('utf8');res.on('data',chunk=>{raw+=chunk;if(raw.length>8*1024*1024)req.destroy(Error('助理响应过大'));});res.on('error',reject);res.on('end',()=>{try{const value=JSON.parse(raw);if(res.statusCode<200||res.statusCode>=300){const error=Error(value.error?.message||value.error||'网关请求失败');error.status=res.statusCode;reject(error);}else resolve(value);}catch(e){reject(e);}});});
    req.setTimeout(70000,()=>req.destroy(Error('提交状态待确认，请刷新任务，勿重复提交')));req.on('error',reject);req.end(bytes);
   });
@@ -38,7 +38,7 @@ export class PersonalAssistant {
  list(){return {tasks:this.tasks.map(t=>({...t})).reverse(),capabilities:{execution:'Codex 原生工具与已配置连接器',browser:'取决于当前会话可用工具',windowsApps:'需对应连接器或本机自动化工具'},consoleUrl:this.gateway.origin()+'/console'};}
  task(id){const task=this.tasks.find(t=>t.id===id);if(!task)throw Error('找不到助理任务');return task;}
  async projects(){return this.transport('/api/projects');}
- adapter(task){const adapter=this.adapters.get(task.executor||'gateway');if(!adapter)throw Error('此任务的执行器尚未连接');return adapter;}
+ adapter(task){const adapter=this.adapters.get(task.executor||'gateway');if(!adapter)throw Error('此任务的 harness 尚未连接');return adapter;}
  async catalog(){
   const models=[],errors=[],backends=[],pendingSources=[];
   await Promise.all([...this.adapters].map(async([executor,adapter])=>{try{const result=await adapter.catalog();for(const model of result.models||[])models.push({...model,executor});for(const backend of result.backends||[])backends.push({...backend,executor});if(result.loading)pendingSources.push(...(result.pendingSources?.length?result.pendingSources:[executor]));}catch(e){errors.push({executor,message:e.message});}}));
@@ -50,7 +50,7 @@ export class PersonalAssistant {
   const id=required(value.requestId,'请求 ID',100);if(!/^[\w-]{8,100}$/.test(id))throw Error('请求 ID 无效');
   const old=this.tasks.find(t=>t.id===id);if(old){if(old.text!==text||old.projectPath!==projectPath||['model','effort','executor'].some(key=>value[key]!==undefined&&value[key]!== (old[key]??(key==='executor'?'gateway':''))))throw Error('请求 ID 已用于不同任务');return old.requestId==='assistant-'+id?this.retryMissing(old,instructions+'\n\n用户任务：\n'+text,true):this.detail(id);}
   const catalog=await this.catalog(),executor=value.executor||catalog.defaultModel?.executor||'gateway',modelId=value.model||catalog.defaultModel?.model;
-  const model=catalog.models.find(m=>m.executor===executor&&m.model===modelId&&m.available!==false);if(!model)throw Error('所选执行器或模型当前不可用，请刷新模型目录');
+  const model=catalog.models.find(m=>m.executor===executor&&m.model===modelId&&m.available!==false);if(!model)throw Error('所选 harness 或模型当前不可用，请刷新模型目录');
   const levels=(model.supportedReasoningEfforts||[]).map(e=>e.reasoningEffort),effort=value.effort??(levels.includes(model.defaultReasoningEffort)?model.defaultReasoningEffort:levels[0]||'');
   if((effort||levels.length)&&!levels.includes(effort))throw Error('所选模型不支持此思考等级');
   // Catalog discovery can overlap; admission still owns exactly one task for this request ID.

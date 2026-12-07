@@ -22,7 +22,7 @@ await fs.mkdir(process.env.CODEX_HOME);
 // Real model checks may reuse login credentials, but never the user's thread store.
 await fs.copyFile(path.join(sourceHome,'auth.json'),path.join(process.env.CODEX_HOME,'auth.json'));
 const shim=path.join(directory,'codex-bridge.exe');
-execFileSync('C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',['/nologo','/r:System.Web.Extensions.dll',`/out:${shim}`,path.join(root,'scripts','DesktopCliShim.cs')],{windowsHide:true});
+execFileSync('C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',['/nologo','/target:winexe','/r:System.Web.Extensions.dll',`/out:${shim}`,path.join(root,'scripts','DesktopCliShim.cs')],{windowsHide:true});
 await fs.writeFile(path.join(directory,'config.json'),JSON.stringify({realCli,node:process.execPath,bridgeScript:path.join(directory,'desktop-bridge.mjs'),gatewayRoot:root}));
 const desktop=spawn(shim,['app-server'],{stdio:['pipe','pipe','pipe'],windowsHide:true});
 let stderr='';desktop.stderr.on('data',data=>{stderr=(stderr+data.toString()).slice(-1800);});

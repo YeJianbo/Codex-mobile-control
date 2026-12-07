@@ -12,11 +12,11 @@ data class ConsoleInfo(val version:String,val updatedAt:String,val model:String,
 data class ConsoleTokens(val input:Long?,val cached:Long?,val cacheWrite:Long?,val output:Long?,val reasoning:Long?,val total:Long?,val records:Long?)
 data class ConsoleCost(val usd:Double?,val basis:String,val priceDate:String,val unpricedRecords:Long?,val partialRecords:Long?,val actualUsd:Double?=null,val estimatedUsd:Double?=null,val includedRecords:Long?=null)
 data class ConsoleActivity(val minutes:Long?,val days:Long?,val sessions:Long?,val newSessions:Long?,val toolCalls:Long?)
-data class ConsoleModelUsage(val id:String,val tokens:ConsoleTokens,val usd:Double?,val provider:String="",val includedRecords:Long?=null,val actualUsd:Double?=null,val estimatedUsd:Double?=null,val unpricedRecords:Long?=null)
+data class ConsoleModelUsage(val id:String,val tokens:ConsoleTokens,val usd:Double?,val provider:String="",val includedRecords:Long?=null,val actualUsd:Double?=null,val estimatedUsd:Double?=null,val unpricedRecords:Long?=null,val sources:List<String> = emptyList())
 data class ConsoleDay(val date:String,val total:Long,val input:Long,val output:Long,val records:Long,val activeMinutes:Long?)
 data class ConsoleModelPoint(val date:String,val hour:String,val model:String,val total:Long,val records:Long)
 data class ConsoleTool(val name:String,val count:Long)
-data class ConsoleStatistics(val source:String,val range:String,val updatedAt:String,val since:Long?,val until:Long?,val tokens:ConsoleTokens,val cost:ConsoleCost,val activity:ConsoleActivity?,val models:List<ConsoleModelUsage>,val series:List<ConsoleDay>,val tools:List<ConsoleTool>,val indexing:Boolean,val indexError:String,val available:Boolean,val historyOnly:Boolean,val activityOnlySessions:Long?,val periodBasis:String="",val skippedFiles:Long?=null,val modelSeries:List<ConsoleModelPoint> = emptyList())
+data class ConsoleStatistics(val source:String,val range:String,val updatedAt:String,val since:Long?,val until:Long?,val tokens:ConsoleTokens,val cost:ConsoleCost,val activity:ConsoleActivity?,val models:List<ConsoleModelUsage>,val series:List<ConsoleDay>,val tools:List<ConsoleTool>,val indexing:Boolean,val indexError:String,val available:Boolean,val historyOnly:Boolean,val activityOnlySessions:Long?,val periodBasis:String="",val skippedFiles:Long?=null,val modelSeries:List<ConsoleModelPoint> = emptyList(),val modelDetails:List<ConsoleModelUsage> = emptyList())
 data class LocalConsoleUiState(
     val source:String="codex",val range:String="week",val pricing:String="codex",
     val info:ConsoleInfo?=null,val statistics:ConsoleStatistics?=null,
@@ -29,6 +29,13 @@ private fun JSONObject.consoleNumber(key:String):Double?=if(isNull(key))null els
 private fun JSONObject.consoleLong(key:String)=consoleNumber(key)?.toLong()
 private fun JSONObject.consoleRows(key:String):List<JSONObject>{val array=optJSONArray(key)?:return emptyList();return (0 until array.length()).mapNotNull{array.optJSONObject(it)}}
 private fun consoleTokens(row:JSONObject)=ConsoleTokens(row.consoleLong("input"),row.consoleLong("cached"),row.consoleLong("cacheWrite"),row.consoleLong("output"),row.consoleLong("reasoning"),row.consoleLong("total"),row.consoleLong("records"))
+private fun consoleModelUsage(model:JSONObject):ConsoleModelUsage {
+    val sources=model.optJSONArray("sources")?.let{values->
+        (0 until values.length()).mapNotNull{(values.opt(it) as? String)?.takeIf(String::isNotBlank)}
+    }.orEmpty()
+    return ConsoleModelUsage(model.consoleText("id"),consoleTokens(model),model.consoleNumber("usd"),model.consoleText("provider"),
+        model.consoleLong("includedRecords"),model.consoleNumber("actualUsd"),model.consoleNumber("estimatedUsd"),model.consoleLong("unpricedRecords"),sources)
+}
 
 internal fun parseConsoleInfo(row:JSONObject):ConsoleInfo {
     val config=row.optJSONObject("config")?:JSONObject();val catalog=row.optJSONObject("catalog")?:JSONObject();val service=row.optJSONObject("service")?:JSONObject()
@@ -43,10 +50,11 @@ internal fun parseConsoleStatistics(row:JSONObject):ConsoleStatistics {
     return ConsoleStatistics(row.consoleText("source"),row.consoleText("range"),row.consoleText("updatedAt"),row.consoleLong("since"),row.consoleLong("until"),consoleTokens(row.optJSONObject("totals")?:JSONObject()),
         ConsoleCost(cost.consoleNumber("usd"),cost.consoleText("basis"),cost.consoleText("priceDate"),cost.consoleLong("unpricedRecords"),cost.consoleLong("partialRecords"),cost.consoleNumber("actualUsd"),cost.consoleNumber("estimatedUsd"),cost.consoleLong("includedRecords")),
         activity?.let{ConsoleActivity(it.consoleLong("minutes"),it.consoleLong("days"),it.consoleLong("sessions"),it.consoleLong("newSessions"),it.consoleLong("toolCalls"))},
-        row.consoleRows("models").map{ConsoleModelUsage(it.consoleText("id"),consoleTokens(it),it.consoleNumber("usd"),it.consoleText("provider"),it.consoleLong("includedRecords"),it.consoleNumber("actualUsd"),it.consoleNumber("estimatedUsd"),it.consoleLong("unpricedRecords"))},
+        row.consoleRows("models").map(::consoleModelUsage),
         row.consoleRows("series").map{ConsoleDay(it.consoleText("date"),it.consoleLong("total")?:0,it.consoleLong("input")?:0,it.consoleLong("output")?:0,it.consoleLong("records")?:0,it.consoleLong("activeMinutes"))},
         row.consoleRows("tools").map{ConsoleTool(it.consoleText("name"),it.consoleLong("count")?:0)},index.optBoolean("running"),index.consoleText("error"),coverage.optBoolean("available",true),coverage.optBoolean("historyOnly"),coverage.consoleLong("activityOnlySessions"),coverage.consoleText("periodBasis"),coverage.consoleLong("skippedFiles"),
-        row.consoleRows("modelSeries").map{ConsoleModelPoint(it.consoleText("date"),it.consoleText("hour"),it.consoleText("model"),it.consoleLong("total")?:0,it.consoleLong("records")?:0)})
+        row.consoleRows("modelSeries").map{ConsoleModelPoint(it.consoleText("date"),it.consoleText("hour"),it.consoleText("model"),it.consoleLong("total")?:0,it.consoleLong("records")?:0)},
+        row.consoleRows("modelDetails").map(::consoleModelUsage))
 }
 
 internal fun consoleDefaultAllowed(info:ConsoleInfo,model:ConsoleModel)=model.enabled&&!model.isDefault&&

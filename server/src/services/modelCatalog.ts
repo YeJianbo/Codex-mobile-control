@@ -95,14 +95,17 @@ async function appendConsoleRelays(catalog:ModelCatalog,config:Record<string,unk
   return {models:[...models.values()],source:models.size>catalog.models.length?'console-catalog':catalog.source};
 }
 
-export async function consoleModelOverrides(codex:ModelRpc,model?:string):Promise<{modelProvider?:string;config?:{model_catalog_json:string}}>{
+type ConsoleModelConfig={model_catalog_json:string;model_context_window?:number;[key:string]:unknown};
+export async function consoleModelOverrides(codex:ModelRpc,model?:string):Promise<{modelProvider?:string;config?:ConsoleModelConfig}>{
   if(!model?.includes('::'))return {};
   const entry=(await readModelCatalog(codex)).models.find(entry=>entry.model===model);
   if(!entry?.modelProvider)throw new Error('该中转模型尚未启用，请检查控制台模型设置');
-  return {modelProvider:entry.modelProvider,config:{model_catalog_json:path.join(consoleDirectory(),'model-catalog.json')}};
+  // The shared app-server loads its model manager before relay aliases exist.
+  // A thread-local catalog path alone does not refresh that manager's defaults.
+  return {modelProvider:entry.modelProvider,config:{model_catalog_json:path.join(consoleDirectory(),'model-catalog.json'),...(entry.contextWindow?{model_context_window:entry.contextWindow}:{}),[`model_providers.${entry.modelProvider}.capabilities.remote_compaction`]:'unsupported'}};
 }
 
-export async function consoleResumeOverrides(codex:ModelRpc,threadId:string):Promise<{model?:string;modelProvider?:string;config?:{model_catalog_json:string}}>{
+export async function consoleResumeOverrides(codex:ModelRpc,threadId:string):Promise<{model?:string;modelProvider?:string;config?:ConsoleModelConfig}>{
   const model=desktopThreadSettings(threadId)?.model;
   const route=await consoleModelOverrides(codex,model);
   return route.modelProvider?{...route,model}:{};

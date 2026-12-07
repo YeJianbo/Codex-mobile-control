@@ -1,3 +1,4 @@
+import {threadAgent} from './agentProtocol.js';
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -11,6 +12,7 @@ import {SessionTokenLedger} from './sessionTokenLedger.js';
 import {readStoredThreadEvents} from './storedThreadHistory.js';
 import {deferMobileActivityDetails,deferLiveActivityDetails,isVisibleMobileThreadEvent} from './mobileActivityDetails.js';
 import {confirmedToolChanges} from './fileChanges.js';
+import {filterUncoveredRecentEvents} from './historyEventFold.js';
 
 const sqlitePath = path.join(appHome(), "state.sqlite");
 const legacyJsonPath = path.join(appHome(), "state.json");
@@ -63,9 +65,19 @@ export class StateStore {
   sessionUsage:SessionTokenLedger|null=null;
   private readonly transientThreads=new Map<string,{thread:ThreadRecord;events:GatewayEvent[]}>();
   private readonly closedTransientThreads=new Set<string>();
+  private readonly sideParents=new Map<string,string>();
+  private readonly activeSides=new Map<string,string>();
+  // Sidebar refreshes read this list several times per request; every writer
+  // goes through the methods below, so a revision counter keeps it correct.
+  private threadsSnapshot:ThreadRecord[]|null=null;
+  // Sidebar status refresh asks for each thread's recent events. Filtering the
+  // whole ring per thread made a 1,500-thread list rescan the same array 1,500
+  // times every status tick; index it once and invalidate on any event write.
+  private recentEventsByThread?:Map<string,GatewayEvent[]>;
+  private invalidateRecentEvents(){this.recentEventsByThread=undefined;}
   isEphemeral(threadId:string){return this.transientThreads.has(threadId)||this.closedTransientThreads.has(threadId);}
   dropEphemeral(threadId:string){
-    this.transientThreads.delete(threadId);this.closedTransientThreads.add(threadId);
+    this.transientThreads.delete(threadId);this.closedTransientThreads.add(threadId);this.threadsSnapshot=null;
     if(this.closedTransientThreads.size>128)this.closedTransientThreads.delete(this.closedTransientThreads.values().next().value!);
   }
   private state: PersistentState = emptyState();
@@ -74,20 +86,29 @@ export class StateStore {
   private codexLiveHistory:CodexLiveHistory|null=null;
   private parsedHistory:ParsedEventHistory|null=null;
   private eventSql:{insert:StatementSync;trim:StatementSync;archiveAgent:StatementSync}|null=null;
-  private threadSql:{upsert:StatementSync;source:StatementSync}|null=null;
+  private threadSql:{upsert:StatementSync;source:StatementSync;readOne:StatementSync}|null=null;
   private deviceTouchSql:StatementSync|null=null;
+  private agentMetaSql:{read:StatementSync;write:StatementSync;hasHistory:StatementSync}|null=null;
   private approvalSql:StatementSync|null=null;
+  private readStateSql:{readThrough:StatementSync;completion:StatementSync;unreadSeen:StatementSync;markSeen:StatementSync;manualUnread:StatementSync}|null=null;
+  private pendingEvents:{event:GatewayEvent;resolve:()=>void;reject:(error:unknown)=>void}[]=[];
+  private eventFlushTimer?:NodeJS.Immediate;
 
   async load(): Promise<void> {
     await fs.mkdir(appHome(), { recursive: true });
+    this.threadsSnapshot=null;
     this.db = new DatabaseSync(sqlitePath);
     // The assistant host and the gateway keep separate connections to this file.
     this.db.exec("PRAGMA busy_timeout=5000");
     if(process.env.CODEX_MOBILE_CONTROL_AGENT_HOST==='1')this.db.exec("PRAGMA journal_mode=WAL");
     this.eventSql=null;
     this.threadSql=null;
-    this.deviceTouchSql=null;this.approvalSql=null;
+    this.deviceTouchSql=null;this.approvalSql=null;this.readStateSql=null;
     this.initSchema();
+    this.db.exec('CREATE TABLE IF NOT EXISTS agent_sessions (id TEXT PRIMARY KEY, payload TEXT NOT NULL)');
+    this.agentMetaSql={read:this.db.prepare('SELECT payload FROM agent_sessions WHERE id=?'),
+      write:this.db.prepare('INSERT INTO agent_sessions(id,payload) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload'),
+      hasHistory:this.db.prepare('SELECT 1 FROM agent_history WHERE thread_id=? LIMIT 1')};
     this.sessionUsage=new SessionTokenLedger(this.db);
     this.parsedHistory=new ParsedEventHistory(this.db);
     this.codexLiveHistory=new CodexLiveHistory(this.db,this.parsedHistory);
@@ -96,6 +117,12 @@ export class StateStore {
     this.db.exec('CREATE TABLE IF NOT EXISTS thread_completions (thread_id TEXT PRIMARY KEY,completed_at_ms INTEGER NOT NULL,desktop_unread_seen INTEGER NOT NULL DEFAULT 0)');
     this.db.exec('CREATE TABLE IF NOT EXISTS thread_pins (thread_id TEXT PRIMARY KEY,pinned_at INTEGER NOT NULL)');
     this.db.exec("CREATE TABLE IF NOT EXISTS archived_threads (id TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS unread_threads (id TEXT PRIMARY KEY,completed_at_ms INTEGER NOT NULL)");
+    this.db.exec('CREATE TABLE IF NOT EXISTS side_chats (child_id TEXT PRIMARY KEY,parent_id TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1); CREATE UNIQUE INDEX IF NOT EXISTS side_chat_active_parent ON side_chats(parent_id) WHERE active=1');
+    this.sideParents.clear();this.activeSides.clear();
+    for(const row of this.db.prepare('SELECT child_id,parent_id,active FROM side_chats').all() as {child_id:string;parent_id:string;active:number}[]){
+      this.sideParents.set(row.child_id,row.parent_id);
+      if(row.active)this.activeSides.set(row.parent_id,row.child_id);
+    }
     for(const thread of this.archivedThreads())this.sessionUsage.observeThread(thread);
     this.hiddenThreads = new Set((this.db.prepare("SELECT id FROM hidden_threads").all() as { id: string }[]).map(row => row.id));
     const sqliteState = this.loadSqliteState();
@@ -116,16 +143,25 @@ export class StateStore {
     return this.state.devices.map(({ tokenHash, ...device }) => ({ ...device }));
   }
 
+  private readState(){
+    return this.readStateSql??= {
+      readThrough:this.db!.prepare('SELECT completed_at_ms FROM thread_read_receipts WHERE thread_id=?'),
+      completion:this.db!.prepare('SELECT completed_at_ms FROM thread_completions WHERE thread_id=?'),
+      unreadSeen:this.db!.prepare('SELECT desktop_unread_seen FROM thread_completions WHERE thread_id=?'),
+      markSeen:this.db!.prepare('UPDATE thread_completions SET desktop_unread_seen=1 WHERE thread_id=?'),
+      manualUnread:this.db!.prepare('SELECT completed_at_ms FROM unread_threads WHERE id=?'),
+    };
+  }
   threadReadThrough(threadId:string):number {
-    const row=this.db!.prepare('SELECT completed_at_ms FROM thread_read_receipts WHERE thread_id=?').get(threadId) as {completed_at_ms:number}|undefined;
+    const row=this.readState().readThrough.get(threadId) as {completed_at_ms:number}|undefined;
     return row?.completed_at_ms??0;
   }
   threadCompletion(threadId:string):number {
-    return (this.db!.prepare('SELECT completed_at_ms FROM thread_completions WHERE thread_id=?').get(threadId) as {completed_at_ms:number}|undefined)?.completed_at_ms??0;
+    return (this.readState().completion.get(threadId) as {completed_at_ms:number}|undefined)?.completed_at_ms??0;
   }
   observeDesktopUnread(threadId:string,unread:boolean):boolean {
-    const row=this.db!.prepare('SELECT desktop_unread_seen FROM thread_completions WHERE thread_id=?').get(threadId) as {desktop_unread_seen:number}|undefined;
-    if(unread&&row&&!row.desktop_unread_seen)this.db!.prepare('UPDATE thread_completions SET desktop_unread_seen=1 WHERE thread_id=?').run(threadId);
+    const row=this.readState().unreadSeen.get(threadId) as {desktop_unread_seen:number}|undefined;
+    if(unread&&row&&!row.desktop_unread_seen)this.readState().markSeen.run(threadId);
     return !row?.desktop_unread_seen;
   }
   markThreadRead(threadId:string,completedAt:number):number {
@@ -135,12 +171,28 @@ export class StateStore {
   }
 
   get threads(): ThreadRecord[] {
+    if(this.threadsSnapshot)return this.threadsSnapshot;
     const pins=new Map((this.db!.prepare('SELECT thread_id,pinned_at FROM thread_pins ORDER BY pinned_at,thread_id').all() as {thread_id:string;pinned_at:number}[]).map((row,index)=>[row.thread_id,index+1]));
-    return [...this.state.threads,...[...this.transientThreads.values()].map(value=>value.thread)].filter(thread => !this.hiddenThreads.has(thread.id)).map(thread=>pins.has(thread.id)?{...thread,pinnedIndex:pins.get(thread.id)}:thread).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return this.threadsSnapshot=[...this.state.threads,...[...this.transientThreads.values()].map(value=>value.thread)].filter(thread => !this.hiddenThreads.has(thread.id)).map(thread=>pins.has(thread.id)?{...thread,pinnedIndex:pins.get(thread.id)}:thread).sort((a, b) => (b.updatedAt < a.updatedAt ? -1 : b.updatedAt > a.updatedAt ? 1 : 0));
+  }
+  sideChat(parentId:string):string|undefined {
+    return this.activeSides.get(parentId);
+  }
+  sideParent(childId:string):string|undefined {
+    return this.sideParents.get(childId);
+  }
+  bindSideChat(parentId:string,childId:string):void {
+    this.requireDb().prepare('INSERT INTO side_chats(child_id,parent_id,active) VALUES (?,?,1)').run(childId,parentId);
+    this.sideParents.set(childId,parentId);this.activeSides.set(parentId,childId);
+  }
+  closeSideChat(childId:string):void {
+    this.requireDb().prepare('UPDATE side_chats SET active=0 WHERE child_id=?').run(childId);
+    const parent=this.sideParents.get(childId);if(parent&&this.activeSides.get(parent)===childId)this.activeSides.delete(parent);
   }
   setThreadPinned(threadId:string,pinned:boolean):void{
     if(pinned)this.db!.prepare('INSERT OR IGNORE INTO thread_pins(thread_id,pinned_at) VALUES (?,?)').run(threadId,Date.now());
     else this.db!.prepare('DELETE FROM thread_pins WHERE thread_id=?').run(threadId);
+    this.threadsSnapshot=null;
   }
 
   readFollowups(): Record<string, unknown>[] {
@@ -160,13 +212,34 @@ export class StateStore {
     const items=row?JSON.parse(row.payload):[];if(!items.some((ref:any)=>ref.kind===item.kind&&ref.id===item.id))items.push(item);this.setUploadDrafts(owner,items);
   }
   readAgentMeta(id:string):any {
-    this.db!.exec('CREATE TABLE IF NOT EXISTS agent_sessions (id TEXT PRIMARY KEY, payload TEXT NOT NULL)');
-    const row=this.db!.prepare('SELECT payload FROM agent_sessions WHERE id=?').get(id) as {payload:string}|undefined;
+    const row=this.agentMetaSql!.read.get(id) as {payload:string}|undefined;
     return row?JSON.parse(row.payload):undefined;
   }
+  readAgentMetaBatch(ids:readonly string[]):Map<string,any> {
+    const out=new Map<string,any>();
+    const unique=[...new Set(ids)].filter(Boolean);
+    if(!unique.length)return out;
+    const db=this.requireDb();
+    for(let i=0;i<unique.length;i+=400){
+      const chunk=unique.slice(i,i+400);
+      const rows=db.prepare(`SELECT id,payload FROM agent_sessions WHERE id IN (${chunk.map(()=>'?').join(',')})`).all(...chunk) as {id:string;payload:string}[];
+      for(const row of rows)out.set(row.id,JSON.parse(row.payload));
+    }
+    return out;
+  }
+  hasAgentHistory(id:string):boolean {
+    return !!this.agentMetaSql!.hasHistory.get(id);
+  }
+  hasAgentHistoryBatch(ids:readonly string[]):Set<string> {
+    const out=new Set<string>();
+    const unique=[...new Set(ids)].filter(Boolean);
+    if(!unique.length)return out;
+    const probe=this.agentMetaSql?.hasHistory??this.requireDb().prepare('SELECT 1 FROM agent_history WHERE thread_id=? LIMIT 1');
+    for(const id of unique)if(probe.get(id))out.add(id);
+    return out;
+  }
   writeAgentMeta(id:string,value:unknown):void {
-    this.db!.exec('CREATE TABLE IF NOT EXISTS agent_sessions (id TEXT PRIMARY KEY, payload TEXT NOT NULL)');
-    this.db!.prepare('INSERT INTO agent_sessions(id,payload) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id,JSON.stringify(value));
+    this.agentMetaSql!.write.run(id,JSON.stringify(value));
   }
   writeFollowup(id:string,value:unknown):void {
     this.db!.prepare('INSERT INTO followups(id,payload) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id,JSON.stringify(value));
@@ -179,6 +252,14 @@ export class StateStore {
   removeFollowup(id:string):void { this.db!.prepare('DELETE FROM followups WHERE id=?').run(id); }
 
   isThreadHidden(id: string): boolean { return this.hiddenThreads.has(id); }
+  // Workflow nodes and coordinator threads are real conversations, but they
+  // belong to the workflow page rather than the phone's chat list. Hiding is
+  // reversible (restoreThread) and keeps history/events addressable by id.
+  hideThread(id: string): void {
+    this.hiddenThreads.add(id);this.threadsSnapshot=null;
+    this.requireDb().prepare("INSERT OR IGNORE INTO hidden_threads (id) VALUES (?)").run(id);
+    this.invalidateRecentEvents();
+  }
 
   get events(): GatewayEvent[] {
     return [...this.state.events];
@@ -186,6 +267,27 @@ export class StateStore {
 
   get approvals(): PendingApproval[] {
     return [...this.state.approvals].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  refreshApproval(id:string):void {
+    // AgentHost commits approvals on its own connection before publishing the
+    // notification. Refresh only that row; never rewrite its settled decision.
+    const row=this.requireDb().prepare('SELECT * FROM approvals WHERE id=?').get(id) as ApprovalRow|undefined;
+    if(!row)return;
+    const approval=rowToApproval(row),index=this.state.approvals.findIndex(item=>item.id===id);
+    if(index<0)this.state.approvals.push(approval);else this.state.approvals[index]=approval;
+  }
+
+  refreshThreadProjection(id:string):ThreadRecord|undefined {
+    const db=this.requireDb();
+    const sql=this.threadSql?.readOne??db.prepare('SELECT t.*, ts.source AS source FROM threads t LEFT JOIN thread_sources ts ON ts.thread_id=t.id WHERE t.id=?');
+    const row=sql.get(id) as (ThreadRow&{source?:ThreadRecord['source']|null})|undefined;
+    if(!row)return undefined;
+    const projected:ThreadRecord={...rowToThread(row),...(row.source?{source:row.source}:{})};
+    const previous=this.state.threads.find(item=>item.id===id);
+    if(previous)Object.assign(previous,projected);
+    else this.state.threads.push(projected);
+    this.threadsSnapshot=null;
+    return previous??projected;
   }
 
   async createPairing(): Promise<PairingSession> {
@@ -199,7 +301,7 @@ export class StateStore {
     };
     this.state.pairings = this.state.pairings.filter((item) => item.code !== pairing.code);
     this.state.pairings.push(pairing);
-    await this.save();
+    this.saveDevicesAndPairings();
     return pairing;
   }
 
@@ -243,12 +345,15 @@ export class StateStore {
       device.revokedAt = undefined;
       device.lastSeenAt = now;
     }
-    await this.save();
+    this.saveDevicesAndPairings();
     return publicDevice(device);
   }
 
   async touchDeviceToken(token: string, input: { name?: string; userAgent?: string } = {}): Promise<Device | null> {
-    const tokenHash = hashToken(token);
+    return this.touchDeviceByTokenHash(hashToken(token), input);
+  }
+
+  async touchDeviceByTokenHash(tokenHash: string, input: { name?: string; userAgent?: string } = {}): Promise<Device | null> {
     const device = this.state.devices.find((item) => item.tokenHash === tokenHash && !item.revokedAt);
     if (!device) {
       return null;
@@ -266,12 +371,15 @@ export class StateStore {
       throw new Error("设备不存在");
     }
     device.revokedAt = new Date().toISOString();
-    await this.save();
+    this.saveDevicesAndPairings();
     return publicDevice(device);
   }
 
   async rotateDeviceToken(token: string, input: { userAgent?: string } = {}): Promise<{ device: Device; token: string } | null> {
-    const tokenHash = hashToken(token);
+    return this.rotateDeviceByTokenHash(hashToken(token), input);
+  }
+
+  async rotateDeviceByTokenHash(tokenHash: string, input: { userAgent?: string } = {}): Promise<{ device: Device; token: string } | null> {
     const device = this.state.devices.find((item) => item.tokenHash === tokenHash && !item.revokedAt);
     if (!device) {
       return null;
@@ -280,7 +388,7 @@ export class StateStore {
     device.tokenHash = hashToken(nextToken);
     device.userAgent = input.userAgent ?? device.userAgent;
     device.lastSeenAt = new Date().toISOString();
-    await this.save();
+    this.saveDevicesAndPairings();
     return {
       device: publicDevice(device),
       token: nextToken,
@@ -288,12 +396,24 @@ export class StateStore {
   }
 
   isValidDeviceToken(token: string): boolean {
-    const tokenHash = hashToken(token);
+    return this.isValidDeviceTokenHash(hashToken(token));
+  }
+
+  isValidDeviceTokenHash(tokenHash: string): boolean {
     return this.state.devices.some((item) => item.tokenHash === tokenHash && !item.revokedAt);
   }
 
+  deviceForTokenHash(tokenHash: string): Device | undefined {
+    const found = this.state.devices.find((item) => item.tokenHash === tokenHash && !item.revokedAt);
+    return found ? publicDevice(found) : undefined;
+  }
+
   certificateForToken(token:string):string|undefined {
-    const device=this.state.devices.find(item=>item.tokenHash===hashToken(token)&&!item.revokedAt);
+    return this.certificateForTokenHash(hashToken(token));
+  }
+
+  certificateForTokenHash(tokenHash:string):string|undefined {
+    const device=this.state.devices.find(item=>item.tokenHash===tokenHash&&!item.revokedAt);
     if(!device)return undefined;
     return (this.requireDb().prepare('SELECT certificate FROM device_certificates WHERE device_id=?').get(device.id) as {certificate:string}|undefined)?.certificate;
   }
@@ -302,14 +422,17 @@ export class StateStore {
     this.requireDb().prepare('INSERT INTO device_certificates(device_id,certificate) VALUES (?,?) ON CONFLICT(device_id) DO UPDATE SET certificate=excluded.certificate').run(deviceId,certificate);
   }
 
-  async upsertThread(input: { id: string; projectPath?: string; title?: string; status?: ThreadRecord["status"]; source?: ThreadRecord["source"];ephemeral?:boolean;forkedFromId?:string }): Promise<ThreadRecord> {
+  async upsertThread(input: { id: string; projectPath?: string; title?: string; status?: ThreadRecord["status"]; source?: ThreadRecord["source"];ephemeral?:boolean;forkedFromId?:string },nativeTimes?:Pick<ThreadRecord,'createdAt'|'updatedAt'>): Promise<ThreadRecord> {
     const now = new Date().toISOString();
+    const updatedAt=nativeTimes?.updatedAt&&Number.isFinite(Date.parse(nativeTimes.updatedAt))?nativeTimes.updatedAt:now;
+    const createdAt=nativeTimes?.createdAt&&Number.isFinite(Date.parse(nativeTimes.createdAt))?nativeTimes.createdAt:updatedAt;
     if(this.closedTransientThreads.has(input.id))return {id:input.id,title:'侧聊已结束',status:'completed',createdAt:now,updatedAt:now,ephemeral:true};
     if(input.ephemeral||this.transientThreads.has(input.id)){
       const previous=this.transientThreads.get(input.id);
       const thread:ThreadRecord={createdAt:now,updatedAt:now,title:'侧聊',status:'idle',...previous?.thread,...Object.fromEntries(Object.entries(input).filter(([,value])=>value!==undefined)),id:input.id,ephemeral:true};
       thread.updatedAt=now;
       this.transientThreads.set(input.id,{thread,events:previous?.events??[]});
+      this.threadsSnapshot=null;
       return thread;
     }
     const previous = this.state.threads.find((item) => item.id === input.id);
@@ -319,18 +442,19 @@ export class StateStore {
       projectPath:input.projectPath??previous.projectPath,
       title:input.title??previous.title,
       status:input.status??previous.status,
-      updatedAt:now,
+      updatedAt,
     } : {
         id: input.id,
         source: input.source,
         projectPath: input.projectPath,
         title: input.title ?? "新对话",
         status: input.status ?? "idle",
-        createdAt: now,
-        updatedAt: now,
+        createdAt,
+        updatedAt,
       };
     this.saveThread(thread);
     if(previous)Object.assign(previous,thread);else this.state.threads.push(thread);
+    this.threadsSnapshot=null;
     return previous??thread;
   }
 
@@ -342,7 +466,7 @@ export class StateStore {
     const title = input.title?.trim();
     const next={...thread,title:title?title.slice(0,160):thread.title,updatedAt:new Date().toISOString()};
     this.saveThread(next);
-    Object.assign(thread,next);
+    Object.assign(thread,next);this.threadsSnapshot=null;
     return thread;
   }
 
@@ -353,6 +477,7 @@ export class StateStore {
       upsert:db.prepare(`INSERT INTO threads(id,project_path,title,status,created_at,updated_at) VALUES (?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET project_path=excluded.project_path,title=excluded.title,status=excluded.status,created_at=excluded.created_at,updated_at=excluded.updated_at`),
       source:db.prepare('INSERT OR REPLACE INTO thread_sources(thread_id,source) VALUES (?,?)'),
+      readOne:db.prepare('SELECT t.*, ts.source AS source FROM threads t LEFT JOIN thread_sources ts ON ts.thread_id=t.id WHERE t.id=?'),
     };
     db.exec('BEGIN IMMEDIATE');
     try{
@@ -363,7 +488,20 @@ export class StateStore {
   }
 
   manualUnread(threadId:string):number|undefined {
-    return (this.db!.prepare('SELECT completed_at_ms FROM unread_threads WHERE id=?').get(threadId) as {completed_at_ms:number}|undefined)?.completed_at_ms;
+    return (this.readState().manualUnread.get(threadId) as {completed_at_ms:number}|undefined)?.completed_at_ms;
+  }
+  /** Batch read-state lookup for sidebar passes over thousands of candidates. */
+  threadReadStates(){
+    const db=this.requireDb();
+    const completions=new Map<string,{completedAt:number;unreadSeen:boolean}>(
+      (db.prepare('SELECT thread_id,completed_at_ms,desktop_unread_seen FROM thread_completions').all() as {thread_id:string;completed_at_ms:number;desktop_unread_seen:number}[])
+        .map(row=>[row.thread_id,{completedAt:row.completed_at_ms,unreadSeen:row.desktop_unread_seen===1}]));
+    const manual=new Map<string,number>((db.prepare('SELECT id,completed_at_ms FROM unread_threads').all() as {id:string;completed_at_ms:number}[]).map(row=>[row.id,row.completed_at_ms]));
+    const readThrough=new Map<string,number>((db.prepare('SELECT thread_id,completed_at_ms FROM thread_read_receipts').all() as {thread_id:string;completed_at_ms:number}[]).map(row=>[row.thread_id,row.completed_at_ms]));
+    return {completions,manual,readThrough};
+  }
+  markDesktopUnreadSeen(threadId:string):void {
+    this.readState().markSeen.run(threadId);
   }
   markThreadUnread(threadId:string,completedAt:number):void {
     this.db!.prepare('INSERT OR REPLACE INTO unread_threads(id,completed_at_ms) VALUES (?,?)').run(threadId,completedAt);
@@ -372,7 +510,7 @@ export class StateStore {
     return (this.db!.prepare('SELECT payload FROM archived_threads').all() as {payload:string}[]).map(row=>JSON.parse(row.payload));
   }
   restoreThread(id:string):void {
-    this.hiddenThreads.delete(id);
+    this.hiddenThreads.delete(id);this.threadsSnapshot=null;
     this.db!.prepare('DELETE FROM hidden_threads WHERE id=?').run(id);
     this.db!.prepare('DELETE FROM archived_threads WHERE id=?').run(id);
   }
@@ -380,7 +518,7 @@ export class StateStore {
     if(thread)this.sessionUsage?.observeThread(thread);
     // Preserve local replay/history while excluding this ID from every sidebar
     // refresh, including a still-cached desktop family snapshot.
-    this.hiddenThreads.add(id);
+    this.hiddenThreads.add(id);this.threadsSnapshot=null;
     this.requireDb().prepare("INSERT OR IGNORE INTO hidden_threads (id) VALUES (?)").run(id);
     if(thread)this.db!.prepare('INSERT OR REPLACE INTO archived_threads(id,payload) VALUES (?,?)').run(id,JSON.stringify(thread));
   }
@@ -398,19 +536,38 @@ export class StateStore {
       db.exec('COMMIT');
     }catch(error){db.exec('ROLLBACK');throw error;}
     for(const thread of threads)this.hiddenThreads.add(thread.id);
+    this.threadsSnapshot=null;
   }
 
   async deleteThread(id: string): Promise<void> {
-    this.hiddenThreads.add(id);
+    this.flushEvents();
+    this.hiddenThreads.add(id);this.threadsSnapshot=null;
     this.requireDb().prepare("INSERT OR IGNORE INTO hidden_threads (id) VALUES (?)").run(id);
     this.state.threads = this.state.threads.filter((item) => item.id !== id);
     this.state.events = this.state.events.filter((event) => !("threadId" in event) || event.threadId !== id);
+    this.invalidateRecentEvents();
+    this.codexLiveHistory?.remove(id);
+    this.state.approvals = this.state.approvals.filter((approval) => approval.threadId !== id);
+    await this.save(true);
+  }
+
+  // Remove a native mirror row without the permanent hidden flag: the
+  // conversation was deleted on its own device, and if the same native id ever
+  // reappears the watcher must stay able to re-import it (deleteThread would
+  // archive it forever).
+  async forgetNativeMirror(id: string): Promise<void> {
+    this.flushEvents();
+    this.threadsSnapshot=null;
+    this.state.threads = this.state.threads.filter((item) => item.id !== id);
+    this.state.events = this.state.events.filter((event) => !("threadId" in event) || event.threadId !== id);
+    this.invalidateRecentEvents();
     this.codexLiveHistory?.remove(id);
     this.state.approvals = this.state.approvals.filter((approval) => approval.threadId !== id);
     await this.save(true);
   }
 
   async removeTurnEvents(threadId:string,turnId:string):Promise<void>{
+    this.flushEvents();
     const live=this.codexLiveHistory?.read(threadId)||[];
     const events=[...this.state.events,...live].filter(event=>'threadId' in event&&event.threadId===threadId);
     const owned=events.filter(event=>'turnId' in event&&event.turnId===turnId);
@@ -419,6 +576,7 @@ export class StateStore {
     const removed=(event:GatewayEvent)=>'threadId' in event&&event.threadId===threadId&&
       ('turnId' in event&&event.turnId===turnId||Boolean(cutoff&&event.createdAt&&event.createdAt>=cutoff));
     this.state.events=this.state.events.filter(event=>!removed(event));
+    this.invalidateRecentEvents();
     this.codexLiveHistory?.remove(threadId);
     for(const event of live.filter(event=>!removed(event)))this.codexLiveHistory?.append(event);
     this.requireDb().prepare("DELETE FROM events WHERE thread_id=? AND (json_extract(payload,'$.turnId')=? OR json_extract(payload,'$.createdAt')>=?)")
@@ -480,12 +638,47 @@ export class StateStore {
   }
 
   async appendEvent(event: GatewayEvent): Promise<void> {
+    if(['message.delta','reasoning.summary','tool.output','terminal.output'].includes(event.type)&&
+      !('threadId' in event&&this.isEphemeral(event.threadId??''))){
+      return new Promise<void>((resolve,reject)=>{
+        this.pendingEvents.push({event,resolve,reject});
+        // One durable transaction per short streaming batch, rather than a disk
+        // sync for every token. Boundaries below flush preceding chunks first.
+        this.eventFlushTimer??=setImmediate(()=>this.flushEvents());
+        if(this.pendingEvents.length>=128)this.flushEvents();
+      });
+    }
+    this.flushEvents();
+    this.appendEventNow(event);
+  }
+
+  private flushEvents():void {
+    if(this.eventFlushTimer){clearImmediate(this.eventFlushTimer);this.eventFlushTimer=undefined;}
+    if(!this.pendingEvents.length)return;
+    const pending=this.pendingEvents;this.pendingEvents=[];
+    const db=this.requireDb(),previous=this.state.events.slice();
+    try{
+      db.exec('BEGIN IMMEDIATE');
+      for(const {event} of pending)this.appendEventNow(event,true);
+      db.exec('COMMIT');
+      for(const entry of pending)entry.resolve();
+    }catch(error){
+      if(db.isTransaction)db.exec('ROLLBACK');
+      this.state.events=previous;
+      this.invalidateRecentEvents();
+      for(const entry of pending)entry.reject(error);
+    }
+  }
+
+  private appendEventNow(event:GatewayEvent,inTransaction=false):void {
     if('threadId' in event&&this.closedTransientThreads.has(event.threadId??''))return;
     const transient='threadId' in event?this.transientThreads.get(event.threadId??''):undefined;
     if(transient){
       const previous=transient.events.at(-1);
       if((event.type==='message.delta'||event.type==='reasoning.summary')&&previous?.type===event.type&&previous.itemId===event.itemId&&previous.turnId===event.turnId){
-        transient.events[transient.events.length-1]={...previous,eventId:event.eventId,createdAt:event.createdAt??previous.createdAt,text:previous.text+event.text};
+        const text=event.textComplete||event.textSnapshot?event.text:previous.text+event.text;
+        transient.events[transient.events.length-1]={...previous,eventId:event.eventId,createdAt:event.createdAt??previous.createdAt,text,
+          ...(event.type==='message.delta'&&event.phase?{phase:event.phase}:{})};
       }else transient.events.push(event);
       if(transient.events.length>maxEvents)transient.events.splice(0,transient.events.length-maxEvents);
       return;
@@ -493,10 +686,14 @@ export class StateStore {
     const payload=JSON.stringify(event);
     const db=this.requireDb(),sql=this.eventWrites();
     // Commit history and replay together before exposing the event in memory.
-    db.exec('BEGIN IMMEDIATE');
+    if(!inTransaction)db.exec('BEGIN IMMEDIATE');
     try{
       this.archiveAgentEvent(event,payload);
       this.archiveCodexEvent(event,payload);
+      if('threadId' in event&&event.threadId&&this.sideParent(event.threadId)&&(isThreadConversationEvent(event)||event.type==='turn.started')){
+        this.eventWrites().archiveAgent.run(event.eventId||payload,event.threadId,payload);
+        this.parsedHistory?.markDirty('agent_history',event.threadId);
+      }
       if(event.type==='turn.completed'&&event.status==='completed'){
         const at=Date.parse(event.createdAt||'');
         if(at>0)db.prepare('INSERT INTO thread_completions(thread_id,completed_at_ms) VALUES (?,?) ON CONFLICT(thread_id) DO UPDATE SET completed_at_ms=excluded.completed_at_ms,desktop_unread_seen=0 WHERE excluded.completed_at_ms>completed_at_ms').run(event.threadId,at);
@@ -504,12 +701,13 @@ export class StateStore {
       sql.insert.run(event.type, "threadId" in event ? event.threadId ?? null : null, payload);
       // Delete the expired prefix by primary key without scanning retained payloads.
       sql.trim.run(maxEvents);
-      db.exec('COMMIT');
-    }catch(error){db.exec('ROLLBACK');throw error;}
+      if(!inTransaction)db.exec('COMMIT');
+    }catch(error){if(!inTransaction)db.exec('ROLLBACK');throw error;}
     this.state.events.push(event);
     if (this.state.events.length > maxEvents) {
       this.state.events.splice(0, this.state.events.length - maxEvents);
     }
+    this.invalidateRecentEvents();
   }
 
   private eventWrites(){
@@ -522,12 +720,29 @@ export class StateStore {
   }
 
   recentEventsForThread(threadId:string):GatewayEvent[]{
-    return this.transientThreads.get(threadId)?.events.slice()??this.state.events.filter(event=>'threadId' in event&&event.threadId===threadId&&isThreadConversationEvent(event));
+    const transient=this.transientThreads.get(threadId);
+    if(transient)return transient.events.slice();
+    if(!this.recentEventsByThread){
+      const index=new Map<string,GatewayEvent[]>();
+      for(const event of this.state.events)if('threadId' in event&&event.threadId&&isThreadConversationEvent(event)){
+        const group=index.get(event.threadId);if(group)group.push(event);else index.set(event.threadId,[event]);
+      }
+      this.recentEventsByThread=index;
+    }
+    return (this.recentEventsByThread.get(threadId)??[]).slice();
   }
 
-  async readThreadEvents(threadId:string,deferred:boolean|'live'=false,signal?:AbortSignal):Promise<GatewayEvent[]>{
+  findThreadForRequest(requestId:string):string|undefined{
+    for(let index=this.state.events.length-1;index>=0;index--){
+      const event=this.state.events[index];
+      if('requestId' in event&&event.requestId===requestId&&'threadId' in event&&event.threadId&&event.threadId!=='unknown')return event.threadId;
+    }
+    return undefined;
+  }
+
+  async readThreadEvents(threadId:string,deferred:boolean|'live'=false,signal?:AbortSignal,window?:import('./storedThreadHistory.js').StoredHistoryWindow):Promise<GatewayEvent[]>{
     if(this.transientThreads.has(threadId))return this.eventsForThread(threadId,1000);
-    const complete=await readStoredThreadEvents(threadId,deferred,signal);
+    const complete=await readStoredThreadEvents(threadId,deferred,signal,Boolean(this.sideParent(threadId)),window);
     const recent=this.recentEventsForThread(threadId);
     const additions=deferred?confirmedToolChanges(recent.filter(isVisibleMobileThreadEvent)).map(event=>(deferred==='live'?deferLiveActivityDetails(event):deferMobileActivityDetails(event)) as GatewayEvent):recent;
     return this.mergeThreadEvents(additions,complete);
@@ -536,7 +751,7 @@ export class StateStore {
   eventsForThread(threadId: string, limit = 200): GatewayEvent[] {
     const transient=this.transientThreads.get(threadId);
     if(transient)return transient.events.slice(-limit).map(event=>event.type==='message.delta'||event.type==='reasoning.summary'?{...event,eventId:`history:side:${event.eventId}`,textComplete:true}:event);
-    if (/^(antigravity|claude|grok|deepseek|hermes|opencode|zcode|pi|acp)-/.test(threadId)) {
+    if ((threadAgent(threadId)!=='codex')) {
       // External CLIs have no Codex rollout reader. Their transcript must outlive
       // both the reconnect ring and unrelated threads producing streaming events.
       this.requireDb();
@@ -554,7 +769,8 @@ export class StateStore {
     if(!complete?.length)return recent;
     // The disk window protects whole replies, while the existing ring may still
     // contain earlier upload IDs or live operation IDs needed by cached pages.
-    const ids=new Set(complete.map(event=>event.eventId).filter(Boolean));
+    // Persistent history may also have already coalesced delta fragments into
+    // their first chunk's eventId; drop covered trailing fragments from recent.
     const diffTurns=new Set(complete.flatMap(event=>event.type==='diff.updated'&&event.turnId?[event.turnId]:[]));
       const times=new Map<string,number>();
       const at=(event:GatewayEvent)=>{
@@ -562,14 +778,15 @@ export class StateStore {
         if(known!==undefined)return known;
         const parsed=Date.parse(value)||0;times.set(value,parsed);return parsed;
       };
-    return [...recent.filter(event=>(!event.eventId||!ids.has(event.eventId))&&
-        !(event.type==='diff.updated'&&event.turnId&&diffTurns.has(event.turnId))),...complete]
+    const uncovered=filterUncoveredRecentEvents(recent,complete)
+      .filter(event=>!(event.type==='diff.updated'&&event.turnId&&diffTurns.has(event.turnId)));
+    return [...uncovered,...complete]
         .sort((a,b)=>at(a)-at(b));
   }
 
   eventsForIds(threadId:string,ids:readonly string[]):GatewayEvent[] {
     const wanted=new Set(ids),found=new Map(this.state.events.filter(event=>'threadId' in event&&event.threadId===threadId&&event.eventId&&wanted.has(event.eventId)).map(event=>[event.eventId!,event]));
-    const table=/^(antigravity|claude|grok|deepseek|hermes|opencode|zcode|pi|acp)-/.test(threadId)?'agent_history':'codex_live_events';
+    const table=(threadAgent(threadId)!=='codex')?'agent_history':'codex_live_events';
     const read=this.requireDb().prepare(`SELECT payload FROM ${table} WHERE event_key=? AND thread_id=?`);
     for(const id of wanted)if(!found.has(id)){
       const row=read.get(id,threadId) as EventRow|undefined;if(row)found.set(id,JSON.parse(row.payload) as GatewayEvent);
@@ -583,7 +800,7 @@ export class StateStore {
   }
 
   private archiveAgentEvent(event: GatewayEvent,encoded?:string): void {
-    if (!("threadId" in event) || !event.threadId || !/^(antigravity|claude|grok|deepseek|hermes|opencode|zcode|pi|acp)-/.test(event.threadId) ||
+    if (!("threadId" in event) || !event.threadId || !(threadAgent(event.threadId)!=='codex') ||
         !(isThreadConversationEvent(event) || event.type === 'turn.started')) return;
     const payload = encoded??JSON.stringify(event);
     const inserted=this.eventWrites().archiveAgent.run(event.eventId || payload, event.threadId, payload);
@@ -680,6 +897,7 @@ export class StateStore {
     if (this.state.events.length > maxEvents) {
       this.state.events.splice(0, this.state.events.length - maxEvents);
     }
+    this.invalidateRecentEvents();
     if (dangling.length > 0) {
       await this.save(true);
     }
@@ -687,13 +905,15 @@ export class StateStore {
   }
 
   close(): void {
+    this.flushEvents();
+    this.agentMetaSql=null;
     this.sessionUsage=null;
     this.db?.close();
     this.db = null;
     this.parsedHistory=null;this.codexLiveHistory=null;
     this.eventSql=null;
     this.threadSql=null;
-    this.deviceTouchSql=null;this.approvalSql=null;
+    this.deviceTouchSql=null;this.approvalSql=null;this.readStateSql=null;
   }
 
   private initSchema(): void {
@@ -791,7 +1011,43 @@ export class StateStore {
     }
   }
 
+  private saveDevicesAndPairings(): void {
+    const db = this.requireDb();
+    const insertDevice = db.prepare(`
+      INSERT INTO devices (id, name, first_seen_at, last_seen_at, token_hash, revoked_at, user_agent)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertPairing = db.prepare(`
+      INSERT INTO pairings (code, device_token, expires_at, created_at)
+      VALUES (?, ?, ?, ?)
+    `);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      // Keep threads and approvals untouched so AgentHost single-writer updates cannot be wiped by auth writes.
+      db.exec("DELETE FROM devices; DELETE FROM pairings;");
+      for (const device of this.state.devices) {
+        insertDevice.run(
+          device.id,
+          device.name,
+          device.firstSeenAt,
+          device.lastSeenAt,
+          device.tokenHash ?? null,
+          device.revokedAt ?? null,
+          device.userAgent ?? null,
+        );
+      }
+      for (const pairing of this.state.pairings) {
+        insertPairing.run(pairing.code, pairing.deviceToken, pairing.expiresAt, pairing.createdAt);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   private async save(replaceEvents=false): Promise<void> {
+    this.flushEvents();
     const db = this.requireDb();
     const state = this.state;
     const rememberSource=db.prepare("INSERT OR REPLACE INTO thread_sources (thread_id,source) VALUES (?,?)");

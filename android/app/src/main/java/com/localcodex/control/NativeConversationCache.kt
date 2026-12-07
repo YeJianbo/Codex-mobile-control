@@ -36,7 +36,7 @@ internal class NativeConversationCache(private val maxEntries:Int=8,private val 
             strings(event.type,event.threadId,event.projectPath,event.stream,event.text,event.title,event.status,
                 event.detail,event.itemId,event.commandId,event.cwd,event.command,event.createdAt,event.updatedAt,
                 event.approvalId,event.approvalType,event.diff,event.eventId,event.displayKey,event.requestId,
-                event.activityGroupId,event.activitySummary)
+                event.activityGroupId,event.activitySummary,event.activityPlan)
             for(value in event.files){if(!fits)return;add(8L);strings(value)}
             for(value in event.fileChanges){if(!fits)return;add(48L);strings(value.path)}
             for(value in event.images){if(!fits)return;add(32L);strings(value.id,value.name)}

@@ -15,6 +15,22 @@ export function zcodeToolText(value:any):string {
 /** ZCode can send the input on the model stream and omit it from tool.updated. */
 export function zcodeToolStream(write:(record:any)=>void){
   const tools=new Map<string,ToolState>();
+  // TodoWrite carries the model's task plan. Emit it on the existing `plan`
+  // record so the plan.updated pipeline (agentProtocol/agentSessions) feeds
+  // the same plan card Claude/ACP already render.
+  let planSignature='';
+  function plan(name:string|undefined,input:unknown){
+    if(name!=='TodoWrite')return;
+    const todos=(input as {todos?:unknown}||{})?.todos;
+    if(!Array.isArray(todos))return;
+    const entries=todos.filter((entry:any)=>entry&&typeof entry.content==='string')
+      .map((entry:any)=>({content:entry.content,status:entry.status,priority:entry.priority}));
+    if(!entries.length)return;
+    const signature=JSON.stringify(entries);
+    if(signature===planSignature)return;
+    planSignature=signature;
+    write({type:'plan',entries});
+  }
   function tool(id:string,name?:string,input?:unknown){
     let state=tools.get(id);
     if(!state){state={name:name||'执行工具',input:input??{},output:'',completed:false};tools.set(id,state);}
@@ -41,9 +57,10 @@ export function zcodeToolStream(write:(record:any)=>void){
   }
   return (type:string,payload:any)=>{
     const id=payload.toolCallId;
-    if(type==='model.streaming'&&id&&(payload.kind==='tool_input_start'||payload.kind==='tool_call'))tool(id,payload.toolName||payload.name,payload.input);
+    if(type==='model.streaming'&&id&&(payload.kind==='tool_input_start'||payload.kind==='tool_call')){const state=tool(id,payload.toolName||payload.name,payload.input);plan(state.name,state.input);}
     if(type==='tool.updated'&&id){
       const state=tool(id,payload.toolName,payload.input);
+      plan(state.name,state.input);
       if(payload.kind==='progress')output(id,state,zcodeToolText(payload.outputPreview??payload.stdoutTail??payload.stderrTail));
       if(payload.kind==='result'||payload.kind==='error')complete(id,state,payload.kind==='error'?payload.error:payload.result,payload.kind==='error');
     }
@@ -52,6 +69,7 @@ export function zcodeToolStream(write:(record:any)=>void){
       if(part?.type!=='tool')return;
       const id=part.callID||part.toolCallId||part.id;if(!id)return;
       const state=tool(id,part.tool,part.state?.input);
+      plan(state.name,state.input);
       if(part.state?.output)output(id,state,zcodeToolText(part.state.output));
       if(['completed','error'].includes(part.state?.status))complete(id,state,part.state.output||part.state.error,part.state.status==='error');
     }

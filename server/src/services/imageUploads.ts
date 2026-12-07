@@ -5,6 +5,7 @@ import type {FastifyInstance} from 'fastify';
 import {appHome} from './paths.js';
 import type {UploadStorage} from './uploadStorage.js';
 export type ImageAttachment={id:string;name:string};
+export type DesktopMediaInput={mimeType:string;inlineData:string;uri?:string;displayName?:string};
 const types:Record<string,string>={png:'image/png',jpg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
 export function uploadedImageFormat(data:Buffer):string|undefined {
   if(data.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return 'png';
@@ -46,6 +47,19 @@ export async function resolveImageFiles(images:ImageAttachment[]=[]){
     const stat=await fs.stat(file);
     if(!stat.isFile())throw new Error('无效的图片附件');
     return {name:image.name||path.basename(file),absolutePath:path.resolve(file),mime:types[image.id.split('.').pop()!]||'image/png',size:stat.size};
+  }));
+}
+export async function desktopMediaInputs(images:ImageAttachment[]=[]):Promise<DesktopMediaInput[]>{
+  if(images.length>8)throw new Error('每条消息最多 8 张图片');
+  return Promise.all(images.map(async image=>{
+    const file=path.resolve(imagePath(image.id));
+    const data=await fs.readFile(file);
+    return {
+      mimeType:types[image.id.split('.').pop()!]||'image/png',
+      inlineData:data.toString('base64'),
+      uri:file.replaceAll('\\','/'),
+      displayName:image.name||path.basename(file),
+    };
   }));
 }
 export async function codexImageInputs(images:ImageAttachment[]=[]) {

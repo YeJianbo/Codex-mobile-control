@@ -58,9 +58,10 @@ internal fun nativeAppInstallIntent(context:android.content.Context,file:File)=I
                     Text("当前版本 $currentVersion",fontSize=13.sp,color=NativeMuted)
                     if(newer)Text("${release!!.version} · ${String.format(Locale.ROOT,"%.1f",release.size/1048576.0)} MB",fontSize=15.sp,color=NativeAccent)
                     if(state.downloading){
-                        val progress=if(state.total>0)(state.downloaded.toFloat()/state.total).coerceIn(0f,1f) else 0f
-                        LinearProgressIndicator(progress,Modifier.fillMaxWidth().testTag("appUpdateProgress"),color=NativeAccent)
-                        Text("正在下载 ${(progress*100).toInt()}%",fontSize=13.sp,color=NativeMuted)
+                        val progress=state.total.takeIf{it>0}?.let{(state.downloaded.toDouble()/it).toFloat().coerceIn(0f,1f)}
+                        if(progress!=null)LinearProgressIndicator(progress,Modifier.fillMaxWidth().testTag("appUpdateProgress"),color=NativeAccent)
+                        else LinearProgressIndicator(Modifier.fillMaxWidth().testTag("appUpdateProgress"),color=NativeAccent)
+                        Text(if(progress!=null)"${(progress*100).toInt()}% · ${String.format(Locale.ROOT,"%.1f / %.1f MB",state.downloaded/1048576.0,state.total/1048576.0)}" else "正在连接下载",fontSize=13.sp,color=NativeMuted)
                         TextButton(cancel){Text("取消下载")}
                     }else if(state.verifying)LinearProgressIndicator(Modifier.fillMaxWidth(),color=NativeAccent)
                     else if(state.ready!=null&&newer)Button(install,Modifier.fillMaxWidth()){Text("安装更新")}

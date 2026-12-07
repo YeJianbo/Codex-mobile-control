@@ -28,14 +28,19 @@ function messagesByText<T>(rows:readonly T[],message:(row:T)=>{threadId:string;t
 }
 
 function receiptCandidates<T extends {event:UserMessage;index:number}>(rows:readonly T[]){
-  const texts=messagesByText(rows.filter(row=>!row.event.files?.length),row=>row.event);
+  const texts=messagesByText(rows.filter(row=>!row.event.files?.length),row=>({threadId:row.event.threadId,text:row.event.images?.length?row.event.text.replace(/\r\n/g,'\n').trim():row.event.text}));
   const filesByThread=new Map<string,T[]>();
   for(const row of rows)if(row.event.files?.length){
     let files=filesByThread.get(row.event.threadId);if(!files){files=[];filesByThread.set(row.event.threadId,files);}
     files.push(row);
   }
   return (event:UserMessage)=>{
-    const text=texts.get(event.threadId)?.get(event.text)||[],files=filesByThread.get(event.threadId)||[];
+    const byThread=texts.get(event.threadId);
+    const exact=byThread?.get(event.text)||[];
+    const stripped=stripPromptAttachments(event.text);
+    const byStripped=stripped&&stripped!==event.text?(byThread?.get(stripped)||[]):[];
+    const text=!byStripped.length?exact:!exact.length?byStripped:[...exact,...byStripped].sort((a,b)=>a.index-b.index);
+    const files=filesByThread.get(event.threadId)||[];
     // File envelopes can alter text. Keep them eligible and restore source
     // order before the existing distance selection, including equal/unknown dates.
     return !files.length?text:!text.length?files:[...text,...files].sort((a,b)=>a.index-b.index);
@@ -85,9 +90,27 @@ export function latestMobileThreadLifecycle(historicalEvents:GatewayEvent[],stor
   return latest;
 }
 
+function stripPromptAttachments(text:string){
+  return text.replace(/\r\n/g,'\n')
+    .replace(/\n\n用户附加图片（已保存为本机文件，需要时用 read_file 打开查看）：\n(?:- .*(?:\n|$))*/g,'')
+    .replace(/\n\n用户附加文件（可在本机按路径读取；若为视频，请按任务需要提取画面或元数据）：\n(?:- .*(?:\n|$))*/g,'')
+    .trim();
+}
+
+function matchesSubmittedPrompt(historical:string,candidate:UserMessage){
+  if(candidate.text===historical||matchesFilePrompt(historical,candidate.text,candidate.files))return true;
+  if(candidate.images?.length){
+    const normalizedHistorical=historical.replace(/\r\n/g,'\n');
+    if(normalizedHistorical.includes('\n\n用户附加图片（')&&stripPromptAttachments(normalizedHistorical)===candidate.text.replace(/\r\n/g,'\n').trim()){
+      return candidate.images.every(image=>normalizedHistorical.includes(image.id));
+    }
+  }
+  return false;
+}
+
 // Desktop rollout messages contain text but not gateway upload IDs. Attach the
 // saved IDs before paging so thumbnail requests keep working after refresh.
-export function mergeMobileThreadEvents(historicalEvents:GatewayEvent[],storedEvents:GatewayEvent[]):GatewayEvent[]{
+export function mergeMobileThreadEvents(historicalEvents:GatewayEvent[],storedEvents:GatewayEvent[],preserveNativeOrder=false):GatewayEvent[]{
   if(!historicalEvents.length)return foldCompactionSummaries(storedEvents);
   const time=eventTimes();
   const attached=new Set<GatewayEvent>();
@@ -115,8 +138,8 @@ export function mergeMobileThreadEvents(historicalEvents:GatewayEvent[],storedEv
     if(realItem(event)&&realItem(candidate)&&realItem(event)!==realItem(candidate))return false;
     if(turns.get(event)&&candidate.turnId&&turns.get(event)!==candidate.turnId)return false;
     const sameText=candidate.files?.length&&event.attachments?.some(attachment=>isUploadedFilePath(attachment.path))
-      ?candidate.text.trim()===event.text.trim()&&candidate.files.every(file=>event.attachments!.some(attachment=>matchesUploadedFilePath(file,attachment.path)))
-      :candidate.text===event.text||matchesFilePrompt(event.text,candidate.text,candidate.files);
+      ?stripPromptAttachments(event.text)===candidate.text.replace(/\r\n/g,'\n').trim()&&candidate.files.every(file=>event.attachments!.some(attachment=>matchesUploadedFilePath(file,attachment.path)))
+      :matchesSubmittedPrompt(event.text,candidate);
     if(!sameText)return false;
     // Desktop inbox messages can reach the rollout minutes after acceptance.
     // Exact upload paths identify that submission without a clock heuristic.
@@ -148,22 +171,43 @@ export function mergeMobileThreadEvents(historicalEvents:GatewayEvent[],storedEv
         ?event.attachments?.filter(file=>!synthetic.includes(file))
         :event.attachments;
       const attachments=imageAttachments?.filter(attachment=>!saved.files?.some(file=>matchesUploadedFilePath(file,attachment.path))&&!saved.images?.some(image=>matchesUploadedImagePath(image,attachment.path)));
-      return {...event,requestId:saved.requestId||event.requestId,turnId:turns.get(event)||saved.turnId,text:saved.text,images:saved.images,files:saved.files,attachments:attachments?.length?attachments:undefined};
+      return {...event,requestId:saved.requestId||event.requestId,turnId:turns.get(event)||saved.turnId,text:saved.text,images:saved.images,files:saved.files,...(saved.steer||event.steer?{steer:true as const}:{}),attachments:attachments?.length?attachments:undefined};
     }
     return event;
   });
   const cutoffs=new Map<string,number>();
   const completeItems=new Set(merged.filter(event=>event.type==='message.delta'&&event.textComplete&&event.itemId).map(event=>(event as Extract<GatewayEvent,{type:'message.delta'}>).itemId));
   for(const event of merged)cutoffs.set(event.type,Math.max(cutoffs.get(event.type)||0,time(event)||0));
+  const submitted=new Set(merged.filter((event):event is UserMessage=>event.type==='user.message'&&Boolean(event.requestId)).map(event=>event.requestId));
   const recent=storedEvents.filter(event=>{
     if(event.type==='message.delta'&&event.itemId&&completeItems.has(event.itemId))return false;
-    if(event.type==='user.message'&&attached.has(event))return false;
+    if(event.type==='user.message'&&(attached.has(event)||event.requestId&&submitted.has(event.requestId)))return false;
     if(event.type==='user.message'&&(event.images?.length||event.files?.length))return true;
     if(['user.message','message.delta','reasoning.summary'].includes(event.type))
       return Boolean(event.createdAt)&&time(event)>(cutoffs.get(event.type)||0);
     return true;
   });
-  return foldCompactionSummaries([...merged,...recent].sort((a,b)=>(time(a)||0)-(time(b)||0)));
+  if(!preserveNativeOrder)return foldCompactionSummaries([...merged,...recent].sort((a,b)=>(time(a)||0)-(time(b)||0)));
+  // Preserve native step/turn ordering (e.g. AGY Desktop SQLite steps or ZCode
+  // turns) even when steered/concurrent turns overlap in wall-clock timestamps.
+  const sortedRecent=[...recent].sort((a,b)=>(time(a)||0)-(time(b)||0));
+  const result:GatewayEvent[]=[];
+  const maxBefore:number[]=new Array(merged.length);
+  let highWater=0;
+  for(let i=0;i<merged.length;i++){
+    const t=time(merged[i]);
+    if(Number.isFinite(t)&&t>highWater)highWater=t;
+    maxBefore[i]=highWater;
+  }
+  let recentIndex=0;
+  for(let i=0;i<merged.length;i++){
+    while(recentIndex<sortedRecent.length&&(time(sortedRecent[recentIndex])||0)<maxBefore[i]){
+      result.push(sortedRecent[recentIndex++]);
+    }
+    result.push(merged[i]);
+  }
+  while(recentIndex<sortedRecent.length)result.push(sortedRecent[recentIndex++]);
+  return foldCompactionSummaries(result);
 }
 
 export function mergeDeepSeekThreadEvents(nativeEvents:GatewayEvent[],storedEvents:GatewayEvent[],owned=false,replaceActivities=false):GatewayEvent[]{
@@ -187,15 +231,28 @@ export function mergeDeepSeekThreadEvents(nativeEvents:GatewayEvent[],storedEven
   }
   receipts.reverse();
   const candidates=receiptCandidates(receipts);
+  const nativeTextCounts=new Map<string,number>();
+  if(replaceActivities)for(const event of nativeEvents)if(event.type==='user.message'){
+    const key=JSON.stringify([event.threadId,event.text]);nativeTextCounts.set(key,(nativeTextCounts.get(key)||0)+1);
+  }
   const mapped=new Map<string,string>(),used=new Set<GatewayEvent>();
+  const receiptByRequestId=new Map<string,typeof receipts[number]>();
+  for(const receipt of receipts)if(receipt.event.requestId)receiptByRequestId.set(receipt.event.requestId,receipt);
   for(const event of nativeEvents){
     if(event.type!=='user.message'||!event.turnId)continue;
+    const byReq=event.requestId?receiptByRequestId.get(event.requestId):undefined;
+    if(byReq&&!used.has(byReq.event)){mapped.set(event.turnId,byReq.turnId);used.add(byReq.event);continue;}
     let match:typeof receipts[number]|undefined,distance=Infinity;
     const at=time(event);
-    for(const receipt of candidates(event)){
+    const matching=candidates(event);
+    for(const receipt of matching){
       if(used.has(receipt.event))continue;
       const gap=Math.abs(at-time(receipt.event));
-      if(gap<120000&&gap<distance&&(receipt.event.text===event.text||matchesFilePrompt(event.text,receipt.event.text,receipt.event.files))){match=receipt;distance=gap;}
+      // Native snapshots can stamp the row-update time hours after delivery.
+      // A unique exact receipt still identifies the turn; repeated prompts must
+      // keep the time bound so two real "continue" messages remain distinct.
+      const uniqueText=replaceActivities&&matching.length===1&&matchesSubmittedPrompt(event.text,receipt.event)&&nativeTextCounts.get(JSON.stringify([event.threadId,event.text]))===1;
+      if((gap<120000||uniqueText)&&gap<distance&&matchesSubmittedPrompt(event.text,receipt.event)){match=receipt;distance=gap;}
     }
     if(match){mapped.set(event.turnId,match.turnId);used.add(match.event);}
   }
@@ -215,9 +272,60 @@ export function mergeDeepSeekThreadEvents(nativeEvents:GatewayEvent[],storedEven
     if(turnId&&replaced.has(turnId))return false;
     return !replaceActivities||!('itemId' in event)||!event.itemId||![...replaced].some(turn=>event.itemId!.startsWith(turn+':'));
   });
-  return mergeMobileThreadEvents(history,saved);
+  return mergeMobileThreadEvents(history,saved,replaceActivities);
 }
 
 export function mergeZcodeThreadEvents(nativeEvents:GatewayEvent[],storedEvents:GatewayEvent[],owned=false):GatewayEvent[]{
-  return mergeDeepSeekThreadEvents(nativeEvents,storedEvents,owned,true);
+  // Keep native user records until turn mapping has consumed their identity;
+  // dropping them first leaves tool streams and retry terminals unmatched.
+  // The repeats live in the stored event log, not in the native snapshot, so the
+  // collapse has to run over the merged result rather than the native side alone.
+  const merged=collapseRepeatedQuestions(mergeDeepSeekThreadEvents(nativeEvents,storedEvents,owned,true));
+  // If a turn already carries its native zcode-history completion marker, drop
+  // any leftover non-history message/reasoning deltas in that turn (e.g. from
+  // unmatched receipts or discarded retries) so earlier live fragments never
+  // stack alongside the settled native reply.
+  const zcodeClosed=new Set<string>();
+  const zcodeTurnsWithHistory=new Set<string>();
+  for(const event of merged){
+    if(!event.eventId?.startsWith('zcode-history:'))continue;
+    const turnId='turnId' in event&&typeof event.turnId==='string'?event.turnId:'';
+    if(!turnId)continue;
+    if(event.type==='turn.completed')zcodeClosed.add(turnId);
+    if(event.type==='message.delta'||event.type==='reasoning.summary')zcodeTurnsWithHistory.add(turnId);
+  }
+  if(!zcodeClosed.size)return merged;
+  return merged.filter(event=>{
+    if(event.eventId?.startsWith('zcode-history:'))return true;
+    if(event.type!=='message.delta'&&event.type!=='reasoning.summary')return true;
+    const turnId='turnId' in event&&typeof event.turnId==='string'?event.turnId:'';
+    return !(turnId&&zcodeClosed.has(turnId)&&zcodeTurnsWithHistory.has(turnId));
+  });
+}
+
+/**
+ * ZCode re-asks the same clarifying question on every retry, minting a fresh
+ * approval id each time. Those repeats were already written into history before
+ * the gateway learned to fold them, so they still render as a wall of identical
+ * cards the user cannot get rid of by answering. Keep the last card of each
+ * distinct question text in a thread — it carries the id the approval table
+ * knows about — and drop the dead duplicates.
+ */
+function collapseRepeatedQuestions(events:GatewayEvent[]):GatewayEvent[]{
+  const questionText=(event:GatewayEvent)=>{
+    if(event.type!=='approval.requested'||event.approvalType!=='question')return undefined;
+    try{
+      const questions=(JSON.parse(event.detail||'{}') as {questions?:{question?:string}[]}).questions||[];
+      const text=questions.map(question=>question.question||'').join('\u0000').trim();
+      return text||undefined;
+    }catch{return undefined;}
+  };
+  const threadOf=(event:GatewayEvent)=>'threadId' in event?String(event.threadId||''):'';
+  const lastIndex=new Map<string,number>();
+  events.forEach((event,index)=>{const text=questionText(event);if(text)lastIndex.set(threadOf(event)+'\u0000'+text,index);});
+  return events.filter((event,index)=>{
+    const text=questionText(event);
+    if(!text)return true;
+    return lastIndex.get(threadOf(event)+'\u0000'+text)===index;
+  });
 }

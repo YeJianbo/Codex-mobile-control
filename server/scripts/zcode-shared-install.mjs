@@ -5,6 +5,7 @@ import os from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
+import {readSharedZcodeStatus} from './zcode-shared-backend.mjs';
 
 const marker='// Codex Mobile Control: shared ZCode entry.';
 export async function installSharedZcode({cli,gatewayRoot,configPath,enabled=true}){
@@ -21,9 +22,9 @@ export async function installSharedZcode({cli,gatewayRoot,configPath,enabled=tru
   }
   const proxyPath=path.join(gatewayRoot,'scripts','zcode-shared-proxy.mjs');
   for(const file of [proxyPath,path.join(gatewayRoot,'scripts','zcode-shared-backend.mjs'),path.join(gatewayRoot,'package.json')])await fs.access(file);
-  // Keep the unmodified native bundle in the same directory for its relative resources.
-  // An official update replaces the entry; rebinding refreshes this one rollback copy.
-  if(!wrapped)await fs.copyFile(cli,nativePath);else await fs.access(nativePath);
+  if(wrapped)await fs.access(nativePath);
+  const shared=previous?.enabled?await readSharedZcodeStatus(configPath):null;
+  const sharedSessions=new Set(shared?.runtimes.flatMap(runtime=>runtime.activeSessions)||[]);
   const appHome=path.dirname(path.dirname(configPath)),gatewaySessions=new Set(),desktopSessions=new Set();
   const readIds=(file,sql,ids)=>{
     if(!existsSync(file))return;
@@ -35,20 +36,26 @@ export async function installSharedZcode({cli,gatewayRoot,configPath,enabled=tru
   let processes=[];
   if(process.platform==='win32'){
     const command="Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*app-server*--stdio*' } | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress";
-    const value=JSON.parse(execFileSync('powershell.exe',['-NoProfile','-Command',command],{encoding:'utf8',windowsHide:true})||'[]');
+    const powershell=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+    const value=JSON.parse(execFileSync(powershell,['-NoProfile','-Command',command],{encoding:'utf8',windowsHide:true})||'[]');
     processes=(Array.isArray(value)?value:[value]).filter(row=>row&&[cli,nativePath].some(file=>row.CommandLine.toLowerCase().includes(file.toLowerCase())));
   }
   const env={};
-  for(const [name,value]of Object.entries(process.env))if(name.startsWith('ZCODE_')&&typeof value==='string')env[name]=value;
+  for(const [name,value]of Object.entries(process.env))if(name.startsWith('ZCODE_')&&!['ZCODE_AGENT_SERVER_COMMAND','ZCODE_AGENT_SERVER_ARGS_JSON'].includes(name)&&typeof value==='string')env[name]=value;
   const provider=path.resolve(path.dirname(cli),'../config/provider/zcode-builtin.json');
   if(!env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE)env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=provider;
   if(!env.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE)env.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE=provider;
   const legacyOwners={};
   for(const id of new Set([...gatewaySessions,...desktopSessions])){
+    // The desktop index also marks bridge-owned turns as running. Rebinding after
+    // an official update must not transfer those turns to unrelated desktop PIDs.
+    if(sharedSessions.has(id))continue;
     legacyOwners[id]=processes.filter(row=>/--surface(?:=|\s+)["']?desktop/.test(row.CommandLine)?desktopSessions.has(id):gatewaySessions.has(id)).map(row=>row.ProcessId);
   }
   const config={enabled:true,gatewayRoot,cli,proxyPath,command:process.execPath,args:[nativePath],env,
     legacyPids:wrapped?previous?.legacyPids||[]:processes.map(row=>row.ProcessId),legacySessions:wrapped?previous?.legacySessions||[]:Object.keys(legacyOwners),legacyOwners:wrapped?previous?.legacyOwners||{}:legacyOwners};
+  // Keep the unmodified bundle beside its resources, after ownership checks succeed.
+  if(!wrapped)await fs.copyFile(cli,nativePath);
   await fs.mkdir(path.dirname(configPath),{recursive:true});
   if(!previous)await fs.writeFile(configPath+'.before',JSON.stringify({enabled:false,cli,nativePath},null,2),{flag:'wx'}).catch(error=>{if(error.code!=='EEXIST')throw error;});
   await fs.writeFile(configPath+'.pending',JSON.stringify(config,null,2),{mode:0o600});await fs.rename(configPath+'.pending',configPath);

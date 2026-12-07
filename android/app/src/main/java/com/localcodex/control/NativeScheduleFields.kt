@@ -11,10 +11,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 internal val nativeWeekdays=listOf("MO" to "一","TU" to "二","WE" to "三","TH" to "四","FR" to "五","SA" to "六","SU" to "日")
 internal fun nativeRulePart(rule:String,key:String)=Regex("(?:^|;)$key=([^;]+)").find(rule.removePrefix("RRULE:"))?.groupValues?.get(1).orEmpty()
 internal fun nativeAutomationRuleLabel(rule:String):String{
+    if(rule.startsWith("ONCE="))return runCatching{"仅一次 · "+Instant.parse(rule.substring(5)).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm"))}.getOrDefault("请选择日期和时间")
     val frequency=nativeRulePart(rule,"FREQ")
     val interval=nativeRulePart(rule,"INTERVAL").ifBlank{"1"}
     val hour=nativeRulePart(rule,"BYHOUR").toIntOrNull()
@@ -44,7 +49,11 @@ internal fun nativeAutomationRuleLabel(rule:String):String{
     }
 }
 
-internal fun nativeScheduleBody(mode:String,frequency:String,interval:String,hour:String,minute:String,days:String):JSONObject?{
+internal fun nativeScheduleBody(mode:String,frequency:String,interval:String,hour:String,minute:String,days:String,date:String=""):JSONObject?{
+    if(mode=="once")return runCatching{
+        val at=LocalDate.parse(date).atTime(hour.toInt(),minute.toInt()).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        if(at<=System.currentTimeMillis())null else JSONObject().put("frequency","ONCE").put("interval",1).put("at",at)
+    }.getOrNull()
     val calendar=mode!="interval"
     val count=if(mode=="interval"||mode=="custom")interval.toIntOrNull() else 1
     if(count==null||count !in 1..10080)return null

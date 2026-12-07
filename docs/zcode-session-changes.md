@@ -92,4 +92,4 @@
 - 合并并发目录读取，按可选档位选默认强度。已核对本机 CLI help：Claude 没有 `models` 子命令，原探测会进入对话并拖住 AGY 校验，现已删除该调用；Grok 与 AGY 的目录命令保留。
 - 现有配对设备可通过公网执行 AGY，支持启动、续接、队列和中断。独立密码、设备签名、接口白名单与授权目录限制保持；Claude/Grok 公网执行继续拒绝。公网队列的编辑、移动、取消和重试均检查消息来源。
 - 实际安装网关已更新，桌面共享连接恢复，沿用 0.6.120 APK。19 项定向回归、构建、Gateway smoke、Web 49 项与签名队列权限检查通过，公网安全检查通过。
-- 真实 CLI 的完整通过与失败范围见 [当前状态](work-status.md)。新增 `server/scripts/agy-live-check.mjs`：默认使用隔离网关并检查重启后第三轮；`--installed` 使用实际公网入口检查工具读取、队列记忆与历史设置。测试参数可通过 `CODEX_AGY_TEST_MODEL`、`CODEX_AGY_TEST_EFFORT` 指定；默认 3.8 Flash/medium。失败或超时退出 1，不因收到某个图片拒绝事件而假报通过；临时设备、线程及探针文件会清理。
+- 真实 CLI 的完整通过与失败范围见 当前状态。新增 `server/scripts/agy-live-check.mjs`：默认使用隔离网关并检查重启后第三轮；`--installed` 使用实际公网入口检查工具读取、队列记忆与历史设置。测试参数可通过 `CODEX_AGY_TEST_MODEL`、`CODEX_AGY_TEST_EFFORT` 指定；默认 3.8 Flash/medium。失败或超时退出 1，不因收到某个图片拒绝事件而假报通过；临时设备、线程及探针文件会清理。

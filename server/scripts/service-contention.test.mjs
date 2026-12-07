@@ -45,7 +45,7 @@ test('quota reads return while the backend is pending and reuse one real RPC',as
   try{
     const first=await bounded(reader.read()),second=await bounded(reader.read());
     assert.equal(first.quota.stale,true);assert.equal(second.quota.stale,true);assert.equal(calls,1);
-    resolveRpc({rateLimits:{primary:{usedPercent:25,windowDurationMins:300}}});await new Promise(setImmediate);
+    resolveRpc({rateLimits:{primary:{usedPercent:25,windowDurationMins:300}}});await reader.pending;
     const updated=await reader.read();assert.equal(updated.quota.stale,false);assert.equal(updated.quota.windows[0].remainingPercent,75);assert.equal(calls,1);
   }finally{
     resolveRpc({});reader.close();

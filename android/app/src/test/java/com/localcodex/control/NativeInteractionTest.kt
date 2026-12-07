@@ -79,17 +79,17 @@ class NativeInteractionTest {
         assertEquals("running",first.single().status)
         assertTrue(nativeCompactionRunning(first,"t"))
         val late=first+tool+completed
-        assertEquals(1,nativeTimeline(late,"t").count{it.event.type=="context.compaction"})
+        assertEquals(1,nativeTimeline(late,"t").flatMap{it.children}.count{it.event.type=="context.compaction"})
         val final=reconcileNativeHistory(late,listOf(saved,tool),false)
         assertEquals(1,final.count{it.type=="context.compaction"})
         assertFalse(nativeCompactionRunning(final,"t"))
         assertEquals(first.single().displayKey,final.first().displayKey)
         val both=reconcileNativeHistory(listOf(start,tool,completed),listOf(saved,tool),false)
-        assertEquals(1,nativeTimeline(both,"t").count{it.event.type=="context.compaction"})
+        assertEquals(1,nativeTimeline(both,"t").flatMap{it.children}.count{it.event.type=="context.compaction"})
 
         val laterStart=start.copy(eventId="live:next",itemId="compact-two",createdAt="2026-10-13T11:12:24Z")
         val laterSaved=saved.copy(eventId="history:next",createdAt="2026-10-13T11:12:25Z")
-        assertEquals(2,nativeTimeline(reconcileNativeHistory(final+laterStart,listOf(saved,tool,laterSaved),false),"t").count{it.event.type=="context.compaction"})
+        assertEquals(2,nativeTimeline(reconcileNativeHistory(final+laterStart,listOf(saved,tool,laterSaved),false),"t").flatMap{it.children}.count{it.event.type=="context.compaction"})
         val ambiguous=saved.copy(eventId="history:other",createdAt="2026-10-13T11:12:17.675Z")
         assertEquals(2,nativeTimeline(listOf(start,completed,saved,ambiguous),"t").count{it.event.type=="context.compaction"&&it.event.eventId.startsWith("history:")})
         val otherTurn=ChatEvent(type="turn.started",threadId="t",createdAt="2026-10-13T11:12:17Z")
@@ -154,16 +154,25 @@ class NativeInteractionTest {
         val done=start.copy(eventId="done",status="ok")
         assertEquals(listOf(tool,done),retainNativeCompaction(prior,listOf(tool,done)))
         val blocks=nativeTimeline(listOf(start,tool,done),"t")
-        assertEquals(1,blocks.count{it.event.type=="context.compaction"})
-        assertEquals("ok",blocks.single{it.event.type=="context.compaction"}.event.status)
+        assertEquals(listOf("process.completed"),blocks.map{it.event.type})
+        assertEquals("ok",blocks.single().children.single{it.event.type=="context.compaction"}.event.status)
         val stopped=nativeTimeline(listOf(start,tool,ChatEvent(type="turn.completed",threadId="t",eventId="end")),"t")
-        assertEquals("cancelled",stopped.single{it.event.type=="context.compaction"}.event.status)
+        assertEquals("cancelled",stopped.flatMap{it.children}.single{it.event.type=="context.compaction"}.event.status)
     }
     @Test fun onlyCurrentUnfinishedActivityPulses(){
         val old=ChatEvent(type="reasoning.summary",eventId="old")
         val active=ChatEvent(type="tool.started",eventId="active")
         assertFalse(nativeActivityRunning(listOf(old),listOf(old,active),true))
         assertTrue(nativeActivityRunning(listOf(active),listOf(old,active),true))
+        // Stable rows retain old event instances while history supplies equal copies.
+        val stable=NativeRowStability<NativeBlock>{it.key}
+        val kept=stable.stabilize(listOf(NativeBlock("active",active,activities=listOf(active))))
+        val polled=active.copy()
+        val retained=stable.stabilize(listOf(NativeBlock("active",polled,activities=listOf(polled))))
+        assertSame(kept.single(),retained.single())
+        assertTrue(nativeActivityRunning(retained.single().activities,listOf(old,polled),true))
+        val unkeyed=active.copy(eventId="")
+        assertTrue(nativeActivityRunning(listOf(unkeyed.copy()),listOf(unkeyed),true))
         assertFalse(nativeActivityRunning(listOf(active),listOf(old,active),false))
         val done=ChatEvent(type="tool.completed",eventId="done")
         assertFalse(nativeActivityRunning(listOf(active,done),listOf(old,active,done),true))
@@ -187,6 +196,20 @@ class NativeInteractionTest {
         reads=0
         assertFalse(nativeActivityRunning(unrelated,events,true))
         assertEquals(1,reads)
+        // A merged thinking row is still live while its deltas form the trailing
+        // run, so only that run may be read instead of the whole conversation.
+        val thinking=listOf(
+            ChatEvent(type="reasoning.summary",threadId="t",eventId="r1",itemId="r",text="检查"),
+            ChatEvent(type="reasoning.summary",threadId="t",eventId="r2",itemId="r",text="配置"),
+        )
+        val thinkingEvents=object:AbstractList<ChatEvent>(){
+            val rows=old+thinking
+            override val size get()=rows.size
+            override fun get(index:Int):ChatEvent{reads++;return rows[index]}
+        }
+        reads=0
+        assertTrue(nativeActivityRunning(listOf(thinking.first()),thinkingEvents,true))
+        assertTrue("只应读取尾部思考流，实际读取 $reads 次",reads<=6)
     }
     @Test fun processDurationUsesValidLifecycleTimes(){
         assertEquals("用时 1分 5秒",nativeProcessDuration("2026-09-28T00:00:00Z","2026-09-28T00:01:05Z"))
@@ -196,10 +219,14 @@ class NativeInteractionTest {
     @Test fun completedTurnFoldsCommentaryWithToolsAndKeepsOnlyTheConclusionVisible(){
         val events=listOf(
             ChatEvent(type="user.message",threadId="t",text="修复"),
-            ChatEvent(type="message.delta",threadId="t",itemId="progress",text="正在检查"),
+            ChatEvent(type="message.delta",threadId="t",itemId="progress",text="正在检查",phase="commentary"),
             ChatEvent(type="tool.started",threadId="t",itemId="tool"),
             ChatEvent(type="message.delta",threadId="t",itemId="final",text="已完成"))
-        assertEquals(4,nativeTimeline(events,"t",running=true).size)
+        val active=nativeTimeline(events,"t",running=true)
+        assertEquals(listOf("user.message","message.delta","tool.started","message.delta"),active.map{it.event.type})
+        assertEquals("正在检查",active[1].event.text)
+        assertTrue(active[2].activities.isNotEmpty())
+        assertEquals("已完成",active.last().event.text)
         val completed=nativeTimeline(events+ChatEvent(type="turn.completed",threadId="t",status="completed"),"t")
         assertEquals(listOf("user.message","process.completed","message.delta"),completed.map{it.event.type})
         assertEquals("正在检查",completed[1].children.first().event.text)
@@ -208,17 +235,36 @@ class NativeInteractionTest {
         assertFalse(completed[1].children.any{it.copyable})
         assertEquals(1,completed.count{it.copyable})
         val interrupted=nativeTimeline(events+ChatEvent(type="turn.completed",threadId="t",status="interrupted"),"t")
-        assertEquals("process.completed",interrupted[2].event.type)
-        assertEquals(listOf("正在检查","已完成"),interrupted.filter{it.event.type=="message.delta"}.map{it.event.text})
+        assertEquals(listOf("user.message","process.completed","message.delta"),interrupted.map{it.event.type})
+        assertEquals(listOf("正在检查","已完成"),(interrupted[1].children+interrupted.last()).filter{it.event.type=="message.delta"}.map{it.event.text})
     }
     @Test fun onlyFinalMessageInEachTurnCanBeCopied(){
         val events=listOf(
             ChatEvent(type="user.message",threadId="t",eventId="u1",text="任务"),
-            ChatEvent(type="message.delta",threadId="t",eventId="p1",itemId="progress",text="先检查"),
-            ChatEvent(type="message.delta",threadId="t",eventId="f1",itemId="final",text="检查完成"))
+            ChatEvent(type="message.delta",threadId="t",eventId="p1",itemId="progress",phase="commentary",text="先检查"),
+            ChatEvent(type="message.delta",threadId="t",eventId="f1",itemId="final",phase="final_answer",text="检查完成"))
         assertTrue(nativeTimeline(events,"t",running=true).none{it.copyable})
         val completed=nativeTimeline(events,"t",running=false)
         assertEquals(listOf("检查完成"),completed.filter{it.copyable}.map{it.event.text})
+    }
+    @Test fun consecutiveSameTurnAssistantItemsMergeIntoSingleCopyableReplyAcrossTurnsSafely(){
+        val events=listOf(
+            ChatEvent(type="user.message",threadId="t",eventId="u1",text="第一问"),
+            ChatEvent(type="turn.started",threadId="t",eventId="s1",turnId="turn-1"),
+            ChatEvent(type="message.delta",threadId="t",eventId="m1a",itemId="item-1",turnId="turn-1",text="第一段"),
+            ChatEvent(type="message.delta",threadId="t",eventId="m1b",itemId="item-2",turnId="turn-1",text="第二段",textComplete=true),
+            ChatEvent(type="turn.completed",threadId="t",eventId="e1",turnId="turn-1",status="completed"),
+            ChatEvent(type="user.message",threadId="t",eventId="u2",text="第二问"),
+            ChatEvent(type="turn.started",threadId="t",eventId="s2",turnId="turn-2"),
+            ChatEvent(type="message.delta",threadId="t",eventId="m2",itemId="item-3",turnId="turn-2",text="第一段\n\n第二段"),
+            ChatEvent(type="turn.completed",threadId="t",eventId="e2",turnId="turn-2",status="completed"),
+        )
+        val blocks=nativeTimeline(events,"t")
+        val replies=blocks.filter{it.event.type=="message.delta"}
+        assertEquals(2,replies.size)
+        assertEquals(listOf("第一段\n\n第二段","第一段\n\n第二段"),replies.map{it.event.text})
+        assertEquals(2,blocks.count{it.copyable})
+        assertTrue(blocks.none{it.event.type=="process.completed"})
     }
     @Test fun retryBelongsOnlyToLatestCompletedAnswerAndKeepsItsOwnPrompt(){
         val first=ChatEvent(type="user.message",threadId="t",eventId="u1",text="第一个问题")
@@ -275,10 +321,12 @@ class NativeInteractionTest {
             ChatEvent(type="tool.started",threadId="t",itemId="b",eventId="5")
         )
         val blocks=nativeTimeline(events,"t")
-        assertEquals(3,blocks.size)
-        assertEquals("result",blocks.first().activities[1].text)
+        // 同一逻辑组只允许一个过程入口；审批在入口外仍可直接看到（2026-11-13 契约）。
+        assertEquals(listOf("process.completed","approval.requested"),blocks.map{it.event.type})
+        assertEquals(2,blocks.first().children.size)
+        assertEquals("result",blocks.first().children.first().activities[1].text)
         assertEquals("approval.requested",blocks[1].event.type)
-        assertEquals(1,blocks.last().activities.size)
+        assertEquals("b",blocks.first().children.last().activities.single().itemId)
         assertEquals("tool.started",events.first().type)
     }
     @Test fun commentarySeparatesIndependentProcessGroups(){
@@ -290,10 +338,13 @@ class NativeInteractionTest {
             ChatEvent(type="message.delta",threadId="t",eventId="5",text="检查完成")
         )
         val blocks=nativeTimeline(events,"t",running=true)
-        assertEquals(4,blocks.size)
-        assertEquals(listOf("tool.started"),blocks[0].activities.map{it.type})
-        assertEquals(listOf("file.changed","tool.completed"),blocks[2].activities.map{it.type})
-        assertEquals(listOf("正在检查","检查完成"),blocks.filter{it.event.type=="message.delta"}.map{it.event.text})
+        assertTrue(blocks.none{it.event.type=="process.running"})
+        val children=blocks.dropLast(1)
+        assertEquals(3,children.size)
+        assertEquals(listOf("tool.started","tool.completed"),children[0].activities.map{it.type})
+        assertEquals("正在检查",children[1].event.text)
+        assertEquals(listOf("file.changed"),children[2].activities.map{it.type})
+        assertEquals("检查完成",blocks.last().event.text)
     }
     @Test fun reasoningImageFileAndCompactionShareOneExpandableTurn(){
         val events=listOf(
@@ -308,39 +359,49 @@ class NativeInteractionTest {
             ChatEvent(type="context.compaction",threadId="t",eventId="c2",itemId="compact-1",status="ok")
         )
         val groups=nativeTimeline(events,"t")
-        assertEquals(3,groups.size)
-        assertEquals(7,groups[0].activities.size)
-        assertEquals("再修改文件",nativeActivitySummary(groups[0].activities))
-        assertEquals("context.compaction",groups[1].event.type)
-        assertEquals("ok",groups[1].event.status)
+        assertEquals(listOf("process.completed","files.summary"),groups.map{it.event.type})
+        val activities=groups[0].children.first().activities
+        assertEquals(7,activities.size)
+        assertEquals(4,nativeActivityItems(activities).size)
+        assertEquals(listOf("screen.kt"),nativeActivityItems(activities).last().files)
+        assertEquals("再修改文件",nativeActivitySummary(activities))
+        val compaction=groups[0].children.single{it.event.type=="context.compaction"}
+        assertEquals("ok",compaction.event.status)
     }
     @Test fun activeTurnShowsExpandableActivityAfterItsCommentary(){
         val events=listOf(ChatEvent(type="message.delta",threadId="t",eventId="m",text="我先检查"),ChatEvent(type="reasoning.summary",threadId="t",eventId="r",text="**Checking gateway configuration**"),ChatEvent(type="tool.started",threadId="t",eventId="x",itemId="tool"))
         val blocks=nativeTimeline(events,"t",running=true)
+        assertEquals(2,blocks.size)
         assertEquals("message.delta",blocks.first().event.type)
+        assertEquals("我先检查",blocks.first().event.text)
         assertEquals(listOf("reasoning.summary","tool.started"),blocks.last().activities.map{it.type})
         assertEquals("Checking gateway configuration",nativeActivityLabel(events[1].text))
     }
     @Test fun processSegmentsKeepTheirKeysAndOrderAcrossStreamingAndCompletion(){
         val user=ChatEvent(type="user.message",threadId="t",eventId="u",text="检查")
         val events=listOf(user,
-            ChatEvent(type="message.delta",threadId="t",itemId="intro",text="先读取"),
+            ChatEvent(type="message.delta",threadId="t",itemId="intro",text="先读取",phase="commentary"),
             ChatEvent(type="tool.completed",threadId="t",itemId="read",activityGroupId="read-group",activityCount=3),
-            ChatEvent(type="message.delta",threadId="t",itemId="progress",text="再验证"),
+            ChatEvent(type="message.delta",threadId="t",itemId="progress",text="再验证",phase="commentary"),
             ChatEvent(type="tool.started",threadId="t",itemId="check"))
         val before=nativeTimeline(events.take(3),"t",running=true)
         val streaming=nativeTimeline(events,"t",running=true)
-        assertEquals(before.last().key,streaming[2].key)
+        assertEquals(3,before.size)
+        assertEquals(5,streaming.size)
+        assertTrue(streaming.none{it.event.type=="process.running"})
+        assertEquals(before[1].key,streaming[1].key)
+        assertEquals(before.map{it.key},streaming.take(3).map{it.key})
         assertEquals(3,streaming[2].activities.single().activityCount)
         assertNotEquals(streaming[2].key,streaming[4].key)
         for(status in listOf("completed","interrupted","failed")){
             val completed=nativeTimeline(events+ChatEvent(type="message.delta",threadId="t",itemId="final",text="结果")+
                 ChatEvent(type="turn.completed",threadId="t",status=status,createdAt="2026-10-14T00:00:05Z"),"t")
-            assertEquals(if(status=="completed")listOf("user.message","process.completed","message.delta") else listOf("user.message","message.delta","process.completed","message.delta","message.delta"),completed.map{it.event.type})
-            assertEquals(if(status=="completed")listOf("结果") else listOf("先读取","再验证","结果"),completed.filter{it.event.type=="message.delta"}.map{it.event.text})
-            if(status=="completed")assertEquals(listOf("先读取","再验证"),completed.flatMap{it.children}.filter{it.event.type=="message.delta"}.map{it.event.text})
-            assertEquals(listOf("read","check"),completed.flatMap{it.children}.flatMap{it.activities}.map{it.itemId})
-            assertEquals(listOf(streaming[2].key,streaming[4].key),completed.single{it.event.type=="process.completed"}.children.filter{it.activities.isNotEmpty()}.map{it.key})
+            assertEquals(listOf("user.message","process.completed","message.delta"),completed.map{it.event.type})
+            assertEquals("completed:"+streaming[1].key,completed[1].key)
+            assertEquals(listOf("结果"),completed.filter{it.event.type=="message.delta"}.map{it.event.text})
+            assertEquals(listOf("先读取","再验证"),completed[1].children.filter{it.event.type=="message.delta"}.map{it.event.text})
+            assertEquals(listOf("read","check"),completed[1].children.flatMap{it.activities}.map{it.itemId})
+            assertEquals(streaming.drop(1).map{it.key},completed[1].children.map{it.key})
             assertEquals(user,completed.last().retryPrompt)
             assertEquals("2026-10-14T00:00:05Z",completed.last().endedAt)
             assertEquals(1,completed.count{it.copyable})
@@ -375,5 +436,14 @@ class NativeInteractionTest {
             ChatEvent(type="user.message",threadId="t",eventId="history:t:3",text="<environment_context>用户引用示例</environment_context>")
         )
         assertEquals(listOf("真实问题","<environment_context>用户引用示例</environment_context>"),nativeTimeline(events,"t").map{it.event.text})
+    }
+    @Test fun settledMessagesNeverKeepStopButtonStuckWithoutRunningActivity(){
+        assertFalse(nativeStuckRunning(listOf(ChatEvent(type="message.delta",threadId="t",text="已完成"))))
+        assertFalse(nativeStuckRunning(listOf(ChatEvent(type="reasoning.summary",threadId="t",text="思考完成"))))
+        assertTrue(nativeStuckRunning(listOf(ChatEvent(type="tool.started",threadId="t",status="running",title="运行中"))))
+        assertFalse(nativeStuckRunning(listOf(
+            ChatEvent(type="tool.started",threadId="t",status="running",title="运行中"),
+            ChatEvent(type="turn.completed",threadId="t",status="completed"),
+        )))
     }
 }

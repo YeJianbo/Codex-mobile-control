@@ -6,6 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
+    <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#fcfcfc" />
     <meta name="referrer" content="no-referrer" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -47,12 +48,14 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='11' fill='%23212c28'/%3E%3Cpath d='m15 12-8 8 8 8m10-16 8 8-8 8m-3-18-4 20' fill='none' stroke='white' stroke-width='2.4'/%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/console/assets/console.css" />
-    <link rel="stylesheet" href="/console/assets/xterm.css" />
-    <link rel="stylesheet" href="/console/assets/katex.css" />
+    <link rel="stylesheet" href="/console/assets/xterm.css" media="print" data-deferred-css="1" />
+    <link rel="stylesheet" href="/console/assets/katex.css" media="print" data-deferred-css="1" />
     <script defer src="/console/assets/xterm.js"></script>
     <script defer src="/console/assets/xterm-fit.js"></script>
     <script type="module" src="/console/assets/console.js"></script>
     <script type="module" src="/console/assets/custom-controls.js"></script>
+    <link rel="stylesheet" href="/console/assets/model-config.css" />
+    <script type="module" src="/console/assets/model-config-render.js"></script>
   </head>
   <body>
     <a class="skip-link" href="#main">跳到主要内容</a>
@@ -90,16 +93,16 @@
       >
       <nav class="sidebar-navigation" aria-label="常用功能">
         <button id="newThreadBtn" class="new-thread" title="新会话 · Ctrl K"><span data-icon="compose"></span>新会话</button>
-        <button id="usageBtn" class="icon-button" aria-label="账号额度" data-tooltip="账号额度" data-icon="chart"></button>
+        <button id="usageBtn" class="icon-button" aria-label="账号与额度" data-tooltip="账号与额度" data-icon="chart"></button>
         <button id="automationsBtn" class="icon-button" aria-label="定时任务" data-tooltip="定时任务" data-icon="clock"></button>
-        <details class="sidebar-toolbox">
-          <summary class="icon-button" aria-label="工具" title="工具"><span data-icon="folder"></span></summary>
-          <nav class="sidebar-tools" aria-label="项目工具">
+        <div class="sidebar-toolbox">
+          <button type="button" id="sidebarToolboxBtn" class="icon-button" aria-label="工具" title="工具" aria-expanded="false" aria-controls="sidebarToolsNav"><span data-icon="folder"></span></button>
+          <nav id="sidebarToolsNav" class="sidebar-tools" aria-label="项目工具" hidden>
             <button data-page="terminal"><span data-icon="terminal"></span>终端</button>
             <button data-page="preview"><span data-icon="globe"></span>浏览器预览</button>
             <button id="cloudSnapshotImportBtn"><span data-icon="file"></span>导入云端快照</button>
           </nav>
-        </details>
+        </div>
       </nav>
       <div class="sidebar-scroll" tabindex="0" aria-label="项目与会话列表">
         <div class="list-heading">
@@ -115,8 +118,9 @@
         <div id="pinnedThreads" class="thread-list"></div>
         <div id="activeGoalsHeading" class="list-heading" hidden><button type="button" class="section-toggle" data-collapse="activeGoals" aria-controls="activeGoals" aria-expanded="true"><span data-icon="chevron-down"></span><span>进行中</span><span class="section-count"></span></button></div>
         <div id="activeGoals" class="thread-list"></div>
-        <div id="inactiveAgentsHeading" class="list-heading" hidden><button type="button" class="section-toggle" data-collapse="inactiveAgents" aria-controls="inactiveAgents" aria-expanded="false"><span data-icon="chevron-down"></span><span>子代理</span><span class="section-count"></span></button></div>
+        <div id="inactiveAgentsHeading" class="list-heading" hidden><button type="button" class="section-toggle" data-collapse="inactiveAgents" aria-controls="inactiveAgents" aria-expanded="false"><span data-icon="chevron-down"></span><span>已结束子代理</span><span class="section-count"></span></button></div>
         <div id="inactiveAgents" class="thread-list" hidden></div>
+        <div id="inactiveAgentsMore" class="thread-list-more" hidden></div>
         <div id="threadMatchesHeading" class="list-heading" hidden><span>正文匹配</span><span id="threadMatchesCount" class="section-count"></span></div>
         <div id="threadMatches" class="thread-list"></div>
         <div class="list-heading recent-heading">
@@ -172,8 +176,7 @@
       <section id="chatPage" class="page chat-page is-empty" aria-label="对话">
         <div id="chatHeader" class="chat-header" hidden>
           <div>
-            <h1 id="threadTitle"></h1>
-            <span id="threadMeta" class="muted"></span>
+            <div class="thread-title-row"><h1 id="threadTitle"></h1><span id="threadDesktopTag" class="thread-source-tag" hidden>桌面</span><span id="threadMeta" class="muted"></span></div>
           </div>
           <div class="chat-header-actions">
           <button id="conversationParentBack" class="icon-button" type="button" aria-label="返回上级会话" title="返回上级会话" data-icon="arrow-left" hidden></button>
@@ -264,7 +267,7 @@
         hidden
       >
         <div class="page-heading">
-          <div><h1>文件与改动</h1></div>
+          <div><h2>文件与改动</h2></div>
           <select
             id="filesProject"
             class="project-select"
@@ -348,7 +351,7 @@
         hidden
       >
         <div class="page-heading">
-          <div><h1>终端</h1></div>
+          <div><h2>终端</h2></div>
           <select
             id="terminalProject"
             class="project-select"
@@ -407,7 +410,7 @@
         hidden
       >
         <div class="page-heading">
-          <div><h1>浏览器预览</h1></div>
+          <div><h2>浏览器预览</h2></div>
         </div>
         <form id="previewForm" class="preview-address">
           <span data-icon="globe"></span
@@ -436,49 +439,29 @@
         hidden
       >
         <div class="page-heading">
-          <div><h1>设置</h1></div>
+          <div><h2>设置</h2></div>
           <button id="saveSettingsBtn" class="button">保存设置</button>
         </div>
         <section id="settingsLoadStatus" class="settings-section" role="status" hidden><p id="settingsLoadMessage" class="muted"></p><button id="retrySettings" class="button secondary compact" type="button">重新读取</button></section>
-        <div class="settings-grid">
-          <div class="settings-main">
-            <section id="desktopModelAccounts" class="settings-section">
-              <div class="section-heading"><span data-icon="spark"></span><div><h2>模型账户</h2><p>填写 DeepSeek Harness、Hermes 的服务地址、API Key 和模型。</p></div></div>
-              <a class="button secondary compact" href="/manage/#modelAccounts" target="_blank" rel="noopener noreferrer">打开服务配置</a>
-            </section>
-            <section class="settings-section"><h2>外观</h2><div class="theme-options" role="group" aria-label="外观"><button type="button" data-theme-choice="system">跟随系统</button><button type="button" data-theme-choice="light">浅色</button><button type="button" data-theme-choice="dark">深色</button></div>
-              <label class="switch-row"
-                ><span
-                  >桌面通知<small
-                    >网页切到后台时，审批请求与任务完成发送系统通知</small
-                  ></span
-                ><input
-                  type="checkbox"
-                  id="desktopNotify"
-                  role="switch" /></label
-            ></section>
-            <section class="settings-section"><h2>助手显示</h2><div id="harnessVisibility" role="group" aria-label="显示的助手"></div></section>
-            <section class="settings-section" id="customAcpSettings">
-              <h2>自定义 ACP 助手</h2>
-              <div id="customAcpList"></div>
-              <form id="customAcpForm" class="form-grid">
-                <label>标识<input name="id" required pattern="[a-z][a-z0-9_]{0,31}" placeholder="例如 myagent"></label>
-                <label>名称<input name="name" required maxlength="80"></label>
-                <label>可执行文件绝对路径<input name="command" required maxlength="1024"></label>
-                <label>启动参数（每行一个）<textarea name="args" rows="3"></textarea></label>
-                <button class="button" type="submit">保存助手</button>
-                <button class="button secondary" type="button" id="customAcpClear">清空</button>
-              </form>
-              <p id="customAcpStatus" role="status" class="muted"></p>
-            </section>
-            <section class="settings-section">
-              <div class="section-heading">
-                <span data-icon="spark"></span>
-                <div>
-                  <h2>模型与推理</h2>
-                  <p>与电脑上的 Codex 使用同一份模型列表。</p>
-                </div>
-              </div>
+        <div class="settings-layout">
+          <nav class="settings-nav" aria-label="设置分组">
+            <button type="button" data-settings-nav="sec-model">模型</button>
+            <button type="button" data-settings-nav="sec-appearance">外观</button>
+            <button type="button" data-settings-nav="sec-assistants">助手</button>
+            <button type="button" data-settings-nav="sec-pi-providers">Pi 供应商</button>
+            <button type="button" data-settings-nav="customAcpSettings">自定义 ACP</button>
+            <button type="button" data-settings-nav="sec-permissions">权限</button>
+            <button type="button" data-settings-nav="sec-public">公网访问</button>
+            <button type="button" data-settings-nav="sec-projects">项目目录</button>
+            <button type="button" data-settings-nav="sec-storage">会话与存储</button>
+            <button type="button" data-settings-nav="sec-management">后台管理</button>
+            <button type="button" data-settings-nav="sec-desktop">电脑端</button>
+            <button type="button" data-settings-nav="sec-connection">连接管理</button>
+            <button type="button" data-settings-nav="sec-raw">完整配置</button>
+          </nav>
+          <div class="settings-content">
+            <section class="settings-section" id="sec-model">
+              <div class="section-heading"><h2>模型</h2><a class="button secondary compact" href="/manage/#modelAccounts" target="_blank" rel="noopener noreferrer">打开服务配置</a></div>
               <div class="form-grid">
                 <label
                   >默认模型<select id="settingModel" aria-label="默认模型"><option value="">加载模型列表…</option></select></label
@@ -503,14 +486,70 @@
                 /></label>
               </div>
             </section>
-            <section class="settings-section">
+            <section class="settings-section" id="sec-appearance">
+              <div class="section-heading"><h2>外观</h2></div>
+              <div class="theme-options" role="group" aria-label="外观"><button type="button" data-theme-choice="system">跟随系统</button><button type="button" data-theme-choice="light">浅色</button><button type="button" data-theme-choice="dark">深色</button></div>
+              <label class="switch-row"
+                ><span
+                  >桌面通知<small
+                    >网页切到后台时，审批请求与任务完成发送系统通知</small
+                  ></span
+                ><input
+                  type="checkbox"
+                  id="desktopNotify"
+                  role="switch" /></label
+            ></section>
+            <section class="settings-section" id="sec-assistants">
+              <div class="section-heading"><h2>助手</h2></div>
+              <div id="harnessVisibility" role="group" aria-label="显示的助手"></div>
+            </section>
+            <section class="settings-section" id="sec-pi-providers">
               <div class="section-heading">
-                <span data-icon="shield"></span>
-                <div>
-                  <h2>执行与权限</h2>
-                  <p id="approvalSummary">设置任务执行时的审批方式。</p>
-                </div>
+                <h2>Pi 供应商与模型</h2>
+                <button id="piProviderAdd" class="button secondary compact" type="button">新增供应商</button>
               </div>
+              <p class="muted" id="piProviderStatus">正在读取 Pi 配置…</p>
+              <div id="piProviderList" class="pi-provider-list"></div>
+              <form id="piProviderForm" class="pi-provider-form" hidden>
+                <h3 id="piProviderFormTitle">新增供应商</h3>
+                <div class="form-grid">
+                  <label>标识（用于 pi::标识/模型）<input id="piProviderId" autocomplete="off" spellcheck="false" required /></label>
+                  <label>显示名称<input id="piProviderName" autocomplete="off" /></label>
+                  <label>接口地址<input id="piProviderBaseUrl" autocomplete="off" spellcheck="false" placeholder="https://example.com/v1" required /></label>
+                  <label>接口协议<select id="piProviderApi">
+                    <option value="openai-completions">openai-completions</option>
+                    <option value="openai-responses">openai-responses</option>
+                    <option value="anthropic-messages">anthropic-messages</option>
+                    <option value="google-generative-ai">google-generative-ai</option>
+                    <option value="mistral-conversations">mistral-conversations</option>
+                  </select></label>
+                  <label>API Key（留空则沿用现有凭据）<input id="piProviderApiKey" type="password" autocomplete="new-password" /></label>
+                </div>
+                <h4>模型</h4>
+                <div id="piProviderModels" class="pi-model-rows"></div>
+                <button id="piProviderModelAdd" class="button secondary compact" type="button">添加模型</button>
+                <div class="pi-provider-actions">
+                  <button id="piProviderSave" class="button" type="submit">保存</button>
+                  <button id="piProviderCancel" class="button secondary" type="button">取消</button>
+                </div>
+              </form>
+            </section>
+            <section class="settings-section" id="customAcpSettings">
+              <div class="section-heading"><h2>自定义 ACP 助手</h2></div>
+              <div id="customAcpList"></div>
+              <form id="customAcpForm" class="form-grid">
+                <label>标识<input name="id" required pattern="[a-z][a-z0-9_]{0,31}" placeholder="例如 myagent"></label>
+                <label>名称<input name="name" required maxlength="80"></label>
+                <label>可执行文件绝对路径<input name="command" required maxlength="1024"></label>
+                <label>启动参数（每行一个）<textarea name="args" rows="3"></textarea></label>
+                <button class="button" type="submit">保存助手</button>
+                <button class="button secondary" type="button" id="customAcpClear">清空</button>
+              </form>
+              <p id="customAcpStatus" role="status" class="muted"></p>
+            </section>
+            <section class="settings-section" id="sec-permissions">
+              <div class="section-heading"><h2>执行与权限</h2></div>
+              <p id="approvalSummary" class="settings-summary muted"></p>
               <div class="form-grid">
                 <label
                   >审批策略<select id="settingApproval">
@@ -540,7 +579,6 @@
                   role="switch" /></label
               >
               <label class="switch-row"><span>模型繁忙自动重试<small>Codex、ZCode 模型繁忙时递增等待并持续重试，可随时停止或关闭</small></span><input type="checkbox" id="settingCapacityRetry" role="switch" /></label>
-              <details class="settings-section"><summary>助手公网访问</summary><div id="harnessPublicAccess"></div></details>
               <label class="switch-row"
                 ><span
                   >允许工作区访问网络<small
@@ -558,13 +596,13 @@
                 ><input type="checkbox" id="settingStorage" role="switch"
               /></label>
             </section>
-            <section class="settings-section">
+            <section class="settings-section" id="sec-public">
+              <div class="section-heading"><h2>公网访问</h2></div>
+              <div id="harnessPublicAccess"></div>
+            </section>
+            <section class="settings-section" id="sec-projects">
               <div class="section-heading">
-                <span data-icon="folder"></span>
-                <div>
-                  <h2>项目目录</h2>
-                  <p>手机与网页可操作的电脑端目录。</p>
-                </div>
+                <h2>项目目录</h2>
                 <button
                   id="settingsAddProject"
                   class="icon-button"
@@ -574,34 +612,19 @@
               </div>
               <div id="projectRoots"></div>
             </section>
-            <details class="settings-section">
-              <summary>完整配置 <span class="muted">config.toml</span></summary>
-              <p class="muted" id="configPath"></p>
-              <textarea
-                id="rawConfig"
-                class="code-input"
-                spellcheck="false"
-                aria-label="完整 Codex 配置"
-              ></textarea
-              ><button id="saveRawBtn" class="button compact">
-                保存完整配置
-              </button>
-            </details>
-          </div>
-          <div class="settings-side">
-            <section class="settings-section">
-              <div class="section-heading"><span data-icon="folder"></span><h2>会话与存储</h2></div>
+            <section class="settings-section" id="sec-storage">
+              <div class="section-heading"><h2>会话与存储</h2></div>
               <div class="button-row">
                 <button id="archivedThreadsBtn" class="button secondary compact">已归档会话</button>
                 <button id="uploadStorageBtn" class="button secondary compact">存储与缓存</button>
               </div>
             </section>
-            <section class="settings-section management-shortcuts"><div class="section-heading"><span data-icon="settings"></span><h2>后台管理</h2><button id="managementBtn" class="icon-button" aria-label="打开后台管理" data-icon="arrow-up-right"></button></div><div class="button-row"><button id="pairStartBtn" class="button secondary compact" data-management-page="access">网关与手机绑定</button><button class="button secondary compact" data-management-page="channels">QQ / 微信</button><button class="button secondary compact" data-management-page="accounts">账号管理</button></div></section>
-            <section class="settings-section">
-              <div class="section-heading">
-                <span data-icon="monitor"></span>
-                <h2>电脑端</h2>
-              </div>
+            <section class="settings-section management-shortcuts" id="sec-management">
+              <div class="section-heading"><h2>后台管理</h2><button id="managementBtn" class="icon-button" aria-label="打开后台管理" data-icon="arrow-up-right"></button></div>
+              <div class="button-row"><button id="pairStartBtn" class="button secondary compact" data-management-page="access">网关与手机绑定</button><button class="button secondary compact" data-management-page="channels">QQ / 微信</button><button class="button secondary compact" data-management-page="accounts">账号管理</button><button class="button secondary compact" data-management-page="usage">额度记录</button><button class="button secondary compact" data-management-page="harnesses">运行状态</button></div>
+            </section>
+            <section class="settings-section" id="sec-desktop">
+              <div class="section-heading"><h2>电脑端</h2></div>
               <div id="codexStatus" class="service-status">
                 连接后读取运行状态
               </div>
@@ -616,18 +639,29 @@
               </button>
               <p id="upgradeStatus" class="muted"></p>
             </section>
-
-            <section class="settings-section">
-              <div class="section-heading">
-                <span data-icon="lock"></span>
-                <h2>连接管理</h2>
+            <section class="settings-section" id="sec-connection">
+              <div class="section-heading"><h2>连接管理</h2></div>
+              <div class="button-row">
+                <button id="rotateTokenBtn" class="text-button">
+                  轮换当前 Token</button
+                ><button id="disconnectBtn" class="text-button danger-text">
+                  断开连接
+                </button>
               </div>
-              <button id="rotateTokenBtn" class="text-button">
-                轮换当前 Token</button
-              ><button id="disconnectBtn" class="text-button danger-text">
-                断开连接
-              </button>
             </section>
+            <details class="settings-section" id="sec-raw">
+              <summary>完整配置 <span class="muted">config.toml</span></summary>
+              <p class="muted" id="configPath"></p>
+              <textarea
+                id="rawConfig"
+                class="code-input"
+                spellcheck="false"
+                aria-label="完整 Codex 配置"
+              ></textarea
+              ><button id="saveRawBtn" class="button compact">
+                保存完整配置
+              </button>
+            </details>
           </div>
         </div>
       </section>

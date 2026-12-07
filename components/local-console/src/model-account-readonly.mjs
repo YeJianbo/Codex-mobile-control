@@ -3,11 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {agyCliIsolation,agyCliProfile} from './agy-cli-profile.mjs';
 
 const home=os.homedir();
 function executable(name,extras=[]){return [...extras,...(process.env.PATH||'').split(path.delimiter).map(dir=>path.join(dir,name+'.exe'))].find(file=>fs.existsSync(file));}
-function jsonCommand(file,args,timeoutMs=30000){return new Promise((resolve,reject)=>{
-  const child=spawn(file,args,{windowsHide:true,stdio:['ignore','pipe','pipe']});let output='',done=false;
+function jsonCommand(file,args,timeoutMs=30000,env){return new Promise((resolve,reject)=>{
+  const child=spawn(file,args,env?{windowsHide:true,env,stdio:['ignore','pipe','pipe']}:{windowsHide:true,stdio:['ignore','pipe','pipe']});let output='',done=false;
   const finish=(error,value)=>{if(done)return;done=true;clearTimeout(timer);error?reject(error):resolve(value);};
   const timer=setTimeout(()=>{child.kill();finish(new Error('读取超时'));},timeoutMs);
   child.stdout.on('data',chunk=>{output+=chunk;if(output.length>131072){child.kill();finish(new Error('响应过大'));}});
@@ -18,30 +19,46 @@ function jsonCommand(file,args,timeoutMs=30000){return new Promise((resolve,reje
 const text=value=>typeof value==='string'?value.slice(0,200):null;
 export class ReadonlyModelAccounts{
   agySnapshot=null;
+  agyDesktopSnapshot=null;
   cached=null;at=0;pending=null;
   async list(){
     if(this.cached&&Date.now()-this.at<60000)return this.cached;
     if(this.pending)return this.pending;
     this.pending=Promise.all([this.agy(),this.claude(),this.grok()]).then(rows=>{this.cached=rows;this.at=Date.now();return rows;}).finally(()=>{this.pending=null;});return this.pending;
   }
-  async agy(){
+  async agy(model){
     const file=executable('agy',[path.join(home,'AppData','Local','agy','bin','agy.exe')]);
     const row={app:'agy',name:'AGY / Antigravity',readOnly:true,installed:!!file,configured:false,status:'未安装',windows:[]};
     if(!file)return row;
+    // 隔离启用时 /usage 必须用 CLI 隔离环境读取：额度属于 CLI 账号，
+    // 不能扣 CLI 账号却显示桌面 keyring 账号的额度。
+    let environment;
+    try{
+      const isolation=model===undefined?agyCliProfile():agyCliIsolation(model);
+      if(model===undefined&&isolation.active){
+        const [cli,desktop]=await Promise.all([this.agy('cli'),this.agy('antigravity::desktop/')]);return {...cli,desktop};
+      }
+      environment=isolation.active?{...process.env,...isolation.environment}:undefined;
+    }
+    catch(error){row.status='AGY CLI 隔离配置无效';row.note=text(error.message);return row;}
     try{
       // Only this verified built-in command is allowed: it performs zero agent turns.
       const launcher=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../gateway/dist/services/hidden-console-launcher.exe');
       const useLauncher=process.platform==='win32'&&fs.existsSync(launcher);
-      const value=await jsonCommand(useLauncher?launcher:file,[...(useLauncher?[file]:[]),'-p','/usage','--output-format','json'],60000);
+      // The updater's version subprocess can open a Terminal window even under the hidden launcher.
+      const childEnvironment=process.platform==='win32'?{...(environment??process.env),AGY_CLI_DISABLE_AUTO_UPDATE:'true'}:environment;
+      const value=await jsonCommand(useLauncher?launcher:file,[...(useLauncher?[file]:[]),'-p','/usage','--output-format','json'],60000,childEnvironment);
       if(value.status!=='SUCCESS'||value.command?.name!=='usage'||value.num_turns!==0||!Array.isArray(value.command?.data?.groups))throw new Error('无有效额度');
       row.configured=true;row.status='额度可读取';row.updatedAt=new Date().toISOString();
       row.windows=value.command.data.groups.flatMap(group=>(Array.isArray(group.buckets)?group.buckets:[]).flatMap(bucket=>{
         const fraction=bucket.remaining_fraction;if(typeof fraction!=='number'||!Number.isFinite(fraction)||fraction<0||fraction>1)return [];
         return [{name:text(group.name)||'AGY',poolId:text(bucket.id),group:text(group.name),description:text(group.description),window:text(bucket.window),remainingPercent:fraction*100,resetsAt:Number.isFinite(Date.parse(bucket.reset_time))?new Date(bucket.reset_time).toISOString():null}];
-      }));row.note='额度由当前 AGY 登录读取；此接口未提供账号身份。';this.agySnapshot={...row};
+      }));row.note=model==='antigravity::desktop/'?'桌面账号额度':environment?'CLI 账号额度':'当前账号额度';
+      if(model==='antigravity::desktop/')this.agyDesktopSnapshot={...row};else this.agySnapshot={...row};
     }catch(error){
       const reason=error.message==='读取超时'?'AGY 额度查询超过 60 秒，请稍后刷新。':error.message==='无法启动工具'?'无法启动 AGY，请检查安装后刷新。':error.message==='无有效额度'?'AGY 未返回有效的只读额度结果，请稍后刷新。':'AGY 状态响应暂不可读取，请稍后刷新。';
-      if(this.agySnapshot)return {...this.agySnapshot,status:'上次额度 · 待更新',stale:true,note:reason+' 当前保留上次成功读取的额度。'};
+      const snapshot=model==='antigravity::desktop/'?this.agyDesktopSnapshot:this.agySnapshot;
+      if(snapshot)return {...snapshot,status:'上次额度 · 待更新',stale:true,note:reason+' 当前保留上次成功读取的额度。'};
       row.status='额度暂不可读取';row.note=reason;
     }
     return row;

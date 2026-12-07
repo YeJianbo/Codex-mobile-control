@@ -21,7 +21,7 @@ const asPublic=row=>row?{id:row.id,threadId:row.id,workspace:row.workspace,model
 
 export class AssistantEngine {
   constructor({directory,requestModel,models=[],defaultModel='gpt-6.1-sol',maxSteps=16}={}){
-    if(!directory||typeof requestModel!=='function')fail('执行器缺少独立目录或模型请求接口');
+    if(!directory||typeof requestModel!=='function')fail('harness 缺少独立目录或模型请求接口');
     mkdirSync(directory,{recursive:true});this.db=new DatabaseSync(path.join(directory,'assistant.sqlite'));
     this.requestModel=requestModel;this.models=models;this.defaultModel=defaultModel;this.maxSteps=maxSteps;this.live=new Map();this.waiting=new Map();
     this.db.exec(`PRAGMA journal_mode=WAL;
@@ -33,7 +33,7 @@ export class AssistantEngine {
     for(const session of this.db.prepare("SELECT * FROM sessions WHERE state IN ('running','waiting','stopping')").all()){
       const unknown=this.unconfirmedCommands(session.id,true),status=unknown.length?'command_unknown':'interrupted';
       for(const command of unknown)if(command.type!=='command.unconfirmed')this.event(session.id,'command.unconfirmed',{toolId:command.toolId,pid:command.pid,command:command.command,cwd:command.cwd,shell:command.shell});
-      this.state(session.id,status);this.event(session.id,'turn.end',{status,text:unknown.length?'执行器已重启，旧命令可能仍在运行，尚未确认退出。请先核实进程与实际结果；不会自动重放命令。':'执行器已重启，原轮次中断。已保存记录；未确认操作不会自动重放。'});
+      this.state(session.id,status);this.event(session.id,'turn.end',{status,text:unknown.length?'harness 已重启，旧命令可能仍在运行，尚未确认退出。请先核实进程与实际结果；不会自动重放命令。':'harness 已重启，原轮次中断。已保存记录；未确认操作不会自动重放。'});
     }
     this.db.prepare("UPDATE approvals SET status='expired' WHERE status='pending'").run();
   }

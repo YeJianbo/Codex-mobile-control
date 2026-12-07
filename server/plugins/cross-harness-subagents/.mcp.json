@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "codex_mobile_control_subagents": {
+      "type": "stdio",
+      "command": "cmd.exe",
+      "args": ["/d", "/s", "/c", "call", "./launch.cmd"],
+      "cwd": ".",
+      "env_vars": ["CODEX_MCP_NODE_PATH", "CODEX_BROWSER_USE_NODE_PATH", "USERPROFILE", "LOCALAPPDATA"]
+    }
+  }
+}

@@ -84,6 +84,10 @@ test('plain Error from agent host keeps queueable writer classification across t
   const receipts=ledger(path.join(home,'queued.json')),command={type:'turn.start',threadId:'t',requestId:'queued'};
   const plain=Error('任务仍在运行，请将消息加入队列');
   assert.equal(submissionFailureKind(plain),'writer_occupied');assert(isWriterOccupied(plain));
+  // A desktop prompt that started between the idle check and the submit must
+  // read as "busy, retry" — never as a failed turn.
+  const race=Error('A prompt is already running for this session (-32010)');
+  assert.equal(submissionFailureKind(race),'writer_occupied');assert(isWriterOccupied(race));
   await assert.rejects(receipts.run(command,async()=>{throw plain;},()=>{}),isWriterOccupied);
   assert.equal((await receipts.get('queued')).retryAllowed,true);
   await receipts.markQueued('queued','t');assert.equal((await receipts.get('queued')).state,'accepted');

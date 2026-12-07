@@ -55,6 +55,8 @@ internal fun nativeUploadedMime(name:String,mime:String):String {
 }
 
 fun nativeFileEndpoint(state:NativeState,href:String)=nativeFileEndpointForPath(state,nativeOutputLinkPath(href))
+private val nativeMutablePreviewRoutes=Regex("/(?:raw/projects/[^/]+/file|api/projects/[^/]+/file|api/threads/[^/]+/output-file/[^/]+)")
+internal fun nativeMutablePreview(endpoint:String):Boolean=nativeMutablePreviewRoutes.matches(endpoint.substringBefore('?'))
 internal fun nativeWorkspaceFilePath(project:Project,path:String):String =
     nativeLocalFilePath(project.path).trimEnd('/')+"/"+path.replace('\\','/').trimStart('/')
 

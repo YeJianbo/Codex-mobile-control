@@ -15,6 +15,7 @@ test('Windows CMD-owned Claude fixture stops its actual process tree and resumes
  const terminate=async(...args)=>{const r=await execa(...args);diagnostics.push({pid:args[1][1],exitCode:r.exitCode,stderr:r.stderr,stdout:r.stdout});return r};
  const manager=new AgentSessions(store,{publish:event=>events.push(event)},launch,undefined,terminate,async()=>({command:bins.CODEX_MOBILE_CONTROL_CLAUDE_BIN,source:'configured'}));
  manager.models=async()=>[{model:'claude::default'}];
+  manager.pickerSources.set("claude",[{model:'claude::default'}]);
  const wait=async predicate=>{const until=Date.now()+10000;while(Date.now()<until){if(predicate())return;await new Promise(r=>setTimeout(r,25))}throw Error('Fixture condition timed out: '+JSON.stringify(diagnostics))};
  try{
   for(let i=0;i<3;i++){

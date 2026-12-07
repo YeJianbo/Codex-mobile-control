@@ -9,7 +9,27 @@ type Loaders={
   claude:(refresh:boolean)=>Promise<OfficialCatalog>;
   antigravity:(refresh:boolean)=>Promise<OfficialCatalog>;
 };
-const transports:Record<Agent,'app-server'|'acp'>={codex:'app-server',zcode:'app-server',grok:'acp',deepseek:'acp',hermes:'acp',opencode:'acp',claude:'acp',antigravity:'acp',pi:'acp',acp:'acp'};
+const transports:Record<Agent,'app-server'|'acp'>={codex:'app-server',zcode:'app-server',grok:'acp',deepseek:'acp',hermes:'acp',opencode:'acp',claude:'acp',antigravity:'acp',pi:'acp',commandcode:'acp',acp:'acp'};
+// Delegation runs directly by default; capability metadata tells callers which
+// adapters can additionally enforce an explicit read-only or file scope.
+// `usage` is an adapter-class guarantee that the harness reports token usage
+// for a task; custom ACP servers decide their own reporting, so it stays false
+// there instead of promising numbers the adapter cannot guarantee.
+export type AssistantDispatch={available:boolean;reason:string;scope?:'native-readonly'|'tool-gate'|'full-only';roleDelivery?:'task-context';usage?:boolean};
+const dispatchAbility:Record<Agent,AssistantDispatch>={
+  codex:{available:true,reason:'',scope:'native-readonly',usage:true},
+  zcode:{available:true,reason:'',scope:'tool-gate',usage:true},
+  claude:{available:true,reason:'',usage:true},
+  antigravity:{available:true,reason:'',scope:'full-only',usage:true},
+  grok:{available:true,reason:'',usage:true},
+  deepseek:{available:true,reason:'',usage:true},
+  hermes:{available:true,reason:'',usage:true},
+  opencode:{available:true,reason:'',usage:true},
+  pi:{available:true,reason:'',scope:'full-only',usage:false},
+  commandcode:{available:true,reason:'',scope:'full-only',usage:true},
+  acp:{available:true,reason:'',scope:'full-only',usage:false},
+};
+export function assistantDispatch(agent:Agent):AssistantDispatch{return {scope:'tool-gate',roleDelivery:'task-context',...dispatchAbility[agent]};}
 
 class CatalogSource<T>{
   value?:T;
@@ -75,9 +95,17 @@ export class AssistantModelCatalog{
       ...(this.claude.value?.models??[]),...(this.antigravity.value?.models??[]),
     ].map(model=>{
       const harness=modelAgent(model.model),backend=backends.find(row=>row.agent===harness);
-      return {...model,harness,executor:'gateway',transport:transports[harness],available:harness==='codex'?!this.native.error:backend?.available===true,unavailableReason:harness==='codex'?this.native.error:backend?.reason||''};
+      return {...model,harness,executor:'gateway',transport:transports[harness],available:harness==='codex'?!this.native.error:backend?.available===true,unavailableReason:harness==='codex'?this.native.error:backend?.reason||'',dispatch:assistantDispatch(harness)};
     });
     const defaultModel=['gpt-6.1-sol','gpt-6-sol'].find(id=>models.some(model=>model.model===id&&model.available))||models.find(model=>model.harness==='codex'&&model.available&&/sol/i.test(model.model))?.model||null;
-    return {models,backends,defaultModel,loading:pendingSources.length>0,pendingSources};
+    // Preserve native AGY discovery for the explicit delegation endpoint. The
+    // ordinary assistant catalog keeps its existing official ACP semantics.
+    const nativeAgyModels=(this.external.value?.models??[]).flatMap(model=>{
+      if(modelAgent(model.model)!=='antigravity'||model.model.startsWith('antigravity::acp/'))return [];
+      const desktop=model.model.startsWith('antigravity::desktop/'),agent=desktop?'agy-desktop':'antigravity';
+      const available=!this.external.error&&(desktop||this.external.value?.backends.some(backend=>backend.agent==='antigravity'&&backend.available)===true);
+      return [{...model,harness:agent,available,unavailableReason:available?'':this.external.error||(desktop?'Antigravity 模型目录尚未就绪':'Antigravity Cli 当前不可用'),dispatch:assistantDispatch('antigravity')}];
+    });
+    return {models,backends,defaultModel,nativeAgyModels,loading:pendingSources.length>0,pendingSources};
   }
 }

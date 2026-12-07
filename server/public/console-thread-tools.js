@@ -1,4 +1,5 @@
-import {mergeEvents,conversationBlocks,groupToolActivity,activitySummary,requestId} from './console-core.js';
+import {mergeEvents,conversationBlocks,groupToolActivity,activitySummary,activityEntries,dshActivityModel,requestId} from './console-core.js';
+import {renderProcessBody} from './console-process.js';
 
 export function reconcileSideSnapshot(history,live){
   const item=event=>JSON.stringify([event.type,event.turnId,event.itemId]);
@@ -14,7 +15,7 @@ export function reconcileSideSnapshot(history,live){
 
 // A side conversation owns its reader and draft. Hiding it releases the stream,
 // while only an explicit end closes the ephemeral backend thread.
-export function createThreadTools({api,getState,openThread,refreshThreads,markdownNode,el,button,iconNode}){
+export function createThreadTools({api,getState,openThread,refreshThreads,markdownNode,el,button,iconNode,diffCode,copy,openOutputFile}){
   const path=id=>`/api/threads/${encodeURIComponent(id)}`;
   let side=null,sideDialog=null,socket=null,reconnect=null,paintTimer=null,pendingTimer=null;
   const current=owner=>side===owner&&getState().generation===owner.generation;
@@ -59,14 +60,28 @@ export function createThreadTools({api,getState,openThread,refreshThreads,markdo
     owner.status.textContent=socket?.readyState===WebSocket.OPEN?(owner.pending?'正在确认发送':owner.running?'正在处理':'已连接'):
       !owner.error.hidden?(owner.id?'尚未连接':'创建失败'):'正在连接…';
   }
-  function appendBlock(block,owner){
+  function appendBlock(block,owner,open=new Set()){
+    const restore=node=>node.querySelectorAll('details').forEach(d=>{if(open.has(d.dataset.activityKey||d.querySelector('summary')?.textContent))d.open=true;});
     const node=el('article','side-message '+(block.type==='user.message'?'side-user':''));
-    if(block.children?.length||block.activities?.length||['reasoning.summary','context.compaction'].includes(block.type)){
+    if(block.type==='activity.group'){
+      const fold=el('details','side-activity dsh-process-root'),summary=el('summary',null,activitySummary(block.activities||[]));
+      fold.dataset.activityKey=block.eventId||block.itemId||block.type;fold.append(summary);let mounted=false;
+      fold.addEventListener('toggle',()=>{
+        if(!fold.open||mounted)return;mounted=true;
+        for(const entry of activityEntries(block.activities||[],{includeDetails:false})){
+          const model=dshActivityModel(entry,{includeDetails:false,running:owner.running}),row=el('details','dsh-tool-root'),head=el('summary','dsh-disclosure-row');
+          row.dataset.state=model.state;row.dataset.activityKey=entry.key;head.append(el('span','dsh-disclosure-title',model.title),el('span','dsh-tool-summary',model.summary));row.append(head);let loaded=false;
+          row.addEventListener('toggle',()=>{if(!row.open||loaded)return;loaded=true;
+            row.append(renderProcessBody(dshActivityModel(entry,{running:owner.running}),{el,button,markdownNode,diffCode,copy,onOpenFile:openOutputFile,onOpenThread:async childId=>{await refreshThreads();const thread=getState().threads?.find(row=>row.id===childId);if(!thread)throw Error('子会话暂不可用');await openThread(thread);}}));restore(row);
+          });fold.append(row);if(open.has(entry.key))row.open=true;
+        }
+      });node.append(fold);
+    }else if(block.children?.length||block.activities?.length||['reasoning.summary','context.compaction','plan.updated'].includes(block.type)){
       const fold=el('details','side-activity'),summary=el('summary',null,block.title||({'reasoning.summary':'思考过程','context.compaction':'上下文已压缩','files.summary':'已更改'})[block.type]||activitySummary(block.activities||[])||'操作');
       let mounted=false;fold.append(summary);
       fold.addEventListener('toggle',()=>{
         if(!fold.open||mounted)return;mounted=true;
-        for(const child of block.children||block.activities||[{...block,children:null,activities:null,type:'message.delta'}])fold.append(appendBlock(child,owner));
+        for(const child of block.children||block.activities||[{...block,children:null,activities:null,type:'message.delta'}])fold.append(appendBlock(child,owner,open));restore(fold);
       });node.append(fold);
     }else if(block.type==='approval.requested'){
       if(owner.events.some(event=>event.type==='approval.resolved'&&event.approvalId===block.approvalId))return node;
@@ -93,7 +108,7 @@ export function createThreadTools({api,getState,openThread,refreshThreads,markdo
         },'button secondary compact'));
       }
     }else node.append(markdownNode(block.text||block.detail||block.title||''));
-    return node;
+    restore(node);return node;
   }
   function resolveApproval(owner,id){if(!current(owner))return;owner.events=mergeEvents(owner.events,[{type:'approval.resolved',threadId:owner.id,approvalId:id,eventId:requestId()}]);owner.nodes.clear();paint(owner);}
   function paint(owner){
@@ -104,12 +119,11 @@ export function createThreadTools({api,getState,openThread,refreshThreads,markdo
     owner.empty.hidden=blocks.length>0||!owner.error.hidden;
     const kept=new Set();let previous=null;
     blocks.forEach((block,index)=>{
-      const key=block.eventId||block.itemId||`${block.type}:${index}`,signature=JSON.stringify(block);kept.add(key);
+      const key=block.eventId||block.itemId||`${block.type}:${index}`,signature=JSON.stringify([owner.running,block]);kept.add(key);
       let saved=owner.nodes.get(key);
       if(!saved||saved.signature!==signature){
-        const node=appendBlock(block,owner);
-        const open=saved?[...saved.node.querySelectorAll('details')].filter(d=>d.open).map(d=>d.querySelector('summary')?.textContent):[];
-        node.querySelectorAll('details').forEach(d=>{if(open.includes(d.querySelector('summary')?.textContent))d.open=true;});
+        const open=new Set(saved?[...saved.node.querySelectorAll('details')].filter(d=>d.open).map(d=>d.dataset.activityKey||d.querySelector('summary')?.textContent):[]);
+        const node=appendBlock(block,owner,open);
         saved?.node.replaceWith(node);saved={node,signature};owner.nodes.set(key,saved);
       }
       const next=previous?previous.nextSibling:owner.messages.firstChild;
@@ -149,7 +163,7 @@ export function createThreadTools({api,getState,openThread,refreshThreads,markdo
     if(sideDialog?.open){sideDialog.focus();return;}
     const state=getState();if(side&&!current(side)){side=null;disconnect();}
     const dialog=shell('侧聊','side-chat-dialog',false);sideDialog=dialog;
-    const error=el('div','side-error'),messages=el('div','side-messages'),input=el('textarea','side-input');error.hidden=true;input.rows=1;input.placeholder='描述任务…';input.setAttribute('aria-label','侧聊消息');
+    const error=el('div','side-error'),messages=el('div','side-messages dsh-flow'),input=el('textarea','side-input');error.hidden=true;input.rows=1;input.placeholder='描述任务…';input.setAttribute('aria-label','侧聊消息');
     const status=el('span','side-status'),actions=el('div','side-actions');
     const owner=side??{parent:state.threadId,id:'',generation:state.generation,events:[],nodes:new Map(),pending:null,running:false,answers:{},draft:''};side=owner;
     const empty=el('div','side-empty');empty.append(iconNode('chat'),el('strong',null,'开始侧聊'),el('p',null,'沿用当前会话的上下文'));messages.append(empty);
@@ -249,7 +263,59 @@ export function createThreadTools({api,getState,openThread,refreshThreads,markdo
   function menuItems(){
     const state=getState(),enabled=name=>state.capabilities.includes(name);
     const codex=state.threadId&&state.harness==='codex';
-    return [...(codex&&enabled('thread-side-chat')?[[side?.id?'打开侧聊':'发起侧聊',showSide]]:[]),...(codex&&enabled('thread-fork')?[['创建会话分支',()=>fork()]]:[]),...(codex&&enabled('codex-background-terminals')?[['后台终端',terminals]]:[]),...(codex&&enabled('codex-review')?[['审阅',review]]:[]),...(enabled('desktop-browser')?[['电脑浏览器',browser]]:[])];
+    const pi=state.threadId&&state.harness==='pi';
+    return [...(codex&&enabled('thread-side-chat')?[[side?.id?'打开侧聊':'发起侧聊',showSide]]:[]),...(codex&&enabled('thread-fork')?[['创建会话分支',()=>fork()]]:[]),
+      ...(pi?[['会话分支树',showBranchTree]]:[]),
+      ...(codex&&enabled('codex-background-terminals')?[['后台终端',terminals]]:[]),...(codex&&enabled('codex-review')?[['审阅',review]]:[]),...(enabled('desktop-browser')?[['电脑浏览器',browser]]:[])];
   }
-  return {menuItems,fork};
+  // Pi conversations branch from Pi's own session entries. The tree lists what
+  // the native session file holds (user + assistant messages, append order);
+  // picking one forks the conversation there and opens the new thread.
+  async function showBranchTree(){
+    const id=getState().threadId,generation=getState().generation;
+    if(!id)return;
+    const dialog=shell('会话分支树','branch-tree-dialog');
+    // Not the side-error class: report() would replace arbitrary fork errors
+    // with the side-chat headline. Here the raw error is the message.
+    const error=el('p','branch-error'),hint=el('p','muted','正在读取会话消息…'),list=el('div','branch-entries');
+    dialog.querySelector('.modal-heading').after(error,hint,list);
+    const busy=ref=>{list.querySelectorAll('button').forEach(node=>{node.disabled=true;if(node===ref)node.textContent='正在创建分支…';});};
+    const ready=()=>{list.querySelectorAll('button').forEach(node=>{node.disabled=false;node.textContent='从此分支';});};
+    const row=entry=>{
+      const item=el('div','branch-entry'),main=el('div','branch-entry-main');
+      main.append(el('span','branch-role '+(entry.role==='user'?'user':'assistant'),entry.role==='user'?'用户':'助手'));
+      const text=(entry.text||'').replace(/\s+/g,' ').trim().slice(0,160);
+      main.append(el('span','branch-text',text||'（无文本内容）'));
+      if(entry.timestamp){const time=el('time','branch-time');time.dateTime=entry.timestamp;time.textContent=new Date(entry.timestamp).toLocaleString();main.append(time);}
+      const act=button('从此分支',async()=>{
+        busy(act);
+        try{
+          const result=await api(path(id)+'/fork',{method:'POST',body:{ephemeral:false,lastTurnId:entry.id}});
+          // The fork exists even if the user navigated away meanwhile: close
+          // the dialog either way instead of leaving the row stuck on busy.
+          dialog.close();
+          if(generation!==getState().generation)return;
+          await refreshThreads();
+          await openThread(result.thread);
+        }catch(forkError){
+          if(dialog.isConnected){report(error,forkError);ready();}
+        }
+      },'button secondary compact');
+      item.append(main,act);
+      return item;
+    };
+    try{
+      const result=await api(path(id)+'/branch-entries');
+      if(!dialog.isConnected||generation!==getState().generation)return;
+      const entries=result.entries||[];
+      hint.hidden=true;
+      if(!entries.length){list.append(el('p','muted','该会话还没有可分支的消息'));return;}
+      list.replaceChildren(...entries.map(row));
+    }catch(loadError){
+      hint.hidden=true;
+      report(error,loadError);
+      list.append(el('p','muted','读取失败，可关闭后重试'));
+    }
+  }
+  return {menuItems,fork,showBranchTree};
 }

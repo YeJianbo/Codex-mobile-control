@@ -16,6 +16,8 @@ object Rfb {
     /** Blocks until the screen changes. Returns its size as `w shl 16 or h`. */
     external fun waitFrame(h: Long): Int
 
+    external fun refresh(h: Long)
+
     /** What the last update changed, as opaque ARGB; everything when [full]. */
     external fun copy(h: Long, px: IntArray, full: Boolean)
 

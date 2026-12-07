@@ -5,13 +5,13 @@ import org.junit.Test
 import java.net.URLDecoder
 
 class NativeFileCitationTest{
-    private val directive=":codex-file-citation{path=\"D:/codex/project/skill/output/墨尔本 航班_%20#最终.xlsx\" artifact_kind=\"workbook\" purpose=\"output\"}"
+    private val directive=":codex-file-citation{path=\"D:/TestWorkspaces/Example/skill/output/墨尔本 航班_%20#最终.xlsx\" artifact_kind=\"workbook\" purpose=\"output\"}"
 
     @Test fun workbookBecomesAFileLinkInTheAnswerAndCopyText(){
         val rendered=nativeAnswerText("已改好。\n\n$directive")
         assertTrue(rendered.startsWith("已改好。\n\n[墨尔本 航班\\_%20#最终.xlsx](<"))
         val target=rendered.substringAfter("(<").substringBefore(">)")
-        assertEquals("D:/codex/project/skill/output/墨尔本 航班_%20#最终.xlsx",URLDecoder.decode(target,"UTF-8"))
+        assertEquals("D:/TestWorkspaces/Example/skill/output/墨尔本 航班_%20#最终.xlsx",URLDecoder.decode(target,"UTF-8"))
         assertFalse(rendered.contains("artifact_kind"));assertFalse(rendered.contains("codex-file-citation"))
     }
     @Test fun literalExamplesAndIncompleteOrNonlocalReferencesStayLiteral(){
@@ -26,5 +26,10 @@ class NativeFileCitationTest{
         assertTrue(rendered.startsWith("[查看 PDF](<D:/report.pdf>)\n\n"))
         assertEquals(2,Regex("\\[墨尔本").findAll(rendered).count())
         assertEquals(rendered,nativeFileCitationMarkdown(rendered))
+    }
+    @Test fun windowsDotDirectoriesSurviveMarkdownBackslashEscaping(){
+        val text="[AGENTS.md](C:\\Users\\TestUser\\.dsh\\AGENTS.md)"
+        val repairs=nativeMarkdownWindowsLinkRepairs(text)
+        assertEquals("C:/Users/TestUser/.dsh/AGENTS.md",repairs["C:\\Users\\TestUser.dsh\\AGENTS.md"])
     }
 }

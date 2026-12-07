@@ -1,7 +1,7 @@
 import fs from 'node:fs';import path from 'node:path';import {DatabaseSync} from 'node:sqlite';import {Worker} from 'node:worker_threads';
 import {calendarRange,normalizeAnalyticsTier} from './analytics-core.mjs';import {tokenSpeedStats} from './token-speed.mjs';
 
-export function nativeSpeedDb(file){const db=new DatabaseSync(file);db.exec(`PRAGMA journal_mode=WAL;PRAGMA busy_timeout=1000;
+export function nativeSpeedDb(file){const db=new DatabaseSync(file);db.exec(`PRAGMA journal_mode=WAL;PRAGMA journal_size_limit=16777216;PRAGMA busy_timeout=1000;
 CREATE TABLE IF NOT EXISTS items(session TEXT,item TEXT,turn_id TEXT,model TEXT,start_ms INTEGER,end_ms INTEGER,tokens INTEGER,characters INTEGER,reason TEXT,PRIMARY KEY(session,item));
 CREATE INDEX IF NOT EXISTS items_end ON items(end_ms);
 CREATE TABLE IF NOT EXISTS cursors(session TEXT PRIMARY KEY,ordinal INTEGER);
@@ -49,23 +49,85 @@ function sourceStamp(home,analyticsFile){
   files.push(analyticsFile,analyticsFile+'-wal');
   return JSON.stringify(files.sort().map(file=>{try{const stat=fs.statSync(file);return stat.size===0&&file.endsWith('-wal')?[file,null]:[file,stat.size,stat.mtimeMs];}catch(e){if(e.code==='ENOENT')return [file,null];throw e;}}));
 }
+export function nativeSessionGroups(home){
+  const groups=new Map(),uuid=/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+  const name=fs.readdirSync(home).filter(n=>/^state_\d+\.sqlite$/.test(n)).sort((a,b)=>Number(b.match(/_(\d+)\.sqlite$/)[1])-Number(a.match(/_(\d+)\.sqlite$/)[1]))[0];
+  if(!name)return groups;
+  const db=new DatabaseSync(path.join(home,name),{readOnly:true});
+  try{
+    for(const row of db.prepare('SELECT id,rollout_path FROM threads').iterate()){
+      if(typeof row.rollout_path!=='string')continue;
+      const ids=[...new Set(path.basename(row.rollout_path).match(uuid)||[])];
+      if(ids.length<2||!ids.includes(row.id))continue;
+      const merged=new Set(ids);
+      for(const id of ids)for(const other of groups.get(id)||[])merged.add(other);
+      for(const id of merged)groups.set(id,merged);
+    }
+  }finally{db.close();}
+  return groups;
+}
+export function modelSpeedGroups(result){
+  return {groups:result.groups.map(({model,provider,outputTokens,durationMs})=>({model,provider,outputTokens,durationMs}))};
+}
 export class NativeSpeedService{
-  constructor(home,dir){this.home=home;this.dir=dir;fs.mkdirSync(dir,{recursive:true});this.file=path.join(dir,'native-speed.sqlite');this.db=nativeSpeedDb(this.file);this.worker=null;this.progress={running:false};this.lastStarted=0;this.closed=false;this.summaryCache=new Map();}
-  start(force=false){if(this.closed||this.worker||!force&&Date.now()-this.lastStarted<30000)return;this.lastStarted=Date.now();const analyticsFile=path.join(this.dir,'analytics','activity.sqlite'),stamp=sourceStamp(this.home,analyticsFile);if(!force&&stamp===this.lastSourceStamp)return;this.progress={running:true,completedThreads:0,items:0};this.worker=new Worker(new URL('./native-speed-worker.mjs',import.meta.url),{workerData:{home:this.home,file:this.file,analyticsFile},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:128}});this.worker.on('message',m=>{this.progress={...this.progress,...m};});this.worker.on('error',e=>{this.progress={...this.progress,running:false,error:e.message};});this.worker.on('exit',code=>{if(code===0&&!this.progress.error&&!this.progress.cancelled&&this.progress.available===true)this.lastSourceStamp=stamp;this.worker=null;this.progress.running=false;});}
-  summary(range='week',bounds={},filters={}){
+  constructor(home,dir){this.home=home;this.dir=dir;fs.mkdirSync(dir,{recursive:true});this.file=path.join(dir,'native-speed.sqlite');this.db=nativeSpeedDb(this.file);this.worker=null;this.progress={running:false};this.lastStarted=0;this.closed=false;this.summaryCache=new Map();this.segmentCache=null;}
+  start(force=false,sessionId=null){
+    const checks=this.sessionChecks??=new Map(),key=sessionId||'',previous=checks.get(key),now=Date.now();
+    if(this.closed||this.worker||!force&&now-(previous?.at??0)<30000)return;
+    this.lastStarted=now;
+    const analyticsFile=path.join(this.dir,'analytics','activity.sqlite'),stamp=sourceStamp(this.home,analyticsFile);
+    checks.delete(key);checks.set(key,{at:now,stamp:previous?.stamp});while(checks.size>64)checks.delete(checks.keys().next().value);
+    if(!force&&stamp===(sessionId?previous?.stamp:this.lastSourceStamp))return;
+    this.progress={running:true,completedThreads:0,items:0};
+    this.worker=new Worker(new URL('./native-speed-worker.mjs',import.meta.url),{workerData:{home:this.home,file:this.file,analyticsFile,sessionId},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:128}});
+    this.worker.on('message',m=>{this.progress={...this.progress,...m};});
+    this.worker.on('error',e=>{this.progress={...this.progress,running:false,error:e.message};});
+    this.worker.on('exit',code=>{
+      if(code===0&&!this.progress.error&&!this.progress.cancelled&&this.progress.available===true){checks.set(key,{at:now,stamp});if(!sessionId)this.lastSourceStamp=stamp;}
+      this.worker=null;this.progress.running=false;
+    });
+  }
+  // A resumed Codex thread continues under a second uuid: the rollout file is
+  // named `rollout-<ts>-<original>_<resumed>.jsonl` and the tail items are stored
+  // under the resumed id. Speed queries for either id must cover both segments.
+  segments(sessionId){
+    try{
+      if(!this.segmentCache||Date.now()-this.segmentCache.at>=30000){
+        this.segmentCache={at:Date.now(),groups:nativeSessionGroups(this.home)};
+      }
+      return [...(this.segmentCache.groups.get(sessionId)||new Set([sessionId]))];
+    }catch{return [sessionId];}
+  }
+  session(sessionId){
+    const ids=this.segments(sessionId),marks=ids.map(()=>'?').join(',');
+    const row=this.db.prepare(`SELECT COUNT(*) samples,COALESCE(SUM(tokens),0) outputTokens,COALESCE(SUM(end_ms-start_ms),0) durationMs,MAX(end_ms) updatedAt FROM items WHERE session IN (${marks}) AND reason IS NULL AND tokens>0 AND end_ms>start_ms AND COALESCE(phase,'')<>'reasoning'`).get(...ids);
+    return {...row,averageTPS:row.durationMs>0?row.outputTokens/row.durationMs*1000:null,definition:'visible-text-estimate',unit:'output-token/s'};
+  }
+  summary(range='week',bounds={},filters={},compact=false){
     const now=Date.now(),{since,until}=calendarRange(range,now,bounds);
     // Concurrent polls share numeric aggregates; worker commits invalidate them immediately.
     const version=this.db.prepare('PRAGMA data_version').get().data_version,changes=this.db.prepare('SELECT total_changes() n').get().n;
-    const key=JSON.stringify([range,bounds,since,filters.model||'all',version,changes]),cached=this.summaryCache.get(key);
-    if(cached&&now-cached.at<5000)return {...cached.result,coverage:{...cached.result.coverage,available:this.progress.available!==false},progress:this.progress};
+    const key=JSON.stringify([range,bounds,since,filters.model||'all']),revision=version+':'+changes;
+    const cached=this.summaryCache.get(key);
+    if(cached?.revision===revision&&now-cached.at<300000)return compact?modelSpeedGroups(cached.result):{...cached.result,coverage:{...cached.result.coverage,available:this.progress.available!==false},progress:this.progress};
+    const compactKey=key+':summary';
+    const compactCached=compact?this.summaryCache.get(compactKey):null;
+    if(compactCached?.revision===revision&&now-compactCached.at<300000)return compactCached.result;
+    const remember=(cacheKey,result)=>{
+      if(!this.summaryCache.has(cacheKey)&&this.summaryCache.size>=16)this.summaryCache.delete(this.summaryCache.keys().next().value);
+      this.summaryCache.set(cacheKey,{at:now,revision,result});
+      return result;
+    };
     const rows=this.db.prepare("SELECT * FROM items WHERE COALESCE(end_ms,start_ms)>=? AND COALESCE(end_ms,start_ms)<=? AND COALESCE(phase,'')<>'reasoning'").all(since,until);
     const stats=tokenSpeedStats(rows.map(r=>({timestamp:(r.end_ms||r.start_ms)/1000,model:r.model,tier:r.tier,effort:r.effort,phase:r.phase,provider:null,status:200,outputTokens:r.reason?null:r.tokens,durationMs:r.reason?null:r.end_ms-r.start_ms,session:r.session})),{model:filters.model||'all'});
+    if(compact)return remember(compactKey,modelSpeedGroups(stats));
     const titles=new Map(this.db.prepare('SELECT * FROM sessions').all().map(r=>[r.id,r]));
     const measured=rows.filter(r=>!r.reason&&r.tokens>0&&r.end_ms>r.start_ms&&(!filters.model||filters.model==='all'||filters.model==='v:'+r.model||filters.model==='missing'&&r.model==null));
-    for(const group of stats.groups){const sessions=new Map();for(const row of measured.filter(r=>r.model===group.model&&r.tier===group.tier&&r.effort===group.effort&&r.phase===group.phase)){if(!sessions.has(row.session))sessions.set(row.session,[]);sessions.get(row.session).push({timestamp:row.end_ms/1000,status:200,outputTokens:row.tokens,durationMs:row.end_ms-row.start_ms});}group.sessions=[...sessions].map(([id,items])=>({id,title:titles.get(id)?.title||'会话 '+id.slice(0,8),cwd:titles.get(id)?.cwd||'',lastAt:Math.max(...items.map(r=>r.timestamp)),...tokenSpeedStats(items).totals})).sort((a,b)=>b.lastAt-a.lastAt);group.sessionCount=group.sessions.length;}
+    const grouped=new Map();
+    for(const row of measured){const key=JSON.stringify([row.model,normalizeAnalyticsTier(row.tier),row.effort,row.phase]);let sessions=grouped.get(key);if(!sessions){sessions=new Map();grouped.set(key,sessions);}if(!sessions.has(row.session))sessions.set(row.session,[]);sessions.get(row.session).push({timestamp:row.end_ms/1000,status:200,outputTokens:row.tokens,durationMs:row.end_ms-row.start_ms});}
+    for(const group of stats.groups){const sessions=grouped.get(JSON.stringify([group.model,group.tier,group.effort,group.phase]))||new Map();group.sessions=[...sessions].map(([id,items])=>({id,title:titles.get(id)?.title||'会话 '+id.slice(0,8),cwd:titles.get(id)?.cwd||'',lastAt:items.reduce((at,row)=>Math.max(at,row.timestamp),0),...tokenSpeedStats(items).totals})).sort((a,b)=>b.lastAt-a.lastAt);group.sessionCount=group.sessions.length;}
     const result={...stats,scope:'codex-native-history',definition:'visible-text-estimate',encoding:'o200k_base',source:'native',coverage:{...stats.coverage,available:this.progress.available!==false},progress:this.progress,filters:{...stats.filters,source:'native'}};
-    if(this.summaryCache.size>=16)this.summaryCache.clear();
-    this.summaryCache.set(key,{at:now,result});return result;
+    return remember(key,result);
   }
   close(){this.closed=true;this.worker?.postMessage('cancel');this.db.close();}
 }

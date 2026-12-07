@@ -1,5 +1,5 @@
 export function editedFilePaths(name:string,input:any):string[]{
-  const field:Record<string,string>={Write:'file_path',Edit:'file_path',MultiEdit:'file_path',NotebookEdit:'notebook_path',write:'file_path',search_replace:'file_path',write_to_file:'TargetFile',replace_file_content:'TargetFile',multi_replace_file_content:'TargetFile',sed_file:'TargetFile'};
+  const field:Record<string,string>={Write:'file_path',Edit:'file_path',MultiEdit:'file_path',NotebookEdit:'notebook_path',write:'file_path',edit_file:'Path',write_file:'Path',search_replace:'file_path',write_to_file:'TargetFile',replace_file_content:'TargetFile',multi_replace_file_content:'TargetFile',sed_file:'TargetFile'};
   const value=field[name]?input?.[field[name]]:undefined;
   return typeof value==='string'&&value.trim()?[value]:[];
 }

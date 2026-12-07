@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import {spawn} from 'node:child_process';
+import {spawnBackgroundNode} from './background-node.mjs';
 import {fileURLToPath} from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
@@ -63,7 +63,7 @@ try {
   else if (command === 'claude-desktop-status') output(desktopStatus({dir:path.join(home,'codexmate','local-console')}));
   else if (command === 'watch') watch();
   else if (command === 'start') {
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'watch', '--home', home], {detached: true, windowsHide: true, stdio: 'ignore'});
+    const child = spawnBackgroundNode([fileURLToPath(import.meta.url), 'watch', '--home', home], {detached: true, windowsHide: true, stdio: 'ignore'});
     child.on('error', e => {console.error(e.message);process.exitCode = 1;});
     child.unref(); output({status: 'starting', pid: child.pid});
   }

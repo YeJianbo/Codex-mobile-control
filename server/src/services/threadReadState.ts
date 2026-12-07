@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import {watch} from 'node:fs';
 import path from 'node:path';
 import {codexHome} from './paths.js';
-import {readCodexThreadCompletion} from './codexSessions.js';
+import {readCodexThreadCompletions} from './codexSessions.js';
 import type {StateStore} from './stateStore.js';
 import type {ThreadRecord} from '../types.js';
 
@@ -57,17 +57,61 @@ export function watchDesktopReadState(changed:()=>void,home=codexHome()):()=>voi
   return ()=>{closed=true;watcher?.close();clearInterval(fallback);if(timer)clearTimeout(timer);};
 }
 
+const globalUnreadCache=new Map<string,{mtimeMs:number;size:number;unread:Set<string>}>();
+
+async function readDesktopUnreadSet():Promise<Set<string>> {
+  const file=path.join(codexHome(),'.codex-global-state.json');
+  try{
+    const stat=await fs.stat(file);
+    const cached=globalUnreadCache.get(file);
+    if(stat.size>=8192&&cached&&cached.mtimeMs===stat.mtimeMs&&cached.size===stat.size){
+      return cached.unread;
+    }
+    const state=JSON.parse(await fs.readFile(file,'utf8')) as Record<string,unknown>;
+    const unread=desktopUnreadThreads(state);
+    if(stat.size>=8192){
+      globalUnreadCache.set(file,{mtimeMs:stat.mtimeMs,size:stat.size,unread});
+      if(globalUnreadCache.size>8)globalUnreadCache.delete(globalUnreadCache.keys().next().value!);
+    }else{
+      globalUnreadCache.delete(file);
+    }
+    return unread;
+  }catch{
+    globalUnreadCache.delete(file);
+    return new Set();
+  }
+}
+
 export async function withThreadReadState(threads:ThreadRecord[],store:StateStore):Promise<ThreadRecord[]> {
-  const state=await fs.readFile(path.join(codexHome(),'.codex-global-state.json'),'utf8').then(text=>JSON.parse(text)).catch(()=>({}));
-  const unread=desktopUnreadThreads(state);
-  return Promise.all(threads.map(async thread=>{
-    if(thread.readOnly||thread.source==='cloudCodex')return {...thread,unread:false};
-    const manual=store.manualUnread(thread.id);
-    if(manual!==undefined)return {...thread,unread:true,completedAt:manual};
-    const desktopUnread=unread.has(thread.id),local=store.threadCompletion(thread.id);
-    const localUnread=store.observeDesktopUnread(thread.id,desktopUnread);
-    if(thread.status==='running'||!desktopUnread&&(!local||!localUnread))return {...thread,unread:false};
-    const completedAt=Math.max(local,desktopUnread?await readCodexThreadCompletion(thread.id).catch(()=>0):0);
-    return {...thread,completedAt,unread:completedAt>store.threadReadThrough(thread.id)&&completedAt>0};
-  }));
+  const unread=await readDesktopUnreadSet();
+  // Filtered sidebar passes visit thousands of rows; three per-thread lookups
+  // each cost more than one whole-table read.
+  const {completions,manual,readThrough}=store.threadReadStates();
+  const lookupIds:string[]=[];
+  const preliminary=threads.map(thread=>{
+    // Children are viewed from their parent and never belong to the unread list.
+    // Desktop may retain hundreds of unread child IDs; do not read their logs
+    // before throwing those rows away at the end of the filtered request.
+    if(thread.subagent||thread.readOnly||thread.source==='cloudCodex')return {...thread,unread:false};
+    if(manual.has(thread.id))return {...thread,unread:true,completedAt:manual.get(thread.id)};
+    const desktopUnread=unread.has(thread.id),completion=completions.get(thread.id);
+    const local=completion?.completedAt??0;
+    const localUnread=!completion?.unreadSeen;
+    if(desktopUnread&&completion&&!completion.unreadSeen)store.markDesktopUnreadSeen(thread.id);
+    if(thread.status==='running'||(!desktopUnread&&(!local||!localUnread)))return {...thread,unread:false};
+    if(!desktopUnread){
+      return {...thread,completedAt:local,unread:local>(readThrough.get(thread.id)??0)&&local>0};
+    }
+    lookupIds.push(thread.id);
+    return null;
+  });
+  if(!lookupIds.length)return preliminary as ThreadRecord[];
+  const completionMap=await readCodexThreadCompletions(lookupIds).catch(()=>({} as Record<string,number>));
+  return preliminary.map((row,index)=>{
+    if(row)return row;
+    const thread=threads[index]!;
+    const local=completions.get(thread.id)?.completedAt??0;
+    const completedAt=Math.max(local,completionMap[thread.id]??0);
+    return {...thread,completedAt,unread:completedAt>(readThrough.get(thread.id)??0)&&completedAt>0};
+  });
 }

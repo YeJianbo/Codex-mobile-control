@@ -10,8 +10,12 @@ if(process.platform==='win32'){
   if(!compiler)throw Error('无法构建 AGY 隐藏控制台启动器：未找到 .NET Framework C# 编译器');
   const output=path.resolve(root,'../dist/services/hidden-console-launcher.exe');
   fs.mkdirSync(path.dirname(output),{recursive:true});
-  const result=spawnSync(compiler,['/nologo','/target:exe','/out:'+output,path.join(root,'hidden-console-launcher.cs')],{encoding:'utf8',windowsHide:true});
+  const result=spawnSync(compiler,['/nologo','/target:winexe','/out:'+output,path.join(root,'hidden-console-launcher.cs')],{encoding:'utf8',windowsHide:true});
   if(result.error||result.status!==0)throw Error('AGY 启动器编译失败：'+(result.stderr||result.stdout||result.error?.message));
+  const piNode=path.resolve(root,'../dist/services/pi-node/node.exe');
+  fs.mkdirSync(path.dirname(piNode),{recursive:true});
+  const piResult=spawnSync(compiler,['/nologo','/target:winexe','/define:PI_NODE_LAUNCHER','/out:'+piNode,path.join(root,'hidden-console-launcher.cs')],{encoding:'utf8',windowsHide:true});
+  if(piResult.error||piResult.status!==0)throw Error('Pi 启动器编译失败：'+(piResult.stderr||piResult.stdout||piResult.error?.message));
   fs.copyFileSync(path.resolve(root,'../vendor/vncfree/vncfree-server.exe'),path.resolve(root,'../dist/services/vncfree-server.exe'));
   fs.copyFileSync(path.resolve(root,'../../components/vncfree/LICENSE'),path.resolve(root,'../dist/services/vncfree-LICENSE.txt'));
 }

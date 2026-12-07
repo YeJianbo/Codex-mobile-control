@@ -1,0 +1,240 @@
+/* 管理页统一规格。
+   账号大卡片（#usage/#accounts/#quotas）和统计页（#statistics）保持原样，
+   所以这里不写全局 .panel / .heading 规则，只命中各页独有的根类或结构。
+   规格与供应商面板一致：14px 圆角、1px 浅边框、15px 小节标题、
+   34px 控件、表格行 12px 上下留白、12px 辅助文字。 */
+
+main{
+  --pg-line:#e4ebe5;
+  --pg-soft:#f6f9f6;
+  --pg-ink:#1f2b24;
+  --pg-muted:#68736c;
+  --pg-radius:14px;
+}
+
+/* ================= 子代理 ================= */
+[data-subagent-management] .sa-heading{margin:0 0 16px;align-items:flex-start;gap:12px}
+[data-subagent-management] .sa-heading h1{font-size:20px;line-height:1.3;font-weight:650;letter-spacing:-.02em}
+[data-subagent-management] .sa-heading>div>p{margin:4px 0 0;font-size:13px;color:var(--pg-muted)}
+[data-subagent-management] .sa-heading-actions{gap:8px}
+[data-subagent-management] .sa-heading-actions button{min-height:34px;padding:0 12px;font-size:13.5px}
+
+/* 标签行。全局 button 规则会把按钮撑成整行宽（992px），这里必须显式收回。 */
+[data-subagent-management] .sa-tabs{display:flex;flex-direction:row;flex-wrap:nowrap;align-items:stretch;gap:22px;margin:0 0 16px;padding:0;border:0;border-bottom:1px solid var(--pg-line);overflow-x:auto;overflow-y:hidden}
+[data-subagent-management] .sa-tabs button{display:inline-flex;align-items:center;width:auto;min-width:0;flex:0 0 auto;min-height:34px;margin:0;padding:0 0 10px;border:0;border-radius:0;background:none;box-shadow:none;color:var(--pg-muted);font-size:14px;line-height:1.2;white-space:nowrap}
+[data-subagent-management] .sa-tabs button:hover{color:var(--green)}
+[data-subagent-management] .sa-tabs button[aria-selected=true]{color:var(--green);font-weight:600}
+[data-subagent-management] .sa-tabs button[aria-selected=true]::after{content:"";position:absolute;right:0;bottom:-1px;left:0;height:2px;border-radius:2px;background:currentColor}
+
+[data-subagent-management] .sa-toolbar{margin-bottom:12px}
+[data-subagent-management] .sa-toolbar input{max-width:360px;min-height:34px;padding:7px 11px;border-radius:9px}
+[data-subagent-management] .sa-toolbar>span{font-size:12.5px}
+
+[data-subagent-management] .sa-role,
+[data-subagent-management] .sa-task{padding:14px 16px;border-radius:12px;background:#fff;gap:14px}
+[data-subagent-management] .sa-role h2,
+[data-subagent-management] .sa-task h2{font-size:15px;font-weight:600}
+[data-subagent-management] .sa-role p{font-size:12.5px}
+[data-subagent-management] .sa-config-notes{margin-top:5px;font-size:12.5px;line-height:1.55}
+[data-subagent-management] .sa-role>button,
+[data-subagent-management] .sa-task-actions button{min-height:30px;padding:0 11px;font-size:12.5px}
+
+/* ================= 工作流 ================= */
+.workflow-studio{gap:16px}
+/* 外层 section 没有类名，只能靠 .wf-header + .wf-create 的兄弟关系定位。
+   旧布局把创建表单锁在 820px，右半边整片空白。 */
+main > section:has(> .wf-header){display:grid;gap:16px;min-width:0}
+main > section:has(> .wf-header) .wf-header h1{font-size:20px;line-height:1.3;font-weight:650;letter-spacing:-.02em;margin:0}
+main > section:has(> .wf-header) .wf-header p{margin:4px 0 0;font-size:13px;line-height:1.5}
+main > section:has(> .wf-header) .wf-panel{padding:18px 20px;border:1px solid var(--pg-line);border-radius:var(--pg-radius);background:#fff;box-shadow:none}
+main > section:has(> .wf-create){min-width:0}
+main > section:has(> .wf-header) .wf-create{display:grid;gap:14px;max-width:none;padding:18px 20px;border:1px solid var(--pg-line);border-radius:var(--pg-radius);background:#fff}
+main > section:has(> .wf-header) .wf-create h2{margin:0;font-size:15px;font-weight:600}
+main > section:has(> .wf-header) .wf-create-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
+main > section:has(> .wf-header) .wf-field.wf-wide{grid-column:1/-1}
+main > section:has(> .wf-header) input,
+main > section:has(> .wf-header) select,
+main > section:has(> .wf-header) textarea{min-height:34px;border-radius:9px;font-size:13.5px}
+main > section:has(> .wf-header) .wf-create button{min-height:34px;padding:0 13px;font-size:13.5px}
+main > section:has(> .wf-header) .wf-model-row{gap:12px;margin-bottom:10px}
+
+/* ================= 会话 ================= */
+[data-sessions-page] .heading{margin-bottom:12px}
+[data-sessions-page] .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 10px}
+[data-sessions-page] .toolbar>.segments{flex:none}
+[data-sessions-page] .toolbar>label{display:inline-flex;flex-direction:row;align-items:center;gap:6px;margin:0;min-height:34px;font-size:13px;color:var(--pg-muted);white-space:nowrap}
+[data-sessions-page] .toolbar #sessionSource{width:auto;min-width:104px;min-height:34px;padding:0 8px;font-size:13.5px}
+[data-sessions-page] .toolbar #sessionSearch{flex:1 1 180px;min-width:120px;max-width:none;min-height:34px;margin:0 0 0 auto;font-size:13.5px}
+[data-sessions-page] .toolbar>button{flex:none;min-height:34px;padding:0 12px;font-size:13.5px}
+[data-sessions-page] .session-filters{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin:0 0 14px}
+[data-sessions-page] .session-filters label{display:flex;flex-direction:column;gap:4px;margin:0;font-size:12px;line-height:1.3;color:var(--pg-muted)}
+[data-sessions-page] .session-filters label:first-child{flex:1 1 260px;min-width:180px}
+[data-sessions-page] .session-filters .check{flex-direction:row;align-items:center;gap:6px;min-height:34px;font-size:13px;color:inherit}
+[data-sessions-page] .session-filters :is(input,select){min-height:34px;margin:0;font-size:13.5px}
+/* 全局 input 规则会给复选框加最小高度，复选行里的勾选框不能被撑成方块。 */
+[data-sessions-page] .session-filters .check input[type=checkbox]{min-height:0;height:16px;width:16px}
+[data-sessions-page] .session-filters>button{min-height:34px;margin:0;padding:0 8px;font-size:13px}
+/* 筛选行沿用全局 button 的 8px 左外边距，"重置筛选"会被推离"仅已结束"。 */
+[data-sessions-page] .session-filters>button{margin-left:0}
+[data-sessions-page] .panel{padding:0;border-radius:var(--pg-radius);overflow:hidden}
+[data-sessions-page] .session-table{min-width:0}
+[data-sessions-page] .session-table th{white-space:nowrap}
+[data-sessions-page] .session-table th{padding:10px 14px;border-top:0;background:var(--pg-soft);font-size:12px;color:#6b7568}
+[data-sessions-page] .session-table td{padding:12px 14px;font-size:13.5px;vertical-align:middle}
+[data-sessions-page] .session-title{font-size:14.5px;font-weight:600;color:var(--pg-ink)}
+[data-sessions-page] .session-path{display:block;margin-top:3px;max-width:62ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#8a938c}
+[data-sessions-page] .session-table tbody tr:hover{background:#f8faf7}
+[data-sessions-page] .session-table [data-cell=actions] button{min-height:28px;padding:0 10px;font-size:12.5px}
+[data-sessions-page] .session-select-caption{font-size:12px;color:#6b7568}
+
+/* ================= 接入 / 渠道 ================= */
+[data-access-panel] .panel{padding:16px 18px;border-radius:var(--pg-radius)}
+[data-access-panel] .access-grid{gap:12px}
+[data-access-panel] .panel-head{padding:0;margin:0 0 12px}
+[data-access-panel] .panel-head h3{font-size:15px;font-weight:600}
+[data-access-panel] .panel-head small{display:block;margin-top:3px;font-size:12.5px;color:var(--pg-muted);overflow-wrap:anywhere}
+[data-access-panel] .access-gateway .panel-head{margin-bottom:0}
+[data-access-panel] .access-service-actions{margin-top:12px;padding:12px 0 0;border-top:1px solid #eef2ee;gap:14px;font-size:13px}
+[data-access-panel] .access-service-actions>label{gap:10px;font-size:13px}
+[data-access-panel] .access-service-actions>a{margin-left:auto;font-size:13px;color:var(--green);text-decoration:none}
+[data-access-panel] .access-pair{padding:0;text-align:center}
+[data-access-panel] .access-pair>label{display:flex;flex-direction:column;gap:4px;margin:0 0 10px;text-align:left;font-size:12px;color:var(--pg-muted)}
+[data-access-panel] .access-pair select{min-height:34px;font-size:13.5px}
+[data-access-panel] .access-qr{display:flex;justify-content:center;align-items:center;min-height:248px;margin:6px auto 0;padding:14px;border:1px solid var(--pg-line);border-radius:12px;background:#fff;max-width:280px}
+[data-access-panel] .access-qr img{display:block;width:220px;height:220px}
+[data-access-panel] .access-qr p{margin:0;font-size:13px;color:var(--pg-muted)}
+[data-access-panel] .access-pair-code{margin:12px 0 4px;font-size:20px;font-weight:650;letter-spacing:2px;color:#24483a}
+[data-access-panel] .access-pair [data-pair-expiry]{margin:0;font-size:12.5px;color:var(--pg-muted)}
+[data-access-panel] .access-pair button{min-height:32px;margin-top:10px;font-size:13px}
+[data-access-panel] .access-channel-body{display:flex;flex-direction:column;gap:12px}
+[data-access-panel] .access-account-picker{display:flex;align-items:flex-end;gap:8px;margin:0}
+[data-access-panel] .access-account-picker label{display:flex;flex:1 1 auto;flex-direction:column;gap:4px;margin:0;font-size:12px;color:var(--pg-muted);min-width:0}
+[data-access-panel] .access-account-picker select{min-height:34px;font-size:13.5px}
+[data-access-panel] .access-account-picker button{min-height:34px;padding:0 12px;font-size:13px;white-space:nowrap}
+[data-access-panel] .access-channel form{display:flex;flex-direction:column;gap:10px;margin:0;padding:12px 0 0;border-top:1px solid #eef2ee}
+[data-access-panel] .access-channel form>label{display:flex;flex-direction:column;gap:4px;margin:0;font-size:12px;color:var(--pg-muted)}
+[data-access-panel] .access-channel form :is(input,select,textarea){min-height:34px;font-size:13.5px}
+[data-access-panel] .access-channel form>button[type=submit]{align-self:flex-start;min-height:34px;padding:0 14px;font-size:13.5px}
+[data-access-panel] .access-channel-controls{display:flex;flex-wrap:wrap;gap:8px;padding-top:12px;border-top:1px solid #eef2ee}
+[data-access-panel] .access-channel-controls button{min-height:32px;padding:0 11px;font-size:13px}
+[data-access-panel] .access-feedback{margin:0;font-size:12.5px;line-height:1.55;color:var(--pg-muted)}
+[data-access-panel] .access-feedback.error:not(:empty){padding:8px 10px;border:1px solid #e7c9c4;border-radius:9px;background:#fbf1ef;color:#9c3b2c}
+[data-access-panel] .access-import{font-size:13px}
+[data-access-panel] .access-import summary{cursor:pointer;color:var(--pg-muted)}
+
+/* ================= 模型目录 ================= */
+main .model-panel{padding:0;border-radius:var(--pg-radius);overflow:hidden}
+.model-panel .model-toolbar{padding:12px 16px;gap:10px;border-bottom:1px solid var(--pg-line);background:#fff}
+.model-panel .model-toolbar .segments{flex:none}
+.model-panel .model-toolbar .segments button{min-height:30px;padding:0 12px;font-size:13px}
+.model-panel .model-toolbar input[type=search]{min-height:34px;font-size:13.5px}
+.model-panel .model-catalog-status{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:0;padding:8px 16px;background:var(--pg-soft);border-bottom:1px solid var(--pg-line);font-size:12.5px;color:var(--pg-muted)}
+.model-panel .model-catalog-status .model-count{font-size:12.5px;font-weight:600;color:#3d4a41}
+.model-panel .model-table th{padding:10px 16px;border-top:0;background:transparent;font-size:12px;color:#6b7568}
+.model-panel .model-table td{padding:11px 16px;border-bottom:1px solid #eef2ee;font-size:13.5px}
+.model-panel .model-table tbody tr:hover{background:#f8faf7}
+.model-panel .model-table tbody tr:last-child td{border-bottom:0}
+.model-panel .model-name b{font-size:14px;font-weight:600}
+.model-panel .model-id-line{margin-top:3px}
+.model-panel .model-id{font-size:11.5px}
+.model-panel .model-table [data-cell=actions] button{min-height:28px;padding:0 9px;font-size:12.5px}
+.model-panel .model-menu-trigger{min-height:28px;width:28px;padding:0}
+
+/* ================= 扩展 ================= */
+main section.panel:has(> .extension-row),
+main section.panel:has(> .skill-list){padding:0;border-radius:var(--pg-radius);overflow:hidden}
+/* console-management-ui.css 用 !important 把所有面板头压成 0 内边距，
+   这里要给扩展的技能/服务列表恢复内边距，必须同级别覆盖。 */
+main section.panel:has(> .extension-row)>.panel-head,
+main section.panel:has(> .skill-list)>.panel-head{padding:14px 18px!important;margin:0!important;border-radius:0!important}
+main section.panel:has(> .extension-row)>.panel-head{border-bottom:1px solid var(--pg-line)!important}
+main section.panel:has(> .skill-list)>.panel-head{border-bottom:1px solid var(--pg-line)!important}
+main section.panel:has(> .extension-row)>.panel-head h3,
+main section.panel:has(> .skill-list)>.panel-head h3{margin:0;font-size:15px;font-weight:600}
+main section.panel:has(> .extension-row) .extension-row{padding:12px 18px;gap:14px;border-top:1px solid #eef2ee}
+main section.panel:has(> .extension-row) .extension-row:first-of-type{border-top:0}
+main section.panel:has(> .extension-row) .extension-row b{font-size:14px;font-weight:600}
+main section.panel:has(> .extension-row) .extension-row small{margin-top:2px;font-size:12px;color:var(--pg-muted)}
+main section.panel:has(> .extension-row) .extension-row button{min-height:28px;padding:0 10px;border:1px solid #cfe0d2;border-radius:999px;background:#eef6ee;color:#2c6a4d;font-size:12px;white-space:nowrap}
+main section.panel:has(> .skill-list) .skill-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:14px 18px}
+main section.panel:has(> .skill-list) .skill-list article{gap:12px;padding:12px 14px;border:1px solid var(--pg-line);border-radius:12px;background:#fff;min-width:0}
+main section.panel:has(> .skill-list) .skill-list b{font-size:13.5px;font-weight:600}
+main section.panel:has(> .skill-list) .skill-list p{margin-top:5px;min-height:0;font-size:12.5px;line-height:1.55;color:var(--pg-muted)}
+main section.panel:has(> .skill-list) .skill-mark{width:30px;height:30px;border-radius:9px;background:#eef4ea;color:#4f6b46;font-size:12px;font-weight:600}
+
+/* ================= 维护 ================= */
+main section.panel:has(> .maintenance-row){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:14px;border-radius:var(--pg-radius)}
+main section.panel:has(> .maintenance-row)>.panel-head{grid-column:1/-1;margin:0;padding:0 2px 4px;border:0}
+main section.panel:has(> .maintenance-row)>.panel-head h3{margin:0;font-size:15px;font-weight:600}
+main .maintenance-row{display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;gap:10px;padding:14px;border:1px solid var(--pg-line);border-radius:12px;background:#fff;margin:0}
+main .maintenance-row>div{min-width:0}
+main .maintenance-row b{font-size:13.5px;font-weight:600}
+main .maintenance-row p{margin:4px 0 0;font-size:12.5px;line-height:1.55;color:var(--pg-muted);max-width:60ch}
+main .maintenance-row button{align-self:flex-end;min-height:30px;padding:0 11px;font-size:12.5px}
+main .route-note{padding:16px 18px;border-radius:var(--pg-radius);font-size:13px}
+main .route-note h3{margin:0 0 6px;font-size:14px;font-weight:600}
+main .route-note p{margin:0 0 4px;font-size:12.5px;line-height:1.55;color:var(--pg-muted)}
+
+/* ================= 运行状态 ================= */
+main .harness-health,
+main .hs-panel{padding:18px 20px;border-radius:var(--pg-radius)}
+main .harness-health .hcard-head{margin:0 0 4px;padding:0;border:0}
+main .harness-health .hcard-head h2{font-size:15px;font-weight:600;margin:0}
+main .harness-health .harness-health-message{margin:0 0 12px;font-size:12.5px;color:var(--pg-muted)}
+main .harness-health-grid{gap:12px;padding:0}
+main .harness-health-card{padding:16px;border-radius:12px;background:#fff}
+main .harness-health-card h3{font-size:14.5px;font-weight:600}
+main .harness-health-card dl{grid-template-columns:86px minmax(0,1fr);gap:8px;margin:12px 0;font-size:12.5px}
+main .hs-panel>.hs-details{padding:0}
+main .hs-summary{font-size:14px;font-weight:600}
+main .hs-sub{font-size:12.5px;color:var(--pg-muted)}
+main .hs-list{gap:0;border-top:1px solid #eef2ee}
+main .hs-row{padding:10px 0;font-size:13px;border-top:1px solid #eef2ee}
+main .hs-row:first-child{border-top:0}
+
+/* ================= 助理 ================= */
+.personal-assistant .assistant-panel{padding:18px 20px;border:1px solid var(--pg-line);border-radius:var(--pg-radius);background:#fff}
+.personal-assistant .assistant-panel>.panel-head{padding:0;margin:0}
+.personal-assistant .assistant-panel .panel-head h2{font-size:15px;font-weight:600}
+.personal-assistant .assistant-panel>p{margin:4px 0 14px;font-size:13px;color:var(--pg-muted)}
+.personal-assistant .assistant-settings{gap:12px}
+.personal-assistant .assistant-settings>label{display:grid;gap:4px;font-size:12px;color:var(--pg-muted)}
+.personal-assistant .assistant-settings select{min-height:34px;font-size:13.5px;border-radius:9px}
+.personal-assistant .assistant-settings>button{min-height:34px;padding:0 12px;font-size:13px}
+.personal-assistant #assistant-form>label,
+.personal-assistant .assistant-panel>label{display:grid;gap:4px;font-size:12px;color:var(--pg-muted)}
+.personal-assistant #assistant-form :is(input,select,textarea){border-radius:9px;font-size:13.5px}
+.personal-assistant #assistant-form textarea{min-height:120px}
+/* 表单里两处说明文字（"正在读取其他模型…"、模型状态摘要）原本是裸 <p>，
+   和下拉框贴在一起看不出归属，收到 12px 辅助色并留出行距。 */
+.personal-assistant #assistant-models-status,
+.personal-assistant .assistant-catalog-status{margin:8px 0 0;min-height:0;font-size:12px;line-height:1.5;color:var(--pg-muted)}
+.personal-assistant #assistant-model-issues{margin:6px 0 0}
+.personal-assistant #assistant-model-issues summary{font-size:12px;color:var(--pg-muted)}
+.personal-assistant #assistant-form>label{margin-top:12px}
+.personal-assistant #assistant-form button[type=submit]{min-height:34px;margin-top:12px;padding:0 16px;font-size:13.5px}
+.personal-assistant .assistant-columns{gap:12px}
+.personal-assistant .assistant-columns>.panel{padding:16px 18px;border:1px solid var(--pg-line);border-radius:var(--pg-radius);background:#fff}
+.personal-assistant .assistant-columns>.panel>.panel-head{padding:0;margin:0 0 10px;border:0}
+.personal-assistant .assistant-columns>.panel>.panel-head h3{margin:0;font-size:14px;font-weight:600}
+.personal-assistant .assistant-columns>.panel>.empty{padding:18px 0;font-size:13px}
+
+/* ================= 请求记录 ================= */
+.request-records-page .request-record{border-radius:12px}
+.request-records-page .request-record summary{min-height:60px;padding:9px 14px;font-size:14px}
+.request-records-page .request-records-filters{margin:0 0 6px}
+
+/* ================= 窄屏 ================= */
+@media(max-width:960px){
+  main section.panel:has(> .maintenance-row){grid-template-columns:1fr}
+  main section.panel:has(> .skill-list) .skill-list{grid-template-columns:1fr}
+  [data-sessions-page] .toolbar #sessionSearch{flex-basis:100%;margin-left:0;order:2}
+  [data-sessions-page] .toolbar>button{order:3}
+  [data-sessions-page] .session-filters label:first-child{flex-basis:100%}
+}
+@media(max-width:700px){
+  [data-subagent-management] .sa-heading{flex-direction:column}
+  [data-access-panel] .access-grid{grid-template-columns:1fr;gap:12px}
+  .workflow-studio .wf-create{padding:16px}
+  main .harness-health-grid{grid-template-columns:1fr}
+}

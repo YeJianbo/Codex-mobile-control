@@ -17,8 +17,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /** Bridges the upstream VNC engine to the authenticated gateway WebSocket. */
-internal class NativeVncTunnel(private val gateway:GatewayClient,private val session:String):AutoCloseable{
+internal class NativeVncTunnel(private val connect:(WebSocketListener)->WebSocket):AutoCloseable{
+    constructor(gateway:GatewayClient,session:String):this({gateway.desktopWebSocket(session,it)})
     private val closed=AtomicBoolean(false)
+    private val started=AtomicBoolean(false)
+    private val resources=Any()
     private val listener=ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))
     private val accepted=CountDownLatch(1)
     private val opened=CompletableDeferred<Unit>()
@@ -26,11 +29,22 @@ internal class NativeVncTunnel(private val gateway:GatewayClient,private val ses
     @Volatile private var remote:WebSocket?=null
     val address:String get()="127.0.0.1:${listener.localPort}"
 
+    private fun attach(socket:Socket):Boolean=synchronized(resources){
+        if(closed.get()){runCatching{socket.close()};false}else{local=socket;true}
+    }
+    private fun attach(socket:WebSocket):Boolean=synchronized(resources){
+        if(closed.get()){socket.cancel();false}else{remote=socket;true}
+    }
+
     suspend fun open(){
+      check(started.compareAndSet(false,true)){"桌面连接已经启动"}
+      try{
+        check(!closed.get()){"桌面连接已关闭"}
         thread(name="desktop-vnc-local",isDaemon=true){
             try{
                 listener.soTimeout=15000
-                val socket=listener.accept();local=socket;accepted.countDown()
+                val socket=listener.accept();if(!attach(socket))return@thread
+                listener.close();accepted.countDown()
                 val input=socket.getInputStream();val buffer=ByteArray(32768)
                 while(!closed.get()){
                     val count=input.read(buffer);if(count<0)break
@@ -39,19 +53,26 @@ internal class NativeVncTunnel(private val gateway:GatewayClient,private val ses
                 }
             }catch(_:IOException){}finally{accepted.countDown();close()}
         }
-        remote=gateway.desktopWebSocket(session,object:WebSocketListener(){
-            override fun onOpen(webSocket:WebSocket,response:Response){remote=webSocket;opened.complete(Unit)}
+        val upstream=connect(object:WebSocketListener(){
+            override fun onOpen(webSocket:WebSocket,response:Response){if(attach(webSocket))opened.complete(Unit)}
             override fun onMessage(webSocket:WebSocket,bytes:ByteString){
                 try{if(!accepted.await(15,TimeUnit.SECONDS))throw IOException("桌面连接超时");val output=local?.getOutputStream()?:throw IOException("桌面连接已关闭");output.write(bytes.toByteArray());output.flush()}
                 catch(_:Exception){close()}
             }
             override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){opened.completeExceptionally(IOException("远程桌面连接失败",t));close()}
+            override fun onClosing(webSocket:WebSocket,code:Int,reason:String){close()}
             override fun onClosed(webSocket:WebSocket,code:Int,reason:String){opened.completeExceptionally(IOException("远程桌面连接已关闭"));close()}
         })
-        try{withTimeout(15000){opened.await()}}catch(e:Exception){close();throw e}
+        attach(upstream)
+        withTimeout(15000){opened.await()}
+      }catch(e:Exception){close();throw e}
     }
     override fun close(){
-        if(!closed.compareAndSet(false,true))return
-        accepted.countDown();runCatching{local?.close()};runCatching{listener.close()};remote?.cancel()
+        val owned=synchronized(resources){
+            if(!closed.compareAndSet(false,true))return
+            (local to remote).also{local=null;remote=null}
+        }
+        opened.completeExceptionally(IOException("远程桌面连接已关闭"))
+        accepted.countDown();runCatching{owned.first?.close()};runCatching{listener.close()};owned.second?.cancel()
     }
 }

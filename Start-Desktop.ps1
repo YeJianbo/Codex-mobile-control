@@ -10,9 +10,15 @@ $probe = Join-Path $gatewayDirectory 'scripts\local-gateway-check.mjs'
 try { $health = & node.exe $probe health | ConvertFrom-Json } catch { $health = $null }
 if (-not $health.ok) {
     $nodeExecutable = (Get-Command node.exe).Source
+    $launcher = Join-Path $env:USERPROFILE '.codex\tools\local-console\gateway\dist\services\hidden-console-launcher.exe'
+    if (-not (Test-Path -LiteralPath $launcher)) {
+        $launcher = Join-Path $gatewayDirectory 'dist\services\hidden-console-launcher.exe'
+    }
+    if (-not (Test-Path -LiteralPath $launcher)) { throw '未找到无窗口启动器，请构建或安装 Codex Control。' }
     $artifactDirectory = Join-Path $projectDirectory 'artifacts'
     New-Item -ItemType Directory -Force -Path $artifactDirectory | Out-Null
-    Start-Process -FilePath $nodeExecutable -ArgumentList '--import','tsx','src/index.ts' -WorkingDirectory $gatewayDirectory -WindowStyle Hidden -RedirectStandardOutput (Join-Path $artifactDirectory 'desktop-gateway.log') -RedirectStandardError (Join-Path $artifactDirectory 'desktop-gateway.err.log') | Out-Null
+    $launchArguments = @('--background', ('"{0}"' -f $nodeExecutable), '--import', 'tsx', 'src/index.ts')
+    Start-Process -FilePath $launcher -ArgumentList $launchArguments -WorkingDirectory $gatewayDirectory -WindowStyle Hidden -RedirectStandardOutput (Join-Path $artifactDirectory 'desktop-gateway.log') -RedirectStandardError (Join-Path $artifactDirectory 'desktop-gateway.err.log') | Out-Null
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
         Start-Sleep -Milliseconds 500
         try { $health = & node.exe $probe health | ConvertFrom-Json; if ($health.ok) { break } } catch { }

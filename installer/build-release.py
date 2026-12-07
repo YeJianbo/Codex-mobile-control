@@ -23,12 +23,30 @@ work=scratch_root/'build';work.mkdir(parents=True,exist_ok=True)
 console=args.console_dir.expanduser().resolve()
 console_runtime=args.console_runtime_dir.expanduser().resolve()
 console_version=json.loads((console/'package.json').read_text(encoding='utf-8'))['version']
+# `dist/` is the shipped console frontend; post-release patches live in
+# console/scripts and are replayed by `npm run build`. Verify them before
+# packaging so a vendor refresh of `dist/` cannot ship without them.
+node_executable=shutil.which('node')
+if not node_executable:
+    raise SystemExit('Install Node.js and add it to PATH before packaging.')
+console_check=subprocess.run([node_executable,'build.mjs','--check'],cwd=console,capture_output=True,text=True)
+assert console_check.returncode==0,'Local Console patch check failed: '+(console_check.stderr or console_check.stdout).strip()
+# The desktop shell is a packaged Electron app. It is built here, not on the
+# target machine, because the release payload carries the runtime verbatim.
+desktop=root/'desktop'
+desktop_version=json.loads((desktop/'package.json').read_text(encoding='utf-8'))['version']
+desktop_build=subprocess.run([node_executable,'package.mjs'],cwd=desktop,capture_output=True,text=True)
+(work/'desktop-build.log').write_bytes((desktop_build.stdout+desktop_build.stderr).encode('utf-8'))
+assert desktop_build.returncode==0,'Desktop shell packaging failed: '+(desktop_build.stderr or desktop_build.stdout).strip()
+desktop_app=desktop/'dist/CodexControlConsole-win32-x64'
+assert (desktop_app/'CodexControlConsole.exe').is_file(),'Packaged desktop shell is missing CodexControlConsole.exe'
 apk=args.android_apk.expanduser().resolve() if args.android_apk else root/f'artifacts/Codex-Control-{android_version}.apk'
 android_log=args.android_build_log.expanduser().resolve() if args.android_build_log else root/f'artifacts/android-{android_version}-build.log'
 assert android_log.is_file(),'Provide the Android build log with --android-build-log'
 metadata=json.loads((args.android_build_dir.expanduser().resolve()/'outputs/apk/release/output-metadata.json').read_text(encoding='utf-8'))
 assert metadata['elements'][0]['versionName']==android_version and apk.is_file(),'Build and provide the current Release APK first'
 stage.mkdir(parents=True,exist_ok=True)
+shutil.copytree(desktop_app,stage/'console-shell')
 version_source=work/'version.cs'
 version_source.write_text(f'using System.Reflection;\n[assembly: AssemblyVersion("{version}.0")]\n[assembly: AssemblyFileVersion("{version}.0")]\n')
 compiler=Path('C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe')
@@ -82,13 +100,14 @@ for script in (stage/'installer').glob('*.ps1'):
     text=script.read_text(encoding='utf-8-sig');script.write_text(text,encoding='utf-8-sig')
 ps_files=','.join("'"+str(stage/'installer'/name).replace("'","''")+"'" for name in ('Common.ps1','Install.ps1','Uninstall.ps1'))
 ps_command="$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $failed=$false; foreach($file in @("+ps_files+")){$tokens=$null;$errors=$null;[void][System.Management.Automation.Language.Parser]::ParseFile($file,[ref]$tokens,[ref]$errors);foreach($error in $errors){Write-Output ($file+': '+$error.Message);$failed=$true}};if($failed){exit 1}"
-ps_build=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',ps_command],capture_output=True)
+powershell_executable=str(Path('C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'))
+ps_build=subprocess.run([powershell_executable,'-NoProfile','-NonInteractive','-Command',ps_command],capture_output=True)
 (work/'powershell-build.log').write_bytes(ps_build.stdout+ps_build.stderr)
 assert ps_build.returncode==0,'Installer PowerShell syntax check failed'
 # installation.json and all credentials are generated on the target machine.
 for name in ('installation.json','server.json','public-access.json','public-password.txt','auth.json','state.sqlite'):
     assert not (stage/name).exists()
-release={'version':version,'gatewayVersion':gateway_version,'consoleVersion':console_version,'nodeVersion':node_version,'platform':'win32-x64','productionDependencies':packages}
+release={'version':version,'gatewayVersion':gateway_version,'consoleVersion':console_version,'desktopVersion':desktop_version,'nodeVersion':node_version,'platform':'win32-x64','productionDependencies':packages}
 (stage/'release.json').write_text(json.dumps(release,ensure_ascii=False,indent=2),encoding='utf-8')
 payload=scratch_root/'payload.zip'
 with ZipFile(payload,'w',ZIP_DEFLATED,compresslevel=6) as z:

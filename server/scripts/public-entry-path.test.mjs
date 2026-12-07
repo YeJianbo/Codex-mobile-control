@@ -81,6 +81,19 @@ test('public entry gates prefixes, forwards signed HTTP/WS and reloads a changed
     const target='/'+prefix+'/ws?token=test',ws=new WebSocket(`ws://127.0.0.1:${port}${target}`,{headers:{...auth,...proof(target)},handshakeTimeout:5000});
     ws.once('message',message=>{assert.equal(message.toString(),'connected');ws.close();resolve();});ws.once('error',reject);
   });
+  const previousClients=new Set(websocket.clients);
+  const wsTarget='/'+prefix+'/ws?token=test';
+  const abruptlyClosed=new WebSocket(`ws://127.0.0.1:${port}${wsTarget}`,{headers:{...auth,...proof(wsTarget)},handshakeTimeout:5000});
+  await once(abruptlyClosed,'message');
+  const origin=[...websocket.clients].find(client=>!previousClients.has(client));
+  assert(origin,'the origin accepted the second WebSocket');
+  const originClosed=once(origin,'close',{signal:AbortSignal.timeout(2500)});
+  abruptlyClosed._socket.resetAndDestroy();
+  await originClosed;
+  assert.equal(await services.entryHealthy(),true,'the public entry survives a reset from the client');
+  // Connection logs batch through a 250ms async flush instead of a synchronous
+  // append per failure; give the queue a moment before asserting on it.
+  await new Promise(resolve=>setTimeout(resolve,400));
   const log=await fs.readFile(path.join(home,'public-connection.log'),'utf8');
   assert.equal(log.includes(prefix),false,'logs never contain the secret prefix');
   const entries=log.trim().split('\n').map(line=>JSON.parse(line));

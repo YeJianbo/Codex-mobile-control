@@ -35,3 +35,16 @@ test('public support limits have a reason and cannot become selectable from cach
  assert.equal(agentAvailability([],models,'claude').available,true);
  assert.equal(agentAvailability([],[{model:'claude::default',available:false}],'claude').available,false);
 });
+
+test('ZCode uses its registered desktop CLI without PATH or PowerShell discovery',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-zcode-cli-'));
+ const keys=['CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG','CODEX_MOBILE_CONTROL_ZCODE_BIN'];
+ const previous=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+ t.after(async()=>{for(const key of keys)if(previous[key]===undefined)delete process.env[key];else process.env[key]=previous[key];await fs.rm(dir,{recursive:true,force:true});});
+ const cli=path.join(dir,'zcode.cjs'),config=path.join(dir,'bridge.json');await fs.writeFile(cli,'fixture only');await fs.writeFile(config,JSON.stringify({enabled:true,cli}));
+ process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG=config;delete process.env.CODEX_MOBILE_CONTROL_ZCODE_BIN;
+ let calls=0;const discover=async()=>{calls++;throw Error('System command unavailable');};
+ assert.deepEqual(await findAgentExecutable('zcode',discover),{command:process.execPath,args:[cli],source:'installed-location'});assert.equal(calls,0);
+ process.env.CODEX_MOBILE_CONTROL_ZCODE_BIN=path.join(dir,'missing.cjs');
+ await assert.rejects(findAgentExecutable('zcode',discover),/路径无效/);assert.equal(calls,0);
+});

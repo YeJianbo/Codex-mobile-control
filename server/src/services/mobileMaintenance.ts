@@ -2,6 +2,7 @@ import type {FastifyInstance,FastifyReply,FastifyRequest} from 'fastify';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {LocalConsoleClient} from './localConsole.js';
+import {piProviderStore} from './piProviderStore.js';
 
 type Data=Record<string,any>;
 const object=(value:unknown):Data=>value&&typeof value==='object'&&!Array.isArray(value)?value as Data:{};
@@ -28,10 +29,12 @@ function operation(value:unknown){
 function backupRows(value:unknown){return rows(value,2000).map(item=>({id:text(item.id,100),kind:text(item.kind,30),at:text(item.at,100)}));}
 function maintenanceState(raw:Data){
   const config=object(raw.config),gateway=object(raw.gateway),backend=object(raw.sharedBackend);
+  const metrics=object(raw.metrics);
   return {
     // These two paths are intentionally shown in the configuration/recovery UI.
     home:text(raw.home,4096),config:{catalog:text(config.catalog,4096),provider:text(config.provider,200),model:text(config.model,500),owned:config.owned===true,nativeCatalog:config.nativeCatalog===true,relayOnly:config.relayOnly===true,officialHttp:config.officialHttp===true,officialLocal:config.officialLocal===true,officialEndpointOverride:config.officialEndpointOverride===true},
-    port:num(raw.port),memoryMB:num(raw.memoryMB),startedAt:text(object(raw.metrics).startedAt,100),
+    version:text(raw.version,100),port:num(raw.port),memoryMB:num(raw.memoryMB),startedAt:text(metrics.startedAt,100),
+    metrics:{requests:num(metrics.requests),errors:num(metrics.errors),activeRequests:num(metrics.activeRequests),startedAt:text(metrics.startedAt,100)},
     gateway:{running:gateway.running===true,autoStart:gateway.autoStart===true,origin:safeOrigin(gateway.origin)},
     sharedBackend:{running:backend.running===true,backendPid:num(backend.backendPid),startedAt:text(backend.startedAt,100),catalogReloadPending:backend.catalogReloadPending===true,operation:operation(backend.operation)},
     processOperation:operation(raw.processOperation),backups:backupRows(raw.backups),
@@ -85,6 +88,7 @@ type LocalPlan={kind:'restore';id:string;at:string|null;expires:number}|{kind:'s
 /** Fixed local-console operations only. Credentials and raw config files never cross this API. */
 export function registerMobileMaintenance(app:FastifyInstance,client=new LocalConsoleClient()){
   const plans=new Map<string,LocalPlan>();
+  const piProviders=piProviderStore();
   const savePlan=(value:Omit<Extract<LocalPlan,{kind:'restore'}>,'expires'>|Omit<Extract<LocalPlan,{kind:'send'}>,'expires'>)=>{
     for(const [id,item]of plans)if(item.expires<Date.now())plans.delete(id);
     if(plans.size>=100)plans.delete(plans.keys().next().value!);
@@ -107,6 +111,10 @@ export function registerMobileMaintenance(app:FastifyInstance,client=new LocalCo
   const local=(route:string,body?:Data)=>client.managementRequest('/api/'+route,body,route==='backend/restart'?135000:65000);
 
   get('maintenance',async()=>maintenanceState(await local('state')));
+  get('health',async()=>{
+    const [state,agents]=await Promise.all([local('state'),local('harnesses/health')]);
+    return {state:maintenanceState(state),agents:rows(agents.agents,200),desktop:agents.desktop?object(agents.desktop):null,updatedAt:new Date().toISOString()};
+  });
   post('maintenance/diagnose',empty,async()=>diagnosis(await local('maintenance/diagnose',{})));
   post('maintenance/repair-preview',empty,async()=>{
     const raw=await local('maintenance/repair-preview',{});
@@ -160,6 +168,52 @@ export function registerMobileMaintenance(app:FastifyInstance,client=new LocalCo
   for(const kind of ['provider','model'])post('opencode/'+kind+'-apply',z.object({planId,confirmed}).strict(),async body=>{
     const raw=await local('opencode/'+kind+'-apply',body);return {app:'opencode',saved:raw.saved===true,changed:raw.changed===true,message:safeText(raw.message,1000)};
   });
+  // Pi keeps its providers and models in its own models.json, which this
+  // gateway writes directly — no local-console hop, because that process does
+  // not own Pi's configuration.
+  get('pi/providers',async()=>({providers:await piProviders.list()}));
+  // Free-tier models the user has declared. The picker only shows what
+  // models.json lists, so this offers exactly those whose id carries the `-free`
+  // suffix — the naming OpenCode uses for its free tier. Anything else would be
+  // a model the picker does not show and the user cannot select.
+  get('pi/providers/builtin-free',async()=>{
+    const providers=await piProviders.list();
+    const models=providers.flatMap(provider=>
+      (provider.models||[])
+        .filter(model=>/-free$/i.test(String(model?.id??'')))
+        .map(model=>({
+          id:String(model.id),
+          name:String(model.name||model.id),
+          provider:String(provider.id),
+          ...(typeof model.contextWindow==='number'?{contextWindow:model.contextWindow}:{}),
+          reasoning:model.reasoning===true,
+          input:Array.isArray(model.input)?model.input:['text'],
+        })),
+    );
+    if(!models.length)throw Object.assign(Error('配置里没有免费模型'),{statusCode:404});
+    return {models,message:`已找到 ${models.length} 个免费模型`};
+  });
+  const piProviderBody=z.object({
+    name:z.string().trim().max(120).optional(),
+    baseUrl:z.string().trim().min(1).max(2000),
+    api:z.string().trim().min(1).max(80),
+    apiKey:z.string().max(4000).optional(),
+    compat:z.record(z.string(),z.unknown()).optional(),
+    models:z.array(z.object({
+      id:z.string().trim().min(1).max(160),
+      name:z.string().trim().max(200).optional(),
+      contextWindow:z.number().int().min(1).max(20000000).optional(),
+      maxTokens:z.number().int().min(1).max(20000000).optional(),
+      reasoning:z.boolean().optional(),
+      input:z.array(z.enum(['text','image'])).max(4).optional(),
+      thinkingLevelMap:z.record(z.string(),z.union([z.string(),z.null()])).optional(),
+    }).strict()).min(1).max(500),
+  }).strict();
+  post('pi/providers/save',piProviderBody.extend({providerId:z.string().trim().min(1).max(64)}).strict(),async body=>{
+    const {providerId,...rest}=body;
+    return {providers:await piProviders.save(providerId,rest)};
+  });
+  post('pi/providers/remove',z.object({providerId:z.string().trim().min(1).max(64)}).strict(),async body=>({providers:await piProviders.remove(body.providerId)}));
   post('harnesses/switch-preview',z.object({app:z.enum(switchApps),id:profileId}).strict(),async body=>switchPreview(await local('harnesses/switch-preview',body)));
   post('harnesses/switch',z.object({app:z.enum(switchApps),id:profileId,planId,confirmed}).strict(),async body=>{
     const raw=await local('harnesses/switch',{app:body.app,id:body.id,planId:body.planId});

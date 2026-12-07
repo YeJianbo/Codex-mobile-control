@@ -24,6 +24,17 @@ function get(route,method='GET'){
     request.end();
   });
 }
+async function state(){
+  const threads=(await get('/api/threads')).threads;
+  const deadline=Date.now()+10000;
+  let runtime;
+  do {
+    runtime=(await get('/api/codex/status')).codex;
+    if(!runtime.pendingRequests)break;
+    await new Promise(resolve=>setTimeout(resolve,500));
+  } while(Date.now()<deadline);
+  return {threads,runtime};
+}
 try {
   const result=process.argv[2]==='start'
     ?await get('/api/codex/start','POST')
@@ -31,6 +42,6 @@ try {
     ?await get('/health')
     :process.argv[2]==='pair'
       ?await get('/api/pair/start')
-      :{threads:(await get('/api/threads')).threads,runtime:(await get('/api/codex/status')).codex};
+      :await state();
   process.stdout.write(JSON.stringify(result));
 }catch(error){console.error(error.message);process.exitCode=1;}

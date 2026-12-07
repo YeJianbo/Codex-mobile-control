@@ -48,5 +48,5 @@ export async function readAgentCatalog(agent:'claude'|'grok',command:string,run:
     const current=models.find(m=>m.model===`grok::${payload?._meta?.modelState?.currentModelId}`);
     models.unshift({model:'grok::default',displayName:'Grok Build · 默认模型',supportedReasoningEfforts:current?.supportedReasoningEfforts||[],defaultReasoningEffort:current?.defaultReasoningEffort});
   }
-  return {models,supportsImages:agent==='grok'?payload?.agentCapabilities?.promptCapabilities?.image:undefined};
+  return {models,supportsImages:agent==='claude'?true:agent==='grok'?payload?.agentCapabilities?.promptCapabilities?.image:undefined,supportedCommands:(Array.isArray(payload?.commands)?payload.commands:[]).flatMap((entry:any)=>typeof entry.name==='string'?[entry.name]:[])};
 }

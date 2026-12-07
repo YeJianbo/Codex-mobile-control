@@ -19,3 +19,24 @@ artifacts/
 *.jks
 *.keystore
 deliverables/
+
+.tmp/
+output/
+.playwright-cli/
+
+# Local harness data and build outputs
+.zcode/
+.codex/
+.agents/*
+!.agents/plugins/
+.agents/plugins/*
+!.agents/plugins/marketplace.json
+target/
+*.log
+*.sqlite*
+*.db-wal
+*.db-shm
+*.bak*
+server/public/downloads/
+server/plugins/cross-harness-subagents/server.mjs
+server/plugins/cross-harness-subagents/panel.mjs

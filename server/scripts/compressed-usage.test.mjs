@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {EventEmitter} from 'node:events';
 import {zstdCompressSync} from 'node:zlib';
+import {DatabaseSync} from 'node:sqlite';
 import {readTokenSnapshot} from '../src/services/codexTokenUsage.ts';
 import {readCodexThreadUsage,readCodexThreadEvents,readCodexThreadEventById} from '../src/services/codexSessions.ts';
 import {tokenCounts,UsageReader} from '../src/services/usage.ts';
@@ -13,6 +14,16 @@ import {compressedRolloutTail} from '../src/services/rolloutReader.ts';
 
 const info=(last=30920)=>({total_token_usage:{input_tokens:1712825353,cached_input_tokens:1684242176,output_tokens:4051077,reasoning_output_tokens:1580606,total_tokens:1716876430},last_token_usage:{input_tokens:0,cached_input_tokens:0,output_tokens:0,reasoning_output_tokens:0,total_tokens:last},model_context_window:380000});
 const row=(type,payload,at='2026-10-03T00:00:00Z')=>JSON.stringify({type,payload,timestamp:at})+'\n';
+
+test('usage reads the indexed current rollout without a session directory scan',async()=>{
+ const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-indexed-usage-')),previous=process.env.CODEX_HOME;process.env.CODEX_HOME=home;
+ try{
+  const file=path.join(home,'current-rollout.jsonl');await fs.writeFile(file,row('event_msg',{type:'token_count',info:info()}));
+  const db=new DatabaseSync(path.join(home,'state_5.sqlite'));
+  try{db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT)');db.prepare('INSERT INTO threads VALUES(?,?)').run('indexed-usage',path.toNamespacedPath(file));}finally{db.close();}
+  assert.equal((await readCodexThreadUsage('indexed-usage')).info.last_token_usage.total_tokens,30920);
+ }finally{if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
+});
 test('post-compaction context estimate is separate from lifetime consumption and request tokens',()=>{
  const counts=tokenCounts(info());assert.equal(counts.total,1716876430);assert.equal(counts.context,30920);assert.equal(counts.last,null);assert.equal(counts.contextState,'compacted');assert(Math.abs(counts.contextPercent-8.1368)<0.001);
  assert.equal(tokenCounts(info(),true).context,null);assert.equal(tokenCounts(info(),true).contextState,'awaiting_usage');
@@ -23,6 +34,7 @@ test('compressed rollout preserves tokens, visible history and stable activity I
   const dir=path.join(home,'sessions');await fs.mkdir(dir);const id='compressed-fixture',plain=path.join(dir,'rollout-'+id+'.jsonl'),compressed=plain+'.zst';
   const text=row('session_meta',{id,cwd:home})+row('response_item',{type:'message',role:'user',content:[{type:'input_text',text:'保留的用户消息'}]})+row('response_item',{type:'message',role:'assistant',content:[{type:'output_text',text:'保留的压缩会话正文'}]})+row('event_msg',{type:'token_count',info:info()});
   await fs.writeFile(compressed,zstdCompressSync(Buffer.from(text)));
+  assert.equal((await readTokenSnapshot(plain)).info.last_token_usage.total_tokens,30920,'native index paths may keep the plain name after compression');
   assert.equal(tokenCounts((await readCodexThreadUsage(id)).info).context,30920);
   const events=await readCodexThreadEvents(id);assert(events.some(e=>e.text==='保留的压缩会话正文'));
   const user=events.find(e=>e.type==='user.message');assert(user.eventId.includes('.jsonl:2'));assert(!user.eventId.includes('.zst:'));

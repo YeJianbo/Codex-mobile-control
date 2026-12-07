@@ -1,0 +1,216 @@
+/* 供应商面板。
+   视觉约定：
+   - 一家供应商一张卡，左侧 3px 色条用该供应商主要模型品牌的颜色；
+   - 模型行是卡内的普通行，不再套一层卡片，也不放胶囊徽章；
+   - 每行只有一个开关和一个密钥下拉，编辑表单点模型名展开；
+   - 正文最大 14px，只有标题 15px，不再出现 10.5px 的灰字。 */
+
+.pv-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 14px}
+.pv-toolbar input[type=search]{flex:1 1 240px;min-width:0;max-width:420px;min-height:36px;margin:0}
+.pv-toolbar select{flex:none;width:auto;min-width:120px;min-height:36px;margin:0}
+.pv-count{flex:none;margin-left:auto;font-size:13px;color:var(--muted,#526358);white-space:nowrap;font-variant-numeric:tabular-nums}
+
+.pv-error{margin:0 0 12px;padding:8px 12px;border:1px solid #e7c9c4;border-radius:10px;background:#fbf1ef;color:#9c3b2c;font-size:13.5px;line-height:1.6}
+.pv-error[hidden]{display:none}
+.pv-empty{margin:0;padding:36px 16px;text-align:center;font-size:14px;color:var(--muted,#526358)}
+
+.pv-list{display:flex;flex-direction:column;gap:10px;min-width:0}
+
+/* ---- 卡片 ---- */
+/* 品牌主色。用 data-brand 而不是内联 style：控制台的 CSP 是
+   style-src 'self'，内联 style 属性会被浏览器丢掉，自定义属性读出来是空值。 */
+.pv-card[data-brand=openai]{--pv-accent:#10a37f}
+.pv-card[data-brand=claude]{--pv-accent:#c15f3c}
+.pv-card[data-brand=gemini]{--pv-accent:#3b82f6}
+.pv-card[data-brand=deepseek]{--pv-accent:#4d6bfe}
+.pv-card[data-brand=grok]{--pv-accent:#262626}
+.pv-card[data-brand=glm]{--pv-accent:#3b5bdb}
+.pv-card[data-brand=qwen]{--pv-accent:#615ced}
+.pv-card[data-brand=ecnu]{--pv-accent:#285c46}
+.pv-card[data-brand=longcat]{--pv-accent:#e8590c}
+.pv-card[data-brand=muse]{--pv-accent:#7c3aed}
+.pv-card[data-brand=minimax]{--pv-accent:#e03131}
+.pv-card[data-brand=moonshot]{--pv-accent:#16191e}
+.pv-card[data-brand=nvidia]{--pv-accent:#76b900}
+.pv-card[data-brand=xiaomi]{--pv-accent:#ff6900}
+.pv-card[data-brand=hy]{--pv-accent:#0e7fc0}
+.pv-card[data-brand=hermes]{--pv-accent:#7048e8}
+.pv-card[data-brand=step]{--pv-accent:#1098ad}
+.pv-card[data-brand=pi]{--pv-accent:#5f3dc4}
+
+.pv-card{--pv-accent:#7b8a80;position:relative;min-width:0;padding:0 0 2px;border:1px solid var(--border,#dfe7e2);border-radius:14px;background:var(--surface,#fff);overflow:hidden}
+.pv-card::before{content:'';position:absolute;inset:0 auto 0 0;width:3px;background:var(--pv-accent,#7b8a80)}
+.pv-card.is-off{background:#fbfcfb}
+.pv-card.is-off .pv-mark,.pv-card.is-off .pv-brand{opacity:.55}
+
+.pv-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto auto auto;align-items:center;gap:10px;padding:12px 14px 12px 16px}
+.pv-mark{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:10px;background:color-mix(in srgb,var(--pv-accent,#7b8a80) 12%,#fff);color:var(--pv-accent,#7b8a80);font-size:13px;font-weight:600;letter-spacing:-.02em;flex:none}
+.pv-id{min-width:0}
+.pv-id h3{margin:0;font-size:15px;font-weight:600;line-height:1.35;color:#1f2b24;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv-url{margin:1px 0 0;font-size:12.5px;line-height:1.4;color:#6b7367;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv-brand{flex:none;font-size:12px;line-height:1.4;color:var(--pv-accent,#7b8a80);white-space:nowrap}
+.pv-stat{flex:none;font-size:12.5px;color:#5f665c;white-space:nowrap;font-variant-numeric:tabular-nums}
+.pv-state{flex:none;font-size:12px;line-height:1.4;white-space:nowrap;color:#5f665c}
+.pv-state.is-on{color:#2c6a4d}
+.pv-state.is-error{color:#a8452f}
+.pv-state.is-off{color:#8b9186}
+
+.pv-more{position:relative;display:inline-flex;align-items:center;justify-content:center;width:30px;min-width:30px;height:30px;min-height:30px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--muted,#526358);font-size:16px;line-height:1;cursor:pointer}
+.pv-more:hover{background:#f1f4f1;color:#1f2b24}
+.pv-more[aria-expanded=true]{background:#eef2ef;color:#1f2b24}
+
+.pv-menu{position:absolute;right:14px;top:52px;z-index:30;display:grid;gap:2px;min-width:136px;padding:5px;border:1px solid var(--border,#dfe7e2);border-radius:10px;background:var(--surface,#fff);box-shadow:0 10px 28px #14291f22}
+.pv-menu[hidden]{display:none}
+.pv-menu button{width:100%;min-height:34px;padding:0 10px;border:0;border-radius:8px;background:transparent;box-shadow:none;text-align:left;justify-content:flex-start;font-size:14px}
+.pv-menu button:hover{background:#f1f4f1}
+.pv-menu button.is-danger{color:#b63737}
+.pv-menu button.is-danger:hover{background:#b6373714}
+
+/* ---- 开关 ---- */
+.pv-switch{position:relative;display:inline-flex;flex-direction:row;align-items:center;justify-content:center;flex:none;width:38px;min-width:38px;height:22px;margin:0;padding:0;cursor:pointer}
+.pv-switch input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+.pv-switch span{position:relative;display:block;width:36px;height:20px;border-radius:999px;background:#dfe5dd;transition:background-color .15s ease}
+.pv-switch span::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0002;transition:transform .15s ease}
+.pv-switch input:checked+span{background:var(--green,#285c46)}
+.pv-switch input:checked+span::after{transform:translateX(16px)}
+.pv-switch input:focus-visible+span{outline:2px solid var(--green,#285c46);outline-offset:2px}
+.pv-switch:has(input:disabled){opacity:.5;cursor:default}
+.pv-switch-sm{width:34px;min-width:34px}
+.pv-switch-sm span{width:32px;height:18px}
+.pv-switch-sm span::after{width:14px;height:14px}
+.pv-switch-sm input:checked+span::after{transform:translateX(14px)}
+
+/* ---- 模型行 ---- */
+.pv-models{margin:0;padding:0 14px 10px 16px;list-style:none;display:flex;flex-direction:column}
+.pv-model{display:grid;grid-template-columns:minmax(0,1fr) auto 96px 34px;align-items:center;gap:10px;padding:7px 0;border-top:1px solid #eef1ee}
+.pv-model:first-child{border-top:0}
+.pv-model.is-off .pv-model-name,.pv-model.is-off .pv-ctx{color:#98a094}
+/* 全局 button 规则带 justify-content:center，模型名会被挤到行中间。
+   这里必须显式贴左，并让按钮只占自己的那列。 */
+.pv-model-open{display:flex;justify-content:flex-start;align-items:baseline;gap:8px;width:100%;min-width:0;margin:0;padding:2px 0;border:0;background:none;box-shadow:none;text-align:left;cursor:pointer;font:inherit;color:inherit}
+.pv-model-open:hover .pv-model-name{text-decoration:underline;text-underline-offset:3px}
+.pv-model-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13.5px;line-height:1.5;color:#22352c;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.pv-model-alias{flex:none;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#7b8378}
+.pv-ctx{font-size:12.5px;line-height:1.4;color:#6b7367;white-space:nowrap;font-variant-numeric:tabular-nums}
+
+.pv-key{display:flex;flex-direction:row;align-items:center;flex:none;margin:0;padding:0}
+.pv-key select{width:96px;max-width:96px;min-height:28px;margin:0;padding:0 6px;border:1px solid var(--border,#dfe7e2);border-radius:7px;background:#fff;font-size:12.5px;color:#4c534a}
+
+/* 行内编辑表单：展开后占满整行 */
+.pv-model-form{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:4px 0 10px;padding:12px;border:1px solid #e6ece7;border-radius:10px;background:#fafcfa}
+.pv-model-form[hidden]{display:none}
+.pv-model-form label{display:flex;flex-direction:column;align-items:stretch;gap:5px;margin:0;font-size:12.5px;color:#5f665c;min-width:0}
+.pv-model-form input,.pv-model-form select{width:100%;min-width:0;min-height:34px;margin:0;padding:0 9px;font-size:13.5px}
+.pv-model-form input[readonly]{background:#f2f5f2;color:#6b7367}
+.pv-form-error{grid-column:1/-1;margin:0;font-size:13px;line-height:1.5;color:#ad3e3e;min-height:0}
+.pv-form-error:empty{display:none}
+.pv-form-actions{grid-column:1/-1;display:flex;align-items:center;gap:8px;justify-content:flex-end}
+.pv-form-actions button{min-height:32px;padding:0 12px;font-size:13.5px}
+
+/* ---- 地址与密钥 ---- */
+.pv-extra{margin:2px 0 0;padding:0 14px 0 16px;border-top:1px solid #eef1ee}
+.pv-extra>summary{display:flex;align-items:center;gap:8px;padding:9px 0;font-size:13px;color:#5f665c;cursor:pointer;list-style:none}
+.pv-extra>summary::-webkit-details-marker{display:none}
+.pv-extra>summary::before{content:'▸';font-size:11px;color:#8b9186;transition:transform .12s}
+.pv-extra[open]>summary::before{transform:rotate(90deg)}
+.pv-extra>summary small{margin-left:auto;font-size:12px;color:#8b9186;font-variant-numeric:tabular-nums}
+.pv-extra-body{display:grid;grid-template-columns:1fr 1fr;gap:18px;padding:2px 0 14px}
+.pv-extra-body h4{margin:0 0 8px;font-size:12.5px;font-weight:600;color:#6b7367}
+.pv-extra-body ul{margin:0 0 8px;padding:0;list-style:none;display:flex;flex-direction:column;gap:4px}
+.pv-extra-body li{display:flex;align-items:center;gap:8px;min-width:0}
+.pv-extra-body code{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 6px;border-radius:6px;background:#f3f6f3;font-size:12.5px;color:#3d4a3f}
+.pv-extra-body li span{flex:none;font-size:13px;color:#3d4a3f}
+.pv-secret{flex:1 1 auto}
+.pv-extra-body li button{flex:none;min-height:26px;padding:0 8px;font-size:12.5px}
+.pv-extra-body form{display:flex;gap:6px;flex-wrap:wrap}
+.pv-extra-body input{flex:1 1 150px;min-width:0;min-height:32px;margin:0;padding:0 8px;font-size:13px}
+.pv-extra-body form button{flex:none;min-height:32px;padding:0 10px;font-size:13px}
+
+/* ---- 弹窗 ---- */
+.pv-dialog{width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 40px);padding:0;border:1px solid var(--border,#dfe7e2);border-radius:16px;background:var(--surface,#fff);color:#253830;box-shadow:0 24px 72px #14291f30}
+.pv-dialog::backdrop{background:#15231c66;backdrop-filter:blur(3px)}
+.pv-dialog form{display:flex;flex-direction:column;margin:0;max-height:calc(100dvh - 40px)}
+.pv-dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:18px 20px 12px}
+.pv-dialog-head h2{margin:0;font-size:17px;font-weight:600}
+.pv-dialog-head p{margin:2px 0 0;font-size:13px;color:#6b7367}
+.pv-dialog-head button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;border-radius:8px;font-size:15px}
+
+.pv-dialog-body{flex:1 1 auto;min-height:0;overflow-y:auto;padding:0 20px 8px}
+
+.pv-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px 14px;margin:0 0 18px}
+.pv-fields label{display:flex;flex-direction:column;align-items:stretch;gap:6px;margin:0;font-size:13px;color:#5f665c;min-width:0}
+.pv-fields input[type=text],.pv-fields input[type=url]{width:100%;min-width:0;min-height:38px;margin:0;padding:0 10px;font-size:14px}
+.pv-secret-field{display:flex;gap:6px}
+.pv-secret-field input{flex:1 1 auto}
+.pv-secret-field button{flex:none;min-height:38px;padding:0 12px;font-size:13px}
+.pv-check{flex-direction:row!important;align-items:center;gap:8px!important;margin:0;font-size:13.5px}
+.pv-check input{width:auto;min-width:0;margin:0}
+
+/* 常用地址预设条由 endpoint-presets.js 插到 baseUrl 标签前面，
+   在 .pv-fields 的两列网格里要独占整行。 */
+.pv-dialog .ep-presets{grid-column:1/-1;margin:0}
+
+.pv-dialog-models{margin:0 0 12px;padding-top:14px;border-top:1px solid #eef1ee}
+.pv-dialog-models>header{display:flex;align-items:center;gap:12px;margin:0 0 8px}
+.pv-dialog-models>header h3{margin:0;font-size:15px;font-weight:600}
+.pv-dialog-models>header small{font-size:12.5px;font-weight:400;color:#6b7367}
+.pv-dialog-models>header button{margin-left:auto;min-height:34px;padding:0 12px;font-size:13.5px}
+.pv-discovery{margin:0 0 8px;min-height:18px;font-size:13px;line-height:1.5;color:#6b7367}
+.pv-search-row{display:flex;gap:8px;margin:0 0 8px}
+.pv-search-row input{flex:1 1 auto;min-width:0;min-height:34px;margin:0;font-size:13.5px}
+.pv-search-row button{flex:none;min-height:34px;padding:0 12px;font-size:13px;white-space:nowrap}
+
+.pv-discovered{max-height:200px;overflow-y:auto;border:1px solid #e6ece7;border-radius:10px;padding:6px;display:flex;flex-direction:column;gap:1px}
+.pv-discovered:empty{display:none}
+.pv-discovered label{display:flex;flex-direction:row;align-items:center;gap:8px;margin:0;padding:5px 7px;border-radius:7px;font-size:13px;cursor:pointer;min-width:0}
+.pv-discovered label:hover{background:#f3f6f3}
+.pv-discovered label span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.pv-hint{margin:4px 0;font-size:12.5px;color:#8b9186}
+
+.pv-manual{margin:10px 0 0}
+.pv-manual>summary{font-size:13px;color:#5f665c;cursor:pointer;padding:4px 0;list-style:none}
+.pv-manual>summary::-webkit-details-marker{display:none}
+.pv-manual textarea{width:100%;margin:6px 0;font-size:13.5px;min-height:66px}
+.pv-manual button{min-height:32px;padding:0 12px;font-size:13px}
+
+.pv-selected{display:flex;flex-direction:column;gap:6px;margin:12px 0 0}
+.pv-selected:empty{display:none}
+.pv-selected-model{padding:8px 10px;border:1px solid #e6ece7;border-radius:9px;background:#fbfcfb}
+.pv-selected-model>div{display:flex;align-items:center;gap:10px}
+.pv-selected-model strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.pv-selected-model>div button{margin-left:auto;flex:none;min-height:26px;padding:0 8px;font-size:12.5px}
+.pv-selected-model label{display:flex;flex-direction:column;align-items:stretch;gap:4px;margin:6px 0 0;font-size:12.5px;color:#5f665c}
+.pv-selected-model input[type=text]{width:100%;min-height:32px;margin:0;padding:0 9px;font-size:13.5px}
+.pv-selected-model details{margin-top:6px}
+.pv-selected-model details summary{font-size:12.5px;color:#6b7367;cursor:pointer;list-style:none;padding:2px 0}
+.pv-selected-model details summary::-webkit-details-marker{display:none}
+.pv-selected-model details label{margin-top:8px}
+.pv-selected-model input[type=number]{width:100%;min-height:32px;margin:0;padding:0 9px;font-size:13.5px}
+
+.pv-dialog footer{display:flex;align-items:center;gap:10px;padding:12px 20px 16px;border-top:1px solid #eef1ee;background:#fbfcfb}
+.pv-dialog footer .pv-form-error{flex:1 1 auto;min-width:0}
+.pv-dialog footer>button{flex:none;min-height:36px;padding:0 16px;font-size:14px}
+.pv-dialog footer [data-pv-save]{border-color:var(--green,#285c46);background:var(--green,#285c46);color:#fff}
+
+@media(max-width:760px){
+  .pv-head{grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:'mark id more' 'mark stat state';row-gap:6px;padding:12px 12px 12px 16px}
+  .pv-mark{grid-area:mark;align-self:start}
+  .pv-id{grid-area:id}
+  .pv-brand{display:none}
+  .pv-stat{grid-area:stat}
+  .pv-state{grid-area:state;justify-self:end}
+  .pv-switch{display:none}
+  .pv-more{grid-area:more}
+  .pv-menu{top:auto;bottom:44px}
+  .pv-model{grid-template-columns:minmax(0,1fr) auto 34px}
+  .pv-model .pv-key{display:none}
+  .pv-model-form{grid-template-columns:1fr}
+  .pv-extra-body{grid-template-columns:1fr}
+  .pv-fields{grid-template-columns:1fr}
+}
+
+@media(pointer:coarse){
+  .pv-more{width:40px;min-width:40px;height:40px;min-height:40px}
+  .pv-switch{width:44px;min-width:44px;height:28px}
+  .pv-extra>summary{min-height:44px}
+}

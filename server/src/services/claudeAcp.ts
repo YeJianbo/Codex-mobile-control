@@ -2,12 +2,15 @@ import {execa} from 'execa';
 import {PassThrough} from 'node:stream';
 import {createInterface} from 'node:readline';
 import {createRequire} from 'node:module';
-import {fileURLToPath} from 'node:url';
-import fs from 'node:fs';
+
+
 import path from 'node:path';
 import {acpFileChanges} from './agentFileChanges.js';
 import {attemptAcpPrompt,createAcpDispatch,type AcpDispatch} from './acpPromptDispatch.js';
+import {subagentMcpServers} from './harnessAcp.js';
 import type {PickerModel} from './modelCatalog.js';
+import {agentChildEnvironment} from './agentChildEnv.js';
+import {agyAcp,agyAcpExecutable,readAgyAcpCatalog,type AgyAcpPool} from './agyAcp.js';
 
 export type OfficialAcpAgent='claude'|'antigravity';
 export function officialAcpExecutable(agent:OfficialAcpAgent){
@@ -15,16 +18,17 @@ export function officialAcpExecutable(agent:OfficialAcpAgent){
     const require=createRequire(import.meta.url);
     return {command:process.execPath,args:[require.resolve('@agentclientprotocol/claude-agent-acp/dist/index.js')]};
   }
-  const command=process.env.CODEX_MOBILE_CONTROL_AGY_ACP_BIN||fileURLToPath(new URL('../../runtime/antigravity-acp/agy_acp_server.exe',import.meta.url));
-  if(!fs.existsSync(command))throw Error('未安装 Google Antigravity ACP 服务，请运行 scripts/install-antigravity-acp.ps1');
-  return {command,args:[]};
+  return agyAcpExecutable();
+
+
 }
 
 // Discover the authenticated ACP session's catalog without sending a prompt or
 // loading an existing user session. Authentication failures stay unavailable.
-export async function readOfficialAcpCatalog(agent:OfficialAcpAgent,cwd:string,launch:typeof execa=execa,terminate:typeof execa=execa):Promise<{models:PickerModel[]}>{
+export async function readOfficialAcpCatalog(agent:OfficialAcpAgent,cwd:string,launch:typeof execa=execa,terminate:typeof execa=execa):Promise<{models:PickerModel[];supportsImages?:boolean}>{
+  if(agent==='antigravity')return readAgyAcpCatalog(cwd,launch,terminate);
   const executable=officialAcpExecutable(agent);
-  const child=launch(executable.command,executable.args,{cwd,windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
+  const child=launch(executable.command,executable.args,{cwd,env:agentChildEnvironment(agent),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
   let sequence=0,exited=false;
   const pending=new Map<number,{resolve:(value:any)=>void;reject:(error:Error)=>void;timer:NodeJS.Timeout}>();
   const send=(message:any)=>{if(child.stdin?.writable)child.stdin.write(JSON.stringify({jsonrpc:'2.0',...message})+'\n');};
@@ -35,13 +39,13 @@ export async function readOfficialAcpCatalog(agent:OfficialAcpAgent,cwd:string,l
     if(message.method){if(message.id!==undefined)send({id:message.id,error:{code:-32601,message:'Catalog supplies no client services'}});return;}
     const waiter=pending.get(message.id);if(!waiter)return;
     pending.delete(message.id);clearTimeout(waiter.timer);
-    if(message.error)waiter.reject(Error([-32000,-32001].includes(message.error.code)?`${agent==='antigravity'?'Google Antigravity':'Claude'} ACP 尚未就绪，请在该 ACP 服务完成独立认证`:`ACP 目录请求失败（${message.error.code}）`));
+    if(message.error)waiter.reject(Error([-32000,-32001].includes(message.error.code)?'Claude ACP 尚未就绪，请在该 ACP 服务完成独立认证':`ACP 目录请求失败（${message.error.code}）`));
     else waiter.resolve(message.result);
   });
   void Promise.resolve(child).then(()=>{exited=true;for(const waiter of pending.values()){clearTimeout(waiter.timer);waiter.reject(Error('ACP 目录进程已退出'));}pending.clear();},()=>{exited=true;for(const waiter of pending.values()){clearTimeout(waiter.timer);waiter.reject(Error('ACP 目录进程无法启动'));}pending.clear();});
   const request=(method:string,params:any)=>new Promise<any>((resolve,reject)=>{const id=++sequence,timer=setTimeout(()=>{pending.delete(id);reject(Error(`ACP ${method} 目录检查超时`));},20000);pending.set(id,{resolve,reject,timer});send({id,method,params});});
   try{
-    await request('initialize',{protocolVersion:1,clientCapabilities:{fs:{readTextFile:false,writeTextFile:false},terminal:false},clientInfo:{name:'codex-mobile-control-catalog',version:'0.6.0'}});
+    const init=await request('initialize',{protocolVersion:1,clientCapabilities:{fs:{readTextFile:false,writeTextFile:false},terminal:false},clientInfo:{name:'codex-mobile-control-catalog',version:'0.6.0'}});
     const state=await request('session/new',{cwd,mcpServers:[]});
     if(!state.sessionId)throw Error('ACP 未返回目录会话');
     if(!state.modes?.availableModes?.some((mode:any)=>mode.id==='default'))throw Error('ACP 未提供需要审批的默认权限模式');
@@ -55,7 +59,7 @@ export async function readOfficialAcpCatalog(agent:OfficialAcpAgent,cwd:string,l
     const levels=flatten(effort?.options||[]).filter((option:any)=>typeof option.value==='string').map((option:any)=>({reasoningEffort:option.value}));
     const result:PickerModel[]=entries.filter((entry:any)=>typeof entry.value==='string'&&entry.value).map((entry:any)=>({model:`${agent}::${entry.value}`,displayName:`${agent==='claude'?'Claude':'Antigravity'} · ${entry.name||entry.value}`,supportedReasoningEfforts:entry.value===current?levels:[],defaultReasoningEffort:entry.value===current?effort?.currentValue:undefined}));
     if(!result.length)throw Error('ACP 未返回可用模型目录');
-    return {models:result};
+    return {models:result,supportsImages:init?.agentCapabilities?.promptCapabilities?.image===true};
   }finally{
     for(const waiter of pending.values())clearTimeout(waiter.timer);pending.clear();
     child.stdin?.end();reader.close();
@@ -67,9 +71,10 @@ export async function readOfficialAcpCatalog(agent:OfficialAcpAgent,cwd:string,l
 }
 
 // The transport is the upstream ACP implementation, not a prompt CLI wrapper.
-export function officialAcp(options:{agent:OfficialAcpAgent;cwd:string;session?:string;model?:string;effort?:string;mode?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>},launch:typeof execa=execa,terminate:typeof execa=execa){
+export function officialAcp(options:{agent:OfficialAcpAgent;cwd:string;session?:string;model?:string;effort?:string;mode?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>;parentThreadId?:string;subagentMcp?:boolean},launch:typeof execa=execa,terminate:typeof execa=execa,agyPool?:AgyAcpPool){
+  if(options.agent==='antigravity')return agyAcp({...options,agent:'antigravity'},launch,terminate,agyPool);
   const executable=officialAcpExecutable(options.agent);
-  const child=launch(executable.command,executable.args,{cwd:options.cwd,windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
+  const child=launch(executable.command,executable.args,{cwd:options.cwd,env:agentChildEnvironment(options.agent,options.parentThreadId?{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:options.parentThreadId}:{}),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
   const stdout=new PassThrough(),stderr=new PassThrough();
   let sequence=0,session=options.session,stopped=false,promptStarted=false,settled=false;
   let config:any[]=[],actualModel:string|undefined,contextWindow:number|undefined,contextUsed:number|undefined;
@@ -95,6 +100,7 @@ export function officialAcp(options:{agent:OfficialAcpAgent;cwd:string;session?:
     if(message.method!=='session/update'||message.params?.sessionId!==session)return;
     const update=message.params.update;if(!update)return;
     if(update.sessionUpdate==='config_option_update')config=update.configOptions||config;
+    if(update.sessionUpdate==='session_info_update'&&typeof update.title==='string'&&!message.params?._meta?.isReplay&&!update._meta?.isReplay)emit({type:'system',session_title:update.title});
     if(!promptStarted||message.params?._meta?.isReplay)return;
     if(update.sessionUpdate==='agent_message_chunk'&&update.content?.type==='text')emit({type:'assistant',message:{content:[{type:'text',text:update.content.text}]}});
     if(update.sessionUpdate==='usage_update'){contextWindow=update.size;contextUsed=update.used;}
@@ -111,7 +117,7 @@ export function officialAcp(options:{agent:OfficialAcpAgent;cwd:string;session?:
       const init=await request('initialize',{protocolVersion:1,clientCapabilities:{fs:{readTextFile:false,writeTextFile:false},terminal:false},clientInfo:{name:'codex-mobile-control',version:'0.6.0'}});
       if(session&&init.agentCapabilities?.loadSession!==true)throw Error('该 ACP 服务未声明恢复会话能力');
       if(options.content.some(c=>c.type==='image')&&init.agentCapabilities?.promptCapabilities?.image!==true)throw Error('该 ACP 服务未声明图片输入能力');
-      const state=await request(session?'session/load':'session/new',{...(session?{sessionId:session}:{}),cwd:options.cwd,mcpServers:[]});session=session||state.sessionId;if(!session)throw Error('ACP 未返回会话 ID');config=state.configOptions||[];
+      const state=await request(session?'session/load':'session/new',{...(session?{sessionId:session}:{}),cwd:options.cwd,mcpServers:subagentMcpServers(options.parentThreadId,options.subagentMcp)});session=session||state.sessionId;if(!session)throw Error('ACP 未返回会话 ID');config=state.configOptions||[];
       if(options.model&&options.model!=='default'){
         const modelOption=config.find(o=>o.category==='model'||o.id==='model');
         const changed=await request(modelOption?'session/set_config_option':'session/set_model',modelOption?{sessionId:session,configId:modelOption.id,value:options.model}:{sessionId:session,modelId:options.model});config=changed.configOptions||config;actualModel=options.model;

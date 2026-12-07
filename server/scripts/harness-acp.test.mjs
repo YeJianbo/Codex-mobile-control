@@ -8,8 +8,10 @@ import {EventEmitter} from 'node:events';
 import {AgentSessions} from '../src/services/agentSessions.ts';
 import {SessionManager} from '../src/services/sessionManager.ts';
 import {CommandReceipts} from '../src/services/commandReceipts.ts';
+import {isWriterOccupied} from '../src/services/submissionErrors.ts';
+import {deepseekNativeSessions} from '../src/services/deepseekNativeSessions.ts';
 
-function fixture(agent,{cancel=false,newSessionError,configError,permissionAdapterReady=true,extraModels=[],resumeSessionId='saved-session',failWriteAfter,closeStdinAfter,holdConfig=false}={}){
+function fixture(agent,{cancel=false,newSessionError,configError,permissionAdapterReady=true,extraModels=[],resumeSessionId='saved-session',failWriteAfter,closeStdinAfter,holdConfig=false,declaredCommands}={}){
   const requests=[],stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough();
   const model=agent==='deepseek'?'[{"provider":"deepseek-official","model":"deepseek::flash"}]':'openrouter:example/model';
   let finish,promptId,closed=false;const heldConfig=[];
@@ -25,6 +27,7 @@ function fixture(agent,{cancel=false,newSessionError,configError,permissionAdapt
       else if(['session/new','session/resume','session/load'].includes(message.method)){
         if(newSessionError){reply({id:message.id,error:{code:-32603,message:'Internal error',data:{details:newSessionError}}});return;}
         const identity=message.method==='session/resume'?(resumeSessionId?{sessionId:resumeSessionId}:{}):{sessionId:'saved-session'};
+        if(declaredCommands)update({sessionUpdate:'available_commands_update',availableCommands:declaredCommands.map(name=>({name,description:name}))});
         update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'old history'}});
         reply({id:message.id,result:{...identity,configOptions:agent==='deepseek'?[{id:'model',category:'model',currentValue:model,options:[{name:'Provider',options:[{value:model,name:'Flash'},...extraModels]}]}]:[],models:{currentModelId:model,availableModels:[{modelId:model,name:'Example'}]}}});
       }else if(message.method==='session/set_config_option'){
@@ -50,16 +53,33 @@ function fixture(agent,{cancel=false,newSessionError,configError,permissionAdapt
   return {model,requests,child,launch:()=>child,get closed(){return closed;},get promptId(){return promptId;},get heldConfig(){return heldConfig.length>0;},releaseConfig(){for(const message of heldConfig)reply({id:message.id,result:{configOptions:[]}});}};
 }
 
-test('ACP preflight failure retains the thread and retries the same request without a false sent event',async()=>{
+test('ACP compaction is sent only when the loaded session actually declares the command',async()=>{
+ for(const declaredCommands of [[],['compact'],['compress']]){
+  const f=fixture('hermes',{declaredCommands});
+  const run=harnessAcp({agent:'hermes',command:'fixture',cwd:process.cwd(),session:'saved-session',permission:'full',content:[{type:'text',text:'/compact'}],controlCommand:'compact',approve:async()=>true},f.launch);
+  const dispatch=await run.promptDispatch,result=await run;
+  assert.equal(dispatch.phase,declaredCommands.length?'written':'not_started');
+  assert.equal(result.exitCode,declaredCommands.length?0:1);
+  assert.equal(f.requests.filter(row=>row.method==='session/prompt').length,declaredCommands.length?1:0);
+  if(declaredCommands.length)assert.deepEqual(f.requests.find(row=>row.method==='session/prompt').params.prompt,[{type:'text',text:'/'+declaredCommands[0]}]);
+ }
+ const f=fixture('hermes',{declaredCommands:['compact']});
+ const catalog=await readHarnessCatalog('hermes','fixture',process.cwd(),f.launch);
+ assert.deepEqual(catalog.supportedCommands,['compact']);
+});
+
+test('ACP preflight failure retains the thread and retries the same request without a false sent event',async t=>{
+  t.mock.method(deepseekNativeSessions,'usage',async()=>null);
   const home=mkdtempSync(path.join(os.tmpdir(),'cmc-acp-receipt-'));
   const attempts=[fixture('deepseek',{configError:'fixture configuration failed'}),fixture('deepseek')];
   const threads=[],events=[],metadata=new Map();
   const store={threads,approvals:[],readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,value)=>metadata.set(id,structuredClone(value)),async upsertThread(value){let thread=threads.find(item=>item.id===value.id);if(thread)Object.assign(thread,value);else threads.push(thread={...value});return thread;}};
   const hub={publish:event=>events.push(event)},agents=new AgentSessions(store,hub,(...args)=>attempts.shift().launch(...args),undefined,undefined,async()=>({command:'fixture',source:'path'}));
-  agents.validate=async()=>{};agents.modelsForAgent=async()=>[{model:'deepseek::fixture',supportedReasoningEfforts:[{reasoningEffort:'high'}]}];agents.ensureNativeDeepSeekThread=async()=>null;
+  agents.validate=async()=>{throw Error('internal DSH must validate in its ACP session');};agents.modelsForAgent=async()=>{throw Error('internal DSH must not depend on the desktop model directory');};agents.ensureNativeDeepSeekThread=async()=>null;
+  agents.approve=async()=>true;
   const manager=new SessionManager(new EventEmitter(),hub,store,()=>new Map(),undefined,agents);
   manager.receipts=new CommandReceipts(path.join(home,'receipts.json'));
-  const command={type:'thread.start',requestId:'fixture',model:'deepseek::fixture',effort:'high',permission:'auto',initialText:'message',projectPath:process.cwd()};
+  const command={type:'thread.start',requestId:'fixture',model:'deepseek::fixture',effort:'high',permission:'auto',initialText:'message',projectPath:process.cwd(),subagentPolicy:{version:1,approval:'auto',source:'test-parent',readOnly:false,writablePaths:null}};
   try{
     await assert.rejects(manager.handleClientCommand(command),error=>error.kind==='not_started');
     const first=await manager.receipts.get('fixture'),thread=threads[0];
@@ -73,6 +93,20 @@ test('ACP preflight failure retains the thread and retries the same request with
     for(let i=0;i<100&&agents.owns(thread.id);i++)await new Promise(resolve=>setTimeout(resolve,5));
     assert(!agents.owns(thread.id));
   }finally{manager.closeCapacityRetries();manager.receipts.close();await agents.close();rmSync(home,{recursive:true,force:true});}
+});
+
+test('DeepSeek native write-handle contention stays queueable before prompt dispatch',async()=>{
+  const run=fixture('deepseek',{newSessionError:'session "held" is already owned by an active write handle'});
+  const metadata=new Map([['deepseek-held',{session:'held',agent:'deepseek',model:'deepseek::fixture'}]]);
+  const events=[],store={threads:[{id:'deepseek-held',projectPath:process.cwd(),title:'Held',status:'completed'}],approvals:[],readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,value)=>metadata.set(id,value),async upsertThread(value){return value;}};
+  const agents=new AgentSessions(store,{publish:event=>events.push(event)},run.launch,undefined,undefined,async()=>({command:'fixture',source:'path'}));
+  agents.validate=async()=>{};agents.modelsForAgent=async()=>[{model:'deepseek::fixture',supportedReasoningEfforts:[]}];agents.ensureNativeDeepSeekThread=async()=>null;
+  try{
+    await assert.rejects(agents.handle({type:'turn.start',threadId:'deepseek-held',requestId:'held-request',model:'deepseek::fixture',text:'wait for writer',permission:'auto',subagentPolicy:{version:1,approval:'auto',source:'test-parent',readOnly:false,writablePaths:null}}),error=>error.kind==='writer_occupied'&&isWriterOccupied(error));
+    assert(!run.requests.some(request=>request.method==='session/prompt'));
+    assert(!events.some(event=>event.type==='user.message'||event.type==='turn.started'));
+    assert.equal(metadata.get('deepseek-held').session,'held');
+  }finally{await agents.close();}
 });
 
 test('DeepSeek catalog sessions use disposable storage and never prompt',async()=>{
@@ -134,7 +168,7 @@ test('DeepSeek configured non-current models expose their own effort levels and 
   const previous=process.env.DSH_HOME,home=mkdtempSync(path.join(os.tmpdir(),'cmc-ecnu-efforts-'));
   const ids=['ecnu-max','ecnu-plus'].map(id=>JSON.stringify(['ecnu',id]));
   mkdirSync(path.join(home,'profiles','desktop'),{recursive:true});
-  writeFileSync(path.join(home,'profiles','desktop','cordis.patch.yml'),JSON.stringify([{id:'llm-pi-ai',config:{providers:{ecnu:{reasoning:'off',models:[{id:'ecnu-max',reasoningEfforts:{off:'none',low:'low',high:'high',max:'max'}},{id:'ecnu-plus',reasoningEfforts:{off:'none',low:'low',medium:'medium',max:'xhigh'}}]}}}}]));
+  writeFileSync(path.join(home,'profiles','desktop','cordis.patch.yml'),JSON.stringify([{id:'llm-pi-ai',config:{providers:{ecnu:{reasoning:'off',models:[{id:'ecnu-max',reasoningEfforts:{off:'none',low:'low',high:'high',max:'max'}},{id:'ecnu-plus',reasoningEfforts:{off:'none',low:'low',medium:'medium',max:'xhigh'}}]},'opencode-go':{models:[{id:'deepseek-v4.1-flash',name:'DeepSeek V4.1 Flash',contextWindow:500000,maxTokens:256000}]}}}}]));
   process.env.DSH_HOME=home;
   try{
     const legacy=JSON.stringify(['deepseek-official','ecnu-max']);
@@ -142,6 +176,8 @@ test('DeepSeek configured non-current models expose their own effort levels and 
     const catalog=await readHarnessCatalog('deepseek','fixture',process.cwd(),discovery.launch);
     assert(!catalog.models.some(m=>m.model==='deepseek::'+legacy));
     assert.equal(catalog.models.filter(m=>m.model==='deepseek::'+ids[0]).length,1);
+    const added=catalog.models.find(m=>m.model==='deepseek::'+JSON.stringify(['opencode-go','deepseek-v4.1-flash']));
+    assert(added);assert.equal(added.providerId,'opencode-go');assert.deepEqual(added.supportedReasoningEfforts,[]);assert.equal(added.contextWindow,500000);assert.equal(added.maxOutputTokens,256000);
     for(const [index,levels] of [['off','low','high','max'],['off','low','medium','max']].entries()){
       const entry=catalog.models.find(model=>model.model==='deepseek::'+ids[index]);
       assert.deepEqual(entry.supportedReasoningEfforts.map(e=>e.reasoningEffort),levels);assert.equal(entry.defaultReasoningEffort,'off');
@@ -271,4 +307,118 @@ test('ACP prompt dispatch reports not_started when stopped before the prompt',as
   assert.equal(dispatch.session,'saved-session');
   assert(!run.requests.some(request=>request.method==='session/prompt'));
   assert(run.closed);
+});
+
+test('Pi forwards ACP thought chunks as thinking blocks instead of dropping them',async()=>{
+  const run=fixture('pi'),lines=[];
+  const adapter=harnessAcp({agent:'pi',command:'fixture',cwd:process.cwd(),model:run.model,permission:'auto',content:[{type:'text',text:'fixture'}],approve:async()=>true},run.launch);
+  adapter.stdout.on('data',data=>lines.push(...data.toString().trim().split('\n').map(JSON.parse)));
+  assert.equal((await adapter).exitCode,0);
+  const thinking=lines.flatMap(line=>line.message?.content||[]).filter(block=>block.type==='thinking');
+  assert.deepEqual(thinking.map(block=>block.thinking),['private reasoning']);
+  assert(run.closed);
+});
+
+test('Pi extension select reaches the question channel even under full access',async()=>{
+  const requests=[],stdin=new PassThrough(),stdout=new PassThrough();
+  let finish;const done=new Promise(resolve=>finish=resolve);
+  const child={stdin,stdout,then:done.then.bind(done),kill(){stdout.end();finish({exitCode:0});return true;}};
+  stdin.on('finish',()=>child.kill());
+  const reply=message=>stdout.write(JSON.stringify({jsonrpc:'2.0',...message})+'\n');
+  const update=value=>reply({method:'session/update',params:{sessionId:'saved-session',update:value}});
+  let promptId=0,uiAnswered=null;
+  stdin.on('data',data=>{for(const line of data.toString().trim().split('\n')){
+    const message=JSON.parse(line);requests.push(message);
+    queueMicrotask(()=>{
+      if(message.method==='initialize')reply({id:message.id,result:{agentCapabilities:{promptCapabilities:{image:true}}}});
+      else if(message.method==='session/new')reply({id:message.id,result:{sessionId:'saved-session',configOptions:[]}});
+      else if(message.method==='session/prompt'){
+        promptId=message.id;
+        reply({id:900,method:'session/request_permission',params:{toolCall:{toolCallId:'pi-ui-42',title:'选择部署目标',kind:'other',status:'pending',rawInput:{method:'select'}},options:[{optionId:'choice-0',name:'选项甲',kind:'allow_once'},{optionId:'choice-1',name:'选项乙',kind:'allow_once'}]}});
+      }else if(message.id===900){
+        uiAnswered=message.result.outcome;
+        update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'done'}});
+        reply({id:promptId,result:{stopReason:'end_turn',usage:{inputTokens:1,outputTokens:1}}});
+      }else if(message.id!==undefined)reply({id:message.id,result:{}});
+    });
+  }});
+  const questions=[];
+  const adapter=harnessAcp({agent:'pi',command:'fixture',cwd:process.cwd(),model:'openrouter:example/model',permission:'full',content:[{type:'text',text:'fixture'}],approve:async()=>{throw Error('full access must not see extension UI');},ask:async params=>{questions.push(...params.questions);return {[params.questions[0].question]:'选项乙'};}},()=>child);
+  const lines=[];adapter.stdout.on('data',data=>lines.push(...data.toString().trim().split('\n').map(JSON.parse)));
+  assert.equal((await adapter).exitCode,0);
+  assert.equal(questions.length,1);assert.match(questions[0].question,/选择部署目标/);
+  assert.deepEqual(questions[0].options.map(option=>option.label),['选项甲','选项乙']);
+  assert.deepEqual(uiAnswered,{outcome:'selected',optionId:'choice-1'});
+  child.kill();
+});
+
+// Drives a Pi ACP session through an ordered list of session/update steps so the
+// adapter's mapping of pi-acp 0.0.34 wire details can be asserted in isolation.
+function piScenarioFixture(updates){
+  const requests=[],stdin=new PassThrough(),stdout=new PassThrough();
+  let finish,promptId;const done=new Promise(resolve=>finish=resolve);
+  const child={stdin,stdout,then:done.then.bind(done),kill(){stdout.end();finish({exitCode:0});return true;}};
+  stdin.on('finish',()=>child.kill());
+  const reply=message=>stdout.write(JSON.stringify({jsonrpc:'2.0',...message})+'\n');
+  const update=value=>reply({method:'session/update',params:{sessionId:'saved-session',update:value}});
+  stdin.on('data',data=>{for(const line of data.toString().trim().split('\n')){
+    const message=JSON.parse(line);requests.push(message);
+    queueMicrotask(()=>{
+      if(message.method==='initialize')reply({id:message.id,result:{agentCapabilities:{promptCapabilities:{image:true}}}});
+      else if(message.method==='session/new')reply({id:message.id,result:{sessionId:'saved-session',configOptions:[]}});
+      else if(message.method==='session/prompt'){
+        promptId=message.id;
+        for(const step of updates)update(step);
+        reply({id:promptId,result:{stopReason:'end_turn',usage:{inputTokens:1,outputTokens:1}}});
+      }else if(message.id!==undefined)reply({id:message.id,result:{}});
+    });
+  }});
+  return {requests,child,launch:()=>child,get promptId(){return promptId;}};
+}
+
+const blocks=(lines,type)=>lines.flatMap(line=>line.message?.content||[]).filter(block=>block.type===type);
+
+test('Pi bash terminal deltas stream onto the tool card and completion stays a single card',async()=>{
+  // pi-acp 0.0.34 puts bash output only into tool_call_update _meta (terminal_output
+  // snapshot deltas + terminal_exit); the completed update carries no text content.
+  const run=piScenarioFixture([
+    {sessionUpdate:'tool_call',toolCallId:'bash-1',kind:'execute',title:'echo hi',status:'in_progress',locations:[],content:[{type:'terminal',terminalId:'bash-1'}],_meta:{terminal_info:{terminal_id:'bash-1',cwd:'.'}}},
+    {sessionUpdate:'tool_call_update',toolCallId:'bash-1',status:'in_progress',_meta:{terminal_output:{terminal_id:'bash-1',data:'hi\n'}}},
+    {sessionUpdate:'tool_call_update',toolCallId:'bash-1',status:'completed',_meta:{terminal_output:{terminal_id:'bash-1',data:'done\n'},terminal_exit:{terminal_id:'bash-1',exit_code:0,signal:null}}},
+    {sessionUpdate:'agent_message_chunk',content:{type:'text',text:'hello'}},
+  ]);
+  const adapter=harnessAcp({agent:'pi',command:'fixture',cwd:process.cwd(),model:'openrouter:example/model',permission:'full',content:[{type:'text',text:'fixture'}],approve:async()=>{throw Error('no permission expected');}},run.launch);
+  const lines=[];adapter.stdout.on('data',data=>lines.push(...data.toString().trim().split('\n').map(JSON.parse)));
+  assert.equal((await adapter).exitCode,0);
+  const cards=blocks(lines,'tool_use').filter(block=>block.id==='bash-1');
+  assert.equal(cards.length,1);
+  assert.deepEqual(lines.filter(line=>line.type==='tool_output'&&line.id==='bash-1').map(line=>line.text),['hi\n','done\n']);
+  const results=blocks(lines,'tool_result').filter(block=>block.tool_use_id==='bash-1');
+  assert.equal(results.length,1);
+  assert.equal(results[0].content,'');assert.equal(results[0].is_error,false);
+  assert.equal(blocks(lines,'text').map(block=>block.text).join(''),'hello');
+  run.child.kill();
+});
+
+test('Pi auto retry and compaction become structured states instead of chat text',async()=>{
+  const run=piScenarioFixture([
+    {sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Retrying (attempt 1/3, waiting 2s)...'}},
+    {sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Context nearing limit, running automatic compaction...'}},
+    {sessionUpdate:'agent_message_chunk',content:{type:'text',text:'answer '}},
+    {sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Automatic compaction finished; context was summarized to continue the session.'}},
+    {sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Retry finished, resuming.'}},
+  ]);
+  const adapter=harnessAcp({agent:'pi',command:'fixture',cwd:process.cwd(),model:'openrouter:example/model',permission:'full',content:[{type:'text',text:'fixture'}],approve:async()=>true},run.launch);
+  const lines=[];adapter.stdout.on('data',data=>lines.push(...data.toString().trim().split('\n').map(JSON.parse)));
+  assert.equal((await adapter).exitCode,0);
+  const retry=lines.find(line=>line.type==='system'&&line.subtype==='api_retry');
+  assert(retry);assert.equal(retry.attempt,1);
+  assert.equal(retry.message,'模型请求失败，正在自动重试（第 1/3 次，等待 2 秒）');
+  const compactionCards=blocks(lines,'tool_use').filter(block=>block.name==='上下文压缩');
+  assert.equal(compactionCards.length,1);assert.equal(compactionCards[0].id,'pi-auto-compaction-1');
+  const compactionResults=blocks(lines,'tool_result').filter(block=>block.tool_use_id==='pi-auto-compaction-1');
+  assert.equal(compactionResults.length,1);assert.equal(compactionResults[0].is_error,false);
+  assert.equal(blocks(lines,'text').map(block=>block.text).join(''),'answer ');
+  assert(lines.every(line=>!(line.type==='assistant'&&line.message?.content?.some(block=>block.type==='text'&&/Retrying|compaction|resuming/i.test(block.text)))));
+  run.child.kill();
 });

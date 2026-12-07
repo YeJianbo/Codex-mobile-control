@@ -1,6 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {conversationBlocks,groupToolActivity,processDuration,reconnectEvents} from '../public/console-core.js';
+const processLeaves=rows=>rows.flatMap(row=>row.children?.length?processLeaves(row.children):[row]);
+
+test('callback after completion starts a separate reply group, while guidance during a turn stays silent',()=>{
+ const events=(resumed,steer=false)=>[
+  {type:'user.message',text:'问题'},
+  {type:'turn.started',turnId:'one'},
+  {type:'message.delta',turnId:'one',itemId:'first',text:'上一轮回答',phase:'final_answer'},
+  ...(resumed?[{type:'turn.completed',turnId:'one',status:'completed'},{type:'turn.started',turnId:'two'}]:[]),
+  {type:'tool.completed',turnId:resumed?'two':'one',itemId:'subagent-notification:child',steer,messageSource:{kind:'thread',name:'子代理',threadId:'child',...(resumed?{resumed:true}:{})},detail:'子任务结果'},
+  {type:'message.delta',turnId:resumed?'two':'one',itemId:'second',text:'后续回答',phase:'final_answer'},
+  {type:'turn.completed',turnId:resumed?'two':'one',status:'completed'}
+ ].map((event,index)=>({threadId:'t',eventId:'e'+index,createdAt:new Date(index*1000).toISOString(),...event}));
+ const resumed=groupToolActivity(conversationBlocks(events(true),'t'));
+ assert.equal(resumed.filter(row=>row.type==='subagent.resumed').length,1);
+ const answers=resumed.filter(row=>row.type==='message.delta');assert.equal(answers.length,2);
+ assert.notEqual(answers[0].replyGroupId,answers[1].replyGroupId);
+ assert.equal(answers[0].endedAt,new Date(3000).toISOString());
+ for(const running of [true,false]){
+  const active=groupToolActivity(conversationBlocks(events(false,true),'t'),{running});
+  assert(!active.some(row=>row.type==='subagent.resumed'));
+ }
+ const ordinary=events(false,true).map(event=>event.type==='tool.completed'?{...event,itemId:'other-thread-message',messageSource:{kind:'thread',name:'其他会话',resumed:true}}:event);
+ assert(!groupToolActivity(conversationBlocks(ordinary,'t')).some(row=>row.type==='subagent.resumed'));
+});
+
+test('final diff receipts do not create a trailing operation when the terminal marker lags',()=>{
+  const threadId='t',changes=[{path:'a.kt',added:2,removed:1}];
+  const events=[{type:'user.message',text:'fix'},
+    {type:'turn.started',turnId:'one'},
+    {type:'tool.completed',turnId:'one',itemId:'edit'},
+    {type:'user.message',text:'clarification'},
+    {type:'message.delta',eventId:'answer',phase:'final_answer',text:'fixed'},
+    {type:'diff.updated',eventId:'receipt',turnId:'one',fileChanges:changes,detailsDeferred:true}]
+    .map((event,index)=>({threadId,eventId:'event:'+index,...event}));
+  for(const running of [true,false]){
+    const rows=groupToolActivity(conversationBlocks(events,threadId),{running});
+    const after=rows.slice(rows.findLastIndex(row=>row.eventId==='answer')+1);
+    const afterClarification=rows.slice(rows.findLastIndex(row=>row.eventId==='event:3')+1);
+    assert(!afterClarification.some(row=>row.type==='activity.group'||row.type==='process.running'||row.type==='process.completed'));
+    assert.equal(after.filter(row=>row.type==='files.summary').length,running?0:1);
+    if(!running)assert.deepEqual(after.find(row=>row.type==='files.summary').activities.flatMap(row=>row.fileChanges||[]),changes);
+  }
+});
 
 test('reconnected compactions search other compactions instead of ordinary historical messages',t=>{
   const turns=300,events=[];let reads=0;
@@ -45,7 +88,7 @@ test('tracked compactions retain matching, original identities and turn-end canc
     compact('first-finish','one','ok'),compact('third-start','three','running'),compact('wildcard-finish','','error'),
     {type:'turn.completed',status:'completed'},{type:'turn.started'},compact('next-start','next','running'),
   ],{running:true});
-  assert.deepEqual(result.filter(block=>block.type==='context.compaction').map(({eventId,itemId,status})=>({eventId,itemId,status})),[
+  assert.deepEqual(processLeaves(result).filter(block=>block.type==='context.compaction').map(({eventId,itemId,status})=>({eventId,itemId,status})),[
     {eventId:'first-start',itemId:'one',status:'ok'},
     {eventId:'second-start',itemId:'two',status:'cancelled'},
     {eventId:'third-start',itemId:'',status:'error'},
@@ -83,16 +126,16 @@ test('late receipts and duplicate completion stay in the original turn after the
     {type:'turn.completed',turnId:'one',eventId:'history:end',status:'completed'}]
     .map((e,i)=>({eventId:`event:${i}`,threadId:'t',...e}));
   const blocks=groupToolActivity(conversationBlocks(events,'t'),{running:true});
-  assert.deepEqual(blocks.map(e=>e.type),['process.completed','message.delta','files.summary','user.message','activity.group']);
+  assert.deepEqual(blocks.map(e=>e.type),['process.completed','message.delta','files.summary','user.message','process.running']);
   assert.deepEqual(blocks[2].activities.flatMap(e=>e.files||[]),['a.kt','b.kt']);
   assert(blocks[0].children.flatMap(e=>e.activities||[]).some(e=>e.type==='tool.completed'&&e.itemId==='edit'));
-  assert.equal(blocks.at(-1).activities[0].itemId,'new');
+  assert.equal(processLeaves([blocks.at(-1)])[0].activities[0].itemId,'new');
   assert.equal(blocks[1].text,'done');
 });
 test('process controls precede replies, preserving final and interrupted commentary',()=>{
   const events=[{type:'user.message',text:'fix'},{type:'message.delta',itemId:'progress',text:'checking'},{type:'tool.started',itemId:'tool'},{type:'message.delta',itemId:'final',text:'done'}].map(e=>({...e,threadId:'t'}));
   const blocks=extra=>groupToolActivity(conversationBlocks([...events,...extra],'t'),{running:true});
-  assert.equal(blocks([]).length,4);
+  assert.deepEqual(blocks([]).map(e=>e.type),['user.message','process.running','message.delta']);
   const complete=blocks([{type:'turn.completed',threadId:'t',status:'completed'}]);
   assert.equal(complete.length,3);
   assert.equal(complete[1].type,'process.completed');
@@ -100,9 +143,11 @@ test('process controls precede replies, preserving final and interrupted comment
   assert.equal(complete[2].text,'done');
   const timed=groupToolActivity(conversationBlocks([{type:'turn.started',threadId:'t',createdAt:'2026-09-28T00:00:00Z'},...events,{type:'turn.completed',threadId:'t',createdAt:'2026-09-28T00:01:05Z'}],'t'));
   assert.equal(timed[1].title,'用时 1分 5秒');
-  assert.equal(blocks([{type:'turn.completed',threadId:'t',status:'interrupted'}]).length,4);
-  assert.equal(blocks([])[1].text,'checking');
-  assert.equal(blocks([])[2].type,'activity.group');
+  const interrupted=blocks([{type:'turn.completed',threadId:'t',status:'interrupted'}]);
+  assert.equal(interrupted[1].type,'process.completed');
+  assert.equal(processLeaves(interrupted)[1].text,'checking');
+  assert.equal(processLeaves(blocks([]))[1].text,'checking');
+  assert.equal(processLeaves(blocks([]))[2].type,'activity.group');
 });
 
 test('completion folds one turn containing commentary and independent operation segments',()=>{

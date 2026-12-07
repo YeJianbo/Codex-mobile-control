@@ -317,6 +317,6 @@ private fun assistantStatusCode(detail:JSONObject?):String{
 private fun assistantStatusLabel(value:String)=when(value){
     "submitting"->"提交中";"starting"->"启动中";"accepted"->"已提交";"uncertain"->"提交待确认";"failed"->"提交失败";"idle"->"待命";"running","inProgress"->"执行中";"waiting"->"等待确认";"stopping"->"正在停止，等待确认";"completed"->"已完成";"error"->"执行失败";"interrupted"->"执行已中断";"paused"->"本轮步数已用完，可继续任务";"command_unknown"->"旧命令状态待核实，可能仍在运行";else->"状态待确认"
 }
-private fun assistantEffortLabel(value:String)=when(value){"minimal"->"最少";"low"->"低";"medium"->"中";"high"->"高";"xhigh"->"很高";"max"->"最大";"ultra"->"超高";"none"->"关闭";"default"->"默认";else->value}
+private fun assistantEffortLabel(value:String)=effortName(value)
 private fun assistantContent(value:Any?):String=when(value){null,JSONObject.NULL->"";is JSONObject->value.toString(2);is org.json.JSONArray->value.toString(2);else->value.toString()}
 private fun assistantError(error:Exception)=error.message?.takeIf{it.isNotBlank()}?:"个人助理暂时不可用，请刷新任务状态"

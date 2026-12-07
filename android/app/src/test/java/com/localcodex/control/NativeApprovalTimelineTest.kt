@@ -11,7 +11,10 @@ class NativeApprovalTimelineTest {
         assertEquals(listOf("tool.completed","tool.completed","approval.requested","approval.requested"),events.map{it.type})
         assertEquals("original detail",events[0].detail)
         assertEquals("",events[0].status)
-        assertSame(pending,events[2]);assertSame(question,events[3])
+        assertSame(pending,events[2])
+        // 非待答问题按“已回答”原样保留（2026-11-13 已决不悬挂契约），不再要求同一实例。
+        assertEquals("q",events[3].approvalId)
+        assertEquals("answered",events[3].status)
     }
     @Test fun automaticApprovalDoesNotPolluteTheTimelineAndManualDenialKeepsItsRealResult(){
         val approved=request("a");val denied=request("d")

@@ -36,6 +36,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.window.Popup
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import kotlinx.coroutines.delay
 import kotlin.math.min
 
@@ -44,6 +46,17 @@ internal val NativeMuted:Color @Composable get()=MaterialTheme.colors.onSurface.
 internal val NativeWash:Color @Composable get()=LocalNativeTheme.current.palette.wash
 internal val NativeAccent:Color @Composable get()=MaterialTheme.colors.primary
 internal val NativeGlassEdge:Color @Composable get()=MaterialTheme.colors.onSurface.copy(alpha=.09f)
+/**
+ * The platform reports the display corner, not the floating surface's arc. A
+ * surface inset from that corner draws a wider curve than the glass fills, so
+ * only the radius left after subtracting the larger alignment gap is adopted.
+ * Unreported corners and gaps that eat the radius keep the designed baseline.
+ */
+internal fun nativeAdoptedCornerRadius(devicePx:Int,horizontalInsetPx:Float,verticalInsetPx:Float,base:Dp,density:Density):Dp {
+    if(devicePx<=0)return base
+    val fitted=(devicePx-maxOf(horizontalInsetPx,verticalInsetPx)).coerceAtLeast(0f)/density.density
+    return maxOf(base.value,fitted).dp
+}
 @Composable internal fun NativePrimaryButton(onClick:()->Unit,modifier:Modifier=Modifier,enabled:Boolean=true,interactionSource:MutableInteractionSource=remember{MutableInteractionSource()},content:@Composable RowScope.()->Unit){
     MaterialButton(onClick=onClick,modifier=modifier.heightIn(min=48.dp),enabled=enabled,interactionSource=interactionSource,shape=Radius.Button,elevation=null,contentPadding=PaddingValues(horizontal=24.dp,vertical=12.dp)){
         ProvideTextStyle(TextStyle(fontSize=16.sp,fontWeight=FontWeight.Medium)){content()}
@@ -59,11 +72,11 @@ internal fun nativePressMotion(pressed:Boolean)=tween<Float>(if(pressed)80 else 
     val pressed by interaction.collectIsPressedAsState()
     val scale=animateFloatAsState(if(pressed)0.97f else 1f,nativePressMotion(pressed),label="chromePress")
     val floating=LocalNativeFloatingChrome.current
-    val touch: @Composable ()->Unit={Box(Modifier.fillMaxSize().clip(if(floating)CircleShape else Radius.Button)
+    val touch: @Composable ()->Unit={Box(Modifier.fillMaxSize().clip(if(floating)Radius.Composer else Radius.Button)
         .background(if(emphasized)NativeWash else Color.Transparent)
         .combinedClickable(enabled=enabled,interactionSource=interaction,indication=LocalIndication.current,role=Role.Button,onClick=click,onLongClick=onLongClick),contentAlignment=Alignment.Center){content()}}
     val frame=modifier.size(48.dp).graphicsLayer{scaleX=scale.value;scaleY=scale.value}
-    if(floating)NativeGlassSurface(frame,shape=CircleShape,content=touch) else Box(frame){touch()}
+    if(floating)NativeGlassSurface(frame,shape=Radius.Composer,content=touch) else Box(frame){touch()}
 }
 @Composable internal fun ModernIcon(icon:Int,label:String?=null,modifier:Modifier=Modifier.size(20.dp),tint:Color=NativeInk){
     Icon(painterResource(icon),label,modifier=modifier,tint=tint)

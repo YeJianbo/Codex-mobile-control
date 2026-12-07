@@ -15,11 +15,12 @@ internal data class NativeSidebarSnapshot(
             // Cached titles remain useful offline; running/goal state must come from the server.
             JSONObject().put("id",thread.id).put("title",thread.title).put("projectPath",thread.projectPath)
                 .put("updatedAt",thread.updatedAt).put("pinnedIndex",thread.pinnedIndex)
-                .put("source",thread.source).put("readOnly",thread.readOnly)
+                .put("harness",thread.harness).put("source",thread.source).put("readOnly",thread.readOnly)
                 .put("snapshotUpdatedAt",thread.snapshotUpdatedAt).put("snapshotStatus",thread.snapshotStatus)
                 .put("snapshotStale",thread.snapshotStale).put("snapshotContentKind",thread.snapshotContentKind)
                 .also{row->thread.subagent?.let{row.put("subagent",JSONObject().put("parentThreadId",it.parentThreadId)
-                    .put("nickname",it.nickname).put("role",it.role).put("task",it.task))}}
+                    .put("nickname",it.nickname).put("role",it.role).put("task",it.task)
+                    .put("preset",it.preset).put("harness",it.harness).put("model",it.model).put("effort",it.effort))}}
         }
         return JSONObject().put("threads",JSONArray(rows)).put("projects",projectRows(projects))
             .put("allowedProjects",projectRows(allowedProjects)).put("moreThreads",moreThreads||threads.size>100)

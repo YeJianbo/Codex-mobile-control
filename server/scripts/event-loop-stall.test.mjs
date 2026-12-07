@@ -19,6 +19,11 @@ test('a host stall gets a fresh heartbeat, while a silent peer is closed on the 
     hub.checkHeartbeats();assert.equal(socket.terminated,false);assert.equal(socket.pings,2);
     assert.equal(stalls.length,1);assert(stalls[0].delayMs>=24000);assert.equal(stalls[0].connections,1);
     assert(Number.isFinite(stalls[0].rssMb));
+    // A two-second host stall is also significant on the default 25s heartbeat;
+    // queued pongs must get a poll phase before an otherwise healthy peer is closed.
+    hub.lastHeartbeatAt=performance.now()-27000;hub.checkHeartbeats();
+    assert.equal(socket.terminated,false);assert.equal(socket.pings,3);
+    assert.equal(stalls.length,2);
     hub.lastHeartbeatAt=performance.now()-25000;hub.checkHeartbeats();
     assert.equal(socket.terminated,true);assert(diagnostics.some(row=>row.cause==='heartbeat_timeout'));
     const responsive=new Socket();hub.add(responsive);hub.checkHeartbeats();responsive.emit('pong');hub.checkHeartbeats();assert.equal(responsive.terminated,false);

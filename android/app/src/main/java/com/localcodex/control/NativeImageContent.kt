@@ -85,29 +85,31 @@ import kotlin.math.min
         }
     }
 }
-@Composable internal fun NativeImageView(vm:NativeViewModel,endpoint:String,modifier:Modifier,thumbnail:Boolean=false,onOpen:((android.graphics.Bitmap)->Unit)?=null,onLoaded:((android.graphics.Bitmap,String)->Unit)?=null,adaptive:Boolean=false,shape:androidx.compose.ui.graphics.Shape=Radius.Field){
+@Composable internal fun NativeImageView(vm:NativeViewModel,endpoint:String,modifier:Modifier,thumbnail:Boolean=false,onOpen:((android.graphics.Bitmap)->Unit)?=null,onLoaded:((android.graphics.Bitmap,String)->Unit)?=null,adaptive:Boolean=false,shape:androidx.compose.ui.graphics.Shape=Radius.Field,refresh:Boolean=false){
     if(endpoint.startsWith("missing-image:")){
         Box(modifier.clip(shape).background(NativeWash),contentAlignment=Alignment.Center){Text("图片暂不可用",fontSize=12.sp,color=NativeMuted)}
         return
     }
     val maxSide=if(thumbnail)512 else 2048
-    val cached=remember(vm,endpoint,thumbnail,vm.imageRevision){vm.cachedImage(endpoint,maxSide)}
+    val refreshOnline=refresh&&vm.state.connected
+    val cached=remember(vm,endpoint,thumbnail,vm.imageRevision,refreshOnline){
+        if(refreshOnline)null else vm.cachedImage(endpoint,maxSide)
+    }
     val dimensions=remember(vm,endpoint,vm.imageRevision){vm.cachedImageDimensions(endpoint)}
-    var bitmap by remember(vm,endpoint,thumbnail,vm.imageRevision){mutableStateOf(cached?.first)}
+    var bitmap by remember(vm,endpoint,thumbnail,vm.imageRevision,refreshOnline){mutableStateOf(cached?.first)}
     var failure by remember(endpoint,vm.imageRevision){mutableStateOf(false)}
     var failureReason by remember(endpoint,vm.imageRevision){mutableStateOf("")}
     var attempt by remember(endpoint,vm.imageRevision){mutableIntStateOf(0)}
     val loadedAction by rememberUpdatedState(onLoaded)
     val openAction by rememberUpdatedState(onOpen)
     LaunchedEffect(endpoint,cached,vm.imageRevision){cached?.let{loadedAction?.invoke(it.first,it.second)}}
-    suspend fun load(maxSide:Int)=vm.loadImage(endpoint,maxSide)
-    LaunchedEffect(endpoint,attempt,vm.imageRevision,vm.state.connected){
+    LaunchedEffect(endpoint,attempt,vm.imageRevision,vm.state.connected,refresh){
         if(bitmap!=null)return@LaunchedEffect
         failure=false;failureReason=""
         repeat(3){tryIndex->
             try{
                 val revision=vm.imageRevision
-                val(loaded,type)=load(maxSide)
+                val(loaded,type)=vm.loadImage(endpoint,maxSide,refresh)
                 if(revision!=vm.imageRevision)return@LaunchedEffect
                 bitmap=loaded;loadedAction?.invoke(loaded,type)
                 return@LaunchedEffect
@@ -158,21 +160,24 @@ internal data class NativeImageState(
         }
     }else imageFrame(modifier)
 }
-@Composable internal fun NativeImagePreview(initialBitmap:android.graphics.Bitmap,vm:NativeViewModel,endpoint:String,close:()->Unit,endpoints:List<String> = listOf(endpoint),startIndex:Int=0,thumbnails:Map<String,Pair<android.graphics.Bitmap,String>> = emptyMap(),overlay:(@Composable ()->Unit)?=null){
+@Composable internal fun NativeImagePreview(initialBitmap:android.graphics.Bitmap,vm:NativeViewModel,endpoint:String,close:()->Unit,endpoints:List<String> = listOf(endpoint),startIndex:Int=0,thumbnails:Map<String,Pair<android.graphics.Bitmap,String>> = emptyMap(),overlay:(@Composable ()->Unit)?=null,initialFullSize:Boolean=false){
     val context=LocalContext.current
     var currentIndex by remember(endpoints,endpoint){mutableIntStateOf(startIndex)}
     val currentEndpoint=endpoints[currentIndex]
-    val fullImages=remember(endpoints){mutableStateMapOf<String,Pair<android.graphics.Bitmap,String>>()}
+    val fullImages=remember(endpoints,initialBitmap,initialFullSize){
+        mutableStateMapOf<String,Pair<android.graphics.Bitmap,String>>().apply{if(initialFullSize)put(endpoint,initialBitmap to "")}
+    }
     val thumb=thumbnails[currentEndpoint]
     val full=fullImages[currentEndpoint]
-    val bitmap=thumb?.first?:initialBitmap.takeIf{currentEndpoint==endpoint}?:full?.first
+    val refresh=vm.state.connected&&nativeMutablePreview(currentEndpoint)
+    val bitmap=if(refresh)full?.first else thumb?.first?:initialBitmap.takeIf{currentEndpoint==endpoint}?:full?.first
     var fullFailure by remember(currentEndpoint){mutableStateOf(false)}
     var fullAttempt by remember(currentEndpoint){mutableIntStateOf(0)}
     LaunchedEffect(currentEndpoint,fullAttempt){
         fullImages.keys.filter{key->key!=currentEndpoint&&key!=endpoints.getOrNull(currentIndex-1)&&key!=endpoints.getOrNull(currentIndex+1)}.forEach{fullImages.remove(it)}
         if(fullImages.containsKey(currentEndpoint))return@LaunchedEffect
         fullFailure=false
-        try{fullImages[currentEndpoint]=vm.loadImage(currentEndpoint,2048)}
+        try{fullImages[currentEndpoint]=vm.loadImage(currentEndpoint,2048,refresh=nativeMutablePreview(currentEndpoint))}
         catch(error:kotlinx.coroutines.CancellationException){throw error}
         catch(_:Exception){fullFailure=true}
     }
@@ -346,7 +351,7 @@ internal data class NativeImagePreviewState(
                         .graphicsLayer{scaleX=scale;scaleY=scale;translationX=pan.x+swipeX;translationY=pan.y+dismissY}){
                         Image(bitmap.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=ContentScale.Fit)
                         if(full!=null)Image(full.asImageBitmap(),null,Modifier.fillMaxSize().testTag("fullImageLayer").graphicsLayer{alpha=resolutionAlpha.value},contentScale=ContentScale.Fit)
-                    } else CircularProgressIndicator(Modifier.size(28.dp),color=Color.White,strokeWidth=2.dp)
+                    } else if(!state.fullImageFailed)CircularProgressIndicator(Modifier.size(28.dp),color=Color.White,strokeWidth=2.dp)
                 }
             if(state.fullImageFailed)NativeLiquidSurface(Modifier.align(Alignment.BottomCenter).padding(bottom=24.dp),shape=Radius.Button,color=AppColor.PreviewToolbarScrim,kind=NativeGlassKind.MENU){
                 TextButton(onClick=onRetry,modifier=Modifier.testTag("imagePreviewRetry")){
@@ -356,7 +361,7 @@ internal data class NativeImagePreviewState(
             AnimatedVisibility(toolbarVisible&&showToolbar,Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.displayCutout).padding(8.dp)){
                 NativeLiquidSurface(shape=Radius.Panel,color=AppColor.PreviewToolbarScrim,kind=NativeGlassKind.MENU){
                 Row{
-                IconButton(enabled=!state.saving,onClick=onSave){ModernIcon(R.drawable.ic_lucide_arrow_down_to_line,if(state.saving)"正在保存图片" else "保存图片",Modifier.size(22.dp),Color.White)}
+                IconButton(enabled=!state.saving&&bitmap!=null,onClick=onSave){ModernIcon(R.drawable.ic_lucide_arrow_down_to_line,if(state.saving)"正在保存图片" else "保存图片",Modifier.size(22.dp),Color.White)}
                 IconButton(onClick={animateZoom((scale+1f).coerceAtMost(5f))}){ModernIcon(R.drawable.ic_lucide_zoom_in,"放大图片",Modifier.size(22.dp),Color.White)}
                 IconButton(onClick={animateZoom(1f)}){ModernIcon(R.drawable.ic_lucide_scan,"复位图片",Modifier.size(22.dp),Color.White)}
                 IconButton(onClick=close){ModernIcon(R.drawable.ic_lucide_x,"关闭图片预览",Modifier.size(22.dp),Color.White)}

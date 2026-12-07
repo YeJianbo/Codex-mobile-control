@@ -21,6 +21,10 @@ const row=(at,type)=>JSON.stringify({timestamp:new Date(at).toISOString(),type:'
 await fs.writeFile(file,row(1000,'task_started')+row(2000,'task_complete'));
 await fs.writeFile(globalFile,JSON.stringify(v1(['t'])));
 const thread={id:'t',title:'title',status:'idle',updatedAt:new Date(9000).toISOString(),createdAt:new Date(1000).toISOString()};
+const child={...thread,id:'unread-child',subagent:{parentThreadId:'t'}};
+store.markThreadUnread(child.id,3000);
+await fs.writeFile(globalFile,JSON.stringify(v1([child.id,'t'])));
+assert.equal((await withThreadReadState([child],store))[0].unread,false,'child unread markers never trigger standalone unread rows');
 let [result]=await withThreadReadState([thread],store);
 assert.equal(result.unread,true);assert.equal(result.completedAt,2000);
 store.markThreadRead('t',2000);

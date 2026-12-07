@@ -4,9 +4,11 @@ import {createInterface} from 'node:readline';
 import path from 'node:path';
 import {acpFileChanges} from './agentFileChanges.js';
 import {attemptAcpPrompt,createAcpDispatch,type AcpDispatch} from './acpPromptDispatch.js';
+import {subagentMcpServers} from './harnessAcp.js';
+import {agentChildEnvironment} from './agentChildEnv.js';
 
 // ACP keeps images off the Windows command line and cancels the specific session.
-export function grokAcp(options:{command?:string;cwd:string;session?:string;model?:string;effort?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>},launch:typeof execa=execa,terminate:typeof execa=execa){
+export function grokAcp(options:{command?:string;cwd:string;session?:string;model?:string;effort?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>;parentThreadId?:string;subagentMcp?:boolean},launch:typeof execa=execa,terminate:typeof execa=execa){
   // Override the process default even for ask/auto; otherwise a local always-approve
   // preference silently defeats the permission selected on the phone.
   const args=['--permission-mode',options.permission==='full'?'bypassPermissions':'default','agent','--no-leader'];
@@ -14,7 +16,7 @@ export function grokAcp(options:{command?:string;cwd:string;session?:string;mode
   if(options.effort)args.push('--reasoning-effort',options.effort);
   if(options.permission==='full')args.push('--always-approve');
   args.push('stdio');
-  const process=launch(options.command||'grok',args,{cwd:options.cwd,windowsHide:true,reject:false,buffer:false});
+  const process=launch(options.command||'grok',args,{cwd:options.cwd,env:agentChildEnvironment('grok',options.parentThreadId?{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:options.parentThreadId}:{}),windowsHide:true,reject:false,buffer:false});
   const stdout=new PassThrough(),stderr=new PassThrough();
   process.stderr?.pipe(stderr,{end:false});
   let sequence=0,session=options.session,stopped=false,settled=false,promptStarted=false;
@@ -61,7 +63,7 @@ export function grokAcp(options:{command?:string;cwd:string;session?:string;mode
       const init=await request('initialize',{protocolVersion:1,clientCapabilities:{fs:{readTextFile:false,writeTextFile:false},terminal:false},clientInfo:{name:'codex-mobile-control',version:'0.6.0'}});
       if(options.content.some(c=>c.type==='image')&&init.agentCapabilities?.promptCapabilities?.image===false)throw Error('当前 Grok CLI 不支持图片消息；请改用文件附件或其他后端。');
       // Existing local model credentials are resolved by Grok; never launch an interactive login here.
-      const loaded=session?await request('session/load',{sessionId:session,cwd:options.cwd,mcpServers:[]}):await request('session/new',{cwd:options.cwd,mcpServers:[]});
+      const loaded=session?await request('session/load',{sessionId:session,cwd:options.cwd,mcpServers:subagentMcpServers(options.parentThreadId,options.subagentMcp)}):await request('session/new',{cwd:options.cwd,mcpServers:subagentMcpServers(options.parentThreadId,options.subagentMcp)});
       session=session||loaded.sessionId;
       if(!session)throw Error('Grok 未返回会话编号');
       // Loading a saved session may restore the upstream response model instead of

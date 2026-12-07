@@ -1,10 +1,17 @@
 import {renderModelChoices,renderModelEfforts} from '../public/model-controls.js';
 import {createSettingsController} from '../public/settings-controller.js';
 import {modelHarness} from '../public/model-identity.js';
-import test from 'node:test';
+import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
+
+const originalDocument=globalThis.document;
+const originalWindow=globalThis.window;
+globalThis.document={getElementById:()=>null};
+globalThis.window={};
+after(()=>{if(originalDocument===undefined)delete globalThis.document;else globalThis.document=originalDocument;});
+after(()=>{if(originalWindow===undefined)delete globalThis.window;else globalThis.window=originalWindow;});
 
 const source=await fs.readFile(new URL('../public/console.js',import.meta.url),'utf8');
 function section(start,end){const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert(a>=0&&b>a);return source.slice(a,b);}
@@ -44,7 +51,46 @@ test('transient and empty catalog failures preserve the usable catalog and curre
 test('catalog refresh keeps the current thread effort while a different thread or model chooses its own setting',async()=>{
  const {context,state,nodes}=fixture();nodes.get('chatEffort').value='xhigh';await context.loadModels();assert.equal(nodes.get('chatEffort').value,'xhigh');
  state.threadId='thread-two';context.fillModelChoices();assert.equal(nodes.get('chatEffort').value,'high');
- nodes.get('chatModel').value='gpt-6-astra';context.fillChatEfforts();assert.equal(nodes.get('chatEffort').value,'medium');
+ nodes.get('chatModel').value='gpt-6-astra';context.fillChatEfforts();assert.equal(nodes.get('chatEffort').value,'high');
+});
+
+test('Pi renders its model-specific native levels without ECNU label remapping',()=>{
+ const model='pi::ecnu/ecnu-plus',levels=['off','low','medium','xhigh'];
+ const {context,state,nodes}=fixture({catalog:[{model,displayName:'Pi ECNU Plus',supportedReasoningEfforts:levels.map(reasoningEffort=>({reasoningEffort}))}]});
+ state.harness='pi';nodes.get('chatModel').replaceChildren(new Option('Pi ECNU Plus',model));renderModelEfforts(context);
+ assert.deepEqual(nodes.get('chatEffort').options.map(option=>[option.value,option.textContent]),[
+  ['off','关 · off'],['low','低 · low'],['medium','中 · medium'],['xhigh','极高 · xhigh'],
+ ]);
+ state.models=[{model,displayName:'Pi ECNU Plus',supportedReasoningEfforts:[{reasoningEffort:'high'}],defaultReasoningEffort:'high'}];
+ renderModelEfforts(context);
+ assert.deepEqual(nodes.get('chatEffort').options.map(option=>option.value),['high']);
+ assert.equal(nodes.get('chatEffort').value,'high');
+});
+
+test('Pi thinking-only models keep off and on labels while submitting native values',()=>{
+ const model='pi::provider/toggle-model';
+ const {context,state,nodes}=fixture({catalog:[{model,displayName:'Toggle',supportedReasoningEfforts:['off','medium'].map(reasoningEffort=>({reasoningEffort})),defaultReasoningEffort:'medium'}]});
+ state.harness='pi';nodes.get('chatModel').replaceChildren(new Option('Toggle',model));renderModelEfforts(context);
+ assert.deepEqual(nodes.get('chatEffort').options.map(option=>[option.value,option.textContent]),[['off','关闭'],['medium','开启']]);
+ assert.equal(nodes.get('chatEffort').dataset.thinkingToggle,'true');
+ assert.equal(nodes.get('chatEffort').value,'medium');
+ nodes.get('chatEffort').value='off';renderModelEfforts(context);assert.equal(nodes.get('chatEffort').value,'off');
+});
+
+test('native effort reads survive switching models and retain explicit failures without a render retry loop',async()=>{
+ const a='deepseek::first',b='deepseek::second';
+ const {context,state,nodes}=fixture({catalog:[a,b].map(model=>({model,displayName:model,supportedReasoningEfforts:[]}))});
+ let resolveA,rejectB,reads=0;
+ context.api=url=>{reads++;return new Promise((resolve,reject)=>{if(url.includes(encodeURIComponent(a)))resolveA=resolve;else rejectB=reject;});};
+ state.harness='deepseek';context.fillModelChoices(a);assert.equal(state.modelCapabilityStatus.loading,true);
+ nodes.get('chatModel').value=b;context.fillChatEfforts();
+ resolveA({models:[{model:a,supportedReasoningEfforts:[{reasoningEffort:'native-level'}],defaultReasoningEffort:'native-level'}]});await flush();
+ assert.equal(state.modelCapabilityStatus.model,b);assert.equal(state.modelCapabilityStatus.loading,true);
+ nodes.get('chatModel').value=a;context.fillChatEfforts();assert.equal(nodes.get('chatEffort').value,'native-level');assert.equal(reads,2);
+ rejectB(Error('native unavailable'));await flush();
+ nodes.get('chatModel').value=b;context.fillChatEfforts();context.fillChatEfforts();
+ assert.equal(reads,2);assert.equal(nodes.get('chatEffort').disabled,true);assert.match(nodes.get('chatEffort').title,/native unavailable/);
+ nodes.get('chatModel').value=a;context.fillChatEfforts();assert.equal(nodes.get('chatEffort').title,'');assert.equal(nodes.get('chatEffort').value,'native-level');
 });
 
 test('reading global settings cannot replace an existing conversation model',async()=>{

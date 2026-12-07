@@ -26,11 +26,11 @@ Gateway 0.6.160 提供 `GET /downloads/android.json`，与现有 APK 下载入�
 
 ```powershell
 node server/scripts/publish-android.mjs `
-  --apk D:/codex/build/Codex-mobile-control/android/app/outputs/apk/release/app-release.apk `
-  --metadata D:/codex/build/Codex-mobile-control/android/app/outputs/apk/release/output-metadata.json `
-  --notes-file D:/codex/build/Codex-mobile-control/update468-notes.txt `
+  --apk ./build/android/app/outputs/apk/release/app-release.apk `
+  --metadata ./build/android/app/outputs/apk/release/output-metadata.json `
+  --notes-file ./build/update468-notes.txt `
   --target server/public/downloads `
-  --target C:/Users/YeJianbo/.codex/tools/local-console/gateway/public/downloads
+  --target "$env:USERPROFILE/.codex/tools/local-console/gateway/public/downloads"
 ```
 
 `--notes-file` 为可选 UTF-8 更新说明。发布后核对本机、公网的清单版本和 APK 完整字节；保留上一版回退包，成功后清理较早 APK。Windows 打包脚本 `installer/build-release.py` 也按传入 APK 生成配套清单，更新说明可用 `--android-notes-file` 指定。
@@ -56,10 +56,10 @@ Windows 发行包包含本仓库 Gateway、Android APK 和配套 Local Console�
 ```powershell
 conda run -n base python installer/build-release.py `
   --version 0.6.447 `
-  --android-build-dir D:\codex\build\Codex-mobile-control\android\app `
-  --android-apk D:\codex\deliverables\Codex-mobile-control\Codex-Control-0.6.447.apk `
-  --android-build-log D:\codex\build\Codex-mobile-control\harness446-build-final.log `
-  --output-dir D:\codex\deliverables\Codex-mobile-control
+  --android-build-dir .\build\android\app `
+  --android-apk .\deliverables\Codex-Control-0.6.447.apk `
+  --android-build-log .\build\harness446-build-final.log `
+  --output-dir .\deliverables
 ```
 
 按实际位置调整路径和环境名。`--android-build-log` 指定与 APK 对应的构建记录；`--console-dir` 可显式指定配套组件目录，`--console-runtime-dir` 指定依赖和 Node 缓存目录。省略时沿用仓库组件和本机安装缓存。打包会生成 Setup、Windows 发行 ZIP 及组件清单，检查生产依赖版本、Node 身份和压缩包 CRC；暂存文件及内嵌 payload 使用系统临时目录，完成后清理，不运行安装或修改本机账号。
@@ -114,9 +114,9 @@ node scripts/export-command-receipts.mjs --output "$env:USERPROFILE\.codex-mobil
 
 ```powershell
 node installer/release-smoke.mjs `
-  --setup D:\codex\deliverables\Codex-mobile-control\Codex-Control-0.6.447-Setup-x64.exe `
-  --work-root D:\codex\build\Codex-mobile-control\release-smoke `
-  --report D:\codex\build\Codex-mobile-control\release-smoke\installation-verification.json
+  --setup .\deliverables\Codex-Control-0.6.447-Setup-x64.exe `
+  --work-root .\build\release-smoke `
+  --report .\build\release-smoke\installation-verification.json
 ```
 
 ## Android 模型目录与连接
@@ -316,7 +316,7 @@ Smoke test 会通过临时 `CODEX_MOBILE_CONTROL_HOME` 运行 Gateway，不写�
 http://127.0.0.1:38457/console
 ```
 
-打开当前 Gateway 的网页后，使用 Token 或配对码连接。网页版是当前主要使用与调试入口，提供项目、会话、文件、diff、PTY 终端和预览。运行 `npm run test:web` 验证实际浏览器操作；覆盖范围见 [网页验证](web-verification.md)。原生 Android 后续按网页版设计移植。
+打开当前 Gateway 的网页后，使用 Token 或配对码连接。网页版是当前主要使用与调试入口，提供项目、会话、文件、diff、PTY 终端和预览。运行 `npm run test:web` 验证实际浏览器操作；覆盖范围见 网页验证。原生 Android 后续按网页版设计移植。
 
 ## Android
 
@@ -330,10 +330,10 @@ cd android
 项目盘空间不足时可指定中间文件与 Gradle 项目缓存目录，源码仍使用当前仓库：
 
 ```powershell
-.\gradlew.bat :app:assembleRelease --project-cache-dir D:\codex\build\Codex-mobile-control\gradle-cache -PcmcBuildRoot=D:\codex\build\Codex-mobile-control\android '-Pkotlin.incremental=false'
+.\gradlew.bat :app:assembleRelease --project-cache-dir .\build\gradle-cache -PcmcBuildRoot=.\build\android '-Pkotlin.incremental=false'
 ```
 
-Release 输出位于指定根目录下的 `app\outputs\apk\release`。Windows 打包时通过 `--android-build-dir D:\codex\build\Codex-mobile-control\android\app` 读取对应构建元数据，`--android-apk` 可指定已复制到其他盘的最终 APK；省略时按原规则读取仓库 artifacts 中的版本文件。省略 `cmcBuildRoot` 时沿用默认构建目录。
+Release 输出位于指定根目录下的 `app\outputs\apk\release`。Windows 打包时通过 `--android-build-dir .\build\android\app` 读取对应构建元数据，`--android-apk` 可指定已复制到其他盘的最终 APK；省略时按原规则读取仓库 artifacts 中的版本文件。省略 `cmcBuildRoot` 时沿用默认构建目录。
 
 Windows 上源码和中间产物跨盘时，Kotlin 增量编译不能计算两者的相对路径，需在该命令中关闭增量编译。默认同盘构建沿用现有设置。
 

@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {activityEntries,activitySummary} from '../public/console-core.js';
+import {activityEntries,activitySummary,dshActivityModel,dshProcessSummary,reasoningText} from '../public/console-core.js';
+import {renderProcessBody} from '../public/console-process.js';
 
 const source=fs.readFileSync(new URL('../public/console.js',import.meta.url),'utf8');
 function section(start,end){const a=source.indexOf(start),b=source.indexOf(end,a);assert(a>=0&&b>a);return source.slice(a,b);}
 class Node {
   constructor(tag='div',classes='',text=''){this.tagName=tag.toUpperCase();this.classes=classes.split(' ');this.children=[];this.dataset={};this.parentElement=null;this.open=false;this.root=false;this.listeners=new Map();this.text=text||'';this.classList={toggle(){}};}
+  get childNodes(){return this.children;}
   get isConnected(){return this.root||Boolean(this.parentElement?.isConnected);}
   get textContent(){return this.text+this.children.map(child=>child.textContent).join('');}
   set textContent(text){this.text=String(text);for(const child of [...this.children])child.remove();}
@@ -25,7 +27,7 @@ function fixture(){
   const outer=new Node('details');outer.root=true;outer.open=true;const host=new Node();outer.append(host);let paints=0,requests=0,release;
   const expanded=new Map([['group',true]]);
   const context=vm.createContext({state:{threadId:'t',generation:1,chatProject:'p',approvals:[],events:new Map()},
-    activityEntries,activitySummary,conversationCache:new Map(),outgoingMessageKeys:new Map(),approvalFeedback:new Map(),running:true,
+    activityEntries,activitySummary,dshActivityModel,dshProcessSummary,reasoningText,renderProcessBody,isRunning:()=>true,iconNode:()=>new Node('svg'),conversationCache:new Map(),outgoingMessageKeys:new Map(),approvalFeedback:new Map(),running:true,
     el:(tag,classes,text)=>new Node(tag,classes,text),document:{createDocumentFragment:()=>new Node('#fragment')},
     button:(text)=>new Node('button','',text),diffCode:text=>{paints++;return new Node('pre','',text);},markdownNode:text=>new Node('div','',text),
     errorMessage:error=>error.message,
@@ -54,7 +56,9 @@ test('appending operations keeps the open node and its loaded text, including wh
 test('real changes to an existing operation still replace its displayed content',()=>{
   const f=fixture(),one=operation('one'),group=f.render([one]);group.query('.tool-entry')[0].toggle(true);
   const replacement=f.render([operation('one','+++ b/file.ts\n@@\n+updated'),operation('two')]);
-  assert.notEqual(replacement,group);assert.match(replacement.query('pre')[0].textContent,/updated/);assert.equal(f.paints(),2);
+  // The changed operation updates in place (stable row identity): the group and
+  // its rows keep their DOM while the displayed body is repainted.
+  assert.equal(replacement,group);assert.match(replacement.query('pre')[0].textContent,/updated/);assert.equal(f.paints(),2);
 });
 
 test('a closed outer process coalesces additions until every disclosure is open',()=>{
@@ -75,4 +79,61 @@ test('a deferred body already displayed is retained when the next update include
   const body=detail.query('pre')[0];assert(body);
   assert.equal(f.render([loaded,operation('two')]),group);assert.equal(detail.query('pre')[0],body);assert.equal(f.paints(),1);assert.equal(f.requests(),1);
   f.context.state.generation++;assert.notEqual(f.render([loaded,operation('two')]),group,'a replacement connection cannot reuse the old group');
+});
+
+test('one call streaming start→output→complete updates only its own row beside an expanded sibling',()=>{
+  const f=fixture();
+  const started={type:'tool.started',threadId:'t',eventId:'c0',itemId:'call1',title:'exec_command',command:'npm test',status:'running'};
+  const sibling=operation('edit1');
+  const group=f.render([started,sibling]);
+  const streamingRow=group.query('.tool-entry')[0],siblingRow=group.query('.tool-entry')[1];
+  streamingRow.toggle(true);siblingRow.toggle(true);
+  const siblingBody=siblingRow.query('pre')[0];assert(siblingBody);
+  const output={type:'tool.output',threadId:'t',eventId:'c1',itemId:'call1',text:'PASS 1\n'};
+  const completed={type:'tool.completed',threadId:'t',eventId:'c2',itemId:'call1',title:'exec_command',status:'ok'};
+  assert.equal(f.render([started,output,completed,sibling]),group);
+  assert.equal(group.query('.tool-entry').length,2,'start→output→complete stays one operation');
+  assert.equal(group.query('.tool-entry')[0],streamingRow);
+  assert.equal(group.query('.tool-entry')[1],siblingRow);
+  assert.equal(siblingRow.query('pre')[0],siblingBody,'the expanded sibling keeps its mounted body');
+  assert.equal(f.paints(),1,'unchanged sibling output is not constructed again');
+  assert.equal(streamingRow.dataset.state,'ok');
+  assert.match(streamingRow.query('pre')[0].textContent,/PASS 1/);
+});
+
+test('a collapsed operation defers its re-output until it is expanded again',()=>{
+  const f=fixture(),patch=text=>`*** Begin Patch\n+++ b/file.ts\n@@\n+${text}`;
+  const started={type:'tool.started',threadId:'t',eventId:'p0',itemId:'patch1',title:'apply_patch',status:'running'};
+  const done1={type:'tool.completed',threadId:'t',eventId:'p1',itemId:'patch1',title:'apply_patch',status:'ok',diff:patch('one')};
+  const group=f.render([started,done1]),row=group.query('.tool-entry')[0];
+  row.toggle(true);assert.equal(f.paints(),1);
+  row.toggle(false);
+  const done2={type:'tool.completed',threadId:'t',eventId:'p2',itemId:'patch1',title:'apply_patch',status:'ok',diff:patch('two')};
+  assert.equal(f.render([started,done1,done2]),group);
+  assert.equal(f.paints(),1,'a collapsed row must not mount re-output');
+  row.toggle(true);
+  assert.equal(f.paints(),2,'reopening paints the latest output once');
+  assert.match(row.query('pre')[0].textContent,/two/);
+});
+
+test('deleting an operation hands the group back to a rebuild',()=>{
+  const f=fixture(),one=operation('one'),two=operation('two');
+  const group=f.render([one,two]);
+  const replacement=f.render([one]);
+  assert.notEqual(replacement,group);
+  assert.equal(replacement.query('.tool-entry').length,1);
+});
+
+test('an earlier detail response cannot overwrite a newer streamed operation',async()=>{
+  const f=fixture(),header={...operation('one'),diff:'',detailsDeferred:true};
+  const group=f.render([header]),row=group.query('.tool-entry')[0];row.toggle(true);
+  assert.equal(f.requests(),1);
+  const latest={...operation('one','+++ b/file.ts\n@@\n+newer content'),detailsDeferred:false};
+  assert.equal(f.render([latest]),group);
+  assert.match(row.query('pre')[0].textContent,/newer content/);
+  f.release([{...operation('one','+++ b/file.ts\n@@\n+older content'),detailsDeferred:false}]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(row.query('pre')[0].textContent,/newer content/);
+  assert.doesNotMatch(row.query('pre')[0].textContent,/older content/);
+  assert.equal(f.paints(),1,'the superseded response must not repaint the retained row');
 });

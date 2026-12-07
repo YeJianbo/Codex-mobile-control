@@ -6,6 +6,35 @@ import {execa} from 'execa';
 
 const modelRefreshes=new Map<string,Promise<void>>();
 const modelCacheTtl=300000;
+const dialects=new Map<string,Promise<OpencodeDialect>>();
+const v2Catalogs=new Map<string,number>();
+
+/**
+ * OpenCode 1 and OpenCode 2 differ in how they refresh the model catalog and in
+ * how plugins and permissions are declared, so the gateway has to know which
+ * CLI it is driving. Anything unreadable keeps the v1 dialect: the permission
+ * plugin then fails its handshake instead of silently allowing tools.
+ */
+export type OpencodeDialect='v1'|'v2';
+/** Read the dialect from a version banner; `opencode v2.2.7` keeps its `v` prefix. */
+export function parseOpencodeDialect(output:string):OpencodeDialect|undefined{
+  const version=output.match(/(?:^|[^0-9A-Za-z])v?(\d+)\.\d+\.\d+/);
+  return version?Number(version[1])>=2?'v2':'v1':undefined;
+}
+export function opencodeDialect(command:string):Promise<OpencodeDialect>{
+  const override=/^(?:v1|v2)$/.test(process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT||'')?process.env.CODEX_MOBILE_CONTROL_OPENCODE_DIALECT as OpencodeDialect:undefined;
+  if(override)return Promise.resolve(override);
+  const cached=dialects.get(command);
+  if(cached)return cached;
+  const probe=(async():Promise<OpencodeDialect>=>{
+    const result=await execa(command,['--version'],{timeout:15000,windowsHide:true,reject:false}).catch(()=>undefined);
+    const dialect=parseOpencodeDialect(`${result?.stdout??''} ${result?.stderr??''}`);
+    if(!dialect){dialects.delete(command);return 'v1';}
+    return dialect;
+  })();
+  dialects.set(command,probe);
+  return probe;
+}
 function nativeModelCachePath(){
   const source=process.env.OPENCODE_MODELS_URL||'https://models.opencode.ai';
   // Match OpenCode's own filename for a custom catalog source.
@@ -18,10 +47,22 @@ export async function refreshOpencodeModels(command:string,cwd:string,launch:typ
   // Explicit offline/static catalogs remain user-controlled. Otherwise refresh
   // before ACP starts, since its background fetch can race session/new.
   if(/^(?:true|1)$/i.test(process.env.OPENCODE_DISABLE_MODELS_FETCH||'')||process.env.OPENCODE_MODELS_PATH)return;
-  const key=command+'\0'+nativeModelCachePath(),pending=modelRefreshes.get(key);
+  const dialect=await opencodeDialect(command);
+  const key=command+'\0'+(dialect==='v2'?'v2':nativeModelCachePath()),pending=modelRefreshes.get(key);
   if(pending)return pending;
-  if(!force&&Date.now()-modelCacheTime()<modelCacheTtl)return;
+  if(dialect==='v2'?(!force&&Date.now()-(v2Catalogs.get(key)??0)<modelCacheTtl):(!force&&Date.now()-modelCacheTime()<modelCacheTtl))return;
   const refresh=(async()=>{
+    if(dialect==='v2'){
+      // OpenCode 2 dropped `models --refresh`, and its catalog lives in its own
+      // database, so the only supported check is listing through a private
+      // server: it fails when the catalog cannot be read, and succeeds with the
+      // models the picker is about to show.
+      const result=await launch(command,['models','--standalone'],{cwd,env:opencodeAcpEnvironment(),timeout:45000,windowsHide:true,reject:false});
+      if(result.exitCode!==0)throw Error(`OpenCode 模型目录刷新失败（退出码 ${result.exitCode}）`);
+      if(!/^\S+\/\S+/m.test(result.stdout||''))throw Error('OpenCode 模型目录为空，请检查网络后重试');
+      v2Catalogs.set(key,Date.now());
+      return;
+    }
     const started=Date.now();
     const result=await launch(command,['models','--refresh'],{cwd,env:opencodeAcpEnvironment(),timeout:45000,windowsHide:true,reject:false});
     if(result.exitCode!==0)throw Error(`OpenCode 模型目录刷新失败（退出码 ${result.exitCode}）`);

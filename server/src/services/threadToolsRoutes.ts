@@ -7,14 +7,40 @@ import type {StateStore} from './stateStore.js';
 /** Each operation stays scoped to the same authorized local thread. */
 export function registerThreadToolsRoutes(app:FastifyInstance,dependencies:{codex:CodexAppServerClient;sessions:SessionManager;store:StateStore;authorize:(request:FastifyRequest,threadId:string)=>Promise<void>}){
   const {codex,sessions,store,authorize}=dependencies;
+  const sideCreations=new Map<string,Promise<{thread:{id:string}}>>();
   const identity=async(request:FastifyRequest)=>{
-    const {threadId}=z.object({threadId:z.string().uuid()}).parse(request.params);
+    // Thread ids are not all UUIDs: agent threads are `pi-<native>`,
+    // `opencode-<id>`, `zcode-…`. Accepting only UUIDs rejected every Pi route
+    // before it reached the handler.
+    const {threadId}=z.object({threadId:z.string().min(1).max(200)}).parse(request.params);
     await authorize(request,threadId);return threadId;
   };
   app.post('/api/threads/:threadId/fork',async request=>{
     const threadId=await identity(request);
     const body=z.object({ephemeral:z.boolean().default(false),lastTurnId:z.string().min(1).max(256).optional(),beforeTurnId:z.string().min(1).max(256).optional()}).strict().parse(request.body??{});
     return sessions.forkThread(threadId,body);
+  });
+  // The entries a Pi conversation can be branched from, in Pi's own identity.
+  app.get('/api/threads/:threadId/branch-entries',async request=>{
+    const threadId=await identity(request);
+    return {entries:await sessions.piBranchEntries(threadId)};
+  });
+  app.post('/api/threads/:threadId/side',async request=>{
+    const parentId=await identity(request);
+    if(store.sideParent(parentId))throw Error('不能在侧聊中创建侧聊');
+    const existing=store.sideChat(parentId);
+    if(existing)return {thread:{id:existing}};
+    let pending=sideCreations.get(parentId);
+    if(!pending){
+      pending=(async()=>{
+        const result=await sessions.forkThread(parentId,{ephemeral:false});
+        store.bindSideChat(parentId,result.thread.id);
+        return result;
+      })();
+      sideCreations.set(parentId,pending);
+      void pending.finally(()=>sideCreations.delete(parentId)).catch(()=>{});
+    }
+    return pending;
   });
   app.post('/api/threads/:threadId/side/close',async request=>{
     const threadId=await identity(request);await sessions.closeSideThread(threadId);return {ok:true};

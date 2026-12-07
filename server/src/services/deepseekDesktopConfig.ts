@@ -52,6 +52,37 @@ export function deepseekDesktopReasoningModels(){
   return result;
 }
 
+export type DeepseekConfiguredModel={providerId:string;providerName:string;modelId:string;name:string;contextWindow?:number;maxOutputTokens?:number;inputModalities?:string[];efforts:string[];defaultEffort?:string};
+
+// The desktop patch is the source of truth for user-added providers. ACP
+// normally exposes them in session/new, but pi-ai providers can register after
+// the first session is created. Keep a config-derived catalog for that window.
+export function deepseekDesktopConfiguredModels():DeepseekConfiguredModel[]{
+  const reasoning=deepseekDesktopReasoningModels();
+  const result:DeepseekConfiguredModel[]=[];
+  for(const patch of deepseekDesktopProviderPatch() as any[]){
+    if(patch.id!=='llm-pi-ai'&&patch.name!=='@deepseek-ai/dsh-llm-pi-ai')continue;
+    for(const [providerId,config] of Object.entries(patch.config?.providers||{}) as [string,any][]){
+      const providerName=typeof config.displayName==='string'&&config.displayName.trim()?config.displayName:providerId;
+      for(const model of config.models||[]){
+        if(typeof model.id!=='string'||!model.id)continue;
+        const modelId=JSON.stringify([providerId,model.id]);
+        const declared=reasoning.get(modelId);
+        result.push({providerId,providerName,modelId,name:typeof model.name==='string'&&model.name?model.name:model.id,
+          ...(Number.isFinite(model.contextWindow)?{contextWindow:model.contextWindow}:{}),
+          ...(Number.isFinite(model.maxTokens)?{maxOutputTokens:model.maxTokens}:{}),
+          ...(Array.isArray(model.input)?{inputModalities:model.input.filter((value:unknown)=>typeof value==='string')}:{}),
+          efforts:declared?.efforts??[],...(declared?.defaultEffort?{defaultEffort:declared.defaultEffort}:{})});
+      }
+    }
+  }
+  return result;
+}
+
+export function deepseekDesktopProviderIds():string[]{
+  return [...new Set(deepseekDesktopConfiguredModels().map(model=>model.providerId))];
+}
+
 export function canonicalDeepseekModel(value:string):string{
   const declared=deepseekDesktopReasoningModels();
   if(declared.has(value))return value;

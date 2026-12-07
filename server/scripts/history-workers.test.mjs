@@ -15,11 +15,11 @@ const fixture=new URL('data:text/javascript,'+encodeURIComponent(`
 test('colliding conversation IDs use separate workers; each conversation keeps FIFO and deduplication',async()=>{
   const pool=new HistoryWorkerPool(fixture);
   try{
-    const a=pool.call('read',['01a07e7c-8f28-7a53-9825-0152b461a685',50]);
-    assert.equal(pool.call('read',['01a07e7c-8f28-7a53-9825-0152b461a685',50]),a);
+    const a=pool.call('read',['018f0000-0001-7001-8000-000000000001',50]);
+    assert.equal(pool.call('read',['018f0000-0001-7001-8000-000000000001',50]),a);
     const b=pool.call('read',['01a12105-00df-7010-9297-94ba8763cf31',0]);
-    const invalidate=pool.call('invalidate',['01a07e7c-8f28-7a53-9825-0152b461a685']);
-    const after=pool.call('read',['01a07e7c-8f28-7a53-9825-0152b461a685',0]);
+    const invalidate=pool.call('invalidate',['018f0000-0001-7001-8000-000000000001']);
+    const after=pool.call('read',['018f0000-0001-7001-8000-000000000001',0]);
     const [first,other,cleared,last]=await Promise.all([a,b,invalidate,after]);
     assert.notEqual(first.threadId,other.threadId);
     assert.equal(first.threadId,cleared.threadId);assert.equal(first.threadId,last.threadId);
@@ -147,4 +147,90 @@ test('cancelling a started read leaves the worker available to shared readers an
     const stopped=new AbortController();stopped.abort();
     await assert.rejects(pool.call('read',['unused'],'interactive',stopped.signal),{name:'AbortError'});
   }finally{await pool.close();}
+});
+
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
+test('an idle worker is reclaimed and the next read rebuilds it on demand',async()=>{
+  const pool=new HistoryWorkerPool(fixture,1,{idleReclaimMs:30});
+  try{
+    const first=await pool.call('read',['same']);
+    assert.equal(pool.status().residentWorkers,1);
+    await delay(90);
+    const idle=pool.status();
+    assert.equal(idle.residentWorkers,0,'the idle worker must release its V8 isolate');
+    assert.equal(idle.reclaimed,1);
+    assert.equal(idle.lanes[0].resident,false);
+    const rebuilt=await pool.call('read',['same']);
+    assert.notEqual(rebuilt.threadId,first.threadId,'the reclaimed slot gets a fresh worker');
+    assert.equal(rebuilt.order,1,'the rebuilt worker starts without the old cache state');
+  }finally{await pool.close();}
+});
+
+test('a busy lane and its queued work are never reclaimed',async()=>{
+  const pool=new HistoryWorkerPool(fixture,1,{idleReclaimMs:30});
+  try{
+    const first=pool.call('read',['a',90]),queued=pool.call('read',['b']);
+    await delay(70);
+    assert.equal(pool.status().reclaimed,0,'a running read keeps the worker resident');
+    assert.equal(pool.status().residentWorkers,1);
+    const [one,two]=await Promise.all([first,queued]);
+    assert.equal(one.threadId,two.threadId);
+    assert.deepEqual([one.order,two.order],[1,2]);
+  }finally{await pool.close();}
+});
+
+test('an idle timer that fires after the slot was reused does not reclaim it',async()=>{
+  const pool=new HistoryWorkerPool(fixture,1,{idleReclaimMs:40});
+  try{
+    const first=await pool.call('read',['a']);
+    const reused=pool.call('read',['b',140]);
+    await delay(90);
+    assert.equal(pool.status().reclaimed,0,'the timer must observe the running job');
+    assert.equal(pool.status().residentWorkers,1);
+    const second=await reused;
+    assert.equal(second.threadId,first.threadId,'hot reuse keeps the same worker');
+    assert.deepEqual([first.order,second.order],[1,2]);
+  }finally{await pool.close();}
+});
+
+test('only keep-warm lanes boot at startup and they survive idle reclaim',async()=>{
+  const pool=new HistoryWorkerPool(fixture,2,{idleReclaimMs:30,keepWarmLanes:1});
+  try{
+    await pool.warm();
+    const warm=pool.status();
+    assert.equal(warm.residentWorkers,1,'startup must not pre-boot reclaimable slots');
+    assert.equal(warm.lanes.filter(lane=>lane.resident).length,1);
+    assert.equal(warm.lanes.find(lane=>lane.resident).keepWarm,true);
+    await delay(80);
+    assert.equal(pool.status().reclaimed,0);
+    assert.equal(pool.status().residentWorkers,1);
+    await pool.call('read',['same']);
+    const served=pool.status();
+    assert.equal(served.residentWorkers,1,'an interactive read reuses the warm lane');
+    assert.equal(served.reclaimed,0);
+  }finally{await pool.close();}
+});
+
+test('a prewarmed lane that is not kept warm still yields to idle reclaim',async()=>{
+  // Production pools do not prewarm reclaimable slots; assert the policy holds
+  // even if a future caller prewarms one by hand.
+  const pool=new HistoryWorkerPool(fixture,1,{idleReclaimMs:30});
+  try{
+    await pool.call('ping',['manual-prewarm'],'background');
+    assert.equal(pool.status().residentWorkers,1);
+    await delay(90);
+    assert.equal(pool.status().reclaimed,1);
+    assert.equal(pool.status().residentWorkers,0);
+    assert.equal((await pool.call('read',['same'])).order,1,'the next read spawns a clean worker');
+  }finally{await pool.close();}
+});
+
+test('closing the pool cancels a pending idle reclaim timer',async()=>{
+  const pool=new HistoryWorkerPool(fixture,1,{idleReclaimMs:30});
+  await pool.call('read',['same']);
+  await pool.close();
+  await delay(80);
+  assert.equal(pool.status().reclaimed,0);
+  assert.equal(pool.status().residentWorkers,0);
 });

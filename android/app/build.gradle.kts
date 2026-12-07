@@ -20,8 +20,8 @@ android {
         applicationId = "com.localcodex.control"
         minSdk = 26
         targetSdk = 31
-        versionCode = 492
-        versionName = "0.6.520"
+        versionCode = 601
+        versionName = "0.6.629"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -79,6 +79,8 @@ dependencies {
     implementation("androidx.compose.ui:ui:1.7.8")
     implementation("androidx.compose.ui:ui-tooling-preview:1.7.8")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.4.0")
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("com.google.errorprone:error_prone_annotations:2.18.0")
     implementation("com.squareup.okhttp3:okhttp:4.9.3")
     implementation("androidx.camera:camera-camera2:1.0.1")
     implementation("androidx.camera:camera-lifecycle:1.0.1")
@@ -86,6 +88,8 @@ dependencies {
     implementation("com.google.zxing:core:3.3.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.5.2")
     testImplementation("junit:junit:4.13.2")
+    // Real org.json for JVM tests: the android.jar stub throws "not mocked".
+    testImplementation("org.json:json:20231013")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4:1.7.8")
     androidTestImplementation("androidx.test:core:1.4.0")
     androidTestImplementation("androidx.test.ext:junit:1.1.3")

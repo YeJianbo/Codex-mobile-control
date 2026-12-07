@@ -12,7 +12,7 @@ type UpdateSource={source:string;sourceLabel:string;url:string|null;endpoint?:st
 type UpdateRecord={latestVersion:string|null;checkedAt:string|null;error:string|null};
 const sources:Record<HealthId,UpdateSource>={
   codex:npmSource('@openai/codex'),claude:npmSource('@anthropic-ai/claude-code'),grok:npmSource('@xai-official/grok'),
-  deepseek:npmSource('@deepseek-ai/dsh'),opencode:npmSource('opencode-ai'),pi:npmSource('pi-acp'),acp:{source:'custom',sourceLabel:'自定义 ACP',url:null,unsupported:'由对应助手管理更新'},
+  deepseek:npmSource('@deepseek-ai/dsh'),opencode:npmSource('opencode-ai'),pi:npmSource('pi-acp'),commandcode:npmSource('command-code'),acp:{source:'custom',sourceLabel:'自定义 ACP',url:null,unsupported:'由对应助手管理更新'},
   zcode:{source:'desktop',sourceLabel:'ZCode 桌面应用',url:'https://zcode.z.ai',unsupported:'CLI 随 ZCode 桌面应用更新'},
   hermes:{source:'github',sourceLabel:'GitHub · NousResearch/hermes-agent',url:'https://github.com/NousResearch/hermes-agent/releases',endpoint:'https://api.github.com/repos/NousResearch/hermes-agent/releases/latest',field:'tag_name'},
   antigravity:{source:'github',sourceLabel:'GitHub · google-antigravity/antigravity-cli',url:'https://github.com/google-antigravity/antigravity-cli/releases',endpoint:'https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest',field:'tag_name'},
@@ -71,6 +71,7 @@ function processSeed(process:HealthProcess):HealthId|null{
   if(/^dsh(?:\.exe)?$/.test(name)||/@deepseek-ai\/dsh(?:\/|\b)/.test(command))return 'deepseek';
   if(/^hermes(?:\.exe)?$/.test(name)||/(?:^|\s)-m\s+hermes_cli(?:\.main)?(?:\s|$)|\/hermes_cli\/(?:main|__main__)\.py/.test(command))return 'hermes';
   if(/^opencode(?:\.exe)?$/.test(name)||/\/opencode-ai\/(?:bin|node_modules)\//.test(command))return 'opencode';
+  if(/^(?:command-code|commandcode|cmdc)(?:\.exe)?$/.test(name)||/\/command-code\/dist\//.test(command))return 'commandcode';
   if(/^pi(?:-acp)?(?:\.exe)?$/.test(name)||/\/pi-acp\//.test(command))return 'pi';
   if(/^zcode(?:\.exe)?$/.test(name)||/\/glm\/zcode(?:\.mobile-native)?\.cjs\b|\/scripts\/zcode-shared-(?:backend|proxy)\.mjs\b/.test(command))return 'zcode';
   return null;
@@ -107,7 +108,11 @@ async function sampleSystem():Promise<SystemSample>{
     const processes=result.stdout.split('\n').flatMap(line=>{const match=/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);return match?[{id:Number(match[1]),parent:Number(match[2]),memoryBytes:Number(match[3])*1024,name:path.basename(match[4]),command:match[5]}]:[];});
     return {processes,desktop:{installed:false,version:null}};
   }
-  const script=`$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$items=@(Get-CimInstance Win32_Process|ForEach-Object{[pscustomobject]@{id=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;name=$_.Name;path=$_.ExecutablePath;command=$_.CommandLine;createdAt=if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}else{$null};memoryBytes=if($null -ne $_.WorkingSetSize){[double]$_.WorkingSetSize}else{$null}}});$package=Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue|Sort-Object Version -Descending|Select-Object -First 1;[pscustomobject]@{processes=$items;desktop=[pscustomobject]@{installed=[bool]$package;version=if($package){[string]$package.Version}else{$null}}}|ConvertTo-Json -Depth 4 -Compress`;
+  // Electron/browser command lines are tens of KB each; the whole table was
+  // ~8MB of JSON and parsing it blocked the gateway's event loop for about a
+  // second per sample. Every harness token processSeed looks for appears in the
+  // first part of the command line, so cap it and keep the payload ~250KB.
+  const script=`$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$items=@(Get-CimInstance Win32_Process|ForEach-Object{[pscustomobject]@{id=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;name=$_.Name;path=$_.ExecutablePath;command=if($_.CommandLine){$_.CommandLine.Substring(0,[Math]::Min(1024,$_.CommandLine.Length))}else{$null};createdAt=if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}else{$null};memoryBytes=if($null -ne $_.WorkingSetSize){[double]$_.WorkingSetSize}else{$null}}});$package=Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue|Sort-Object Version -Descending|Select-Object -First 1;[pscustomobject]@{processes=$items;desktop=[pscustomobject]@{installed=[bool]$package;version=if($package){[string]$package.Version}else{$null}}}|ConvertTo-Json -Depth 4 -Compress`;
   const result=await execa(path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'),['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,timeout:10000,maxBuffer:8*1024*1024,reject:false});
   if(result.exitCode!==0)throw new Error('进程采样失败');
   const value=JSON.parse(result.stdout.replace(/^\uFEFF/,''));
@@ -129,9 +134,19 @@ export class AgentHealthMonitor{
   private updates=new Map<HealthId,UpdateRecord>();
   private checking:Promise<unknown>|null=null;
   private checkingIds=new Set<HealthId>();
-  constructor({sample=sampleSystem,fetchImpl=fetch,now=()=>Date.now(),processTtlMs=15000,updateTtlMs=3600000}:{sample?:typeof sampleSystem;fetchImpl?:typeof fetch;now?:()=>number;processTtlMs?:number;updateTtlMs?:number}={}){this.sample=sample;this.fetchImpl=fetchImpl;this.now=now;this.processTtlMs=processTtlMs;this.updateTtlMs=updateTtlMs;}
-  private async processes(){
-    if(this.processValues&&this.now()-this.sampleAt<this.processTtlMs)return;
+  /** Harnesses the gateway is no longer running; health and updates skip them. */
+  private disabled=new Set<HealthId>();
+  /** Skip probing and update checks for harnesses switched off in the gateway. */
+  setDisabled(ids:Iterable<string>){this.disabled=new Set([...ids].filter(id=>Object.hasOwn(sources,id)) as HealthId[]);}
+  enabled(id:HealthId){return !this.disabled.has(id);}
+  // A process snapshot enumerates the whole Win32 process table and parses
+  // several MB of PowerShell JSON. CPU/RSS are monitoring values, not control
+  // state; a one-minute resolution is plenty and avoids paying that spawn on
+  // every 15-second health poll. The dedicated process-health endpoint forces
+  // a fresh sample when the UI actually needs one.
+  constructor({sample=sampleSystem,fetchImpl=fetch,now=()=>Date.now(),processTtlMs=60000,updateTtlMs=3600000}:{sample?:typeof sampleSystem;fetchImpl?:typeof fetch;now?:()=>number;processTtlMs?:number;updateTtlMs?:number}={}){this.sample=sample;this.fetchImpl=fetchImpl;this.now=now;this.processTtlMs=processTtlMs;this.updateTtlMs=updateTtlMs;}
+  private async processes(force=false){
+    if(!force&&this.processValues&&this.now()-this.sampleAt<this.processTtlMs)return;
     if(!this.sampling)this.sampling=(async()=>{
       try{
         const value=await this.sample(),at=new Date(this.now()).toISOString();
@@ -141,10 +156,26 @@ export class AgentHealthMonitor{
         this.processValues=Object.fromEntries(Object.keys(sources).map(id=>[id,this.processValues?.[id as HealthId]?{...this.processValues[id as HealthId],error:'进程采样失败'}:unknownProcess('进程采样失败')])) as Record<HealthId,ProcessHealth>;
       }finally{this.sampleAt=this.now();}
     })().finally(()=>{this.sampling=null;});
+    // Sampling spawns PowerShell; the first health poll after each window used
+    // to wait ~1.5s for it. Serve the last sample and let this land behind it.
+    // The dedicated process-health endpoint still forces a fresh read.
+    if(!force&&this.processValues)return;
     await this.sampling;
   }
+  async processHealth(agent:HealthId){
+    this.sampleAt=0;
+    await this.processes(true);
+    return this.processValues?.[agent]||unknownProcess();
+  }
+  // OpenCode 2 publishes under a different npm package than OpenCode 1. Compare
+  // the installed binary against the line it belongs to, so a v2 install is not
+  // judged against a stale v1 "latest".
+  private sourceFor(id:HealthId):UpdateSource{
+    const major=Number((parseHealthVersion(this.versions.get(id)||'')||'1').split('.')[0]);
+    return id==='opencode'&&major>=2?npmSource('@opencode/cli'):sources[id];
+  }
   private update(id:HealthId):UpdateHealth{
-    const definition=sources[id],saved=this.updates.get(id),installedVersion=this.versions.get(id)||null;
+    const definition=this.sourceFor(id),saved=this.updates.get(id),installedVersion=this.versions.get(id)||null;
     const base={installedVersion,latestVersion:saved?.latestVersion||null,checkedAt:saved?.checkedAt||null,source:definition.source,sourceLabel:definition.sourceLabel,url:definition.url,error:saved?.error||null,updateAvailable:null as boolean|null};
     if(definition.unsupported)return {...base,state:'unsupported',error:definition.unsupported};
     if(this.checkingIds.has(id))return {...base,state:'checking'};
@@ -159,13 +190,13 @@ export class AgentHealthMonitor{
     const [agents]=await Promise.all([input,this.processes()]);
     for(const agent of agents)if(Object.hasOwn(sources,agent.agent))this.versions.set(agent.agent as HealthId,parseInstalledHealthVersion(agent.version));
     this.versions.set('codex-desktop',this.desktopValue.version);
-    return {agents:agents.map(agent=>({...agent,process:this.processValues?.[agent.agent as HealthId]||unknownProcess(),update:Object.hasOwn(sources,agent.agent)?this.update(agent.agent as HealthId):null})),
-      desktop:{id:'codex-desktop',name:'Codex 桌面端',...this.desktopValue,process:this.processValues?.['codex-desktop']||unknownProcess(),update:this.update('codex-desktop')}};
+    return {agents:agents.map(agent=>({...agent,process:this.processValues?.[agent.agent as HealthId]||unknownProcess(),update:Object.hasOwn(sources,agent.agent)&&this.enabled(agent.agent as HealthId)?this.update(agent.agent as HealthId):null})),
+      desktop:{id:'codex-desktop',name:'Codex 桌面端',...this.desktopValue,process:this.processValues?.['codex-desktop']||unknownProcess(),update:this.enabled('codex-desktop')?this.update('codex-desktop'):null}};
   }
   async checkUpdates(refresh=false){
     if(this.checking)return this.checking;
-    this.checking=Promise.all((Object.keys(sources) as HealthId[]).map(async id=>{
-      const source=sources[id],old=this.updates.get(id);
+    this.checking=Promise.all((Object.keys(sources) as HealthId[]).filter(id=>this.enabled(id)).map(async id=>{
+      const source=this.sourceFor(id),old=this.updates.get(id);
       if(!refresh&&old?.checkedAt&&this.now()-Date.parse(old.checkedAt)<this.updateTtlMs)return;
       if(source.unsupported){this.updates.set(id,{latestVersion:old?.latestVersion||null,checkedAt:new Date(this.now()).toISOString(),error:source.unsupported});return;}
       this.checkingIds.add(id);

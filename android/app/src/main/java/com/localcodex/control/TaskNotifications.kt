@@ -36,7 +36,7 @@ internal class TaskNotificationTracker {
                 }
                 val previous=turn.events.lastOrNull()
                 if(event.type=="message.delta"&&previous?.type==event.type&&previous.itemId==event.itemId){
-                    val text=if(event.textComplete)event.text.ifBlank{previous.text} else previous.text+event.text
+                    val text=if(event.textComplete||event.textSnapshot)event.text else previous.text+event.text
                     turn.events[turn.events.lastIndex]=event.copy(text=text.take(6000))
                 }else{
                     turn.events.add(event.copy(text=event.text.take(6000)))
@@ -117,7 +117,7 @@ private fun notificationAnswer(events:List<ChatEvent>):String {
             val key=event.itemId.ifBlank{"anonymous:$segment"}
             if(event.text.isNotBlank()||messages.containsKey(key)&&!event.textComplete){
                 val text=messages.getOrPut(key){StringBuilder()}
-                if(event.textComplete)text.setLength(0)
+                if(event.textComplete||event.textSnapshot)text.setLength(0)
                 text.append(event.text)
                 if(event.text.isNotBlank())lastAnswer=key
             }

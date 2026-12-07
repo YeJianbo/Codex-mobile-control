@@ -34,9 +34,59 @@ import org.junit.Assert.assertTrue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.awaitCancellation
 
 @RunWith(AndroidJUnit4::class)
 class ConnectionFlowTest {
+    @Test fun idleHttpsCleanupDoesNotDoNetworkOnUiThread(){
+        val alias="lan-reconnect-fixture"
+        // Throwaway localhost certificate; contains no application credentials.
+        val fixture=android.util.Base64.decode("MIIDjgIBAzCCA0cGCSqGSIb3DQEHAaCCAzgEggM0MIIDMDCB/QYJKoZIhvcNAQcBoIHvBIHsMIHpMIHmBgsqhkiG9w0BDAoBAqB3MHUwKQYKKoZIhvcNAQwBAzAbBBSGuYUjVQvrTR3T4jFUp0mv/sSo7QIDAMNQBEjQt0yYDLRu6uhmAyYAJwB238CusmuvB1zRu3tCZRuUJo0FV10JsbjK58pyCd4aCrfqi++hG5Hyu0MuiNld46MPxcbqdnCl2SIxXjA5BgkqhkiG9w0BCRQxLB4qAGwAYQBuAC0AcgBlAGMAbwBuAG4AZQBjAHQALQBmAGkAeAB0AHUAcgBlMCEGCSqGSIb3DQEJFTEUBBJUaW1lIDE3OTQ2NzMxNDEyMjAwggIsBgkqhkiG9w0BBwagggIdMIICGQIBADCCAhIGCSqGSIb3DQEHATApBgoqhkiG9w0BDAEGMBsEFCumyB/v6HjFPEqj/G2NEXk2Bz9rAgMAw1CAggHYeGI67JWm1e2B1N1vwyaDmQN2Tgdgt0uy3YfvAW6rl8YABeLsJHphV62sCKnhzPoNcIMqpdTQErELX8NSqUgS5WunO7YG6cq5zUsNMdVSc3ZZKhHVp+Da2Xx5DNZVpcJMTGRaX2ox/3YWXYGdJejBPKhDZP3Nw8FlULPAAKZIB5U0EuBWYro9PORfKe073C57QV080jEUiRtHanU5ugIAnZVeT1IU97sPxpuGe8LItE868O6V/L9BOrWS0VHrfs4UqrV9sTibloQF2RBliiVBUgtf/3VJfR+Ih1c0x1hTnk20pyBTRUz1R6HX1BREGOMUqfp1h5hKl3t9Sf4xAwdVEMmyvkahAb13wYP/pbSncAHIucdjihdR3BrHq7iVH7i1KMMPjksqqjSpMQZZFooIrYXEu/Gn6UpCjlJszqnqybtZ0dt+eKrHBwPbrQ7s/wlgm5trSTl/4pXagxaGzBNJqD7eabTr9henRxKmjufqFGQbg/p3PGvrTcke+lm/5xU28DxpSQVpcg1IkV7z3fkIHhbQJJUxdxC5MJx8NfcBTO2U4Xxf8ZFaUYxB0a7RfVp8aDKZ5Q/4LJukVQh+Jp/k7BXAAWsQTq1lNEScBJl+XFzz/aY9Yzq0uzA+MCEwCQYFKw4DAhoFAAQUcQjC8NyUuCioOLff069TdsPyHPwEFF4cK/T8dWUIVPNdMIsQhR4IbogXAgMBhqA=",android.util.Base64.DEFAULT)
+        val keys=java.security.KeyStore.getInstance("PKCS12").apply{load(fixture.inputStream(),"fixturetest".toCharArray())}
+        val managers=javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm()).apply{init(keys,"fixturetest".toCharArray())}
+        val context=javax.net.ssl.SSLContext.getInstance("TLS").apply{init(managers.keyManagers,null,null)}
+        val tls=MockWebServer()
+        tls.useHttps(context.socketFactory,false)
+        repeat(3){tls.enqueue(MockResponse().setBody("""{"ok":true}"""))}
+        tls.start()
+        try{
+            val fingerprint=java.security.MessageDigest.getInstance("SHA-256").digest(keys.getCertificate(alias).encoded).joinToString(""){"%02x".format(it)}
+            val api=GatewayClient(tls.url("/").toString().trimEnd('/'),"fixture",certificateSha256=fingerprint)
+            kotlinx.coroutines.runBlocking{assertTrue(api.probeHealth().ok)}
+            org.junit.Assert.assertEquals(0,tls.takeRequest(5,TimeUnit.SECONDS)!!.sequenceNumber)
+            // Manual reconnect closes the old transport from Main. TLS
+            // close_notify must finish without network access on Main.
+            composeRule.runOnUiThread{
+                kotlinx.coroutines.runBlocking{api.discardIdleConnections()}
+            }
+            kotlinx.coroutines.runBlocking{assertTrue(api.probeHealth().ok)}
+            org.junit.Assert.assertEquals(0,tls.takeRequest(5,TimeUnit.SECONDS)!!.sequenceNumber)
+            composeRule.runOnUiThread{
+                kotlinx.coroutines.runBlocking{
+                    val owner=launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED){
+                        try{awaitCancellation()}finally{api.discardIdleConnections()}
+                    }
+                    owner.cancel();owner.join()
+                }
+            }
+            kotlinx.coroutines.runBlocking{assertTrue(api.probeHealth().ok)}
+            org.junit.Assert.assertEquals(0,tls.takeRequest(5,TimeUnit.SECONDS)!!.sequenceNumber)
+            kotlinx.coroutines.runBlocking{api.discardIdleConnections()}
+        }finally{tls.shutdown();keys.deleteEntry(alias)}
+    }
+    @Test fun repeatedManualLanConnectionsKeepConversationAndDraft(){
+        val vm=openSavedThread()
+        composeRule.runOnUiThread{vm.draft("手动重连保留草稿")}
+        repeat(3){
+            val previous=socketCount.get()
+            composeRule.runOnUiThread{vm.connectRoute(ConnectionRoute.LOCAL)}
+            composeRule.waitUntil(10000){socketCount.get()>previous&&vm.state.connected}
+            org.junit.Assert.assertEquals(ConnectionRoute.LOCAL,vm.state.route)
+            org.junit.Assert.assertEquals("thread-1",vm.state.threadId)
+            org.junit.Assert.assertEquals("手动重连保留草稿",vm.state.draft)
+        }
+    }
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
 
@@ -84,6 +134,9 @@ class ConnectionFlowTest {
     @Test fun networkHandoverInvalidatesCachedLanHealth(){
         val vm=openSavedThread()
         val reads=healthReads.get()
+        // A healthy socket survives handover; make the old route stop answering
+        // so recovery must probe again instead of reusing cached LAN health.
+        ignoreProbes=true
         composeRule.runOnUiThread{vm.draft("切网保留草稿");vm.setForeground(false);vm.networkChanged()}
         composeRule.waitUntil(5000){socketCount.get()>=2&&vm.state.connected&&healthReads.get()>reads}
         org.junit.Assert.assertEquals("thread-1",vm.state.threadId)

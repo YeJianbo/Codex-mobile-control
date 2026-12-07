@@ -6,7 +6,7 @@ import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {subagentMetadata,subagentSidebarPage,subagentThreadScope} from '../dist/services/subagentThreads.js';
 import {listThreadsWithCodexHistory} from '../dist/services/codexSessions.js';
-import {sidebarThreadRoots,subagentLabel,threadFamilyRunning,sidebarInactiveAgents,conversationParent,conversationLineage,subagentRunning,conversationRunningAgents} from '../public/thread-family.js';
+import {sidebarThreadRoots,subagentLabel,threadFamilyRunning,sidebarInactiveAgents,conversationParent,conversationLineage,subagentRunning,conversationRunningAgents,mergeSubagentHistory,compareSubagentHistory} from '../public/thread-family.js';
 const row=(id,fields={})=>({id,title:id,status:'idle',createdAt:'2026-10-01T00:00:00Z',updatedAt:'2026-10-01T00:00:00Z',...fields});
 const parent=row('main'),other=row('other');
 const child=row('child',{subagent:{parentThreadId:'main',nickname:'Sol',role:'sol',task:'review'}});
@@ -87,4 +87,10 @@ test('desktop SQLite source enriches stored running children without exporting i
   assert.equal(result.find(t=>t.id==='child').title,'review');
   assert.equal(JSON.stringify(result).includes('INTERNAL'),false);
  }finally{if(old===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=old;await fs.rm(home,{recursive:true,force:true});}
+});
+test('history pages merge without repeats and keep the server order',()=>{
+ const first=[{...child,updatedAt:'2026-12-01T10:00:00Z',id:'b'},{...child,updatedAt:'2026-12-01T10:00:00Z',id:'a'}];
+ const second=[{...child,updatedAt:'2026-12-01T10:00:00Z',id:'a'},{...child,updatedAt:'2026-11-30T10:00:00Z',id:'c'}];
+ assert.deepEqual(mergeSubagentHistory(first,second).map(t=>t.id),['b','a','c']);
+ assert(compareSubagentHistory(first[0],first[1])<0);
 });

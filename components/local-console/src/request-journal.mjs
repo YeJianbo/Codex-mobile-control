@@ -10,6 +10,7 @@ export class RequestJournal{
     this.db=new DatabaseSync(this.file);this.db.exec(`PRAGMA journal_mode=WAL;PRAGMA busy_timeout=1000;
       CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,at INTEGER NOT NULL,model TEXT,provider TEXT,session TEXT,input INTEGER,output INTEGER,data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS requests_at ON requests(at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS requests_session_at ON requests(session,at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS requests_match ON requests(model,input,output,at);
       CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT);`);
     this.put=this.db.prepare('INSERT OR IGNORE INTO requests VALUES(?,?,?,?,?,?,?,?)');

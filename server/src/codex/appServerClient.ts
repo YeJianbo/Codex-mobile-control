@@ -509,11 +509,20 @@ let versionCache:{value:string|null;expiresAt:number}|undefined;
 let versionRequest:Promise<string|null>|undefined;
 async function readCodexVersion(): Promise<string | null> {
   if(versionCache&&versionCache.expiresAt>Date.now())return versionCache.value;
-  if(versionRequest)return versionRequest;
+  if(versionRequest){
+    // A refresh is already running. Serve the previous value instead of making
+    // this request wait for the same probe.
+    return versionCache?versionCache.value:versionRequest;
+  }
   versionRequest=probeCodexVersion().then(value=>{
     versionCache={value,expiresAt:Date.now()+(value?60000:10000)};
     return value;
   }).finally(()=>{versionRequest=undefined;});
+  // `codex --version` takes over a second here (native CLI startup). The health
+  // endpoint polls every minute and used to block on this spawn each time even
+  // though the previous version string was still valid; keep serving it while
+  // the probe refreshes in the background. Only the first ever call waits.
+  if(versionCache)return versionCache.value;
   return versionRequest;
 }
 
@@ -527,7 +536,7 @@ async function probeCodexVersion(): Promise<string | null> {
   }
 }
 
-function codexInvocation(args: string[]): { command: string; args: string[] } {
+export function codexExecutable(): string {
   const configuredCommand = process.env.CODEX_MOBILE_CONTROL_CODEX_BIN || process.env.CODEX_CLI_PATH;
   // Desktop ships a native CLI that understands its configuration. Prefer it to
   // an older npm shim when both are on PATH; explicit operator settings win.
@@ -543,7 +552,11 @@ function codexInvocation(args: string[]): { command: string; args: string[] } {
         .sort((a,b)=>statSync(b).mtimeMs-statSync(a).mtimeMs)[0];
     } catch { /* Use an explicitly configured executable or PATH below. */ }
   }
-  const command = configuredCommand || desktop || native || (process.platform === "win32" ? "codex.cmd" : "codex");
+  return configuredCommand || desktop || native || (process.platform === "win32" ? "codex.cmd" : "codex");
+}
+
+function codexInvocation(args: string[]): { command: string; args: string[] } {
+  const command = codexExecutable();
   const fullArgs = [...codexArgPrefix(), ...args];
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
     return {

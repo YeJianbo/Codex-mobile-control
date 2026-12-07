@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 internal enum class ComposerAction { Send, Stop, Progress }
+internal val NativeConversationTextInset=38.dp
 
 @Composable internal fun NativeChatProcessing(text:String,modifier:Modifier=Modifier){
     Box(modifier.fillMaxWidth().heightIn(min=36.dp).padding(start=26.dp,top=6.dp,bottom=6.dp),contentAlignment=Alignment.CenterStart){
@@ -82,14 +83,24 @@ internal enum class ComposerAction { Send, Stop, Progress }
 }
 
 @Composable internal fun NativeActivityHeader(
-    title:String,expanded:Boolean,onClick:()->Unit,modifier:Modifier=Modifier,running:Boolean=false,failed:Boolean=false,
+    title:String,expanded:Boolean,onClick:()->Unit,modifier:Modifier=Modifier,running:Boolean=false,
+    endNote:String="",
 ){
     val angle=animateFloatAsState(if(expanded)90f else 0f,nativeChevronMotion(),label="activityChevron")
+    var menu by remember(title){mutableStateOf(false)}
     Row(modifier.fillMaxWidth().heightIn(min=36.dp).clip(Radius.Card).clickable(onClick=onClick)
         .padding(horizontal=6.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically){
         ModernIcon(R.drawable.ic_lucide_chevron_right,null,Modifier.size(15.dp).graphicsLayer{rotationZ=angle.value},NativeMuted)
         StatusPulseText(title,running,Modifier.weight(1f).padding(start=5.dp))
-        if(failed)ModernIcon(R.drawable.ic_lucide_circle_alert,"执行失败",Modifier.size(15.dp),MaterialTheme.colors.error)
+        // 结束时间不占正文：收进这一行的“…”菜单，需要时展开查看。
+        if(endNote.isNotBlank())Box{
+            IconButton(onClick={menu=!menu},modifier=Modifier.size(32.dp)){
+                ModernIcon(R.drawable.ic_lucide_ellipsis,if(menu)"关闭过程菜单" else "过程菜单",Modifier.size(16.dp),NativeMuted)
+            }
+            ModernDropdown(menu,{menu=false},184.dp,edgeMargin=20.dp){
+                Text(endNote,Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp),fontSize=12.sp,lineHeight=18.sp,color=NativeMuted)
+            }
+        }
     }
 }
 

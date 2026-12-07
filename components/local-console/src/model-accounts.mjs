@@ -67,6 +67,7 @@ export class ModelAccounts{
   readonlyAccounts=new ReadonlyModelAccounts();
   pending=Promise.resolve();
   oauthJob=null;
+  editableSnapshot=null;
   oauthStatus(){const job=this.oauthJob;return job?{state:job.state,verificationUrl:job.verificationUrl||null,userCode:job.userCode||null,message:job.message||''}:{state:'idle'};}
   startOAuth(){
     if(this.oauthJob?.state==='waiting')return this.oauthStatus();
@@ -81,7 +82,7 @@ export class ModelAccounts{
       let end;while((end=buffer.indexOf('\n'))!==-1){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);try{
         const event=JSON.parse(line);
         if(event.event==='challenge'&&event.verificationUrl==='https://auth.openai.com/codex/device'&&/^[A-Z0-9-]{4,32}$/i.test(event.userCode||'')&&job.state==='waiting')Object.assign(job,{verificationUrl:event.verificationUrl,userCode:event.userCode,message:'在 OpenAI 页面输入授权码，完成登录'});
-        else if(event.event==='complete')finish('complete','OpenAI 授权已保存，可获取模型并保存配置');
+        else if(event.event==='complete'){this.editableSnapshot=null;finish('complete','OpenAI 授权已保存，可获取模型并保存配置');}
         else if(event.error)finish('error',event.error);
       }catch{finish('error','无法读取授权响应');child.kill();}}
     });
@@ -90,15 +91,25 @@ export class ModelAccounts{
     child.stdin.on('error',()=>{});child.stdin.end(JSON.stringify({action:'oauth'}));return this.oauthStatus();
   }
   cancelOAuth(){const job=this.oauthJob;if(job?.state==='waiting'){clearTimeout(job.timeout);job.state='cancelled';job.message='授权已取消';job.userCode=null;job.verificationUrl=null;job.child.kill();}return this.oauthStatus();}
-  async list({editableOnly=false}={}){const installed=installations();const [editable,readonly]=await Promise.all([Promise.all(['deepseek','hermes'].map(async app=>{
+  async list({editableOnly=false,refresh=false}={}){
+    if(!editableOnly){const [editable,readonly]=await Promise.all([this.list({editableOnly:true,refresh}),this.readonlyAccounts.list()]);return {accounts:[...readonly,...editable.accounts]};}
+    const installed=installations(),dsh=process.env.DSH_HOME?path.resolve(process.env.DSH_HOME.replace(/^~(?=[\\/]|$)/,os.homedir())):path.join(os.homedir(),'.dsh'),hermes=process.env.HERMES_HOME?path.resolve(process.env.HERMES_HOME.replace(/^~(?=[\\/]|$)/,os.homedir())):path.join(os.homedir(),'.hermes');
+    const files=[...['cordis.patch.yml','.env','credentials.json','profiles/acp/cordis.patch.yml','profiles/desktop/cordis.patch.yml'].map(file=>path.join(dsh,file)),...['config.yaml','.env','auth.json'].map(file=>path.join(hermes,file))];
+    const revision=JSON.stringify([installed,...files.map(file=>{try{const stat=fs.statSync(file);return [file,stat.size,stat.mtimeMs,stat.ctimeMs];}catch(error){if(error.code==='ENOENT')return [file,null];throw error;}})]);
+    const previous=this.editableSnapshot;
+    if(previous?.revision===revision){if(previous.pending)return !refresh&&previous.value?previous.value:previous.pending;if(!refresh&&previous.until>Date.now())return previous.value;}
+    const entry={revision,until:0,value:previous?.revision===revision?previous.value:undefined};this.editableSnapshot=entry;
+    entry.pending=Promise.all(['deepseek','hermes'].map(async app=>{
     if(!installed[app])return {app,name:app==='deepseek'?'DeepSeek Harness':'Hermes',installed:false,configured:false,error:'未找到本机助手安装'};
     try{return await helper(app,installed[app],{action:'status'});}catch(error){return {app,name:app==='deepseek'?'DeepSeek Harness':'Hermes',installed:true,configured:false,error:error.message};}
-  })),editableOnly?Promise.resolve([]):this.readonlyAccounts.list()]);return {accounts:[...readonly,...editable]};}
+    })).then(accounts=>{entry.value={accounts};entry.until=Date.now()+30000;return entry.value;}).finally(()=>{entry.pending=null;});
+    return !refresh&&previous?.revision===revision&&previous.value?previous.value:entry.pending;
+  }
   act(action,input){
     if(!['save','test','models'].includes(action))throw new Error('不支持的模型账户操作');
     const value=validateAccountInput(input,action),installed=installations();
     if(!installed[value.app])throw new Error('未找到本机助手安装');
-    const operation=this.pending.then(()=>helper(value.app,installed[value.app],{...value,action}));
+    const operation=this.pending.then(()=>helper(value.app,installed[value.app],{...value,action})).finally(()=>{if(action==='save')this.editableSnapshot=null;});
     this.pending=operation.catch(()=>{});return operation;
   }
 }

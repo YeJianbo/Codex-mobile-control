@@ -1,0 +1,12 @@
+ZCode - https://github.com/zai-org/ZCode
+Revision: c5904686ea8341826b3affe5d993d06a134fa779
+License: Apache-2.0 (LICENSE)
+
+Copied sources:
+packages/shared/src/tool-identity.ts -> tool-identity.ts (unchanged)
+packages/ui/src/lib/toolIdentity.ts -> toolIdentity.ts (local import paths)
+packages/ui/src/lib/askUserQuestion.ts -> askUserQuestion.ts (unchanged)
+packages/ui/src/lib/mapToolStatus.ts -> mapToolStatus.ts (standalone state type)
+packages/shared/src/tool-plan-adapter.ts -> tool-plan-adapter.ts (unchanged; type imports removed by build)
+packages/ui/src/ToolCallBlocks/renderers/execute.tsx -> execute-command.ts (getExecuteSecondaryText only)
+Gateway adaptation: process-model.ts and console-process.js.

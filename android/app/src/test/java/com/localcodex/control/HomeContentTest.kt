@@ -9,7 +9,7 @@ class HomeContentTest {
     private val realProject = Project(
         id = "real",
         name = "Codex-mobile-control",
-        path = "F:/Code/Codex-mobile-control",
+        path = "C:/TestWorkspaces/Codex-mobile-control",
         trusted = true,
     )
     private val ghostProject = Project(

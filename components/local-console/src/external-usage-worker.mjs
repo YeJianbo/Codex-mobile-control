@@ -1,78 +1,284 @@
 import {Worker,isMainThread,parentPort,workerData} from 'node:worker_threads';
+import {isDeepStrictEqual} from 'node:util';
+
+const summaryLimit=40;
+const summaryByteLimit=8*1024*1024;
 
 /** Retain native metering off the HTTP thread; repeated refreshes share its caches. */
 export class ExternalUsageIndexer{
-  constructor(directory){this.directory=directory;this.worker=null;this.pending=null;this.progress={running:false};this.requests=new Map();this.nextRequest=0;this.closed=false;}
-  ensureWorker(){
+  // `timeoutMs` is injectable so regression tests can accelerate the deadline.
+  // `now` is injectable for the same reason: the summary cache windows are
+  // wall-clock based.
+  constructor(directory,{timeoutMs=60000,now=Date.now,freshMs=10000,staleMs=30000}={}){this.directory=directory;this.worker=null;this.activityWorker=null;this.pending=null;this.progress={running:false};this.requests=new Map();this.orphaned=new Map();this.inflight=new Map();this.summaries=new Map();this.summaryBytes=0;this.summaryRefreshing=new Set();this.nextRequest=0;this.timeoutMs=timeoutMs;this.now=now;this.freshMs=freshMs;this.staleMs=staleMs;this.closed=false;}
+  ensureWorker(lane='worker'){
     if(this.closed)throw Error('用量扫描线程已关闭');
-    if(!this.worker){
-      const worker=new Worker(new URL(import.meta.url),{workerData:{directory:this.directory},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:192}});
-      this.worker=worker;
-      worker.on('message',message=>{
-        if(message.type==='summary'){
-          const request=this.requests.get(message.id);if(!request)return;
-          this.requests.delete(message.id);
-          if(message.error)request.reject(Error(message.error));else request.resolve(message.result);
-          return;
-        }
-        const result=message.result;
-        this.progress={...result,running:false};this.resolve?.(result);this.clear();
-      });
-      const failed=error=>{
-        if(this.worker!==worker)return;
-        this.worker=null;this.progress={running:false,error:error.message};
-        this.reject?.(error);this.clear();
-        for(const request of this.requests.values())request.reject(error);
-        this.requests.clear();
-      };
-      worker.on('error',failed);
-      worker.on('exit',code=>failed(Error('原生用量扫描线程已退出 ('+code+')')));
+    if(!this[lane]){
+      const worker=new Worker(new URL(import.meta.url),{workerData:{directory:this.directory,lane},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:192}});
+      this[lane]=worker;
+      worker.on('message',message=>this.handle(message));
+      worker.on('error',error=>this.workerError(lane,worker,error));
+      worker.on('exit',code=>this.workerError(lane,worker,Error('原生用量扫描线程已退出 ('+code+')')));
     }
-    return this.worker;
+    return this[lane];
+  }
+  handle(message){
+    if(message.type==='summary'){
+      if(message.id===undefined)return;
+      const request=this.requests.get(message.id);
+      if(request){
+        this.requests.delete(message.id);clearTimeout(request.timer);
+        if(message.error)request.reject(Error(message.error));else{
+          if(request.summaryKey!==undefined)this.rememberSummary(request.summaryKey,message.result);
+          request.resolve(message.result);
+        }
+        return;
+      }
+      // Late reply or cancellation acknowledgement for work whose caller
+      // already timed out: free the capacity slot, discard the stale result.
+      // Ids are never reused, so newer requests are untouched.
+      this.orphaned.delete(message.id);
+      return;
+    }
+    const result=message.result;
+    this.invalidateSummaries(result.changedSources??Object.keys(result.sources??{}));
+    this.progress={...result,running:false};this.resolve?.(result);this.clear();
+  }
+  workerError(lane,worker,error){
+    if(this[lane]!==worker)return;
+    this[lane]=null;
+    if(lane==='worker'){this.progress={running:false,...(this.closed?{}:{error:error.message})};this.reject?.(error);this.clear();}
+    for(const [id,request] of this.requests)if(request.worker===worker){clearTimeout(request.timer);request.reject(error);this.requests.delete(id);}
+    for(const [id,orphan] of this.orphaned)if(orphan.worker===worker)this.orphaned.delete(id);
   }
   start(){
     if(this.pending)return this.pending;
     const worker=this.ensureWorker();
+    this.lastRefreshStarted=this.now();
     this.progress={running:true};
     this.pending=new Promise((resolve,reject)=>{this.resolve=resolve;this.reject=reject;});
     worker.postMessage('refresh');return this.pending;
   }
-  summary(source,range='week',bounds={}){
-    const worker=this.ensureWorker(),id=++this.nextRequest;
-    return new Promise((resolve,reject)=>{
-      this.requests.set(id,{resolve,reject});
-      try{worker.postMessage({type:'summary',id,source,range,bounds});}
-      catch(error){this.requests.delete(id);reject(error);}
+  refreshSource(source){
+    return this.query('worker',{type:'summary',operation:'refresh-source',source,range:'year',bounds:{}}).then(result=>{
+      if(result.changed)this.invalidateSummaries([source]);
+      return true;
     });
   }
+  summary(source,range='week',bounds={}){
+    if(this.closed)throw Error('用量扫描线程已关闭');
+    // Only this endpoint gets a short response cache: the summary is what the
+    // statistics page polls, while analytics/refresh keep their own paths.
+    // The local day is part of the key because every range is relative to it.
+    const command={type:'summary',source,range,bounds};
+    const key=JSON.stringify([source,range,bounds,new Date(this.now()).setHours(0,0,0,0)]);
+    const cached=this.summaries.get(key),age=cached===undefined?Infinity:this.now()-cached.at;
+    if(cached&&age<this.staleMs){
+      this.summaries.delete(key);this.summaries.set(key,cached);
+      // Stale-while-revalidate: answer immediately and refresh at most once
+      // per key in the background. A failed refresh keeps the previous result
+      // until the stale window ends; the next caller then waits as before.
+      if(age>=this.freshMs&&!this.summaryRefreshing.has(key)){
+        this.summaryRefreshing.add(key);
+        Promise.resolve().then(()=>this.query('worker',command,key))
+          .catch(()=>{})
+          .finally(()=>this.summaryRefreshing.delete(key));
+      }
+      return Promise.resolve(cached.result);
+    }
+    return this.query('worker',command,key);
+  }
+  rememberSummary(key,result){
+    if(this.closed)return;
+    // Keep only summary.result payloads (never the scanned rows) and bound the
+    // map so browsing many sources cannot pin main-thread memory.
+    const bytes=Buffer.byteLength(JSON.stringify(result));
+    this.removeSummary(key);
+    if(bytes>summaryByteLimit)return;
+    this.summaries.set(key,{at:this.now(),source:JSON.parse(key)[0],result,bytes});
+    this.summaryBytes+=bytes;
+    while(this.summaries.size>summaryLimit||this.summaryBytes>summaryByteLimit)this.removeSummary(this.summaries.keys().next().value);
+  }
+  removeSummary(key){
+    const cached=this.summaries.get(key);
+    if(cached){this.summaryBytes-=cached.bytes;this.summaries.delete(key);}
+  }
+  invalidateSummaries(sources){
+    const changed=new Set(sources);
+    for(const [key,summary] of this.summaries)if(changed.has(summary.source))this.removeSummary(key);
+  }
+  analytics(source,range='week',bounds={},view='tools',filters={}){
+    // A large tool/skill transcript scan must not sit ahead of quota/calendar reads.
+    if(view==='speed'&&this.now()-(this.lastRefreshStarted??-Infinity)>=60000)void this.start().catch(()=>{});
+    return this.query('activityWorker',{type:'summary',operation:'analytics',source,range,bounds,view,filters});
+  }
+  query(lane,command,summaryKey){
+    if(this.closed)throw Error('用量扫描线程已关闭');
+    const key=JSON.stringify([lane,command,summaryKey]),existing=this.inflight.get(key);if(existing)return existing;
+    const worker=this.ensureWorker(lane),id=++this.nextRequest;
+    // Timed-out work may still be queued or executing inside the worker, so it
+    // keeps occupying capacity until the worker confirms it finished or was
+    // cancelled; a stalled worker therefore hits this bound instead of
+    // accumulating unhandled work for free.
+    if(this.requests.size+this.orphaned.size>=64)return Promise.reject(Error('统计请求过多，请稍后重试'));
+    const result=new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{
+        this.requests.delete(id);
+        this.orphaned.set(id,{worker,key});
+        try{worker.postMessage({type:'cancel',id});}catch{}
+        reject(Error('原生统计查询超时'));
+      },this.timeoutMs);
+      this.requests.set(id,{resolve,reject,timer,worker,summaryKey});
+      try{worker.postMessage({...command,id});}
+      catch(error){this.requests.delete(id);clearTimeout(timer);reject(error);}
+    });
+    this.inflight.set(key,result);
+    result.finally(()=>{if(this.inflight.get(key)===result)this.inflight.delete(key);}).catch(()=>{});
+    return result;
+  }
   clear(){this.pending=null;this.resolve=null;this.reject=null;}
-  close(){this.closed=true;this.worker?.terminate();}
+  async close(){this.closed=true;this.summaries.clear();this.summaryBytes=0;this.summaryRefreshing.clear();await Promise.all([this.worker?.terminate(),this.activityWorker?.terminate()]);this.requests.clear();this.orphaned.clear();this.worker=null;this.activityWorker=null;}
+}
+
+/**
+ * Speed aggregation for one harness source, shared by the worker's `speed`
+ * view. Cache validity is decided by the per-source marker retained() bumps —
+ * a refresh of another source (or an idempotent re-retain of this one) must
+ * not recompute, while a real addition/change/deletion of this source's rows
+ * must invalidate immediately.
+ */
+export async function speedAnalytics({directory,source,range,bounds,filters,since,until,cache}){
+  const {DatabaseSync}=await import('node:sqlite'),{existsSync}=await import('node:fs'),{join}=await import('node:path');
+  const {ExternalUsage}=await import('./external-usage.mjs'),{harnessSpeed}=await import('./harness-analytics.mjs');
+  const file=join(directory,source==='agy'?'agy-usage.sqlite':'external-history.sqlite');
+  const marker=ExternalUsage.sourceMarker(file,source);
+  const key=JSON.stringify([source,range,bounds,filters,new Date().setHours(0,0,0,0)]),cached=cache.get(key);
+  if(cached?.marker===marker&&Date.now()-cached.at<300000)return cached.result;
+  const readRows=()=>{
+    const rows=[];
+    if(existsSync(file)){
+      const db=new DatabaseSync(file,{readOnly:true});
+      try{
+        db.exec('PRAGMA busy_timeout=250');
+        if(source==='agy'){
+          const seen=new Set();
+          for(const r of db.prepare('SELECT file,idx,data FROM usage WHERE time>=? AND time<=?').iterate(since,until)){
+            const v=JSON.parse(r.data),identity=v.messageId?JSON.stringify([v.model,v.messageId]):r.file+':'+r.idx;
+            if(!seen.has(identity)){seen.add(identity);rows.push(v);}
+          }
+        }else for(const r of db.prepare('SELECT data FROM usage WHERE source=? AND time>=? AND time<=?').iterate(source,since,until))rows.push(JSON.parse(r.data));
+      }finally{db.close();}
+    }
+    return rows;
+  };
+  const result=harnessSpeed(source,readRows(),filters);
+  for(const [name,item] of cache)if(item.source===source&&item.marker!==marker)cache.delete(name);
+  cache.set(key,{source,marker,at:Date.now(),result});
+  if(cache.size>24)cache.delete(cache.keys().next().value);
+  return result;
 }
 
 if(!isMainThread&&workerData?.directory){
   const {ExternalUsage}=await import('./external-usage.mjs');
   const usage=new ExternalUsage(undefined,{dir:workerData.directory,refreshMs:60000});
+  const {HarnessAnalytics,ACTIVITY_SOURCES}=await import('./harness-analytics.mjs');
+  const activity=new HarnessAnalytics(workerData.directory);
   const reading=new Map();
-  function summary(source,range,bounds){
+  const refreshSource=async(source,range='year',bounds={},dropped)=>{
+    const previous=usage.cache.get(source);
+    await summary(source,range,bounds,dropped,true);
+    const current=usage.cache.get(source);
+    return previous?.rows!==current?.rows||previous?.events!==current?.events||!isDeepStrictEqual(previous?.coverage,current?.coverage);
+  };
+  function summary(source,range,bounds,dropped,force){
     // Refresh jobs and HTTP queries share the same source cache. Serialize only
     // the same source so simultaneous cold reads cannot scan it twice.
     const previous=reading.get(source)||Promise.resolve();
-    const result=previous.catch(()=>{}).then(()=>usage.summary(source,range,bounds));
+    const result=previous.catch(()=>{}).then(async()=>{
+      // The caller already timed out; skip the queued scan instead of
+      // repeating work nobody is waiting for.
+      if(dropped&&dropped())throw Error('统计查询已取消');
+      // Maintenance callers (refresh command) must complete the scan before
+      // reporting progress; HTTP queries take the stale-while-revalidate path.
+      // Each source refreshes through its own real read path — routing every
+      // source through scanSource would retain one source's rows under
+      // another's name (claude/grok/opencode are not scanSource sources).
+      if(force){
+        if(source==='opencode')return usage.opencode('year',bounds);
+        if(source==='claude'||source==='grok')return usage.records(source);
+        // Refresh means "bring stale sources up to date", not "rescan the
+        // world": a source scanned inside its refresh window is returned as
+        // is. Forcing every cycle re-scanned all eight sources serially and
+        // blocked the statistics worker for seconds on every speed view.
+        const cached=usage.cache.get(source);
+        if(cached&&Date.now()-cached.checkedAt<usage.refreshMsFor(source))return cached;
+        // An SWR refresh may already be scanning this source; wait for it and
+        // keep its result instead of repeating the whole scan.
+        const inflight=usage.backgroundRefreshes?.get(source);
+        if(inflight){
+          await inflight.catch(()=>{});
+          const refreshed=usage.cache.get(source);
+          if(refreshed&&Date.now()-refreshed.checkedAt<usage.refreshMsFor(source))return refreshed;
+        }
+        const data=await usage.scanSource(source);usage.cache.set(source,data);return data;
+      }
+      return usage.summary(source,range,bounds);
+    });
     reading.set(source,result);
     result.finally(()=>{if(reading.get(source)===result)reading.delete(source);}).catch(()=>{});
     return result;
   }
+  const cancelled=new Set();
   parentPort.on('message',async command=>{
+    if(command?.type==='cancel'){if(command.id!==undefined)cancelled.add(command.id);return;}
     if(command?.type==='summary'){
-      try{parentPort.postMessage({type:'summary',id:command.id,result:await summary(command.source,command.range,command.bounds)});}
+      try{
+        let result;
+        if(command.operation==='analytics'){
+          if(!['tools','skills','changes','speed','refresh'].includes(command.view))throw Error('统计类型无效');
+          const {calendarRange}=await import('./analytics-core.mjs'),{since,until}=calendarRange(command.range,Date.now(),command.bounds);
+          // Reject invalid speed filters before scanning anything, as before.
+          if(command.view==='speed'){const {harnessSpeed}=await import('./harness-analytics.mjs');harnessSpeed('claude',[],command.filters);}
+          const sources=command.source==='all'?ACTIVITY_SOURCES:[command.source];
+          if(sources.some(source=>!ACTIVITY_SOURCES.includes(source)))throw Error('统计来源无效');
+          const items={},failedSources=[];
+          // Sources are independent transcript trees, so they scan concurrently.
+          // Serially this is 10 × full-history walks and blocks the first paint
+          // for >10s on every cold cache.
+          const one=async source=>{
+            try{
+              if(command.view==='refresh'){
+                activity.checked.delete(source);const cached=usage.cache.get(source);if(cached)cached.checkedAt=0;items[source]={refreshed:true};
+              }else if(command.view==='speed'){
+                items[source]=await speedAnalytics({directory:workerData.directory,source,range:command.range,bounds:command.bounds,filters:command.filters,since,until,cache:usage.speedSummaries??=new Map()});
+              }else items[source]=await activity.activity(source,command.range,command.bounds);
+            }catch{failedSources.push(source);}
+          };
+          await Promise.all(sources.map(one));
+          // Keep a stable payload order even though the scans finished out of order.
+          const ordered={};for(const source of sources)if(items[source]!==undefined)ordered[source]=items[source];
+          result={harnesses:ordered,failedSources};
+        }else if(command.operation==='refresh-source'){
+          result={changed:await refreshSource(command.source,command.range,command.bounds,()=>cancelled.delete(command.id))};
+        }else result=await summary(command.source,command.range,command.bounds,()=>cancelled.delete(command.id));
+        parentPort.postMessage({type:'summary',id:command.id,result});
+      }
       catch(error){parentPort.postMessage({type:'summary',id:command.id,error:error.message});}
       return;
     }
     if(command!=='refresh')return;
-    const sources={};
-    for(const source of ['claude','zcode','grok','hermes','deepseek','opencode','pi','research']){
-      try{await summary(source,'year');sources[source]=true;}catch{sources[source]=false;}
+    const sources={},changedSources=[];
+    // A full-refresh cycle used to saturate a core for 15-20 seconds straight
+    // (claude alone ~6s), freezing the whole desktop on every console boot.
+    // Breathe between sources so the scans stay background work.
+    for(const source of ['zcode','hermes','grok','deepseek','pi','research','claude','opencode']){
+      try{if(await refreshSource(source))changedSources.push(source);sources[source]=true;}catch{sources[source]=false;}
+      await new Promise(resolve=>setTimeout(resolve,1500));
     }
-    parentPort.postMessage({type:'refresh',result:{sources,at:Date.now()}});
+    parentPort.postMessage({type:'refresh',result:{sources,changedSources,at:Date.now()}});
   });
+  // Only the metering worker owns this cache. Opening the Tools tab must not
+  // start a second DSH/ZCode scan in the activity worker.
+  if(workerData.lane==='worker')for(const source of ['zcode','deepseek']){
+    setTimeout(()=>{void summary(source,'year').catch(()=>{});},source==='zcode'?800:2600);
+  }
 }

@@ -45,7 +45,10 @@ export const canonicalRollout=(file:string)=>file.endsWith('.jsonl.zst')?file.sl
 export function resolveRollout(file:string){
   const plain=canonicalRollout(file);
   for(const candidate of [plain,...(plain.endsWith('.jsonl')?[plain+'.zst']:[])]){
-    try{if(fs.statSync(candidate).isFile())return fs.realpathSync(candidate);}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
+    // The JS realpath implementation misreads extended Windows paths such as
+    // \\?\D:\... as a drive-relative D: component. Native resolution preserves
+    // canonical file identity while accepting paths written by the desktop DB.
+    try{if(fs.statSync(candidate).isFile())return fs.realpathSync.native(candidate);}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
   }
   throw Object.assign(new Error('会话日志不存在'),{code:'ENOENT'});
 }

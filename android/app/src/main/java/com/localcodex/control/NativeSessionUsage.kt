@@ -1,3 +1,4 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package com.localcodex.control
 
 import androidx.compose.foundation.layout.*
@@ -16,6 +17,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 
+/** Quota panels name the runtime channel, not a vendor inferred from the model. */
+internal fun usageHarnessLabel(harness:String):String=when(harness){
+    "agy-desktop"->"Antigravity Desktop"
+    "antigravity"->"Antigravity CLI"
+    else->nativeAgentName(harness)
+}
+
 @Composable internal fun NativeSessionOverview(state:NativeState,canCompact:Boolean,onCompact:()->Unit){
     val muted=MaterialTheme.colors.onSurface.copy(alpha=.65f)
     val tokens=state.usage?.optJSONObject("tokens")
@@ -27,17 +35,22 @@ import org.json.JSONObject
     DashboardCard(modifier=Modifier.testTag("sessionContextSection")){
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
-                Text("上下文占用",fontSize=12.sp,color=muted)
-                Text(if(used!=null&&capacity!=null)"${nativeContextCount(used)} / ${nativeContextCount(capacity)}" else if(state.usageLoading)"正在读取…" else "暂无记录",fontSize=22.sp,fontWeight=FontWeight.SemiBold)
+                Text(if(tokens?.optString("contextState")=="estimated")"上下文占用（估算）" else "上下文占用",fontSize=12.sp,color=muted)
+                Row(verticalAlignment=Alignment.Bottom){
+                    Text(if(used!=null&&capacity!=null)"${nativeContextCount(used)} / ${nativeContextCount(capacity)}"
+                        else if(used!=null)"${nativeContextCount(used)}"
+                        else if(state.usageLoading)"正在读取…" else "暂无记录",fontSize=22.sp,fontWeight=FontWeight.SemiBold)
+                    if(used!=null)Text(" Token",Modifier.padding(start=4.dp,bottom=3.dp),fontSize=11.sp,color=muted)
+                }
             }
-            if(state.harness=="codex")IconButton(onClick=onCompact,enabled=canCompact&&!compacting){Icon(painterResource(R.drawable.ic_lucide_minimize_2),"压缩上下文",Modifier.size(19.dp),tint=muted)}
+            if(nativeCompactAvailable(state.harness,state.backends))IconButton(onClick=onCompact,enabled=canCompact&&!compacting){Icon(painterResource(R.drawable.ic_lucide_minimize_2),"压缩上下文",Modifier.size(19.dp),tint=muted)}
         }
         if(compacting)StatusPulseText("正在压缩上下文",true,Modifier.testTag("sessionCompactionRunning"))
         if(used!=null&&capacity!=null)LinearProgressIndicator((used.toDouble()/capacity).toFloat().coerceIn(0f,1f),Modifier.fillMaxWidth().height(5.dp),color=MaterialTheme.colors.primary,backgroundColor=muted.copy(alpha=.1f))
         if(tokens?.optString("contextState")=="awaiting_usage")Text("压缩后统计待更新",fontSize=12.sp,color=muted)
         if(state.usageError.isNotBlank())Text(state.usageError,fontSize=12.sp,color=MaterialTheme.colors.error)
         Divider(color=muted.copy(alpha=.12f))
-        NativeSessionUsage(tokens)
+        NativeSessionUsage(tokens,state.usage?.optJSONObject("speed"))
         TextButton(onClick={details=!details},modifier=Modifier.testTag("sessionDetailsToggle")){
             Text(if(details)"收起详细信息" else "详细信息",fontSize=12.sp)
             Icon(painterResource(if(details)R.drawable.ic_lucide_chevron_up else R.drawable.ic_lucide_chevron_right),null,Modifier.padding(start=4.dp).size(14.dp))
@@ -55,44 +68,66 @@ import org.json.JSONObject
     }
 }
 
-@Composable internal fun NativeSessionUsage(tokens:JSONObject?){
+// A hit rate is only meaningful against the prompt total: cache reads are
+// counted inside input, so anything above 100% is stale or mismatched data.
+// Showing a dash beats a 1221% figure that cannot be explained.
+internal fun nativeSessionCacheHit(tokens:JSONObject?):String{
+    if(tokens==null||tokens.isNull("input")||tokens.isNull("cached"))return "—"
+    val input=tokens.optLong("input");val cached=tokens.optLong("cached")
+    if(input<=0||cached<0||cached>input)return "—"
+    return String.format(java.util.Locale.ROOT,"%.1f%%",cached.toDouble()/input*100)
+}
+
+@Composable internal fun NativeSessionUsage(tokens:JSONObject?,speed:JSONObject?=null){
     val muted=MaterialTheme.colors.onSurface.copy(alpha=.65f)
-    Column(Modifier.fillMaxWidth().testTag("sessionUsageSection"),verticalArrangement=Arrangement.spacedBy(16.dp)){
-        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-            Text("本会话用量",Modifier.weight(1f),fontSize=14.sp,fontWeight=FontWeight.Medium)
-            Column(horizontalAlignment=Alignment.End,verticalArrangement=Arrangement.spacedBy(4.dp)){
-                Text("总 Token",fontSize=11.sp,color=muted)
-                Text(if(tokens==null||tokens.isNull("total"))"—" else nativeTokenCount(tokens.optLong("total")),Modifier.testTag("usageToken:total"),fontSize=24.sp,fontWeight=FontWeight.SemiBold)
-            }
-        }
+    Column(Modifier.fillMaxWidth().testTag("sessionUsageSection"),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        Text("本会话用量",fontSize=14.sp,fontWeight=FontWeight.Medium)
         if(tokens==null)Text("暂无 Token 记录",fontSize=13.sp,color=muted)
         else{
             val subagents=tokens.optJSONObject("subagents")
+            FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(24.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                Column(verticalArrangement=Arrangement.spacedBy(3.dp)){
+                    Text("总 Token",fontSize=11.sp,color=muted,maxLines=1)
+                    Row(verticalAlignment=Alignment.Bottom){
+                        Text(if(tokens.isNull("total"))"—" else nativeTokenCount(tokens.optLong("total")),Modifier.testTag("usageToken:total"),fontSize=24.sp,fontWeight=FontWeight.SemiBold)
+                        Text(" Token",Modifier.padding(start=3.dp,bottom=3.dp),fontSize=10.sp,color=muted)
+                    }
+                }
+                Column(verticalArrangement=Arrangement.spacedBy(3.dp)){
+                    Text("缓存命中率",fontSize=11.sp,color=muted,maxLines=1)
+                    Text(nativeSessionCacheHit(tokens),Modifier.testTag("usageToken:hit"),fontSize=20.sp,fontWeight=FontWeight.SemiBold)
+                }
+            }
             if((subagents?.optInt("count")?:0)>0){
                 listOf("主会话" to tokens.optJSONObject("self"),"子代理（${subagents?.optInt("count")}）" to subagents).forEach{(label,usage)->
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                        Text(label,Modifier.weight(1f),fontSize=12.sp,color=muted)
-                        Text(if(usage==null||usage.isNull("total"))"—" else nativeTokenCount(usage.optLong("total")),fontSize=13.sp,fontWeight=FontWeight.Medium)
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                        Text(label,Modifier.weight(1f),fontSize=11.sp,color=muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(if(usage==null||usage.isNull("total"))"—" else nativeTokenCount(usage.optLong("total")),fontSize=12.sp,fontWeight=FontWeight.Medium)
                     }
                 }
             }
-            if(tokens.optBoolean("partial"))Text("部分用量尚未报告，当前显示已记录合计",fontSize=11.sp,color=muted)
-            val input=tokens.optLong("input");val cached=tokens.optLong("cached")
-            val hit=if(!tokens.isNull("input")&&!tokens.isNull("cached")&&input>0)
-                String.format(java.util.Locale.ROOT,"%.1f%%",cached.toDouble()/input*100) else "—"
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(24.dp),verticalAlignment=Alignment.CenterVertically){
-                Column(Modifier.weight(1.2f),verticalArrangement=Arrangement.spacedBy(10.dp)){
-                    listOf("input" to "输入","output" to "输出","cached" to "缓存命中").forEach{(key,label)->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        Text(label,Modifier.weight(1f),fontSize=11.sp,color=muted)
-                        Text(if(tokens.isNull(key))"—" else nativeTokenCount(tokens.optLong(key)),Modifier.testTag("usageToken:$key"),fontSize=13.sp,fontWeight=FontWeight.Medium)
-                    }}
-                }
-                Column(Modifier.weight(1f),horizontalAlignment=Alignment.End,verticalArrangement=Arrangement.spacedBy(6.dp)){
-                    Text("缓存命中率",fontSize=11.sp,color=muted)
-                    Text(hit,Modifier.testTag("usageToken:hit"),fontSize=26.sp,fontWeight=FontWeight.SemiBold)
-                }
+            FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                UsageTokenMetric("输入",tokens,"input",Modifier.widthIn(min=92.dp))
+                UsageTokenMetric("输出",tokens,"output",Modifier.widthIn(min=92.dp))
+                UsageTokenMetric("缓存读取",tokens,"cached",Modifier.widthIn(min=92.dp))
             }
+            val rate=speed?.optDouble("averageTPS",Double.NaN)?.takeIf{it.isFinite()&&it>=0}
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                Text(if(speed?.optBoolean("estimated")==true)"平均输出速度（估算）" else "平均输出速度",Modifier.weight(1f),fontSize=11.sp,color=muted,maxLines=2,overflow=TextOverflow.Ellipsis)
+                Text(rate?.let{String.format(java.util.Locale.ROOT,"%.1f token/s",it)}?:"—",Modifier.testTag("usageToken:speed"),fontSize=14.sp,fontWeight=FontWeight.Medium)
+            }
+            if(tokens.optBoolean("partial"))Text("部分用量尚未报告，当前显示已记录合计",fontSize=11.sp,color=muted)
         }
+    }
+}
+
+@Composable private fun UsageTokenMetric(label:String,tokens:JSONObject,key:String,modifier:Modifier=Modifier){
+    Column(modifier,verticalArrangement=Arrangement.spacedBy(3.dp)){
+        Row(verticalAlignment=Alignment.Bottom){
+            Text(if(tokens.isNull(key))"—" else nativeTokenCount(tokens.optLong(key)),Modifier.testTag("usageToken:$key"),fontSize=14.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
+            Text(" Token",Modifier.padding(start=2.dp,bottom=1.dp),fontSize=9.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.6f),maxLines=1)
+        }
+        Text(label,fontSize=10.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.62f),maxLines=1,overflow=TextOverflow.Ellipsis)
     }
 }
 

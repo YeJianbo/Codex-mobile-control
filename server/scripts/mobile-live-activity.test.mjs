@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {EventEmitter,once} from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import {WebSocket,WebSocketServer} from 'ws';
 import {EventHub} from '../dist/services/eventHub.js';
 
@@ -40,7 +41,7 @@ test('opted sockets defer live and replay details without changing persistence o
 });
 
 test('detail lookup reads archived IDs in requested order and stays within its thread',async()=>{
- const root=path.resolve('D:/codex/build/Codex-mobile-control'),home=await fs.mkdtemp(path.join(root,'activity119-'));
+ const root=os.tmpdir(),home=await fs.mkdtemp(path.join(root,'cmc-activity-'));
  process.env.CODEX_MOBILE_CONTROL_HOME=home;
  const {StateStore}=await import('../dist/services/stateStore.js');const store=new StateStore();
  try{

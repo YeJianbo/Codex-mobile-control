@@ -5,12 +5,12 @@ import {createHash} from 'node:crypto';
 import {codexHome,appHome} from './paths.js';
 
 const decode=(s:string)=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&');
-export function subagentNotificationEvent(input:unknown,threadId:string):GatewayEvent|undefined {
+export function subagentNotificationEvent(input:unknown,threadId:string):Extract<GatewayEvent,{type:'tool.completed'}>|undefined {
   if(typeof input!=='string')return;
   const wrapper=/<subagent_notification>\s*([\s\S]*?)\s*<\/subagent_notification>/g;
   const matches=[...input.matchAll(wrapper)];
   if(!matches.length||input.replace(wrapper,'').trim())return;
-  const results:{source:string;status:'ok'|'error'|'cancelled';title:string;detail:string}[]=[];
+  const results:{source:string;name?:string;status:'ok'|'error'|'cancelled';title:string;detail:string;resumed:boolean}[]=[];
   for(const match of matches){
     let value:Record<string,unknown>;
     try{value=JSON.parse(match[1]);}catch{return;}
@@ -20,15 +20,22 @@ export function subagentNotificationEvent(input:unknown,threadId:string):Gateway
     const row=status as Record<string,unknown>;
     const key=['completed','errored','error','interrupted','shutdown'].find(key=>typeof row[key]==='string');
     if(!key)return;
-    results.push({source,status:key==='completed'?'ok':key==='errored'||key==='error'?'error':'cancelled',
-      title:key==='completed'?'子代理已完成':key==='errored'||key==='error'?'子代理执行失败':'子代理已停止',detail:row[key] as string});
+    results.push({source,name:typeof value.agent_name==='string'?value.agent_name.slice(0,100):undefined,status:key==='completed'?'ok':key==='errored'||key==='error'?'error':'cancelled',
+      title:key==='completed'?'子代理已完成':key==='errored'||key==='error'?'子代理执行失败':'子代理已停止',detail:row[key] as string,resumed:value.parent_resumed===true});
   }
   const first=results[0];
   return {type:'tool.completed',threadId,itemId:`subagent-notification:${results.map(row=>row.source).join('|')}`,
     title:results.length===1?first.title:`子代理结果 · ${results.length} 项`,
     status:results.some(row=>row.status==='error')?'error':results.some(row=>row.status==='cancelled')?'cancelled':'ok',
     detail:results.length===1?first.detail:results.map((row,index)=>`### ${row.title} ${index+1}\n\n${row.detail}`).join('\n\n'),
-    ...(results.length===1?{messageSource:{kind:'thread' as const,threadId:first.source,name:'子代理'}}:{})};
+    ...(results.length===1?{messageSource:{kind:'thread' as const,threadId:first.source,name:first.name||'子代理',...(first.resumed?{resumed:true}:{})}}:
+      results.some(row=>row.resumed)?{messageSource:{kind:'thread' as const,name:'子代理',resumed:true}}:{})};
+}
+/** Only the idle-parent delivery path calls this; active-turn guidance stays unmarked. */
+export function resumedSubagentNotification(input:string):string{
+  if(!subagentNotificationEvent(input,''))return input;
+  return input.replace(/<subagent_notification>\s*([\s\S]*?)\s*<\/subagent_notification>/g,(_wrapper,body:string)=>
+    '<subagent_notification>\n'+JSON.stringify({...JSON.parse(body),parent_resumed:true})+'\n</subagent_notification>');
 }
 export function scheduledMessage(input:unknown){
   if(typeof input!=='string')return;

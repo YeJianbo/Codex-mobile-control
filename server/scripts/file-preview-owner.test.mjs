@@ -26,6 +26,9 @@ function fixture(path='page.html'){
   const state={generation:1,fileRequest:0,listRequest:0,fileProject:'p',fileMode:'files',filePath:'',files:[],diffFiles:[],opened:{project:'p',path,kind:previewKind(path)}};
   const context=vm.createContext({state,$,AbortController,parentPath,previewKind,updateControls(){},renderFiles(){},updateDiffControls(){},allowFileLeave:async()=>true,errorMessage:error=>error.message,
     el:(tag,classes,text)=>new Node(tag,text),button:(text,onclick)=>Object.assign(new Node('button',text),{onclick}),
+    // console.js defines this beside the draft helpers; the extracted slices
+    // reference it when they render image sources.
+    withCredentialParam:url=>url,
     markdownNode:text=>new Node('markdown',text),
     diffCode:text=>new Node('pre',text),
     renderPdf:async(target,url,current)=>{renders.push({url,current});},

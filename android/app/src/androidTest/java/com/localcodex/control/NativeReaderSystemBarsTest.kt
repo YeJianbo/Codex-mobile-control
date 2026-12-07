@@ -73,13 +73,19 @@ class NativeReaderSystemBarsTest{
         assertEquals(0,dialog.attributes.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         if(Build.VERSION.SDK_INT>=30)assertEquals(0,dialog.attributes.fitInsetsTypes)
         assertEquals(light,WindowCompat.getInsetsController(dialog,dialog.decorView).isAppearanceLightStatusBars)
+        assertEquals(AndroidColor.TRANSPARENT,dialog.statusBarColor)
         val statusHeight=context.resources.getDimensionPixelSize(context.resources.getIdentifier("status_bar_height","dimen","android"))
+        val statusInsetPx=statusHeight.toFloat()
+        if(mode.floatingChrome)ui.onNodeWithTag("readerStatusGlass").assertIsDisplayed()
+        else ui.onNodeWithTag("readerStatusGlass").assertDoesNotExist()
+        val toolbar=ui.onNodeWithTag("readerToolbar").fetchSemanticsNode().boundsInRoot
+        assertTrue("Reader controls must begin below the status bar",toolbar.top>=statusInsetPx)
         if(kind=="pdf"){
             ui.waitUntil(10000){ui.onAllNodesWithContentDescription("PDF 第 1 页").fetchSemanticsNodes().isNotEmpty()}
             assertTrue(ui.onNodeWithContentDescription("关闭 PDF 预览").fetchSemanticsNode().boundsInRoot.top>=statusHeight)
-            val toolbar=ui.onNodeWithTag("readerToolbar").fetchSemanticsNode().boundsInRoot
             val firstPage=ui.onNodeWithContentDescription("PDF 第 1 页").fetchSemanticsNode().boundsInRoot
-            assertTrue("The initial page must not be hidden behind the themed toolbar",firstPage.top>=toolbar.bottom-1f)
+            assertTrue("Reader content must start below the status bar",firstPage.top>=statusInsetPx)
+            assertTrue("PDF content remains below the toolbar",firstPage.top>=toolbar.bottom-1f)
         }
         fun matchesBackground(bitmap:Bitmap):Boolean{
             val pixel=bitmap.getPixel(bitmap.width/2,statusHeight/2)
@@ -91,14 +97,11 @@ class NativeReaderSystemBarsTest{
         // Inspect the settled window, while still failing if the host leaks.
         ui.waitUntil(10000){
             val frame=instrumentation.uiAutomation.takeScreenshot()
-            try{matchesBackground(frame)}finally{frame.recycle()}
+            try{if(mode.floatingChrome)!matchesBackground(frame) else matchesBackground(frame)}finally{frame.recycle()}
         }
         val screenshot=instrumentation.uiAutomation.takeScreenshot()
         try{
-            val bar=screenshot.getPixel(screenshot.width/2,statusHeight/2)
-            for((channel,expected) in listOf(AndroidColor.red(bar) to AndroidColor.red(expectedBackground),AndroidColor.green(bar) to AndroidColor.green(expectedBackground),AndroidColor.blue(bar) to AndroidColor.blue(expectedBackground))){
-                assertTrue("Status bar must be the opaque reader background, not the host or its dim layer: $bar",kotlin.math.abs(channel-expected)<=3)
-            }
+            assertEquals("Standard mode keeps the status bar on the reader background",mode.floatingChrome,!matchesBackground(screenshot))
             File(context.getExternalFilesDir(null),"reader-$kind-${if(light)"light" else "dark"}.png").outputStream().use{screenshot.compress(Bitmap.CompressFormat.PNG,100,it)}
         }finally{screenshot.recycle()}
     }

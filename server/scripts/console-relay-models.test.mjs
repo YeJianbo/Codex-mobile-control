@@ -17,7 +17,7 @@ async function fixture(run){
   process.env.CODEX_HOME=home;process.env.CODEX_MOBILE_CONTROL_HOME=home;
   const directory=path.join(home,'codexmate','local-console');await fs.mkdir(directory,{recursive:true});
   const model=(slug,visibility='list')=>({slug,visibility,display_name:slug,supported_reasoning_levels:[{effort:'low'}],default_reasoning_level:'low'});
-  const official=model('official-fixture'),relay=model('relay_fixture::model'),hidden=model('relay_fixture::hidden','hide');
+  const official=model('official-fixture'),relay={...model('relay_fixture::model'),context_window:500000,max_context_window:500000},hidden=model('relay_fixture::hidden','hide');
   await fs.writeFile(path.join(directory,'official.json'),JSON.stringify({models:[official]}));
   await fs.writeFile(path.join(directory,'relay-model-catalog.json'),JSON.stringify({models:[relay,hidden]}));
   await fs.writeFile(path.join(directory,'model-catalog.json'),JSON.stringify({models:[official,relay,hidden]}));
@@ -37,7 +37,7 @@ test('console catalog combines enabled relay aliases with native models without 
   const catalog=await readModelCatalog(rpc);
   assert.deepEqual(catalog.models.map(m=>m.model),['official-fixture','relay_fixture::model']);
   assert.deepEqual(await consoleModelOverrides(rpc,'official-fixture'),{});
-  assert.deepEqual(await consoleModelOverrides(rpc,'relay_fixture::model'),{modelProvider:'existing_relay',config:{model_catalog_json:path.join(f.directory,'model-catalog.json')}});
+  assert.deepEqual(await consoleModelOverrides(rpc,'relay_fixture::model'),{modelProvider:'existing_relay',config:{model_catalog_json:path.join(f.directory,'model-catalog.json'),model_context_window:500000,'model_providers.existing_relay.capabilities.remote_compaction':'unsupported'}});
   await assert.rejects(consoleModelOverrides(rpc,'relay_fixture::hidden'),/尚未启用/);
   await assert.rejects(writeUserSettings({model:'relay_fixture::model'}),/新会话/);
   assert.equal(await fs.readFile(f.configFile,'utf8'),f.text);
@@ -62,8 +62,10 @@ test('new relay threads and resumed relay threads retain their provider; source 
   assert.equal(calls[0].params.modelProvider,undefined);
   await manager.handleClientCommand({type:'thread.start',model:'relay_fixture::model',projectPath:f.home});
   assert.equal(calls[1].params.modelProvider,'existing_relay');assert.equal(calls[1].params.config.model_catalog_json,path.join(f.directory,'model-catalog.json'));
+  assert.equal(calls[1].params.config.model_context_window,500000);
   resumed=new SessionManager(rpc,{publish:()=>{}},store);await resumed.resumeThread('relay-thread');
   assert.equal(calls[2].method,'thread/resume');assert.equal(calls[2].params.modelProvider,'existing_relay');assert.equal(calls[2].params.model,'relay_fixture::model');
+  assert.equal(calls[2].params.config.model_context_window,500000);
   const count=calls.length;
   await assert.rejects(resumed.handleClientCommand({type:'turn.start',threadId:'relay-thread',model:'official-fixture',text:'must not send'}),/新建会话/);
   assert.equal(calls.length,count);assert.equal(await fs.readFile(f.configFile,'utf8'),f.text);

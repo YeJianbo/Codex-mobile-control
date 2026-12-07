@@ -6,7 +6,13 @@ const collectionKey=(name:string,row:any)=>name==='threads'?row.id:JSON.stringif
 // A missed/expired revision falls back to a complete page, including deletions.
 export class SidebarDeltaCache {
   private pages=new Map<string,Snapshot[]>();
-  reply(scope:string,body:Record<string,any>,collections:string[],since?:string):Record<string,any>{
+  reply(
+    scope:string,
+    body:Record<string,any>,
+    collections:string[],
+    since?:string,
+    preserveMissing?:(collection:string,id:string)=>boolean,
+  ):Record<string,any>{
     const json=JSON.stringify(body);
     if(json.length>1024*1024)return body;
     let snapshots=this.pages.get(scope)||[];
@@ -28,7 +34,8 @@ export class SidebarDeltaCache {
       const old=new Map(before.map(row=>[collectionKey(name,row),JSON.stringify(row)]));
       const keys=after.map(row=>collectionKey(name,row)),present=new Set(keys);
       const updates=after.filter(row=>old.get(collectionKey(name,row))!==JSON.stringify(row));
-      const deletions=[...old.keys()].filter(key=>!present.has(key));
+      // Do not emit deletions for items whose backing source is refreshing/unavailable.
+      const deletions=[...old.keys()].filter(key=>!present.has(key)&&!preserveMissing?.(name,key));
       if(updates.length)changed[name]=updates;
       if(deletions.length)removed[name]=deletions;
       if(JSON.stringify([...old.keys()])!==JSON.stringify(keys))order[name]=keys;

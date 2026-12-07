@@ -488,6 +488,31 @@ mod win {
         }
     }
 
+    /// Windows may keep returning the last composed desktop after the display sleeps.
+    /// Hold this lease on the capture thread only while an authenticated viewer exists.
+    pub struct DisplayLease(u32);
+
+    impl DisplayLease {
+        pub fn acquire() -> Self {
+            use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+            unsafe {
+                let previous = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+                let mut result = 0;
+                // A monitor explicitly powered off can ignore the execution-state
+                // idle reset. Request power-on too, with a bounded broadcast wait.
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, -1,
+                    SMTO_ABORTIFHUNG, 1000, &mut result);
+                Self(if previous == 0 { ES_CONTINUOUS } else { previous })
+            }
+        }
+    }
+
+    impl Drop for DisplayLease {
+        fn drop(&mut self) {
+            unsafe { windows_sys::Win32::System::Power::SetThreadExecutionState(self.0); }
+        }
+    }
+
     /// A reusable capture surface. Creating the DIB once and re-filling it is far
     /// cheaper than building one per frame.
     ///
@@ -2194,18 +2219,34 @@ fn scaled_size(size: usize, scale: usize) -> usize {
 fn scaled_frame(source: &Screen, frame: &mut Screen, parts: Vec<Part>, scale: usize) -> Vec<Part> {
     let (w, h) = (scaled_size(source.w, scale), scaled_size(source.h, scale));
     if frame.w != w || frame.h != h { *frame = Screen::new(w, h); }
-    for y in 0..h {
-        for x in 0..w {
-            frame.px[y * w + x] = source.px[(y * source.h / h) * source.w + x * source.w / w];
-        }
-    }
+    // 审查报告 2026-11-17 §2 P1-1 / §7 第 4 项：原来每帧无条件对整幅源帧做全屏
+    // 最近邻重采样，哪怕本轮只变了 136×136 的光标区；4K@75% 每帧白耗约
+    // 10-20ms，直接吃掉采集循环预算。现在只重采样脏区矩形映射出的缩放区域：
+    // 缩放比例固定时，缩放像素 (xx,yy) 只读取唯一的源像素
+    // (xx*source.w/w, yy*source.h/h)，因此按下方 floor 起点 / ceil 终点的映射，
+    // [x0,x1)×[y0,y1) 必然覆盖源矩形影响到的全部缩放像素。每个矩形的缩放区域
+    // 都在编码（update）之前当场重采样，所以客户端收到的更新矩形与发送的像素
+    // 永远一致，RFB 协议语义不变；脏区之外的缓存内容不会被编码发出。
     parts.into_iter().filter_map(|part| match part {
         Part::Copy { x, y, w: rw, h: rh, .. } | Part::Pixels { x, y, w: rw, h: rh } => {
             let x0 = x * w / source.w;
             let y0 = y * h / source.h;
             let x1 = ((x + rw) * w).div_ceil(source.w).min(w);
             let y1 = ((y + rh) * h).div_ceil(source.h).min(h);
-            (x1 > x0 && y1 > y0).then_some(Part::Pixels { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+            if x1 > x0 && y1 > y0 {
+                for yy in y0..y1 {
+                    // 该缩放行读取的源行。最近邻每个目标像素只依赖一个源像素，
+                    // 不需要报告 P1-1 提到的 1px 源邻域（那是针对插值缩放的）。
+                    let sy = yy * source.h / h;
+                    let row = &mut frame.px[yy * w + x0..yy * w + x1];
+                    for (i, px) in row.iter_mut().enumerate() {
+                        *px = source.px[sy * source.w + (x0 + i) * source.w / w];
+                    }
+                }
+                Some(Part::Pixels { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+            } else {
+                None
+            }
         }
         Part::Resize { .. } => Some(Part::Resize { w, h }),
         other => Some(other),
@@ -2213,6 +2254,7 @@ fn scaled_frame(source: &Screen, frame: &mut Screen, parts: Vec<Part>, scale: us
 }
 
 fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Res<()> {
+    let _display = win::DisplayLease::acquire();
     let (mut ox, mut oy, mut w, mut h) = (ox, oy, w, h);
     let mut cur = Screen::new(w, h);
     let mut prev = Screen::new(w, h);
@@ -3070,5 +3112,71 @@ mod tests {
             "Raw"
         );
         assert_eq!(msg.len(), 4 + 12 + 2 * 4);
+    }
+
+    /// 审查报告 2026-11-17 §2 P1-1 要求的对拍测试：scaled_frame 改为只重采样脏区
+    /// 之后，跨帧增量维护的缩放缓存必须与每帧全屏重采样逐像素一致。脏区矩形
+    /// 覆盖全部变化像素正是 send_frames 的既有不变量，两者在该前提下不可分辨。
+    #[test]
+    fn scaled_frame_by_dirty_rects_matches_a_full_resample() {
+        // xorshift64：不引入外部 crate 的确定性伪随机。
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // 尺寸刻意不是缩放比的整数倍，让 floor 起点 / ceil 终点的映射真正干活。
+        let (sw, sh) = (641, 401);
+        let scale = 75;
+        let (w, h) = (scaled_size(sw, scale), scaled_size(sh, scale));
+        // 参照实现：与改动前等价的全屏最近邻重采样。
+        let full = |src: &Screen| {
+            let mut out = Screen::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    out.px[y * w + x] = src.px[(y * sh / h) * sw + x * sw / w];
+                }
+            }
+            out
+        };
+        let mut src = Screen::new(sw, sh);
+        for px in &mut src.px {
+            *px = (rnd() & 0x00FF_FFFF) as u32;
+        }
+        let mut cache = Screen::new(0, 0); // 迫使 scaled_frame 首轮自行分配
+        // 首帧全屏，对应 send_frames 的 full=true 路径。
+        let parts = scaled_frame(
+            &src,
+            &mut cache,
+            vec![Part::Pixels { x: 0, y: 0, w: sw, h: sh }],
+            scale,
+        );
+        assert_eq!(parts, vec![Part::Pixels { x: 0, y: 0, w, h }]);
+        assert_eq!(cache.px, full(&src).px);
+        // 之后每帧只改几个随机小矩形，与增量路径同构；Copy 与 Pixels 在缩放路径
+        // 同权（Copy 一律转换为 Pixels 再重采样），顺带覆盖 Part::Copy 分支。
+        for frame in 0..20 {
+            let mut parts = Vec::new();
+            for _ in 0..rnd() % 5 + 1 {
+                let rw = (rnd() % 200 + 1) as usize;
+                let rh = (rnd() % 60 + 1) as usize;
+                let x = (rnd() as usize) % (sw - rw);
+                let y = (rnd() as usize) % (sh - rh);
+                for row in y..y + rh {
+                    for col in x..x + rw {
+                        src.px[row * sw + col] = (rnd() & 0x00FF_FFFF) as u32;
+                    }
+                }
+                parts.push(if rnd() % 2 == 0 {
+                    Part::Pixels { x, y, w: rw, h: rh }
+                } else {
+                    Part::Copy { x, y, w: rw, h: rh, sx: x, sy: y }
+                });
+            }
+            scaled_frame(&src, &mut cache, parts, scale);
+            assert_eq!(cache.px, full(&src).px, "frame {frame} diverged");
+        }
     }
 }

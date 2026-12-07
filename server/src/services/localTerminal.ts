@@ -12,6 +12,10 @@ const maxCommandLength = 2000;
 const maxRuntimeMs = 10 * 60 * 1000;
 const defaultTerminalCols = 100;
 const defaultTerminalRows = 28;
+// DesktopControl runs on two slots; the interactive terminal shares that budget.
+const defaultMaxCommandSessions = 8;
+const defaultMaxInteractiveSessions = 2;
+const defaultInteractiveIdleMs = 10 * 60 * 1000;
 
 type TerminalSession = {
   commandId: string;
@@ -32,16 +36,38 @@ type InteractiveTerminalSession = {
   rows: number;
   stopping: boolean;
   writeReadyAt: number;
+  idleTimer?: NodeJS.Timeout;
+  pendingWrites: NodeJS.Timeout[];
+};
+
+export type LocalTerminalOptions = {
+  maxCommandSessions?: number;
+  maxInteractiveSessions?: number;
+  interactiveIdleMs?: number;
 };
 
 export class LocalTerminal {
   private readonly sessions = new Map<string, TerminalSession>();
   private readonly interactiveSessions = new Map<string, InteractiveTerminalSession>();
+  private closing = false;
+  private readonly maxCommandSessions: number;
+  private readonly maxInteractiveSessions: number;
+  private readonly interactiveIdleMs: number;
 
   constructor(
     private readonly config: ServerConfig,
     private readonly hub: EventHub,
-  ) {}
+    options: LocalTerminalOptions = {},
+  ) {
+    this.maxCommandSessions = options.maxCommandSessions ?? defaultMaxCommandSessions;
+    this.maxInteractiveSessions = options.maxInteractiveSessions ?? defaultMaxInteractiveSessions;
+    this.interactiveIdleMs = options.interactiveIdleMs ?? defaultInteractiveIdleMs;
+  }
+
+  /** Slot observability for lifecycle tests and diagnostics. */
+  get counts(): { commands: number; interactive: number } {
+    return { commands: this.sessions.size, interactive: this.interactiveSessions.size };
+  }
 
   async runCommand(projectId: string, command: string): Promise<{ commandId: string; threadId: string; cwd: string; command: string }> {
     const normalizedCommand = command.trim();
@@ -50,6 +76,12 @@ export class LocalTerminal {
     }
     if (normalizedCommand.length > maxCommandLength) {
       throw new Error("命令过长");
+    }
+    if (this.closing) {
+      throw new Error("网关正在关闭，终端命令不可用");
+    }
+    if (this.sessions.size >= this.maxCommandSessions) {
+      throw new Error(`并发终端命令已达上限（${this.maxCommandSessions}），请等待现有命令结束`);
     }
 
     const projects = await listProjects(this.config);
@@ -130,7 +162,12 @@ export class LocalTerminal {
   stopCommand(commandId: string): { ok: true; commandId: string; threadId: string } {
     const session = this.sessions.get(commandId);
     if (!session) {
-      throw new Error("终端命令不存在或已结束");
+      // An already finished command has reached its goal state; a repeated stop
+      // must answer with the same receipt instead of an error.
+      return { ok: true, commandId, threadId: `terminal:${commandId}` };
+    }
+    if (session.stopping) {
+      return { ok: true, commandId: session.commandId, threadId: session.threadId };
     }
     session.stopping = true;
     stopChildProcess(session.child);
@@ -148,6 +185,12 @@ export class LocalTerminal {
     projectId: string,
     size?: { cols?: number; rows?: number },
   ): Promise<{ sessionId: string; threadId: string; cwd: string; shell: string; cols: number; rows: number; backend: "pty" }> {
+    if (this.closing) {
+      throw new Error("网关正在关闭，终端会话不可用");
+    }
+    if (this.interactiveSessions.size >= this.maxInteractiveSessions) {
+      throw new Error(`交互式终端会话已达上限（${this.maxInteractiveSessions}），请先结束现有会话`);
+    }
     const projects = await listProjects(this.config);
     const project = projects.find((item) => item.id === projectId);
     if (!project) {
@@ -171,8 +214,15 @@ export class LocalTerminal {
       rows,
       stopping: false,
       writeReadyAt: 0,
+      pendingWrites: [],
     };
+    // A concurrent close during the async project lookup must not leak this PTY.
+    if (this.closing) {
+      stopPtyProcess(child);
+      throw new Error("网关正在关闭，终端会话不可用");
+    }
     this.interactiveSessions.set(sessionId, session);
+    this.armIdleTimer(session);
 
     this.publishTerminalOutput({
       threadId,
@@ -185,10 +235,11 @@ export class LocalTerminal {
     });
 
     child.onData((chunk) => {
+      this.rescheduleIdleTimer(session);
       this.publishTerminalOutput({ threadId, commandId: sessionId, stream: "stdout", text: chunk, status: "running" });
     });
     child.onExit(({ exitCode, signal }) => {
-      this.interactiveSessions.delete(sessionId);
+      this.releaseInteractiveSession(sessionId);
       const suffix = session.stopping ? "stopped" : signal ? `signal ${signal}` : `exit ${exitCode ?? "unknown"}`;
       this.publishTerminalOutput({
         threadId,
@@ -210,10 +261,26 @@ export class LocalTerminal {
     const input = appendNewline ? normalizeInteractiveLineInput(text) : text;
     const delayMs = Math.max(0, session.writeReadyAt - Date.now());
     if (delayMs > 0) {
-      setTimeout(() => session.child.write(input), delayMs);
+      // Delayed input must be cancelable, or a Ctrl+C sent right before a stop
+      // would still land on the dying PTY.
+      const timer = setTimeout(() => {
+        session.pendingWrites = session.pendingWrites.filter((pending) => pending !== timer);
+        try {
+          session.child.write(input);
+        } catch {
+          // The PTY died between scheduling and delivery; the exit event reports it.
+        }
+      }, delayMs);
+      timer.unref?.();
+      session.pendingWrites.push(timer);
     } else {
-      session.child.write(input);
+      try {
+        session.child.write(input);
+      } catch {
+        // Same as above: a stopped session must not crash on a late write.
+      }
     }
+    this.rescheduleIdleTimer(session);
     if (!appendNewline && text.includes("\u0003")) {
       session.writeReadyAt = Date.now() + 250;
     }
@@ -236,6 +303,7 @@ export class LocalTerminal {
     session.child.resize(cols, rows);
     session.cols = cols;
     session.rows = rows;
+    this.rescheduleIdleTimer(session);
     this.publishTerminalOutput({
       threadId: session.threadId,
       commandId: session.sessionId,
@@ -249,10 +317,15 @@ export class LocalTerminal {
   stopInteractiveSession(sessionId: string): { ok: true; sessionId: string; threadId: string } {
     const session = this.interactiveSessions.get(sessionId);
     if (!session) {
-      throw new Error("交互式终端会话不存在或已结束");
+      // An already ended session has reached its goal state; repeated stops
+      // answer with the same receipt instead of an error.
+      return { ok: true, sessionId, threadId: `terminal:${sessionId}` };
+    }
+    if (session.stopping) {
+      return { ok: true, sessionId: session.sessionId, threadId: session.threadId };
     }
     session.stopping = true;
-    session.child.kill();
+    stopPtyProcess(session.child);
     this.publishTerminalOutput({
       threadId: session.threadId,
       commandId: session.sessionId,
@@ -261,6 +334,74 @@ export class LocalTerminal {
       status: "stopped",
     });
     return { ok: true, sessionId: session.sessionId, threadId: session.threadId };
+  }
+
+  /** Tear every terminal down on the Fastify close lifecycle. Safe to call twice. */
+  close(): void {
+    this.closing = true;
+    for (const commandId of [...this.sessions.keys()]) {
+      const session = this.sessions.get(commandId);
+      if (!session) continue;
+      session.stopping = true;
+      clearTimeout(session.timeout);
+      stopChildProcess(session.child);
+      this.sessions.delete(commandId);
+      this.publishTerminalOutput({
+        threadId: session.threadId,
+        commandId,
+        stream: "stderr",
+        text: "\n[网关关闭，命令已终止]\n",
+        status: "stopped",
+      });
+    }
+    for (const sessionId of [...this.interactiveSessions.keys()]) {
+      const session = this.interactiveSessions.get(sessionId);
+      if (!session) continue;
+      session.stopping = true;
+      stopPtyProcess(session.child);
+      this.releaseInteractiveSession(sessionId);
+      this.publishTerminalOutput({
+        threadId: session.threadId,
+        commandId: sessionId,
+        stream: "stderr",
+        text: "\n[网关关闭，终端会话已结束]\n",
+        status: "stopped",
+      });
+    }
+  }
+
+  private armIdleTimer(session: InteractiveTerminalSession): void {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = setTimeout(() => this.reclaimIdleSession(session), this.interactiveIdleMs);
+    session.idleTimer.unref?.();
+  }
+
+  private rescheduleIdleTimer(session: InteractiveTerminalSession): void {
+    if (this.interactiveSessions.has(session.sessionId)) this.armIdleTimer(session);
+  }
+
+  private reclaimIdleSession(session: InteractiveTerminalSession): void {
+    if (!this.interactiveSessions.has(session.sessionId) || session.stopping) return;
+    session.stopping = true;
+    stopPtyProcess(session.child);
+    this.releaseInteractiveSession(session.sessionId);
+    this.publishTerminalOutput({
+      threadId: session.threadId,
+      commandId: session.sessionId,
+      stream: "stderr",
+      text: `\n[会话空闲超过 ${Math.round(this.interactiveIdleMs / 1000)} 秒，已回收]\n`,
+      status: "stopped",
+    });
+  }
+
+  /** Cancel delayed input, clear timers and drop the slot; the PTY exit publishes the receipt. */
+  private releaseInteractiveSession(sessionId: string): void {
+    const session = this.interactiveSessions.get(sessionId);
+    if (!session) return;
+    clearTimeout(session.idleTimer);
+    for (const pending of session.pendingWrites) clearTimeout(pending);
+    session.pendingWrites = [];
+    this.interactiveSessions.delete(sessionId);
   }
 
   private publishTerminalOutput(input: {
@@ -351,6 +492,23 @@ function stopChildProcess(child: LocalTerminalProcess): void {
   }
 
   child.kill("SIGTERM");
+}
+
+/** Reclaim the whole shell tree behind a PTY, not only the direct child. */
+function stopPtyProcess(child: PtyProcess): void {
+  try {
+    if (process.platform === "win32" && child.pid) {
+      const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", () => child.kill());
+      return;
+    }
+  } catch {
+    // Fall through to the direct kill below.
+  }
+  child.kill();
 }
 
 function normalizeInteractiveLineInput(text: string): string {

@@ -4,7 +4,7 @@ import type { StateStore } from "./stateStore.js";
 import { protocolMetadata } from "../protocol.js";
 import { randomUUID } from "node:crypto";
 import {performance} from 'node:perf_hooks';
-import {scheduledMessage} from './messageSource.js';
+import {scheduledMessage,subagentNotificationEvent} from './messageSource.js';
 import {deferLiveActivityDetails,mobileDeferredActivityTypes} from './mobileActivityDetails.js';
 import {encodeEventPayload,EventSocketWriter,type EventPayload,type EventDisconnectCause} from './eventSocketWriter.js';
 
@@ -85,7 +85,7 @@ export class EventHub {
     this.socketWriter.send(client,encodeEventPayload({type:'thread.focused',threadId,requestId}));
   }
   private includes(client:WebSocket,event:GatewayEvent):boolean{
-    if('threadId' in event&&event.threadId&&this.store.isEphemeral?.(event.threadId)&&this.streamThreads.get(client)!==event.threadId)return false;
+    if('threadId' in event&&event.threadId&&(this.store.isEphemeral?.(event.threadId)||this.store.sideParent?.(event.threadId))&&this.streamThreads.get(client)!==event.threadId)return false;
     if(!this.streamThreads.has(client))return true;
     // Command execution already has tool.output. Native terminals only consume
     // commandId-addressed sessions; broadcasting the duplicate stream to every
@@ -95,7 +95,11 @@ export class EventHub {
   }
 
   publish(event: GatewayEvent, persist=true): void {
-    if(event.type==='user.message')event={...event,...scheduledMessage(event.text)};
+    if(event.type==='user.message'){
+      const notification=subagentNotificationEvent(event.text,event.threadId??'');
+      if(notification){const {text,...receipt}=event;event={...receipt,...notification};}
+      else event={...event,...scheduledMessage(event.text)};
+    }
     if((event.type==='turn.completed'||event.type==='goal.completed')&&this.isSubagent(event.threadId))event={...event,subagent:true};
     event = { ...event, eventId: event.eventId ?? randomUUID(), createdAt: event.createdAt ?? new Date().toISOString() };
     if(persist)void this.store.appendEvent(event).then(()=>{this.historyWriteError=undefined;},error=>{
@@ -113,7 +117,12 @@ export class EventHub {
     if(this.clients.size){
       let deferred:ReturnType<typeof deferLiveActivityDetails>|undefined;
       let fullPayload:EventPayload|undefined,deferredPayload:EventPayload|undefined;
-      for(const client of this.clients){
+      for(const client of [...this.clients]){
+        if(!this.authorizations.get(client)?.()){
+          this.remove(client,'unauthorized',1008);
+          client.close(1008,'unauthorized');
+          continue;
+        }
         if(!this.includes(client,event))continue;
         if(this.deferredClients.has(client))deferred??=deferLiveActivityDetails(event);
         const payload=this.deferredClients.has(client)&&deferred!==event
@@ -124,7 +133,9 @@ export class EventHub {
   }
 
   closeUnauthorized(): void {
-    for (const client of this.clients) {
+    // Removals mutate this.clients mid-loop; iterate a copy so a removed
+    // client cannot make the Map skip its neighbour.
+    for (const client of [...this.clients]) {
       if (!this.authorizations.get(client)?.()) { this.remove(client,'unauthorized',1008);client.close(1008, "unauthorized"); }
     }
   }
@@ -148,7 +159,7 @@ export class EventHub {
       this.onStall(this.lastStall);
     }
     this.closeUnauthorized();
-    for (const client of this.clients) {
+    for (const client of [...this.clients]) {
       if (client.readyState !== client.OPEN) {
         this.remove(client,'not_open');
         continue;
@@ -156,7 +167,7 @@ export class EventHub {
       const state=this.connectionState.get(client)!;
       // After a host stall, queued pongs may not have run before this timer.
       // Give a fresh ping one normal interval; the next check still closes a dead peer.
-      if (state.awaitingPong&&this.heartbeatDelayMs<heartbeatIntervalMs/2) {
+      if (state.awaitingPong&&this.heartbeatDelayMs<Math.min(1500,heartbeatIntervalMs/2)) {
         this.remove(client,'heartbeat_timeout');
         client.terminate();
         continue;

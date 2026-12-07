@@ -15,7 +15,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 @Composable internal fun NativeConversationTitleFrame(modifier:Modifier,content:@Composable ()->Unit){
-    if(LocalNativeFloatingChrome.current)NativeGlassSurface(modifier,shape=Radius.Chip,content=content)
+    if(LocalNativeFloatingChrome.current)NativeGlassSurface(modifier,shape=Radius.Composer,content=content)
     else Box(modifier,propagateMinConstraints=true){content()}
 }
 

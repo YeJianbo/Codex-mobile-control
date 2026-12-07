@@ -86,7 +86,10 @@ data class ChatEvent(
     val detailsDeferred: Boolean = false,
     val activityGroupId: String = "",
     val activitySummary: String = "",
-    val activityCount: Int = 0,
+    val activityPlan: String = "",
+    // 压缩组自报的操作数。-1 表示未上报；0 是服务器明确的「纯思考组」，
+    // 不能被当成缺省值再补成 1 项操作。
+    val activityCount: Int = -1,
     val fileChanges:List<NativeFileChange> = emptyList(),
     val images: List<NativeImage> = emptyList(),
     val uploads: List<NativeUploadedFile> = emptyList(),
@@ -96,20 +99,59 @@ data class ChatEvent(
     val messageSource:NativeMessageSource?=null,
     val willRetry:Boolean=false,
     val textComplete: Boolean = false,
+    val textSnapshot: Boolean = false,
     val decision: String = "",
     val turnId: String = "",
+    val steer: Boolean = false,
+    val canSendNow: Boolean = false,
+    // Pi reports its native queue and the level it is actually running with;
+    // both are structured values, not prose either client should re-parse.
+    val steering: List<NativeQueueRow> = emptyList(),
+    val followUp: List<NativeQueueRow> = emptyList(),
+    val thinkingLevel: String = "",
+    // Pi extension UI state: setStatus/setWidget are keyed latest-wins surfaces
+    // by the composer (a null extText means "clear this key"), set_editor_text
+    // is a one-shot composer write that only applies to a live event.
+    val extKey: String = "",
+    val extText: String? = null,
+    val extLines: List<String> = emptyList(),
+    val extPlacement: String = "aboveComposer",
+    // A finished tool can carry structured details and images apart from its
+    // text, so a row can show an image without shipping base64 everywhere.
+    val toolDetails: String = "",
+    val toolImages: List<NativeImage> = emptyList(),
     val serviceTier:String?=null,
     val hasServiceTier:Boolean=false,
+    // A ZCode model switch is a separator between turns, not reply content.
+    val fromModel:String="",
+    val toModel:String="",
+    // Full catalog ids so the phone chip can follow a desktop-side switch.
+    val fromModelRef:String="",
+    val toModelRef:String="",
+    val fromEffort:String="",
+    val toEffort:String="",
+    val toolName:String="",
+    val toolKind:String="",
+    val exitCode:Int?=null,
+    val durationMs:Long?=null,
+    val phase:String="",
 )
-data class NativeMessageSource(val kind:String,val name:String,val threadId:String="",val avatar:String="",val automationId:String="")
+data class NativeMessageSource(val kind:String,val name:String,val threadId:String="",val avatar:String="",val automationId:String="",val resumed:Boolean=false)
 
 data class NativeQuestionReply(val question:String,val answer:String)
 
 data class NativeAttachment(val name:String,val path:String,val url:String="")
 data class NativeImage(val id: String, val name: String)
+/** One entry of Pi's native queue: the text plus its own message id when known. */
+data class NativeQueueRow(val text: String, val id: String = "")
+/** Latest extension status/widget state for one thread; editorText is applied once, never restored. */
+data class NativeExtWidget(val lines: List<String>, val placement: String = "aboveComposer")
+data class NativeExtUi(val statuses: Map<String, String> = emptyMap(), val widgets: Map<String, NativeExtWidget> = emptyMap())
+/** One branchable message of a Pi native session tree. */
+data class NativeBranchEntry(val id: String, val role: String, val text: String, val timestamp: String = "")
 data class NativeUploadedFile(val id:String,val name:String,val mime:String,val size:Long)
-data class NativeModel(val id: String, val name: String, val efforts: List<String>, val defaultEffort: String,val available:Boolean=true,val unavailableReason:String="",val providerId:String="",val providerName:String="",val shortName:String="",val harness:String=nativeAgent(id))
-data class NativeBackend(val agent:String,val available:Boolean,val reason:String="",val installed:Boolean=false,val supportsImages:Boolean?=null,val supportsPlanMode:Boolean?=null)
+data class NativeModel(val id: String, val name: String, val efforts: List<String>, val defaultEffort: String,val available:Boolean=true,val unavailableReason:String="",val providerId:String="",val providerName:String="",val shortName:String="",val harness:String=nativeAgent(id),val dispatchAvailable:Boolean=true,val dispatchReason:String="")
+data class NativeBackend(val agent:String,val available:Boolean,val reason:String="",val installed:Boolean=false,val supportsImages:Boolean?=null,val supportsPlanMode:Boolean?=null,val supportsGoal:Boolean=false,val supportsCompact:Boolean=false)
 data class NativeGoal(val objective:String,val status:String,val tokensUsed:Long=0,val tokenBudget:Long?=null,val timeUsedSeconds:Long?=null,val id:String="")
 
 data class ThreadRecord(
@@ -130,8 +172,18 @@ data class ThreadRecord(
     val unread:Boolean=false,
     val completedAt:Long=0,
     val closureKind:String?=null,
+    val harness:String="",
 )
-data class NativeSubagent(val parentThreadId:String="",val nickname:String="",val role:String="",val task:String="")
+data class NativeSubagent(
+    val parentThreadId:String="",
+    val nickname:String="",
+    val role:String="",
+    val task:String="",
+    val preset:String="",
+    val harness:String="",
+    val model:String="",
+    val effort:String=""
+)
 
 data class ThreadMatch(
     val threadId: String,
@@ -139,6 +191,10 @@ data class ThreadMatch(
     val snippet: String,
     val updatedAt: String,
 )
+
+/** One cursor page of finished subagents; rows are never fed back into the
+ * regular sidebar page. */
+data class NativeSubagentHistoryPage(val rows:List<ThreadRecord> = emptyList(),val nextCursor:String?=null)
 
 data class FileEntry(
     val name: String,

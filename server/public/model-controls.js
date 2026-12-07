@@ -27,7 +27,12 @@ export function renderModelChoices({state,$,safeRead,Option,fillEfforts,fillChat
       const option=new Option(`${previous.split('/').at(-1).replace(/^opencode::/,'')}（不可用，请重新选择）`,previous);
       option.disabled=true;option.dataset.agent='opencode';option.dataset.group='unavailable';option.dataset.groupLabel='不可用';option.dataset.unavailableReason='该模型已不在当前可用目录，请重新选择';node.prepend(option);
     }
-    node.value=missingOpenCode||models.some(m=>m.model===previous)?previous:(id==='chatModel'?(models.find(m=>m.model==='gpt-6-sol')||models.find(m=>m.model==='gpt-6.1-sol'))?.model:undefined)||models.find(m=>m.model.endsWith('::default'))?.model||models[0]?.model||'';
+    // Preferred default comes from the live model-config snapshot when present
+    // (window.__modelConfig is set by server/public/model-config/render.js);
+    // the legacy chain below stays as fallback so behavior is unchanged until
+    // that module has loaded.
+    const preferred=id==='chatModel'?window.__modelConfig?.preferredModel?.(state.harness,models):undefined;
+    node.value=missingOpenCode||models.some(m=>m.model===previous)?previous:preferred||(id==='chatModel'?(models.find(m=>m.model==='gpt-6-sol')||models.find(m=>m.model==='gpt-6.1-sol'))?.model:undefined)||models.find(m=>m.model.endsWith('::default'))?.model||models[0]?.model||'';
     node.disabled=!models.length;
   }
   fillEfforts();
@@ -36,19 +41,26 @@ export function renderModelChoices({state,$,safeRead,Option,fillEfforts,fillChat
 }
 export function renderModelEfforts({state,$,safeRead,Option}){
   const model=state.models.find(m=>m.model===$('chatModel').value),select=$('chatEffort');
+  const status=state.modelCapabilityStatus;
+  select.title=status&&model&&status.model===model.model?status.error||'':'';
+  if(status&&model&&status.model===model.model&&(status.loading||status.error)){
+    select.replaceChildren(new Option(status.loading?'正在读取思考强度…':'读取失败，请稍后重试',''));select.disabled=true;return;
+  }
   const context=JSON.stringify([state.threadId||'',state.harness,model?.model||'']),current=select.value,preserve=select.dataset.context===context;
   const remembered=safeRead('cmc.effort.'+(model?.model||'')),choices=model?.supportedReasoningEfforts||[];
+  const toggle=model?.model.startsWith('pi::')&&choices.length===2&&choices.some(e=>e.reasoningEffort==='off');
+  select.dataset.thinkingToggle=toggle?'true':'false';
   const labels={default:'默认',__default:'默认',off:'关',none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'超高',ultra:'最高'};
   const identity=`${model?.model||''} ${model?.displayName||''}`.toLowerCase();
-  const ecnu=/^(deepseek|pi)::/.test(identity)&&/ecnu[-/", ]+(max|plus)/.test(identity);
-  const ecnuLabels=identity.startsWith('pi::')?{off:'关',low:'中',medium:'高',xhigh:'超高'}:{off:'关',low:'中',high:'高',medium:'高',max:'超高',xhigh:'超高'};
+  const ecnu=identity.startsWith('deepseek::')&&/ecnu[-/", ]+(max|plus)/.test(identity);
+  const ecnuLabels={off:'关',low:'中',high:'高',medium:'高',max:'超高',xhigh:'超高'};
   select.replaceChildren(...choices.map(e=>{
-    const label=(ecnu&&ecnuLabels[e.reasoningEffort])||labels[e.reasoningEffort]||e.reasoningEffort;
-    const option=new Option(ecnu?label:`${label} · ${e.reasoningEffort}`,e.reasoningEffort);
+    const label=toggle?(e.reasoningEffort==='off'?'关闭':'开启'):(ecnu&&ecnuLabels[e.reasoningEffort])||labels[e.reasoningEffort]||e.reasoningEffort;
+    const option=new Option(ecnu||toggle?label:`${label} · ${e.reasoningEffort}`,e.reasoningEffort);
     option.dataset.compactLabel=label;
     return option;
   }));
-  const preferred=preserve&&choices.some(choice=>choice.reasoningEffort===current)?current:remembered||(model?.model?.includes('astra')?'medium':model?.model?.includes('sol')?'high':state.settings?.reasoningEffort)||model?.defaultReasoningEffort;
+  const preferred=preserve&&choices.some(choice=>choice.reasoningEffort===current)?current:remembered||(state.settings?.model===model?.model?state.settings?.reasoningEffort:undefined)||model?.defaultReasoningEffort;
   const fallback=choices.find(choice=>choice.reasoningEffort===model?.defaultReasoningEffort)?.reasoningEffort??choices[0]?.reasoningEffort??'';
   select.value=choices.some(e=>e.reasoningEffort===preferred)?preferred:fallback;
   select.dataset.context=context;

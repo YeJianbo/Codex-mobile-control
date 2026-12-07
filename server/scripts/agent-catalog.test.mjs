@@ -5,11 +5,12 @@ import {readAgentCatalog} from '../src/services/agentCatalog.ts';
 test('Claude catalog only sends an initialize control request and keeps aliases distinct from actual model names',async()=>{
  const catalog=await readAgentCatalog('claude','configured-claude',async(command,args,options)=>{
   assert.equal(command,'configured-claude');assert(!args.includes('models'));assert.deepEqual(JSON.parse(options.input).request,{subtype:'initialize'});
-  return {stdout:JSON.stringify({type:'control_response',response:{request_id:'catalog',response:{models:[{value:'default',supportedEffortLevels:['low','high']},{value:'sonnet',displayName:'old-custom-name',resolvedModel:'grok-fixture',supportedEffortLevels:['high','max']}]}}})};
+  return {stdout:JSON.stringify({type:'control_response',response:{request_id:'catalog',response:{commands:[{name:'compact',description:'压缩'}],models:[{value:'default',supportedEffortLevels:['low','high']},{value:'sonnet',displayName:'old-custom-name',resolvedModel:'grok-fixture',supportedEffortLevels:['high','max']}]}}})};
  });
  assert.deepEqual(catalog.models.map(m=>m.model),['claude::default','claude::sonnet']);
  assert.match(catalog.models[1].displayName,/sonnet · grok-fixture/);assert.doesNotMatch(catalog.models[1].displayName,/old-custom-name/);
  assert.deepEqual(catalog.models[1].supportedReasoningEfforts,[{reasoningEffort:'high'},{reasoningEffort:'max'}]);
+ assert.deepEqual(catalog.supportedCommands,['compact']);
 });
 
 test('Grok catalog reads declared image capability and model-specific effort without creating a session',async()=>{

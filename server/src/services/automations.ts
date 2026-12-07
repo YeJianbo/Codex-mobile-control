@@ -8,7 +8,7 @@ import {visibleThreadTitle,latestIndexEntries} from './codexSessions.js';
 import {subagentMetadata} from './subagentThreads.js';
 import {automationRule,type AutomationSchedule} from './automationSchedule.js';
 
-export type AutomationEdit={name?:string;prompt?:string;status?:'ACTIVE'|'PAUSED';schedule?:AutomationSchedule;threadId?:string};
+export type AutomationEdit={name?:string;prompt?:string;status?:'ACTIVE'|'PAUSED';schedule?:AutomationSchedule;threadId?:string;model?:string;effort?:string};
 const validId=(id:string)=>/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,159}$/.test(id);
 function file(id:string,home:string){if(!validId(id))throw Error('定时任务编号无效');return path.join(home,'automations',id,'automation.toml');}
 async function read(id:string,home:string){
@@ -86,6 +86,7 @@ export async function listAutomations(home=codexHome()){
   return rows.map(task=>({...task,threadTitle:'',threadPath:'',...targets.get(task.threadId)}));
 }
 export async function saveAutomation(id:string|undefined,edit:AutomationEdit,home=codexHome()){
+  if(edit.schedule?.frequency==='ONCE')throw Error('一次性 Codex 任务需要由控制台调度');
   let task:Record<string,any>;
   if(id)task=await read(id,home);
   else {
@@ -107,4 +108,10 @@ export async function saveAutomation(id:string|undefined,edit:AutomationEdit,hom
   finally{await fs.unlink(temporary).catch(e=>{if(e.code!=='ENOENT')throw e})}
   const saved=view(await read(id,home));
   return {...saved,threadTitle:'',threadPath:'',...(await threadTargets([saved.threadId],home)).get(saved.threadId)};
+}
+export async function deleteAutomation(id:string,home=codexHome()){
+  const task=await read(id,home);task.status='DELETED';task.updated_at=Date.now();
+  const target=file(id,home),temporary=target+'.'+randomUUID()+'.tmp';
+  try{await fs.writeFile(temporary,TOML.stringify(task as TOML.JsonMap),{mode:0o600});await fs.rename(temporary,target);}
+  finally{await fs.unlink(temporary).catch(()=>{});}
 }

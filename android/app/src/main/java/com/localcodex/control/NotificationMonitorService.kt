@@ -10,6 +10,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -63,59 +65,146 @@ class NotificationMonitorService : Service() {
         super.onDestroy()
     }
 
+    private fun readBinding(store: ConnectionStore): ConnectionBinding {
+        val baseUrl = store.baseUrl().trim().trimEnd('/')
+        val token = store.token()
+        val remote = store.publicUrl().trim().trimEnd('/')
+        return ConnectionBinding(
+            address = baseUrl,
+            publicUrl = remote,
+            remotePassword = store.remotePassword(),
+            token = token,
+            certificateSha256 = store.certificateSha256(),
+            route = store.route(),
+        )
+    }
+
     private suspend fun watch() {
         var attempts = 0
         while (coroutineContext.isActive) {
+            val shared = ProcessGatewayCoordinator.state.value
+            if (shared.owner == ConnectionOwner.FOREGROUND_UI) {
+                attempts = 0
+                observeForegroundCoordinator()
+                continue
+            }
             val store = ConnectionStore(this@NotificationMonitorService)
-            val baseUrl = store.baseUrl()
-            val token = store.token()
-            if (baseUrl.isBlank() || token.isBlank()) {
+            val binding = readBinding(store)
+            if (!binding.isConfigured) {
                 delay(UNCONFIGURED_RETRY_MS) // 未配置网关：静默等待，稍后重试
                 continue
             }
-            val remote = store.publicUrl().trim().trimEnd('/')
-            val candidates = connectionRouteCandidates(baseUrl,remote,store.remotePassword(),store.route())
-            for ((index,candidate) in candidates.withIndex()) {
-                if(index==1&&candidate==baseUrl)delay(1000)
-                val publicConnection = candidate == remote && remote.isNotBlank()
-                var opened=false
-                val client = GatewayClient(
-                    candidate,
-                    token,
-                    remotePassword = if (publicConnection) store.remotePassword() else "",
-                    certificateSha256 = if (publicConnection) "" else store.certificateSha256(),
-                    useDeviceCertificate = true,
-                )
-                try {
-                  supervisorScope {
-                    val work=NativeNotificationWork(this)
-                    val pendingFailures=linkedMapOf<String,ChatEvent>()
-                    val threadLoads=NativeSharedLoads<Unit,List<ThreadRecord>>(this)
-                    suspend fun loadThreads():List<ThreadRecord>{
-                        val rows=threadLoads.get(Unit){client.listThreadsAsync()}
-                        rows.forEach{threadTitles[it.id]=it.title;if(it.subagent!=null)subagentThreads.add(it.id)}
-                        return rows
-                    }
-                    try {
-                    client.events(deferActivities=true,streamThreadId="").collect { event ->
-                        if (event.type == "connection.opened") {
-                            opened=true
-                            attempts = 0
-                            work.launch("metadata"){loadThreads()}
-                        }
-                        handle(event,client,work,pendingFailures,::loadThreads)
-                    }
-                    }finally{work.clear();threadLoads.clear()}
-                  }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    // 连接失败静默重试，不发错误通知。
+            val bgGeneration = ProcessGatewayCoordinator.tryAcquireBackground(binding)
+            if (bgGeneration == null) {
+                // 等待 UI 释放连接或凭证更新，不在已撤销或显式断开状态下反复建连。
+                ProcessGatewayCoordinator.state.first { cur ->
+                    cur.owner != ConnectionOwner.NONE ||
+                        (!cur.explicitDisconnect && !cur.credentialsRevoked) ||
+                        cur.binding != binding
                 }
-                if(opened&&!publicConnection)break
+                delay(250L)
+                continue
             }
+            var unauthorized = false
+            try {
+                val remote = binding.publicUrl
+                val candidates = connectionRouteCandidates(binding.address, remote, binding.remotePassword, binding.route)
+                for ((index, candidate) in candidates.withIndex()) {
+                    if (!ProcessGatewayCoordinator.canRunBackgroundReconnect(binding, bgGeneration)) break
+                    if (index == 1 && candidate == binding.address) delay(1000)
+                    val publicConnection = candidate == remote && remote.isNotBlank()
+                    var opened = false
+                    val client = ProcessGatewayCoordinator.transport(binding, candidate)
+                    try {
+                        supervisorScope {
+                            val work = NativeNotificationWork(this)
+                            val pendingFailures = linkedMapOf<String, ChatEvent>()
+                            val threadLoads = NativeSharedLoads<Unit, List<ThreadRecord>>(this)
+                            suspend fun loadThreads(): List<ThreadRecord> {
+                                val rows = threadLoads.get(Unit) { client.listThreadsAsync() }
+                                rows.forEach { threadTitles[it.id] = it.title; if (it.subagent != null) subagentThreads.add(it.id) }
+                                return rows
+                            }
+                            val ownerWatcher = launch {
+                                ProcessGatewayCoordinator.state.collect { cur ->
+                                    if (cur.owner == ConnectionOwner.FOREGROUND_UI ||
+                                        cur.generation != bgGeneration ||
+                                        cur.credentialsRevoked ||
+                                        cur.explicitDisconnect
+                                    ) {
+                                        this@supervisorScope.cancel(CancellationException("foreground_or_generation_changed"))
+                                    }
+                                }
+                            }
+                            try {
+                                client.events(deferActivities = true, streamThreadId = "").collect { event ->
+                                    if (event.type == "connection.opened") {
+                                        opened = true
+                                        attempts = 0
+                                        ProcessGatewayCoordinator.updateConnection(bgGeneration, candidate, connected = true, client = client)
+                                        work.launch("metadata") { loadThreads() }
+                                    } else {
+                                        if (!ProcessGatewayCoordinator.publishEvent(bgGeneration, client, event)) {
+                                            return@collect
+                                        }
+                                    }
+                                    handle(event, client, work, pendingFailures, ::loadThreads)
+                                }
+                            } finally {
+                                ownerWatcher.cancel()
+                                ProcessGatewayCoordinator.updateConnection(bgGeneration, "", connected = false, client = null)
+                                work.clear()
+                                threadLoads.clear()
+                            }
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        if (error.message?.contains("401") == true) {
+                            unauthorized = true
+                            ProcessGatewayCoordinator.revokeCredentials("unauthorized")
+                            break
+                        }
+                        // 其余连接失败静默重试，不发错误通知。
+                    }
+                    if (opened && !publicConnection) break
+                }
+            } finally {
+                ProcessGatewayCoordinator.releaseBackground(bgGeneration)
+            }
+            if (unauthorized) continue
+            if (!ProcessGatewayCoordinator.canRunBackgroundReconnect(binding)) continue
             attempts++
             delay((1000L * attempts).coerceAtMost(RETRY_CAP_MS))
+        }
+    }
+
+    private suspend fun observeForegroundCoordinator() {
+        supervisorScope {
+            val work = NativeNotificationWork(this)
+            val pendingFailures = linkedMapOf<String, ChatEvent>()
+            val threadLoads = NativeSharedLoads<Pair<GatewayClient, String>, List<ThreadRecord>>(this)
+            suspend fun loadThreadsFor(client: GatewayClient, routeKey: String): List<ThreadRecord> {
+                val rows = threadLoads.get(client to routeKey) { client.listThreadsAsync() }
+                rows.forEach { threadTitles[it.id] = it.title; if (it.subagent != null) subagentThreads.add(it.id) }
+                return rows
+            }
+            val collectJob = launch {
+                ProcessGatewayCoordinator.events.collect { shared ->
+                    val client = shared.client ?: ProcessGatewayCoordinator.activeClient() ?: return@collect
+                    val routeKey = "${shared.generation}:${shared.activeRoute}"
+                    handle(shared.event, client, work, pendingFailures) { loadThreadsFor(client, routeKey) }
+                }
+            }
+            try {
+                ProcessGatewayCoordinator.state.first { cur ->
+                    cur.owner != ConnectionOwner.FOREGROUND_UI
+                }
+            } finally {
+                collectJob.cancel()
+                work.clear()
+                threadLoads.clear()
+            }
         }
     }
 
@@ -135,14 +224,14 @@ class NotificationMonitorService : Service() {
                 work.cancel("task:${event.threadId}");pendingFailures.remove(event.threadId)
                 if(event.threadId in subagentThreads)return
                 val notice=goalNotification(event,threadTitles[event.threadId].orEmpty())?:return
-                if(rememberKey("goal:${notice.key}"))NotificationHelper.notifyTask(this,notice.key,notice.title,notice.body,notice.threadId)
+                if(!ProcessGatewayCoordinator.wasForegroundNotified("goal:${notice.key}")&&rememberKey("goal:${notice.key}"))NotificationHelper.notifyTask(this,notice.key,notice.title,notice.body,notice.threadId)
             }
             "approval.requested" -> {
                 val key=event.approvalId
-                if(key.isBlank()||event.threadId.isBlank()||"approval:$key" in notifiedKeys||work.running("approval:$key")||!NotificationHelper.canNotify(this))return
+                if(key.isBlank()||event.threadId.isBlank()||"approval:$key" in notifiedKeys||ProcessGatewayCoordinator.wasForegroundNotified("approval:$key")||work.running("approval:$key")||!NotificationHelper.canNotify(this))return
                 work.launch("approval:$key"){
                     delay(250)
-                    if(!NotificationHelper.canNotify(this))return@launch
+                    if(!NotificationHelper.canNotify(this)||ProcessGatewayCoordinator.wasForegroundNotified("approval:$key"))return@launch
                     if(event.approvalType!="question"){
                         val policy=client.nativeJsonAsync("GET","/api/settings/remote-approval")
                         if(policy.opt("desktopAutoApprove")!=false)return@launch
@@ -157,7 +246,7 @@ class NotificationMonitorService : Service() {
             "turn.completed" -> {
                 if(!taskEnded)return
                 val key = event.eventId.ifBlank { "${event.threadId}:${event.createdAt}" }
-                if (key.isBlank() || !rememberKey("turn:$key")) return
+                if (key.isBlank() || ProcessGatewayCoordinator.wasForegroundNotified("turn:$key") || !rememberKey("turn:$key")) return
                 if(!NotificationHelper.canNotify(this)){pendingFailures.remove(event.threadId);return}
                 if(event.status.lowercase() in setOf("error","failed")){
                     // Codex 可能先发结束、再发错误；明确原因前不发送失败通知。

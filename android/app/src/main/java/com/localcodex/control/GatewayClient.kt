@@ -1,6 +1,7 @@
 package com.localcodex.control
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
@@ -29,6 +30,7 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 internal class NativeFileReadException(val status:Int,val kind:String,message:String):IllegalStateException(message)
+internal class NativeRequestException(val status:Int,message:String):IllegalStateException(message)
 
 internal fun nativeCheckFileResponse(response:Response){
     if(response.isSuccessful)return
@@ -49,6 +51,7 @@ class GatewayClient(
 ) {
     @Volatile var cloudListError:String="";private set
     @Volatile internal var uploadOwner:String=""
+    @Volatile internal var supportsBearerWs:Boolean=true
     private val http = (if(certificateSha256.isNotBlank())pinnedOkHttpClient(certificateSha256) else if (trustSelfSigned) unsafeOkHttpClient() else defaultOkHttpClient())
         .newBuilder().eventListenerFactory{nativePerformanceListener(it.request(),remotePassword.isNotBlank())}.addInterceptor { chain ->
             val request=if(remotePassword.isNotBlank())chain.request().newBuilder().header("X-Remote-Password",remotePassword).build() else chain.request()
@@ -115,13 +118,16 @@ class GatewayClient(
 
     private fun parseHealth(body:String):GatewayHealth {
         val item=JSONObject(body)
-        return GatewayHealth(
+        val capabilities=item.optStringArray("capabilities")
+        val health=GatewayHealth(
             ok = item.optBoolean("ok", false),
             version = item.optString("version"),
             protocolVersion = item.optInt("protocolVersion", 0),
             minAndroidProtocolVersion = item.optInt("minAndroidProtocolVersion", 0),
-            capabilities = item.optStringArray("capabilities"),
+            capabilities = capabilities,
         )
+        supportsBearerWs=GatewayCapabilities.bearerWs(health)
+        return health
     }
 
     fun listProjects(): List<Project> {
@@ -298,10 +304,25 @@ class GatewayClient(
         return (0 until pins.length()).map{pins.getString(it)}
     }
 
-    suspend fun sidebarThreads(limit:Int,agent:String,include:String,project:String="",filter:NativeThreadFilter=NativeThreadFilter.ALL):Pair<List<ThreadRecord>,Boolean> {
-        val result=sidebarRequest("/api/threads?limit=$limit&agent=${agent.urlEncode()}&include=${include.urlEncode()}${if(project.isNotBlank())"&project="+project.urlEncode() else ""}${if(filter!=NativeThreadFilter.ALL)"&filter="+filter.wire else ""}")
+    suspend fun sidebarThreads(limit:Int,agent:String,include:String,project:String="",filter:NativeThreadFilter=NativeThreadFilter.ALL,lazySubagents:Boolean=false):Triple<List<ThreadRecord>,Boolean,JSONObject?> {
+        // The lazy contract keeps finished children out of the sidebar page and
+        // reports which conversations still have history instead.
+        val result=sidebarRequest("/api/threads?limit=$limit&agent=${agent.urlEncode()}&include=${include.urlEncode()}${if(project.isNotBlank())"&project="+project.urlEncode() else ""}${if(filter!=NativeThreadFilter.ALL)"&filter="+filter.wire else ""}${if(lazySubagents&&filter!=NativeThreadFilter.UNREAD)"&subagents=running" else ""}")
         cloudListError=result.optString("cloudError")
-        return parseThreads(result) to result.optBoolean("hasMore")
+        return Triple(parseThreads(result),result.optBoolean("hasMore"),result.optJSONObject("subagentHistory"))
+    }
+    /** Finished agents: explicit, cursor-paged, and never part of the sidebar
+     * page. A parent scopes the page to its whole subtree. */
+    suspend fun subagentHistoryPage(parentId:String?,agent:String,limit:Int,cursor:String?):NativeSubagentHistoryPage {
+        val query=buildString{
+            append("/api/threads?subagents=history&limit=$limit")
+            if(!parentId.isNullOrBlank())append("&parent="+parentId.urlEncode()) else append("&agent="+agent.urlEncode())
+            if(!cursor.isNullOrBlank())append("&cursor="+cursor.urlEncode())
+        }
+        val result=JSONObject(requestAsync("GET",query))
+        return withContext(Dispatchers.Default){
+            NativeSubagentHistoryPage(parseThreads(result),result.optString("nextCursor").takeIf{result.optBoolean("hasMore")})
+        }
     }
     suspend fun sidebarUnreadThreads(limit:Int):Pair<List<ThreadRecord>,Boolean> {
         val result=sidebarRequest("/api/threads?limit=$limit&filter=unread")
@@ -334,6 +355,7 @@ class GatewayClient(
                 snapshotStale = item.optBoolean("snapshotStale"),
                 snapshotContentKind = item.optString("snapshotContentKind", "summary"),
                 pinnedIndex = item.optInt("pinnedIndex", -1),
+                harness = item.optString("harness"),
                 subagent = item.optJSONObject("subagent")?.toSubagent(),
                 goal = item.optJSONObject("goal")?.toNativeGoal(),
             )
@@ -614,7 +636,11 @@ class GatewayClient(
         active.cancel()
     }
     internal fun reconnectEvents() { socket?.let{cancelEventSocket(it,"requested_reconnect")} }
-    internal fun discardIdleConnections(){connectionHttp.connectionPool.evictAll()}
+    internal suspend fun discardIdleConnections(){
+        // Closing an idle TLS socket writes close_notify. Reconnect cleanup also
+        // runs from cancelled Main jobs, so finish it on IO despite cancellation.
+        withContext(NonCancellable+Dispatchers.IO){connectionHttp.connectionPool.evictAll()}
+    }
 
     internal fun focusEvents(threadId:String){
         if(!focusedEvents)return
@@ -630,22 +656,42 @@ class GatewayClient(
         throw java.net.SocketTimeoutException("会话订阅确认超时")
     }
 
-    internal suspend fun verifyEventConnection(timeoutMillis:Long,onFailure:()->Unit={}):Boolean {
+    internal suspend fun verifyEventConnection(
+        timeoutMillis:Long,
+        recentTrafficWindowMs:Long=500L,
+        failureCause:String="foreground_probe_timeout",
+        onFailure:()->Unit={},
+    ):Boolean {
         val active=socket?:return false
-        if(eventActivity.hasRecentTraffic(500))return true
+        if(recentTrafficWindowMs>0L&&eventActivity.hasRecentTraffic(recentTrafficWindowMs))return true
         val id=java.util.UUID.randomUUID().toString()
         val reply=CompletableDeferred<Boolean>()
+        val probeStartedAt=android.os.SystemClock.elapsedRealtime()
         synchronized(eventProbes){eventProbes[id]=active to reply}
         val alive=try{
             probeNativeConnection(timeoutMillis,
-                {active.send(JSONObject().put("type","connection.ping").put("requestId",id).toString())},reply){
-                // New data also proves liveness when a busy peer's probe reply is delayed.
-                socket===active&&eventActivity.hasRecentTraffic(timeoutMillis)
+                {active.send(JSONObject().put("type","connection.ping").put("requestId",id).toString())},reply,graceMillis=3000){
+                // 仅认探测发出之后新到达的帧，避免把旧网络或探测前的残留流量误判为存活。
+                val elapsed=(android.os.SystemClock.elapsedRealtime()-probeStartedAt).coerceAtLeast(1L)
+                socket===active&&eventActivity.hasRecentTraffic(elapsed)
             }
         }finally{synchronized(eventProbes){eventProbes.remove(id)}}
         // A late check must not cancel a replacement connection on the same client.
-        if(!alive&&socket===active)cancelEventSocket(active,"foreground_probe_timeout",onFailure)
+        if(!alive&&socket===active)cancelEventSocket(active,failureCause,onFailure)
         return alive||socket?.let{it!==active}==true
+    }
+
+    internal fun buildEventWebSocketRequest(deferActivities:Boolean=false,streamThreadId:String?=null):Request {
+        val wsUrl=buildString {
+            append(baseUrl.replace("http://", "ws://").replace("https://", "wss://"))
+            append("/ws?device=Android")
+            if(!supportsBearerWs)append("&token=").append(token.urlEncode())
+            if(deferActivities)append("&activityDetails=deferred")
+            if(streamThreadId!=null)append("&streamThread=").append(streamThreadId.urlEncode())
+        }
+        val builder=Request.Builder().url(wsUrl)
+        if(supportsBearerWs)builder.header("Authorization","Bearer $token")
+        return builder.build()
     }
 
     fun events(deferActivities:Boolean=false,streamThreadId:String?=null,discardPendingOnClose:Boolean=false,traceLabel:String?=null): Flow<ChatEvent> = flow {
@@ -654,8 +700,7 @@ class GatewayClient(
       emitAll(socketEvents(discardPendingOnClose=discardPendingOnClose,onBufferOverflow={trace.finish("event_queue_overflow")},
           onConsumerFailure={trace.finish("consumer_error",errorType=it.javaClass.simpleName)}) { emit,finish ->
         focusedEvents=streamThreadId!=null
-        val wsUrl = baseUrl.replace("http://", "ws://").replace("https://", "wss://") + "/ws?token=$token&device=Android"+(if(deferActivities)"&activityDetails=deferred" else "")+(streamThreadId?.let{"&streamThread="+it.urlEncode()}?:"")
-        val request = Request.Builder().url(wsUrl).build()
+        val request = buildEventWebSocketRequest(deferActivities, streamThreadId)
         val owner=Any()
         eventActivity.begin(owner)
         val activeSocket = connectionHttp.newWebSocket(request, object : WebSocketListener() {
@@ -757,7 +802,7 @@ class GatewayClient(
     private var cachedModels:List<NativeModel>?=null
     private var modelsReadAt=0L
     private data class ModelCatalog(val models:List<NativeModel>,val backends:List<NativeBackend>,val pending:Set<String> = emptySet())
-    suspend fun nativeModelUpdates(refresh:Boolean=false,onUpdate:(List<NativeModel>,Set<String>)->Unit):List<NativeModel> {
+    suspend fun nativeModelUpdates(refresh:Boolean=false,serverRefresh:Boolean=refresh,onUpdate:(List<NativeModel>,Set<String>)->Unit):List<NativeModel> {
         val cached=if(refresh)null else modelReadMutex.withLock{
             cachedModels?.takeIf{android.os.SystemClock.elapsedRealtime()-modelsReadAt<60000}
         }
@@ -765,15 +810,20 @@ class GatewayClient(
         return withTimeoutOrNull(65000L){
         var first=true
         var previous:ModelCatalog?=null
+        var pollDelayMs=600L
         var catalog:ModelCatalog
         do{
-            val path="/api/models?agents=all&partial=1"+if(first&&refresh)"&refresh=1" else ""
+            val path="/api/models?agents=all&partial=1"+if(first&&serverRefresh)"&refresh=1" else ""
             catalog=withContext(Dispatchers.Default){parseNativeModels(requestAsync("GET",path,timeoutSeconds=10))}
             if(catalog.pending.isEmpty())check(catalog.models.isNotEmpty()){"电脑没有返回可选模型，请重试"}
             nativeBackendStatuses=catalog.backends.map{backend->if(backend.agent in catalog.pending)nativeBackendStatuses.find{it.agent==backend.agent}?:backend else backend}
+            if(catalog.pending!=previous?.pending)pollDelayMs=600L
             if(catalog!=previous){onUpdate(catalog.models,catalog.pending);previous=catalog}
             first=false
-            if(catalog.pending.isNotEmpty())delay(600)
+            if(catalog.pending.isNotEmpty()){
+                delay(pollDelayMs)
+                pollDelayMs=(pollDelayMs*2).coerceAtMost(2400L)
+            }
         }while(catalog.pending.isNotEmpty())
         modelReadMutex.withLock{cachedModels=catalog.models;modelsReadAt=android.os.SystemClock.elapsedRealtime()}
         catalog.models
@@ -793,18 +843,24 @@ class GatewayClient(
     fun nativeModels(refresh:Boolean=false): List<NativeModel> {
         return parseNativeModels(request("GET", "/api/models?agents=all"+if(refresh)"&refresh=1" else "",timeoutSeconds=65)).let{nativeBackendStatuses=it.backends;it.models}
     }
+    suspend fun nativeModelCapabilitiesAsync(model:String,refresh:Boolean=false):NativeModel {
+        val result=parseNativeModels(requestAsync("GET","/api/models/capabilities?model="+java.net.URLEncoder.encode(model,"UTF-8")+if(refresh)"&refresh=1" else "",timeoutSeconds=45))
+        return result.models.singleOrNull{it.id==model}?:error("电脑未返回所选模型的思考强度")
+    }
     private fun parseNativeModels(raw:String):ModelCatalog {
         val catalog = JSONObject(raw)
         val rows = catalog.getJSONArray("models")
         val backends = catalog.optJSONArray("backends")?:JSONArray()
-        val statuses=(0 until backends.length()).map{backends.getJSONObject(it).let{row->NativeBackend(row.getString("agent"),row.optBoolean("available"),row.optString("reason"),row.optBoolean("installed"),if(row.has("supportsImages")&&!row.isNull("supportsImages"))row.getBoolean("supportsImages") else null,if(row.has("supportsPlanMode")&&!row.isNull("supportsPlanMode"))row.getBoolean("supportsPlanMode") else null)}}
+        val statuses=(0 until backends.length()).map{backends.getJSONObject(it).let{row->NativeBackend(row.getString("agent"),row.optBoolean("available"),row.optString("reason"),row.optBoolean("installed"),if(row.has("supportsImages")&&!row.isNull("supportsImages"))row.getBoolean("supportsImages") else null,if(row.has("supportsPlanMode")&&!row.isNull("supportsPlanMode"))row.getBoolean("supportsPlanMode") else null,row.optBoolean("supportsGoal"),row.optBoolean("supportsCompact"))}}
         val models=(0 until rows.length()).map { index ->
             val row = rows.getJSONObject(index)
             val levels = row.optJSONArray("supportedReasoningEfforts") ?: JSONArray()
+            val dispatch = row.optJSONObject("dispatch")
             NativeModel(row.getString("model"), row.optString("displayName"),
                 (0 until levels.length()).map { levels.getJSONObject(it).getString("reasoningEffort") }, row.optString("defaultReasoningEffort"),row.optBoolean("available",true),row.optString("unavailableReason"),
                 if(row.isNull("providerId"))"" else row.optString("providerId"),if(row.isNull("providerName"))"" else row.optString("providerName"),if(row.isNull("shortName"))"" else row.optString("shortName"),
-                row.optString("harness").takeIf{it in nativeHarnesses}?:nativeAgent(row.getString("model")))
+                row.optString("harness").takeIf{it in nativeHarnesses}?:nativeAgent(row.getString("model")),
+                dispatch?.optBoolean("available",true)?:true,dispatch?.optString("reason")?:"")
         }
         return ModelCatalog(models,statuses,catalog.optStringArray("pending").toSet())
     }
@@ -858,8 +914,11 @@ class GatewayClient(
         }
     }
 
-    fun nativeBytes(endpoint: String): ByteArray = http.newBuilder().readTimeout(30,TimeUnit.SECONDS).build().newCall(Request.Builder().url(baseUrl + endpoint)
-        .header("Authorization", "Bearer $token").build()).execute().use { response ->
+    private fun fileRequest(endpoint:String):Request = Request.Builder().url(baseUrl.trimEnd('/')+endpoint)
+        .header("Authorization","Bearer $token")
+        .apply{if(nativeMutablePreview(endpoint))cacheControl(okhttp3.CacheControl.FORCE_NETWORK)}.build()
+
+    fun nativeBytes(endpoint: String): ByteArray = http.newBuilder().readTimeout(30,TimeUnit.SECONDS).build().newCall(fileRequest(endpoint)).execute().use { response ->
         nativeCheckFileResponse(response)
         response.body?.bytes() ?: byteArrayOf()
     }
@@ -868,7 +927,7 @@ class GatewayClient(
     internal suspend fun nativeImageBytes(endpoint:String,maxBytes:Long=32L*1024*1024):ByteArray =
         kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
             val call=http.newBuilder().callTimeout(15,TimeUnit.SECONDS).readTimeout(10,TimeUnit.SECONDS).build()
-                .newCall(Request.Builder().url(baseUrl+endpoint).header("Authorization","Bearer $token").build())
+                .newCall(fileRequest(endpoint))
             continuation.invokeOnCancellation{call.cancel()}
             call.enqueue(object:okhttp3.Callback {
                 override fun onFailure(call:okhttp3.Call,error:java.io.IOException){continuation.resumeWith(Result.failure(error))}
@@ -890,7 +949,8 @@ class GatewayClient(
 
     internal suspend fun nativeDownload(endpoint:String,file:java.io.File,maxBytes:Long=100L*1024*1024,onProgress:((Long,Long)->Unit)?=null) =
         kotlinx.coroutines.suspendCancellableCoroutine<Unit> { continuation ->
-            val call=http.newCall(Request.Builder().url(baseUrl+endpoint).header("Authorization","Bearer $token").build())
+            val call=http.newBuilder().connectTimeout(15,TimeUnit.SECONDS).readTimeout(45,TimeUnit.SECONDS).build()
+                .newCall(fileRequest(endpoint))
             continuation.invokeOnCancellation{call.cancel();file.delete()}
             call.enqueue(object:okhttp3.Callback {
                 override fun onFailure(call:okhttp3.Call,error:java.io.IOException){
@@ -913,6 +973,7 @@ class GatewayClient(
         nativeCheckFileResponse(response)
         val body=response.body ?: error("文件内容为空")
         require(body.contentLength()<0||body.contentLength()<=maxBytes){"文件超过 ${maxBytes/1024/1024} MB，请在电脑打开"}
+        onProgress?.invoke(0,body.contentLength())
         try {
             // Android may reclaim cache directories while the app remains alive.
             file.parentFile?.let{parent->check(parent.isDirectory||parent.mkdirs()){"无法创建下载目录，请清理存储空间后重试"}}
@@ -924,6 +985,7 @@ class GatewayClient(
                     require(total<=maxBytes){"文件超过 ${maxBytes/1024/1024} MB，请在电脑打开"};output.write(buffer,0,count)
                     if(onProgress!=null){val now=android.os.SystemClock.elapsedRealtime();if(now-reportedAt>=150){reportedAt=now;onProgress(total,body.contentLength())}}
                 }
+                if(body.contentLength()>=0&&total!=body.contentLength())throw java.io.EOFException("文件下载不完整，请重试")
                 onProgress?.invoke(total,body.contentLength())
             }}
         }catch(error:Exception){file.delete();throw error}
@@ -949,10 +1011,9 @@ class GatewayClient(
         val body=JSONObject().put("action",action);if(id!=null)body.put("id",id);if(enabled!=null)body.put("enabled",enabled)
         return parseConsoleInfo(JSONObject(request("POST","/api/local-console/actions",body,60)))
     }
-    data class NativeHistory(val first:List<ChatEvent>,val second:String,val third:Boolean,val model:String,val effort:String,val actualModel:String="")
+    data class NativeHistory(val first:List<ChatEvent>,val second:String,val third:Boolean,val model:String,val effort:String,val actualModel:String="",val extUi:NativeExtUi?=null,val runningTasks:Int?=null)
     fun nativeHistory(threadId:String,count:Int=60):NativeHistory {
-        val result=nativeJson("GET","/api/threads/$threadId/events?count=$count");val rows=result.getJSONArray("events")
-        return NativeHistory((0 until rows.length()).map{rows.getJSONObject(it).toChatEvent()},result.optString("status"),result.optBoolean("hasMore"),result.optJSONObject("settings")?.optString("model").orEmpty(),result.optJSONObject("settings")?.optString("effort").orEmpty(),result.optJSONObject("settings")?.optString("actualModel").orEmpty())
+        return parseConversationHistory(nativeJson("GET","/api/threads/$threadId/events?count=$count"))
     }
     suspend fun nativeHistoryAsync(threadId:String,count:Int=60):NativeHistory = withContext(Dispatchers.Default){
         parseConversationHistory(JSONObject(requestAsync("GET","/api/threads/${threadId.urlEncode()}/events?count=$count")))
@@ -970,7 +1031,8 @@ class GatewayClient(
     }
     private fun parseConversationHistory(result:JSONObject):NativeHistory {
         val rows=result.getJSONArray("events")
-        return NativeHistory((0 until rows.length()).map{rows.getJSONObject(it).toChatEvent()},result.optString("status"),result.optBoolean("hasMore"),result.optJSONObject("settings")?.optString("model").orEmpty(),result.optJSONObject("settings")?.optString("effort").orEmpty(),result.optJSONObject("settings")?.optString("actualModel").orEmpty())
+        val settings=result.optJSONObject("settings")
+        return NativeHistory((0 until rows.length()).map{rows.getJSONObject(it).toChatEvent()},result.optString("status"),result.optBoolean("hasMore"),settings?.optString("model").orEmpty(),settings?.optString("effort").orEmpty(),settings?.optString("actualModel").orEmpty(),settings?.parseExtUi(),result.optInt("runningTasks",-1).takeIf{it>=0})
     }
     suspend fun nativeActivity(threadId:String,groupId:String="",eventIds:List<String> = emptyList()):List<ChatEvent> {
         val query=if(groupId.isNotBlank())"groupId="+groupId.urlEncode() else "eventIds="+JSONArray(eventIds).toString().urlEncode()
@@ -1001,6 +1063,7 @@ class GatewayClient(
         val builder = Request.Builder()
             .url(baseUrl.trimEnd('/') + path)
             .header("Authorization", "Bearer $token")
+        if(method=="GET"&&nativeMutablePreview(path))builder.cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
 
         when (method) {
             "GET" -> builder.get()
@@ -1039,7 +1102,7 @@ class GatewayClient(
     private fun Response.requireBody(): String {
         if (!isSuccessful) {
             val detail=runCatching{JSONObject(body?.string().orEmpty()).let{it.optString("message").ifBlank{it.optString("error")}}.takeIf{it.isNotBlank()}?.take(1000)}.getOrNull()
-            error(detail?.let{"$it（HTTP $code）"}?:"HTTP $code")
+            throw NativeRequestException(code,detail?.let{"$it（HTTP $code）"}?:"HTTP $code")
         }
         return body?.string() ?: error("Empty response")
     }
@@ -1093,8 +1156,57 @@ private fun JSONObject.optStringArray(name: String): List<String> {
     return (0 until array.length()).map { index -> array.optString(index) }
 }
 
-private fun JSONObject.toChatEvent(): ChatEvent {
+// Pi's native queue arrives as [{text,id}]; a malformed entry is skipped rather
+// than aborting the whole event.
+private fun queueRows(rows:JSONArray?):List<NativeQueueRow>{
+    if(rows==null)return emptyList()
+    val result=mutableListOf<NativeQueueRow>()
+    for(index in 0 until rows.length()){
+        val row=rows.optJSONObject(index)?:continue
+        val text=row.optString("text")
+        if(text.isBlank())continue
+        result.add(NativeQueueRow(text,row.optString("id")))
+    }
+    return result
+}
+
+// Extension status/widget snapshot from thread settings. A missing field means
+// an older gateway or an extension that never wrote state; present-but-empty
+// means the extension cleared everything.
+fun JSONObject.parseExtUi():NativeExtUi?{
+    val ext=optJSONObject("extUi")?:return null
+    val statuses=ext.optJSONObject("statuses")?.let{obj->
+        val map=mutableMapOf<String,String>()
+        for(key in obj.keys())map[key]=obj.optString(key)
+        map
+    }?:emptyMap()
+    val widgets=ext.optJSONObject("widgets")?.let{obj->
+        val map=mutableMapOf<String,NativeExtWidget>()
+        for(key in obj.keys()){
+            val widget=obj.optJSONObject(key)?:continue
+            map[key]=NativeExtWidget(widget.optStringArray("lines"),if(widget.optString("placement")=="belowComposer")"belowComposer" else "aboveComposer")
+        }
+        map
+    }?:emptyMap()
+    return NativeExtUi(statuses,widgets)
+}
+
+// Branchable messages of a Pi native session, in append order.
+suspend fun GatewayClient.nativeBranchEntries(threadId:String):List<NativeBranchEntry> = withContext(Dispatchers.Default){
+    val result=nativeJsonAsync("GET","/api/threads/${threadId.urlEncode()}/branch-entries")
+    val rows=result.optJSONArray("entries")?:return@withContext emptyList()
+    (0 until rows.length()).mapNotNull{index->
+        val row=rows.optJSONObject(index)?:return@mapNotNull null
+        val id=row.optString("id")
+        if(id.isBlank())null else NativeBranchEntry(id,row.optString("role","assistant"),row.optString("text"),row.optString("timestamp"))
+    }
+}
+
+internal fun JSONObject.toChatEvent(): ChatEvent {
     val thread = optJSONObject("thread")
+    // ext.* fields only mean something on extension events; every other event
+    // type also carries "text"/"key"-shaped fields that must not leak in.
+    val isExt=optString("type").startsWith("ext.")
     return ChatEvent(
         type = optString("type"),
         threadId = optString("threadId"),
@@ -1122,21 +1234,44 @@ private fun JSONObject.toChatEvent(): ChatEvent {
         requestId = optString("requestId"),
         replayed = optBoolean("replayed"),
         subagent = optBoolean("subagent"),
-        messageSource = optJSONObject("messageSource")?.let{NativeMessageSource(it.optString("kind"),it.optString("name"),it.optString("threadId"),it.optString("avatar"),it.optString("automationId"))},
+        messageSource = optJSONObject("messageSource")?.let{NativeMessageSource(it.optString("kind"),it.optString("name"),it.optString("threadId"),it.optString("avatar"),it.optString("automationId"),it.optBoolean("resumed"))},
         timeUsedSeconds = if(isNull("timeUsedSeconds"))null else optLong("timeUsedSeconds"),
         detailsDeferred = optBoolean("detailsDeferred"),
         textComplete = optBoolean("textComplete"),
+        textSnapshot = optBoolean("textSnapshot"),
         activityGroupId = optString("activityGroupId"),
         activitySummary = optString("activitySummary"),
-        activityCount = optInt("activityCount"),
+        activityPlan = optString("activityPlan"),
+        activityCount = if(has("activityCount")&&!isNull("activityCount"))optInt("activityCount") else -1,
         fileChanges = optJSONArray("fileChanges")?.let{a->(0 until a.length()).map{i->a.getJSONObject(i).let{NativeFileChange(it.getString("path"),if(it.isNull("added"))null else it.getInt("added"),if(it.isNull("removed"))null else it.getInt("removed"))}}}.orEmpty(),
         images = (optJSONArray("images") ?: JSONArray()).let { rows -> (0 until rows.length()).map { val image=rows.getJSONObject(it);NativeImage(image.getString("id"),image.optString("name","图片")) } },
         uploads = ((if(optString("type")=="user.message")optJSONArray("files") else null) ?: JSONArray()).let { rows -> (0 until rows.length()).mapNotNull { val file=rows.optJSONObject(it)?:return@mapNotNull null;NativeUploadedFile(file.optString("id"),file.optString("name"),file.optString("mime"),file.optLong("size")) } },
         questionReplies = (optJSONArray("questionReplies") ?: JSONArray()).let { rows -> (0 until rows.length()).mapNotNull { val reply=rows.optJSONObject(it)?:return@mapNotNull null;val question=reply.optString("question");val answer=reply.optString("answer");if(question.isBlank()||answer.isBlank())null else NativeQuestionReply(question,answer) } },
         questionReplyId = optString("questionReplyId"),
+        steer = optBoolean("steer"),
+        canSendNow = optBoolean("canSendNow"),
+        steering = queueRows(optJSONArray("steering")),
+        followUp = queueRows(optJSONArray("followUp")),
+        thinkingLevel = optString("level").ifBlank{optString("thinkingLevel")},
+        extKey = if(isExt)optString("key") else "",
+        extText = if(isExt&&has("text")&&!isNull("text"))optString("text") else null,
+        extLines = if(isExt)optStringArray("lines") else emptyList(),
+        extPlacement = if(optString("placement")=="belowComposer")"belowComposer" else "aboveComposer",
+        toolDetails = optJSONObject("details")?.toString().orEmpty(),
         attachments = (optJSONArray("attachments") ?: JSONArray()).let { rows -> (0 until rows.length()).map { val file=rows.getJSONObject(it);NativeAttachment(file.optString("name"),file.optString("path"),file.optString("url")) } },
         serviceTier = opt("serviceTier") as? String,
         hasServiceTier = has("serviceTier")&&(isNull("serviceTier")||opt("serviceTier") is String),
+        fromModel = optString("fromModel"),
+        toModel = optString("toModel"),
+        fromModelRef = optString("fromModelRef"),
+        toModelRef = optString("toModelRef"),
+        fromEffort = optString("fromEffort"),
+        toEffort = optString("toEffort"),
+        toolName = optString("toolName"),
+        toolKind = optString("toolKind"),
+        exitCode = if(isNull("exitCode"))null else optInt("exitCode"),
+        durationMs = if(isNull("durationMs"))null else optLong("durationMs"),
+        phase = optString("phase"),
     )
 }
 
@@ -1150,6 +1285,7 @@ internal fun JSONObject.toThreadRecord(): ThreadRecord {
         unread = optBoolean("unread"),
         completedAt = optLong("completedAt"),
         pinnedIndex = optInt("pinnedIndex",-1),
+        harness = optString("harness"),
         goal = optJSONObject("goal")?.toNativeGoal(),
         source = optString("source"),
         readOnly = optBoolean("readOnly") || nativeReadOnlyThreadId(optString("id")),
@@ -1162,7 +1298,16 @@ internal fun JSONObject.toThreadRecord(): ThreadRecord {
     )
 }
 
-private fun JSONObject.toSubagent()=NativeSubagent(optString("parentThreadId"),optString("nickname"),optString("role"),optString("task"))
+private fun JSONObject.toSubagent()=NativeSubagent(
+    parentThreadId=optString("parentThreadId"),
+    nickname=optString("nickname"),
+    role=optString("role"),
+    task=optString("task"),
+    preset=optString("preset").ifBlank{optString("presetName").ifBlank{optString("roleName")}},
+    harness=optString("harness"),
+    model=optString("model"),
+    effort=optString("effort")
+)
 internal fun JSONObject.toNativeGoal()=NativeGoal(optString("objective"),optString("status"),optLong("tokensUsed"),if(isNull("tokenBudget"))null else optLong("tokenBudget"),if(isNull("timeUsedSeconds"))null else optLong("timeUsedSeconds"),optString("goalId"))
 private fun JSONObject.toProjectRoot(): ProjectRoot {
     return ProjectRoot(

@@ -7,6 +7,14 @@ export function createAttachmentsController({
   const filePreviewDialogs=new Set();
   function trackFilePreview(modal){
     filePreviewDialogs.add(modal);
+    let backdropPress=false;
+    const outside=event=>{
+      const rect=modal.getBoundingClientRect();
+      return event.target===modal&&(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom);
+    };
+    modal.addEventListener('pointerdown',event=>{backdropPress=outside(event);});
+    modal.addEventListener('pointercancel',()=>{backdropPress=false;});
+    modal.addEventListener('click',event=>{const dismiss=backdropPress&&outside(event);backdropPress=false;if(dismiss)modal.close();});
     modal.addEventListener('close',()=>filePreviewDialogs.delete(modal),{once:true});
   }
   function closeFilePreviews(){
@@ -199,7 +207,7 @@ export function createAttachmentsController({
     }
     enableImageZoom(full);
     body.append(full);
-    modal.append(heading, body, button('关闭', () => modal.close(), 'button secondary'));
+    modal.append(heading, body);
     modal.addEventListener('keydown', (event) => {
       if (event.key === 'ArrowLeft') { event.preventDefault(); show(index - 1); }
       if (event.key === 'ArrowRight') { event.preventDefault(); show(index + 1); }
@@ -323,7 +331,9 @@ export function createAttachmentsController({
     }
   }
   async function uploadAttachments(files){
-    const supportsImages=state.harness!=='antigravity'&&state.backends.find(backend=>backend.agent===state.harness)?.supportsImages!==false;
+    const selectedModel=state.models?.find?.(model=>model.model===state.model);
+    const acpImages=state.harness==='antigravity'&&String(state.model||'').startsWith('antigravity::acp/')&&Array.isArray(selectedModel?.inputModalities)&&selectedModel.inputModalities.includes('image');
+    const supportsImages=acpImages||(state.harness!=='antigravity'&&state.backends.find(backend=>backend.agent===state.harness)?.supportsImages!==false);
     const inline=supportsImages?files.filter(file=>/^image\/(png|jpeg|gif|webp)$/.test(file.type)&&file.size<=5*1024*1024):[];
     return withUploadBatch(files,async owner=>{await uploadImages(inline,owner);requireUpload(owner);await uploadFiles(files.filter(file=>!inline.includes(file)),owner);});
   }

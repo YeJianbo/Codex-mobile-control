@@ -9,7 +9,7 @@ class ThreadFiltersTest {
     private val project = Project(
         id = "project-1",
         name = "Codex-mobile-control",
-        path = "F:\\Code\\Codex-mobile-control",
+        path = "C:\\TestWorkspaces\\Codex-mobile-control",
         trusted = true,
     )
 
@@ -23,7 +23,7 @@ class ThreadFiltersTest {
 
     @Test
     fun threadProjectLabelUsesKnownProjectName() {
-        assertEquals("Codex-mobile-control · F:\\Code\\Codex-mobile-control", threadProjectLabel(thread, listOf(project)))
+        assertEquals("Codex-mobile-control · C:\\TestWorkspaces\\Codex-mobile-control", threadProjectLabel(thread, listOf(project)))
     }
 
     @Test

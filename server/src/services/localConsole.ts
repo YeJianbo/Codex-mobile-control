@@ -1,5 +1,8 @@
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
+import fs from 'node:fs';
+import path from 'node:path';
+import {codexHome} from './paths.js';
 
 const sources=['codex','agy','claude','zcode','grok','hermes','deepseek','opencode','pi','research'] as const;
 type Source=typeof sources[number];
@@ -9,6 +12,17 @@ const rows=(value:unknown):Data[]=>Array.isArray(value)?value.map(object):[];
 const num=(value:unknown):number|null=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
 const text=(value:unknown):string|null=>typeof value==='string'?value.slice(0,500):null;
 const count=(value:unknown)=>num(value)??0;
+// Relay routes, vendor path prefixes and Gemini effort labels ("zcode::glm-5.3-flash",
+// "Gemini 4 Hydrogen (High)") rename one billable model. The canonical key folds
+// prefixes and letter case so those rows can be added, while Hydrogen vs Argon,
+// Pro vs Flash, version numbers and -free SKUs differ inside the kept suffix and
+// never merge.
+export function usageModelKey(value:unknown):string{
+  let key=String(value??'').split('::').at(-1)!.split('/').at(-1)!.trim().toLowerCase();
+  if(/^gemini(?:[-\s]|$)/.test(key))key=key.replace(/\s*\((?:minimal|low|medium|high|xhigh|max|ultra|off|none|disabled)\)\s*$/,'').replace(/[-_\s](?:minimal|low|medium|high|xhigh|max|ultra|off|none|disabled)$/,'').replace(/\s+/g,'-');
+  return key;
+}
+const canonicalModelKey=usageModelKey;
 
 class ConsoleError extends Error {
   constructor(readonly status:number,message:string){super(message);}
@@ -19,8 +33,11 @@ class ConsoleError extends Error {
 export class LocalConsoleClient {
   private token:string|null=null;
   private tokenAt=0;
+  private tokenReading:Promise<string>|null=null;
   private readonly origin:string;
-  constructor(private readonly fetchImpl:typeof fetch=fetch,port=Number(process.env.LOCAL_CONSOLE_PORT||25819)){
+  private speedSnapshots=new Map<string,{at:number;value:Data}>();
+  private speedReads=new Map<string,Promise<Data>>();
+  constructor(private readonly fetchImpl:typeof fetch=fetch,port=Number(process.env.LOCAL_CONSOLE_UI_PORT||25818),private readonly tokenFile:string|null=path.join(codexHome(),'codexmate','local-console','.local-token')){
     if(!Number.isInteger(port)||port<1024||port>65535)throw new Error('Web 管理端口无效');
     this.origin=`http://127.0.0.1:${port}`;
   }
@@ -35,18 +52,31 @@ export class LocalConsoleClient {
       throw new ConsoleError(503,'Web 管理后台暂不可用，请检查电脑上的后台服务');
     }
   }
-  private async processToken(){
-    if(this.token&&Date.now()-this.tokenAt<60000)return this.token;
-    const {response,body}=await this.fetchLocal('/',{method:'GET'},5000);
-    const token=/<meta\s+name=["']local-token["']\s+content=["']([a-f0-9]{64})["']/i.exec(body)?.[1];
-    if(!response.ok||!token)throw new ConsoleError(503,'无法连接电脑控制台，请在电脑上重新打开控制台');
-    this.token=token;this.tokenAt=Date.now();return token;
+  private async processToken(refresh=false,rejectedToken?:string):Promise<string>{
+    if(!refresh&&this.token&&Date.now()-this.tokenAt<60000)return this.token;
+    if(this.tokenReading)return this.tokenReading;
+    this.tokenReading=(async()=>{
+      let token=this.tokenFile?await fs.promises.readFile(this.tokenFile,'utf8').then(value=>value.trim()).catch(()=>undefined):undefined;
+      // A running console may predate the token-file handshake. Bootstrap from
+      // its existing loopback page without restarting it or its active relays.
+      // Credential rotation: the protected token file is the authoritative
+      // source, so a 403-triggered refresh re-reads it first and only falls
+      // back to the loopback page for consoles older than the handshake.
+      if(!token||!/^[a-f0-9]{64}$/.test(token)||token===rejectedToken){
+        const {response,body}=await this.fetchLocal('/',{method:'GET'},5000);
+        token=response.ok?/<meta\s+name=["']local-token["']\s+content=["']([a-f0-9]{64})["']/i.exec(body)?.[1]:undefined;
+      }
+      if(!token)throw new ConsoleError(503,'无法连接电脑控制台，请在电脑上重新打开控制台');
+      this.token=token;this.tokenAt=Date.now();return token;
+    })().finally(()=>{this.tokenReading=null;});
+    return this.tokenReading;
   }
   private async request(route:string,body?:Data,timeout?:number):Promise<Data>{
+    let refresh=false,rejectedToken:string|undefined;
     for(let attempt=0;attempt<2;attempt++){
-      const token=await this.processToken();
+      const token=await this.processToken(refresh,rejectedToken);
       const result=await this.fetchLocal(route,{method:body?'POST':'GET',headers:{'x-local-token':token,'content-type':'application/json'},...(body?{body:JSON.stringify(body)}:{})},timeout??(body?45000:15000));
-      if(result.response.status===403&&attempt===0){this.token=null;continue;}
+      if(result.response.status===403&&attempt===0){if(this.token===token){this.token=null;refresh=true;rejectedToken=token;}continue;}
       if(!result.response.ok){
         const safeErrors=['模型未启用','中转模式不使用官方模型','模型不存在','启停状态无效','请至少保留一个当前模式可用的模型','此路由需要连接工作台，请确认后保存'];
         let message='电脑控制台操作失败，请在电脑控制台检查状态后重试';
@@ -133,6 +163,24 @@ export class LocalConsoleClient {
     if(!raw.totals||(source==='codex'&&!raw.tokens?.totals))throw new ConsoleError(502,'电脑控制台暂未返回完整统计数据，请稍后重试');
     return consoleStatistics(raw,source,range,pricing);
   }
+  async sessionSpeed(source:string,sessionId:string){
+    const key=JSON.stringify([source,sessionId]),saved=this.speedSnapshots.get(key);
+    if(saved&&Date.now()-saved.at<5000)return saved.value;
+    let reading=this.speedReads.get(key);
+    if(!reading){
+      reading=this.request('/api/usage/session-speed?'+new URLSearchParams({source,sessionId}),undefined,15000).then(raw=>{
+        const value={averageTPS:num(raw.averageTPS),samples:num(raw.samples),outputTokens:num(raw.outputTokens),durationMs:num(raw.durationMs),updatedAt:num(raw.updatedAt),estimated:raw.definition==='visible-text-estimate'};
+        this.speedSnapshots.delete(key);this.speedSnapshots.set(key,{at:Date.now(),value});
+        if(this.speedSnapshots.size>64)this.speedSnapshots.delete(this.speedSnapshots.keys().next().value!);
+        return value;
+      }).finally(()=>this.speedReads.delete(key));
+      this.speedReads.set(key,reading);
+    }
+    // Keep the last measured speed visible while statistics are busy. Retain
+    // the real timestamp; a transient timeout must not blank an existing value.
+    if(saved){void reading.catch(()=>{});return saved.value;}
+    return reading;
+  }
   async action(action:'refresh'|'rebuild'|'toggle'|'default'|'index',id?:string,enabled?:boolean){
     const route={refresh:'/api/catalog/refresh',rebuild:'/api/catalog/rebuild',toggle:'/api/model/toggle',default:'/api/model',index:'/api/analytics/refresh'}[action];
     await this.request(route,action==='toggle'?{id,enabled}:action==='default'?{id}:{});
@@ -144,7 +192,10 @@ export class LocalConsoleClient {
 // local credential snapshot paths never pass through the paired-device response.
 const accountFields=new Set(['app','name','id','accountId','email','alias','plan','workspace','active','acpActive','configured','hasLogin','mode','expiresAt','installed','hasKey','keyWritable','keySource','provider','providerId','baseUrl','apiMode','model','modelRoles','sonnet','opus','haiku','authType','authMethod','serviceHost','usageAvailable','usageReason','usageUnavailableReason','disabled','imported','importedAt','source','reference','available','message','error','switchReason','canSwitch','blocked','planId','target','label','switched','ok','saved','importedCount','elapsedMs','reply','quotaUpdatedAt','remainingPercent','usedPercent','resetsAt','at','status','key','window','primaryWindow','secondaryWindow','primary','secondary','updatedAt','capturedAt','percent','resetAt','resetAfterSeconds','limitWindowSeconds','enabled','contextWindow','displayName','context','official','visibility','owned','nativeCatalog','relayOnly','includeOfficial','selectedId','selected','canImport','category','identity','oauthConfigured','canEdit','readonly','connected','needsRestart','defaultModel','connect','running','transport','restart','command','file','changes','note']);
 const accountArrays=new Set(['items','accounts','sources','targets','providerChoices','modelChoices','models','providers','externalProfiles','history','points','windows','apps','profiles','changes','warnings']);
-const accountObjects=new Set(['current','latest','modelRoles','primary','secondary','primaryWindow','secondaryWindow','config','routingPreferences','modelSettings','route','liveUsage','to','from','state','settings','preview']);
+const accountObjects=new Set(['current','desktop','latest','modelRoles','primary','secondary','primaryWindow','secondaryWindow','config','routingPreferences','modelSettings','route','liveUsage','to','from','state','settings','preview']);
+for(const field of ['quotaAccountId','desktopActive','credentialExists'])accountFields.add(field);
+accountArrays.add('systemModels');
+accountObjects.add('isolation');
 for(const field of ['editable','selectedInCCSwitch','activeId','external','managed','officialHttp','modelCount','effortLevel','truncated','sourceAvailable','threads','files','bytes','recommendedTransport','reason','state','verificationUrl','userCode','days','completed','status','text','ms','filterImages','filterWebSearch','models','minimumVersion'])accountFields.add(field);
 for(const field of ['blockingThreads','modelReplacements'])accountArrays.add(field);
 accountObjects.add('migration');accountObjects.add('compatibility');
@@ -172,6 +223,44 @@ export function consoleState(raw:Data){
   };
 }
 
+// Members of one canonical model are added numerically: token counts sum, and
+// money only adds amounts that were already computed in the same currency.
+// A partially known total stays partial (sum of the known parts) instead of
+// pretending every variant was priced; all-unknown fields stay null.
+const mergeUsageGroup=(members:Data[]):Data=>{
+  const head=[...members].sort((a,b)=>count(b.total)-count(a.total))[0]!;
+  const merged:Data={...head};
+  if(head.id!==undefined)merged.id=canonicalModelKey(head.id);
+  if(head.model!==undefined)merged.model=canonicalModelKey(head.model);
+  if(members.some(row=>row.provider!==undefined)){
+    const providers=[...new Set(members.map(row=>text(row.provider)).filter((value):value is string=>!!value))];
+    merged.provider=providers.length?providers.join('、'):null;
+  }
+  if(members.some(row=>row.billingMode!==undefined)){
+    const modes=[...new Set(members.map(row=>text(row.billingMode)).filter((value):value is string=>!!value))];
+    merged.billingMode=modes.length===1?modes[0]!:null;
+  }
+  for(const field of ['input','cached','cacheWrite','output','total','records'])merged[field]=members.reduce((sum:number,row:Data)=>sum+count(row[field]),0);
+  for(const field of ['includedRecords','unpricedRecords','reasoning','usd','cny','credits','peakCredits','offPeakCredits','actualUsd','estimatedUsd']){
+    if(!members.some(row=>row[field]!==undefined))continue;
+    if(['includedRecords','unpricedRecords'].includes(field))merged[field]=members.reduce((sum:number,row:Data)=>sum+count(row[field]),0);
+    else{
+      let total:number|null=null;
+      for(const row of members){const value=row[field];if(typeof value==='number'&&Number.isFinite(value))total=(total??0)+value;}
+      merged[field]=total;
+    }
+  }
+  const moneyFields=['usd','cny','credits'];
+  const partialCostFields=moneyFields.filter(field=>members.some(row=>Array.isArray(row.partialCostFields)&&row.partialCostFields.includes(field))||members.some(row=>typeof row[field]==='number')&&members.some(row=>row[field]===null||row[field]===undefined));
+  if(partialCostFields.length)merged.partialCostFields=partialCostFields;
+  return merged;
+};
+const groupCanonical=<T extends Data>(list:T[],keyOf:(row:T)=>string):T[]=>{
+  const groups=new Map<string,T[]>();
+  for(const row of list){const key=keyOf(row);const members=groups.get(key);if(members)members.push(row);else groups.set(key,[row]);}
+  return [...groups.values()].map(members=>mergeUsageGroup(members) as T);
+};
+
 export function consoleStatistics(raw:Data,source:Source,range:string,pricing='codex'){
   const codex=source==='codex',agy=source==='agy',harness=['hermes','deepseek','opencode','zcode','pi','research'].includes(source),separate=agy||source==='claude';
   const token=object(raw.tokens),totals=object(codex?token.totals:raw.totals),activity=object(raw.totals),cost=object(harness?raw.cost:token.cost),coverage=object(raw.coverage),progress=object(raw.progress);
@@ -180,10 +269,10 @@ export function consoleStatistics(raw:Data,source:Source,range:string,pricing='c
     const input=count(row.input)+(separate?cached+cacheWrite:0),output=count(row.output);
     return {input,cached,cacheWrite,output,reasoning:source==='claude'?null:num(row.reasoning),total:input+output,records:count(codex?row.samples:row.requests)};
   };
-  const modelRows=rows(codex?token.modelGroups:raw.groups).map(row=>{
+  const modelRows=groupCanonical(rows(codex?token.modelGroups:raw.groups).map(row=>{
     const rowCost=object(row.cost),measured=tokenRow(row);
-    return {id:text(row.model)||'未记录模型',provider:harness?text(row.provider):null,billingMode:harness?text(row.billingMode):null,...measured,usd:codex||harness?num(rowCost.usd):agy&&count(row.requests)>count(row.unpriced)?num(row.usd):null,includedRecords:harness?count(rowCost.includedRecords):0,actualUsd:harness?num(rowCost.actualUsd):null,estimatedUsd:harness?num(rowCost.estimatedUsd):null,unpricedRecords:count(codex?rowCost.unpricedSamples:harness?rowCost.unpricedRecords:row.unpriced)};
-  }).filter(row=>row.total>0||row.records>0);
+    return {id:text(row.model)||'未记录模型',provider:text(row.providerName)||text(row.provider)||null,billingMode:harness?text(row.billingMode):null,...measured,usd:codex||harness?num(rowCost.usd):agy&&count(row.requests)>count(row.unpriced)?num(row.usd):null,cny:num(rowCost.cny),credits:num(rowCost.credits),peakCredits:num(rowCost.peakCredits),offPeakCredits:num(rowCost.offPeakCredits),includedRecords:harness?count(rowCost.includedRecords):0,actualUsd:harness?num(rowCost.actualUsd):null,estimatedUsd:harness?num(rowCost.estimatedUsd):null,unpricedRecords:count(codex?rowCost.unpricedSamples:harness?rowCost.unpricedRecords:row.unpriced)};
+  }).filter(row=>row.total>0||row.records>0),row=>canonicalModelKey(row.id));
   const daily=new Map<string,ReturnType<typeof tokenRow>&{date:string;activeMinutes:number|null}>();
   for(const row of rows(codex?token.series:raw.modelSeries)){
     const date=text(row.date);if(!date||!/^\d{4}-\d{2}-\d{2}$/.test(date))continue;
@@ -198,15 +287,15 @@ export function consoleStatistics(raw:Data,source:Source,range:string,pricing='c
     const date=text(row.date);if(!date)continue;
     const point=daily.get(date)||{date,...tokenRow({}),activeMinutes:null};point.activeMinutes=num(row.activeMinutes);daily.set(date,point);
   }
-  const modelSeries=rows(codex?token.modelSeries:raw.modelSeries).flatMap(row=>{
+  const modelSeries=groupCanonical(rows(codex?token.modelSeries:raw.modelSeries).flatMap(row=>{
     const date=text(row.date),hour=text(row.hour);
     if(!date||!/^\d{4}-\d{2}-\d{2}$/.test(date))return [];
     return [{date,hour:hour&&/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3])$/.test(hour)&&hour.startsWith(date+'T')?hour:null,
       model:text(row.model)||'未记录模型',...tokenRow(row)}];
-  });
+  }),point=>point.date+'\u0000'+point.hour+'\u0000'+canonicalModelKey(point.model));
   return {
     source,range,since:num(raw.since),until:num(raw.until),updatedAt:new Date().toISOString(),totals:tokenRow(totals),
-    cost:{usd:codex||harness?num(cost.usd):agy&&count(totals.requests)>count(totals.unpriced)?num(totals.usd):null,basis:codex?pricing:harness?text(cost.basis):agy?'api':null,priceDate:text(codex||harness?cost.date:agy?raw.date:null),unpricedRecords:codex?num(cost.unpricedSamples):harness?num(cost.unpricedRecords):agy?num(totals.unpriced):null,partialRecords:harness?num(cost.partialRecords):agy?num(totals.partial):null,actualUsd:harness?num(cost.actualUsd):null,estimatedUsd:harness?num(cost.estimatedUsd):null,includedRecords:harness?num(cost.includedRecords):null},
+    cost:{usd:codex||harness?num(cost.usd):agy&&count(totals.requests)>count(totals.unpriced)?num(totals.usd):null,credits:num(cost.credits),peakCredits:num(cost.peakCredits),offPeakCredits:num(cost.offPeakCredits),creditRecords:num(cost.creditRecords),currency:text(cost.currency),basis:codex?pricing:harness?text(cost.basis):agy?'api':null,priceDate:text(codex||harness?cost.date:agy?raw.date:null),unpricedRecords:codex?num(cost.unpricedSamples):harness?num(cost.unpricedRecords):agy?num(totals.unpriced):null,partialRecords:harness?num(cost.partialRecords):agy?num(totals.partial):null,actualUsd:harness?num(cost.actualUsd):null,estimatedUsd:harness?num(cost.estimatedUsd):null,includedRecords:harness?num(cost.includedRecords):null},
     activity:codex?{minutes:num(activity.activeMinutes),days:num(activity.activeDays),sessions:num(activity.activeSessions),newSessions:num(activity.newSessions),toolCalls:num(activity.toolCalls)}:null,
     models:modelRows.sort((a,b)=>b.total-a.total),series:[...daily.values()].sort((a,b)=>a.date.localeCompare(b.date)),modelSeries,
     tools:codex?rows(raw.tools).map(row=>({name:text(row.name)||'未记录工具',category:text(row.category),count:count(row.count)})):[],
@@ -215,8 +304,49 @@ export function consoleStatistics(raw:Data,source:Source,range:string,pricing='c
   };
 }
 
+// tokens(source=all) 的合并：把每个来源的统计部件合成当前网关响应形状。
+// 同一真实模型（canonicalModelKey 相同）跨来源、跨供应商、跨思考强度只保留一行，
+// 数字直接相加；行上新增 sources（来源 ID 列表）与 sourceCount 供客户端标注。
+// 每来源 sourceTotals 原样保留；failedSources 由调用方补充。
+export function mergeUsageParts(parts:Data[],sourceNames:Record<string,string>):Data{
+  const totalFields=['input','cached','cacheWrite','output','reasoning','total','records'];
+  const totals=Object.fromEntries(totalFields.map(key=>[key,parts.reduce((sum:number,part:Data)=>sum+count(part.totals?.[key]),0)]));
+  const daily=new Map<string,Data>();
+  for(const part of parts)for(const point of part.series){const previous=daily.get(point.date)??{date:point.date,...Object.fromEntries(totalFields.map(key=>[key,0])),activeMinutes:null};for(const key of totalFields)previous[key]+=count(point[key]);daily.set(point.date,previous);}
+  const groups=new Map<string,{rows:Data[];sources:string[]}>();
+  for(const part of parts){const sourceId=String(part.source??'');
+    for(const row of part.models){const key=canonicalModelKey(row.id);const entry=groups.get(key);
+      if(entry){entry.rows.push(row);if(!entry.sources.includes(sourceId))entry.sources.push(sourceId);}
+      else groups.set(key,{rows:[row],sources:[sourceId]});}}
+  const models=[...groups.values()].map(({rows,sources})=>{
+    const merged=mergeUsageGroup(rows);
+    merged.sources=sources;merged.sourceCount=sources.length;
+    return merged;
+  }).sort((a,b)=>b.total-a.total);
+  const modelDetails=parts.flatMap(part=>part.models.map((row:Data)=>({...row,id:canonicalModelKey(row.id),sources:[part.source]})))
+    .sort((a,b)=>count(b.total)-count(a.total));
+  const seriesGroups=new Map<string,Data[]>();
+  for(const part of parts)for(const point of part.modelSeries){const key=point.date+'\u0000'+point.hour+'\u0000'+canonicalModelKey(point.model);const members=seriesGroups.get(key);if(members)members.push(point);else seriesGroups.set(key,[point]);}
+  const modelSeries=[...seriesGroups.values()].map(mergeUsageGroup);
+  return {source:'all',range:String(parts[0]?.range??''),since:Math.min(...parts.map(part=>count(part.since))),until:Math.max(...parts.map(part=>count(part.until))),updatedAt:new Date().toISOString(),totals,
+    cost:{usd:null,basis:'mixed'},activity:null,models,modelDetails,
+    series:[...daily.values()].sort((a,b)=>a.date.localeCompare(b.date)),modelSeries,tools:[],
+    index:{running:parts.some(part=>part.index?.running===true),error:parts.some(part=>part.index?.error)?'部分统计索引未完成':null},coverage:{available:parts.some(part=>part.coverage?.available!==false)},options:{},dimensions:[],
+    sourceTotals:parts.map(part=>({source:part.source,label:sourceNames[part.source]??part.source,totals:part.totals,cost:part.cost,coverage:part.coverage})),
+  };
+}
+
 export function registerLocalConsole(app:FastifyInstance,client=new LocalConsoleClient()){
   const respond=async(reply:any,operation:()=>Promise<unknown>)=>{try{return await operation();}catch(error){if(error instanceof ConsoleError)return reply.code(error.status).send({error:error.message});throw error;}};
+  app.get('/api/workflows',async(request,reply)=>{
+    const query=z.object({limit:z.coerce.number().int().min(1).max(100).default(30),cwd:z.string().min(1).max(4096).optional()}).strict().parse(request.query);
+    return respond(reply,()=>client.managementRequest('/api/workflows?'+new URLSearchParams({limit:String(query.limit),...(query.cwd?{cwd:query.cwd}:{})})));
+  });
+  app.get('/api/workflows/:id',async(request,reply)=>{
+    const {id}=z.object({id:z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/)}).strict().parse(request.params);
+    z.object({}).strict().parse(request.query);
+    return respond(reply,()=>client.managementRequest('/api/workflows/'+encodeURIComponent(id)));
+  });
   const accountService=z.enum(['codex','agy','claude','deepseek','hermes','codex-relay','claude-profile']);
   app.get('/api/local-console/accounts/:service',async(request,reply)=>{
     const {service}=z.object({service:accountService}).strict().parse(request.params);
@@ -228,7 +358,7 @@ export function registerLocalConsole(app:FastifyInstance,client=new LocalConsole
     const id=z.string().trim().min(1).max(500),planId=z.string().uuid();
     let schema:z.ZodTypeAny;
     if(service==='codex')schema=action==='switch-preview'?z.object({id}).strict():action==='switch'?z.object({id,planId,accountId:z.string().optional(),target:z.string().optional()}).strict():z.never();
-    else if(service==='agy')schema=action==='refresh'?z.object({}).strict():action==='history'?z.object({accountId:id,days:z.number().int().min(1).max(90).optional()}).strict():action==='import'?z.object({source:z.enum(['tools','current']),accountIds:z.array(id).max(500).optional()}).strict():action==='switch-preview'?z.object({accountId:id,target:z.enum(['cli','acp'])}).strict():action==='switch'?z.object({accountId:id,target:z.enum(['cli','acp']),planId,id:z.string().optional()}).strict():z.never();
+    else if(service==='agy')schema=action==='refresh'?z.object({}).strict():action==='history'?z.object({accountId:id,days:z.number().int().min(1).max(90).optional()}).strict():action==='import'?z.object({source:z.enum(['tools','current']),accountIds:z.array(id).max(500).optional()}).strict():action==='switch-preview'?z.object({accountId:id,target:z.enum(['cli','desktop','acp'])}).strict():action==='switch'?z.object({accountId:id,target:z.enum(['cli','desktop','acp']),planId,id:z.string().optional()}).strict():action==='isolation'?z.object({enabled:z.boolean(),systemModels:z.array(z.string().trim().regex(/^[\w.-]+$/)).max(200)}).strict():z.never();
     else if(service==='claude'){
       const profiles=z.object({id:id.optional(),name:z.string().max(200),baseUrl:z.string().max(2000),authType:z.enum(['authToken','apiKey']),apiKey:z.string().max(8192),model:z.string().max(256),modelRoles:z.object({sonnet:z.string().max(256).optional(),opus:z.string().max(256).optional(),haiku:z.string().max(256).optional()}).strict().optional()}).strict();
       schema=action==='switch-preview'?z.object({id}).strict():action==='switch'?z.object({id,planId,accountId:z.string().optional(),target:z.string().optional()}).strict():action==='select'?z.object({id}).strict():action==='import-current'?z.object({name:z.string().max(200)}).strict():action==='import'?z.object({name:z.string().max(200),json:z.string().min(1).max(128*1024)}).strict():action==='refresh'?z.object({id:id.optional()}).strict():action==='save-profile'?profiles:action==='import-cc-switch'?z.object({id,name:z.string().max(200).optional()}).strict():z.never();

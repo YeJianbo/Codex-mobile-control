@@ -16,6 +16,9 @@ function fixture(t,terminate){
   };
   const manager=new AgentSessions(store,{publish:e=>events.push(e)},launch,undefined,terminate,fixtureExecutable);
   manager.models=async()=>[{model:'claude::default'},{model:'antigravity::default'}];
+  // Permission/streaming fixtures own their catalog; discovery now validates
+  // through the per-harness source instead of the global models() snapshot.
+  manager.modelsForAgent=async()=>manager.models();
   const wait=async fn=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,5));}assert.ok(fn(),'Fixture condition did not settle');};
   const settle=()=>wait(()=>threads.every(row=>!manager.owns(row.id)));
   const start=(extra={})=>manager.handle({type:'thread.start',model:'claude::default',permission:'ask',initialText:'fixture',...extra});
@@ -30,6 +33,15 @@ test('AGY rejects ask and omitted permissions before creating any visible task',
   assert.equal(f.threads.length,0);assert.equal(f.runs.length,0);assert.deepEqual(f.events,[]);
   await f.start({model:'antigravity::default',permission:'auto'});assert.ok(f.runs[0].args.includes('accept-edits'));assert.ok(!f.runs[0].args.includes('--dangerously-skip-permissions'));
   f.runs[0].child.line({event:'result',result:{status:'SUCCESS',response:'fixture complete'}});f.runs[0].child.finish();await f.settle();
+});
+
+test('explicit AGY delegation adds the bridge through session-only settings',async t=>{
+  const f=fixture(t);
+  await f.start({model:'antigravity::default',subagentPolicy:{version:1,approval:'full',source:'delegation-default',readOnly:false,writablePaths:null}});
+  const run=f.runs[0],settings=JSON.parse(run.args[run.args.indexOf('--settings')+1]);
+  assert.ok(run.args.includes('--dangerously-skip-permissions'));
+  assert.equal(settings.mcpServers['codex-mobile-control-subagents'].env.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID,f.threads[0].id);
+  run.child.line({event:'result',result:{status:'SUCCESS',response:'done'}});run.child.finish();await f.settle();
 });
 
 test('Claude maps each explicit permission and structured stdin without reading configuration',async t=>{
@@ -70,6 +82,7 @@ test('Claude partial text, repeated assistant snapshots and final records do not
 test('Claude resume after manager recreation retains session and selected effort',async t=>{
   const f=fixture(t);await f.start({effort:'high'});const id=f.threads[0].id;f.complete(f.runs[0],'persisted-fixture');await f.settle();
   const resumed=new AgentSessions(f.store,{publish:e=>f.events.push(e)},(...args)=>{const original=f.manager.launch;return original(...args);},undefined,undefined,fixtureExecutable);resumed.models=f.manager.models;
+  resumed.modelsForAgent=async()=>resumed.models();
   await resumed.handle({type:'turn.start',threadId:id,permission:'ask',text:'continue'});const run=f.runs[1];assert.equal(run.args[run.args.indexOf('--resume')+1],'persisted-fixture');assert.equal(run.args[run.args.indexOf('--effort')+1],'high');
   f.complete(run);await f.wait(()=>!resumed.owns(id));assert.equal(f.metadata.get(id).effort,'high');
 });

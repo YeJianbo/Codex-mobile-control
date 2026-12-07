@@ -81,7 +81,7 @@ class NativeSideChatUiTest {
         gateway=GatewayClient(server.url("/").toString().trimEnd('/'),"fixture")
         ui.setContent{
             val scope=rememberCoroutineScope()
-            val manager=remember{NativeSideChats(scope){gateway}.also{sessions.set(it)}}
+            val manager=remember{NativeSideChats(scope,{ConnectionStore(ui.activity)},{"side-ui-test:$it"}){gateway}.also{sessions.set(it)}}
             val controller=manager.current
             val theme=NativeBuiltinThemes.liquid.resolve(dark.value)
             NativeThemeProvider(theme,theme.palette.material(dark.value)){

@@ -18,6 +18,8 @@ import org.json.JSONObject
 import org.junit.*
 import org.junit.runner.RunWith
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class NotificationFlowTest {
@@ -26,21 +28,45 @@ class NotificationFlowTest {
     private lateinit var server:MockWebServer
     private lateinit var manager:NotificationManager
     private val sockets=CopyOnWriteArrayList<WebSocket>()
+    private val pendingApprovalIds=CopyOnWriteArraySet<String>()
+    private val activeSocketCount=AtomicInteger(0)
+    private val maxConcurrentSocketCount=AtomicInteger(0)
     @Volatile private var history=JSONArray()
 
     @Before fun start(){
+        ProcessGatewayCoordinator.resetForTest()
         context=ApplicationProvider.getApplicationContext()
         manager=context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancelAll()
+        pendingApprovalIds.clear()
+        activeSocketCount.set(0)
+        maxConcurrentSocketCount.set(0)
         context.getSharedPreferences("native",Context.MODE_PRIVATE).edit().putBoolean("notify.background",true).remove("notify.seen").commit()
         server=MockWebServer().apply{
             dispatcher=object:Dispatcher(){override fun dispatch(request:RecordedRequest):MockResponse {
                 val path=request.requestUrl?.encodedPath.orEmpty()
                 if(path=="/ws")return MockResponse().withWebSocketUpgrade(object:WebSocketListener(){
-                    override fun onOpen(webSocket:WebSocket,response:Response){sockets.add(webSocket)}
+                    override fun onOpen(webSocket:WebSocket,response:Response){
+                        sockets.add(webSocket)
+                        val active=activeSocketCount.incrementAndGet()
+                        maxConcurrentSocketCount.updateAndGet{prev->maxOf(prev,active)}
+                    }
                     override fun onClosing(webSocket:WebSocket,code:Int,reason:String){webSocket.close(code,reason)}
+                    override fun onClosed(webSocket:WebSocket,code:Int,reason:String){activeSocketCount.updateAndGet{if(it>0)it-1 else 0}}
+                    override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){activeSocketCount.updateAndGet{if(it>0)it-1 else 0}}
                 })
                 val body=when(path){
+                    "/health"->JSONObject().put("ok",true).put("version","0.6.192").put("protocolVersion",1).put("minAndroidProtocolVersion",1)
+                        .put("capabilities",JSONArray(listOf("focused-thread-stream","mobile-live-activity-details","ws-bearer-auth")))
+                    "/api/models"->JSONObject().put("models",JSONArray().put(JSONObject().put("model","gpt-6-astra").put("displayName","Astra").put("supportedReasoningEfforts",JSONArray())))
+                        .put("backends",JSONArray().put(JSONObject().put("agent","codex").put("available",true).put("installed",true)))
+                        .put("pending",JSONArray())
+                    "/api/settings/remote-approval"->JSONObject().put("desktopAutoApprove",false)
+                    "/api/approvals"->JSONObject().put("approvals",JSONArray().apply{
+                        for(approvalId in pendingApprovalIds){
+                            put(JSONObject().put("id",approvalId).put("threadId","t").put("status","pending"))
+                        }
+                    })
                     "/api/threads"->JSONObject().put("threads",JSONArray().put(JSONObject().put("id","t").put("title","完善统计信息").put("status","completed")))
                     "/api/threads/t/events"->JSONObject().put("events",history).put("status","completed")
                     else->JSONObject()
@@ -54,14 +80,26 @@ class NotificationFlowTest {
 
     @After fun stop(){
         context.stopService(Intent(context,NotificationMonitorService::class.java))
+        ProcessGatewayCoordinator.resetForTest()
         context.getSharedPreferences("native",Context.MODE_PRIVATE).edit().putBoolean("notify.background",false).remove("notify.seen").commit()
         context.getSharedPreferences("connection",Context.MODE_PRIVATE).edit().clear().commit()
         manager.cancelAll()
+        pendingApprovalIds.clear()
         sockets.forEach{it.close(1000,"test complete")}
         server.shutdown()
     }
 
-    private fun event(type:String,id:String,text:String="",status:String="",replay:Boolean=false)=JSONObject().put("type",type).put("threadId","t").put("eventId",id).put("text",text).put("status",status).put("replayed",replay)
+    private fun event(type:String,id:String,text:String="",status:String="",replay:Boolean=false):JSONObject {
+        val payload=JSONObject().put("type",type).put("threadId","t").put("eventId",id).put("text",text).put("status",status).put("replayed",replay)
+        if(type=="approval.requested"){
+            pendingApprovalIds.add(id)
+            payload.put("approvalId",id).put("approvalType","command").put("title",text.ifBlank{"需要确认"})
+        }else if(type=="approval.resolved"){
+            pendingApprovalIds.remove(id)
+            payload.put("approvalId",id)
+        }
+        return payload
+    }
     private fun send(event:JSONObject){Assert.assertTrue(sockets.last().send(event.toString()))}
     private fun notices()=manager.activeNotifications.filter{it.tag?.startsWith("task:")==true}
 
@@ -103,7 +141,9 @@ class NotificationFlowTest {
         Assert.assertTrue("容量错误只在页面提醒",notices().isEmpty())
         send(event("user.message","next-start","普通任务"))
         send(event("message.delta","next-answer","已完成。"))
-        send(event("turn.completed","next-done",status="completed"))
+        val nextDone=event("turn.completed","next-done",status="completed")
+        history=JSONArray().put(event("user.message","next-start","普通任务")).put(event("message.delta","next-answer","已完成。")).put(nextDone)
+        send(nextDone)
         ui.waitUntil(10000){notices().singleOrNull()?.notification?.extras?.getString(Notification.EXTRA_TEXT)=="已完成。"}
     }
 
@@ -176,5 +216,34 @@ class NotificationFlowTest {
         send(event("turn.completed","barrier-done",status="interrupted"))
         ui.waitUntil(10000){notices().singleOrNull()?.notification?.extras?.getString(Notification.EXTRA_TITLE)?.startsWith("任务已中断")==true}
         Assert.assertEquals(1,notices().size)
+        Assert.assertTrue("单一后台监听在同一绑定上并发连接数不得超过 1",maxConcurrentSocketCount.get()<=1)
+    }
+
+    @Test fun foregroundAndBackgroundShareSingleEventSocketPerBinding(){
+        val viewModel=NativeViewModel(context)
+        val url=server.url("/").toString().trimEnd('/')
+        try{
+            NotificationHelper.setAppForeground(context,true)
+            ui.runOnUiThread{
+                viewModel.connect(url,"test")
+                context.startForegroundService(Intent(context,NotificationMonitorService::class.java))
+            }
+            ui.waitUntil(10000){viewModel.state.connected && sockets.isNotEmpty()}
+            // Switch UI to background while NotificationMonitorService remains active; only 1 socket should exist.
+            ui.runOnUiThread{
+                NotificationHelper.setAppForeground(context,false)
+                viewModel.setForeground(false)
+            }
+            val done=event("turn.completed","shared-done",status="completed")
+            history=JSONArray().put(event("user.message","shared-q","问题")).put(event("message.delta","shared-a","共享连接已投递。")).put(done)
+            send(event("user.message","shared-q","问题"))
+            send(done)
+            ui.waitUntil(10000){notices().singleOrNull()?.notification?.extras?.getString(Notification.EXTRA_TEXT)=="共享连接已投递。"}
+            Assert.assertEquals(1,activeSocketCount.get())
+            Assert.assertEquals(1,maxConcurrentSocketCount.get())
+        }finally{
+            NotificationHelper.setAppForeground(context,false)
+            ui.runOnUiThread{viewModel.disconnect()}
+        }
     }
 }

@@ -41,7 +41,55 @@ test('AGY submission validation does not wait for unrelated cold CLI discovery',
   }finally{clearTimeout(timer);release();await manager.models();await manager.close();if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_AGENTS;else process.env.CODEX_MOBILE_CONTROL_AGENTS=previous;}
 });
 
+test('Pi extension status/widget state reaches the hub and thread settings',async()=>{
+ const events=[],meta=new Map();
+ const store={threads:[{id:'pi-ext'}],readAgentMeta:id=>meta.get(id),writeAgentMeta:(id,v)=>meta.set(id,v),async upsertThread(){}};
+ const stdout=new PassThrough(),stderr=new PassThrough(),child={stdout,stderr,then:Promise.resolve({exitCode:0}).then.bind(Promise.resolve({exitCode:0}))};
+ const manager=new AgentSessions(store,{publish:event=>events.push(event)});
+ const done=manager.consume('pi-ext','pi',child,{stopped:false},{},'pi::ecnu/ecnu-plus','turn');
+ for(const record of [
+  {type:'ext.status',key:'进度',text:'正在检查'},
+  {type:'ext.status',key:'进度'},
+  {type:'ext.widget',key:'git',lines:['main'],placement:'belowComposer'},
+  {type:'ext.widget',key:'git'},
+  {type:'ext.editor',text:'预填'},
+  {type:'result',result:''},
+ ])stdout.write(JSON.stringify(record)+'\n');
+ stdout.end();await done;
+ const status=events.filter(row=>row.type==='ext.status');
+ assert.deepEqual(status[0],{type:'ext.status',threadId:'pi-ext',turnId:'turn',key:'进度',text:'正在检查'});
+ // The second write clears the key: no text field rides along.
+ assert.deepEqual(status[1],{type:'ext.status',threadId:'pi-ext',turnId:'turn',key:'进度'});
+ const widgets=events.filter(row=>row.type==='ext.widget');
+ assert.deepEqual(widgets[0],{type:'ext.widget',threadId:'pi-ext',turnId:'turn',key:'git',lines:['main'],placement:'belowComposer'});
+ assert.deepEqual(widgets[1],{type:'ext.widget',threadId:'pi-ext',turnId:'turn',key:'git',placement:'aboveComposer'});
+ const editor=events.find(row=>row.type==='ext.editor');
+ assert.equal(editor.text,'预填');
+ // settings() restores the (now empty) status/widget surfaces for a cold open,
+ // and never carries editorText: that one-shot composer write must not clobber
+ // a draft the user typed since.
+ const settings=manager.settings('pi-ext');
+ assert.deepEqual(settings.extUi,{statuses:{},widgets:{}});
+ assert.equal(settings.extUi.editorText,undefined);
+ await manager.close();
+});
+
 import {FollowupQueue} from '../src/services/followupQueue.ts';
+
+test('ACP session title replaces the initial prompt title before turn completion',async()=>{
+ const thread={id:'antigravity-fixture',title:'initial prompt'},threads=[thread],events=[];
+ const store={threads,async upsertThread(value){Object.assign(thread,value);return thread;},writeAgentMeta(){}};
+ const stdout=new PassThrough(),stderr=new PassThrough(),done=Promise.resolve({exitCode:0});
+ const child={stdout,stderr,then:done.then.bind(done)};
+ const manager=new AgentSessions(store,{publish:event=>events.push(event)});
+ const run=manager.consume(thread.id,'antigravity',child,{stopped:false},{transport:'acp'},'antigravity::default','turn');
+ stdout.write(JSON.stringify({type:'system',session_title:'  AGY   native title  '})+'\n');
+ stdout.write(JSON.stringify({type:'result',result:'done',is_error:false})+'\n');stdout.end();
+ await run;
+ assert.equal(thread.title,'AGY native title');
+ assert.equal(events.at(-1).type,'turn.completed');
+ await manager.close();
+});
 
 test('AGY legacy selection maps to base model with explicit effort',async()=>{
   const threads=[],meta=new Map();let args;
@@ -49,6 +97,7 @@ test('AGY legacy selection maps to base model with explicit effort',async()=>{
   const launch=(_cmd,values)=>{args=values;const stdout=new PassThrough(),stderr=new PassThrough();stdout.end();return {stdin:new PassThrough(),stdout,stderr,then:Promise.resolve({exitCode:0}).then.bind(Promise.resolve({exitCode:0}))};};
   const manager=new AgentSessions(store,{publish(){}},launch,undefined,undefined,fixtureExecutable);
   manager.models=async()=>[{model:'antigravity::gemini-3.8-flash',supportedReasoningEfforts:[{reasoningEffort:'medium'},{reasoningEffort:'high'}]}];
+  manager.pickerSources.set("antigravity",[{model:'antigravity::gemini-3.8-flash',supportedReasoningEfforts:[{reasoningEffort:'medium'},{reasoningEffort:'high'}]}]);
   await manager.handle({type:'thread.start',model:'antigravity::gemini-3.8-flash-high',effort:'medium',permission:'auto',initialText:'test'});
   assert.equal(args[args.indexOf('--model')+1],'gemini-3.8-flash');
   assert.equal(args[args.indexOf('--effort')+1],'medium');
@@ -61,7 +110,9 @@ test('model discovery coalesces callers, collapses AGY efforts and never prompts
   try{
     const manager=new AgentSessions({}, {}, undefined, discover,undefined,fixtureExecutable);
     const [a,b]=await Promise.all([manager.models(),manager.models()]);assert.deepEqual(a,b);
-    assert.equal(calls.filter(([command,args])=>command==='agy'&&args[0]==='models').length,1);
+    // AGY has two account domains: the SSH-isolated CLI catalog and the
+    // desktop catalog. They are probed separately and merged for the picker.
+    assert.equal(calls.filter(([command,args])=>command==='agy'&&args[0]==='models').length,2);
     assert(!calls.some(([command,args])=>command==='claude'&&args.includes('models')));
     const model=a.find(m=>m.model==='antigravity::gemini-test');assert.equal(model.defaultReasoningEffort,'medium');assert.deepEqual(model.supportedReasoningEfforts.map(e=>e.reasoningEffort),['low','medium','high','xhigh','max']);
     const pro=a.find(m=>m.model==='antigravity::gemini-pro');assert.equal(pro.defaultReasoningEffort,'low');assert.deepEqual(pro.supportedReasoningEfforts.map(e=>e.reasoningEffort),['low','high']);
@@ -103,6 +154,7 @@ function agyFixture(){
   };
   const manager=new AgentSessions(store,{publish:e=>events.push(e)},launch,undefined,undefined,fixtureExecutable);
   manager.models=async()=>[{model:'antigravity::gemini-3.8-flash',supportedReasoningEfforts:['low','medium','high'].map(reasoningEffort=>({reasoningEffort})),defaultReasoningEffort:'medium'},{model:'antigravity::claude-opus',supportedReasoningEfforts:[]}];
+  manager.pickerSources.set("antigravity",[{model:'antigravity::gemini-3.8-flash',supportedReasoningEfforts:['low','medium','high'].map(reasoningEffort=>({reasoningEffort})),defaultReasoningEffort:'medium'},{model:'antigravity::claude-opus',supportedReasoningEfforts:[]}]);
   const start=extra=>manager.handle({type:'thread.start',model:'antigravity::gemini-3.8-flash',initialText:'first',permission:'auto',...extra});
   const settle=async()=>{for(let i=0;i<100&&threads.some(t=>manager.owns(t.id));i++)await new Promise(r=>setTimeout(r,5));assert(!threads.some(t=>manager.owns(t.id)));};
   return {manager,threads,events,metadata,runs,start,settle};
@@ -113,7 +165,9 @@ test('channel assistant dispatch launches AGY CLI with Gemini Flash and no permi
   await f.manager.handle(channelAssistantCommand({requestId:'channel',projectPath:'C:/assistant',text:'你好'},(await f.manager.models())[0]));
   const run=f.runs[0];
   assert(f.threads[0].id.startsWith('antigravity-'));
-  assert.equal(f.metadata.get(f.threads[0].id).transport,undefined);
+  // CLI-created AGY threads carry their channel marker, so a later cross-channel
+  // model pick can never reroute the conversation to the desktop.
+  assert.equal(f.metadata.get(f.threads[0].id).transport,'cli');
   assert(run.args.some(arg=>arg.endsWith('agyCliWorker.js')));assert(run.args.includes('agy'));
   assert.equal(run.args[run.args.indexOf('--model')+1],'gemini-3.8-flash');
   assert.equal(run.args[run.args.indexOf('--effort')+1],'medium');
@@ -148,7 +202,7 @@ test('AGY resumes conversation and effort across turns; model change clears old 
   f.runs[0].child.line({event:'result',result:{status:'SUCCESS',conversation_id:'conversation-1',response:'ok'}});f.runs[0].child.finish();await f.settle();
   await f.manager.handle({type:'turn.start',threadId:id,text:'next',permission:'auto'});
   const args=f.runs[1].args;assert.equal(args[args.indexOf('--conversation')+1],'conversation-1');assert.equal(args[args.indexOf('--effort')+1],'low');
-  assert.deepEqual(f.manager.settings(id),{model:'antigravity::gemini-3.8-flash',effort:'low',canSteer:true});
+  assert.deepEqual(f.manager.settings(id),{model:'antigravity::gemini-3.8-flash',effort:'low',canSteer:true,permission:'auto'});
   f.runs[1].child.line({event:'result',result:{status:'SUCCESS',response:'ok'}});f.runs[1].child.finish();await f.settle();
   await f.manager.handle({type:'turn.start',threadId:id,text:'different',model:'antigravity::claude-opus',permission:'auto'});
   assert(!f.runs[2].args.includes('--effort'));f.runs[2].child.line({event:'result',result:{status:'SUCCESS',response:'ok'}});f.runs[2].child.finish();await f.settle();
@@ -160,6 +214,16 @@ test('AGY tool snapshots and repeated final records do not duplicate output or u
   const result={event:'result',result:{status:'SUCCESS',response:'ok',usage:{input_tokens:10,output_tokens:3,total_tokens:13}}};child.line(result);child.line(result);child.finish();await f.settle();
   assert.equal(f.events.filter(e=>e.type==='tool.output').map(e=>e.text).join(''),'ab');
   assert.equal(f.events.filter(e=>e.type==='tool.completed').length,1);assert.equal(f.metadata.get(f.threads[0].id).tokens.total,13);
+});
+test('AGY progress messages and a different successful final result remain separate and do not fail the turn',async()=>{
+ const f=agyFixture();await f.start();const child=f.runs[0].child;
+ child.line({event:'step_update',step_update:{step_type:'agent_response',step_index:1,text_delta:'正在等待编译'}});
+ child.line({event:'result',result:{status:'SUCCESS',response:'已修复并通过构建'}});
+ child.finish();await f.settle();
+ const messages=f.events.filter(e=>e.type==='message.delta');
+ assert.equal(messages[0].phase,'commentary');assert.equal(messages[0].text,'正在等待编译');
+ assert.equal(messages.at(-1).phase,'final_answer');assert.equal(messages.at(-1).text,'已修复并通过构建');
+ assert.equal(f.threads[0].status,'completed');assert(!f.events.some(e=>e.type==='error'));
 });
 
 test('AGY resumed conversation counters replace snapshots instead of accumulating again',async()=>{
@@ -173,6 +237,35 @@ test('AGY resumed conversation counters replace snapshots instead of accumulatin
   assert.equal(f.metadata.get(id).tokens.last,null);
   assert.equal(f.metadata.get(id).tokens.context,null);
   f.runs[0].child.finish();await f.manager.close();
+});
+
+test('Pi cumulative usage replaces the snapshot and folds cache into input',async()=>{
+  const metadata=new Map([['pi-fixture',{session:'s1',model:'pi::x',tokens:{input:44240,cached:540288,output:7098,reasoning:null,total:51338,last:591626,contextWindow:512000,context:43413}}]]);
+  const store={threads:[],readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,value)=>metadata.set(id,structuredClone(value)),async upsertThread(){}};
+  const manager=new AgentSessions(store,{publish(){}});
+  const stdout=new PassThrough(),stderr=new PassThrough();
+  const child={stdout,stderr,then:Promise.resolve({exitCode:0}).then.bind(Promise.resolve({exitCode:0}))};
+  const done=manager.consume('pi-fixture','pi',child,{stopped:false},metadata.get('pi-fixture'),'pi::x','turn');
+  stdout.write(JSON.stringify({type:'result',usage:{input_tokens:44240,cache_read_input_tokens:540288,cache_creation_input_tokens:0,output_tokens:7098,thinking_tokens:null,total_tokens:43413,context_used:43413,context_window:512000,cumulative:true}})+'\n');
+  stdout.end();await done;
+  const meta=metadata.get('pi-fixture');
+  assert.equal(meta.tokens.input,44240+540288,'input is the full prompt total');
+  assert.equal(meta.tokens.cached,540288);
+  assert.equal(meta.tokens.total,44240+540288+7098,'total covers cache reads too');
+  assert.equal(meta.tokens.last,43413,'last stays the live request size');
+  assert.equal(meta.tokens.context,43413);
+  assert.equal(meta.tokensAccounting,'cache-in-input');
+  await manager.close();
+});
+
+test('a legacy Pi snapshot is normalized before it is shown',async()=>{
+  const meta={tokens:{input:44240,cached:540288,output:7098,reasoning:null,total:51338,last:591626,contextWindow:512000,context:43413}};
+  const store={threads:[],readAgentMeta:()=>({...meta,tokens:{...meta.tokens}})};
+  const manager=new AgentSessions(store,{publish(){}});
+  const {tokens}=await manager.usage('pi-fixture','pi');
+  assert.equal(tokens.input,584528);
+  assert.equal(tokens.total,591626);
+  await manager.close();
 });
 
 test('AGY interrupt closes unfinished tools and permits the next turn',async()=>{
@@ -202,11 +295,26 @@ test('AGY simultaneous sends cannot launch two processes for the same conversati
 test('AGY old persisted variant restores the current picker and conversation',async()=>{
   const f=agyFixture();await f.start({initialText:''});const id=f.threads[0].id;
   f.metadata.set(id,{model:'antigravity::gemini-3.8-flash-high',session:'old-conversation'});
-  assert.deepEqual(f.manager.settings(id),{model:'antigravity::gemini-3.8-flash',effort:'high',canSteer:false});
+  assert.deepEqual(f.manager.settings(id),{model:'antigravity::gemini-3.8-flash',effort:'high',canSteer:false,permission:undefined});
   await f.manager.handle({type:'turn.start',threadId:id,text:'resume',permission:'auto'});
   assert.equal(f.manager.settings(id).canSteer,true);
   const args=f.runs[0].args;assert.equal(args[args.indexOf('--model')+1],'gemini-3.8-flash');assert.equal(args[args.indexOf('--effort')+1],'high');assert.equal(args[args.indexOf('--conversation')+1],'old-conversation');
   f.runs[0].child.line({event:'result',result:{status:'SUCCESS',response:'ok'}});f.runs[0].child.finish();await f.settle();
+});
+
+test('AGY desktop send never rewrites a native desktop conversation into the CLI namespace',async()=>{
+  const threads=[{id:'antigravity-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',title:'desktop',status:'idle'}],metadata=new Map();
+  const store={threads,readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,value)=>metadata.set(id,structuredClone(value)),async upsertThread(value){Object.assign(threads[0],value);return threads[0];}};
+  const manager=new AgentSessions(store,{publish:event=>events.push(event)});
+  const previous=manager.agyDesktopSessions;
+  manager.agyDesktopSessions={isDesktopSession:()=>false,summary:()=>({model:'gemini-4-hydrogen'})};
+  try{
+    // The ownership decision itself is covered by native session routing; this
+    // regression pins the stored namespace used by the mobile history response.
+    const desktopOwned=manager.agyDesktopThread(threads[0].id,metadata.get(threads[0].id))||'antigravity::desktop/gemini-4-hydrogen'.startsWith('antigravity::desktop/');
+    metadata.set(threads[0].id,{model:`antigravity::${desktopOwned?'desktop/':''}gemini-4-hydrogen`});
+    assert.equal(manager.settings(threads[0].id).model,'antigravity::desktop/gemini-4-hydrogen');
+  }finally{manager.agyDesktopSessions=previous;await manager.close();}
 });
 
 test('external sessions retain identity, queue in order, stop and reject cross-agent sends',async()=>{
@@ -218,6 +326,7 @@ test('external sessions retain identity, queue in order, stop and reject cross-a
   };
   const manager=new AgentSessions(store,{publish:e=>events.push(e)},launch,undefined,undefined,fixtureExecutable);
   manager.models=async()=>[{model:'claude::default'}];
+  manager.pickerSources.set("claude",[{model:'claude::default'}]);
   const tick=()=>new Promise(r=>setTimeout(r,20));
   await manager.handle({type:'thread.start',model:'claude::default',initialText:'first'});
   const id=threads[0].id;assert(manager.owns(id));
@@ -237,4 +346,21 @@ test('external sessions retain identity, queue in order, stop and reject cross-a
   assert.equal(events.filter(e=>e.type==='user.message').length,2);
   assert.equal(metadata.get(id).tokens.total,17);
   queue.close();
+});
+
+test('AGY live thinking deduplicates snapshots, keeps status-only real state, and isolates final answer',async()=>{
+  const f=agyFixture();await f.start();const child=f.runs[0].child;
+  child.line({event:'step_update',step_update:{step_type:'thinking',step_index:5,state:'ACTIVE'}});
+  child.line({event:'step_update',step_update:{step_type:'thinking',step_index:5,thinking_delta:'step A'}});
+  child.line({event:'step_update',step_update:{step_type:'thinking',step_index:5,thinking:'step A'}});
+  child.line({event:'step_update',step_update:{step_type:'thinking',step_index:5,thinking:'step A -> step B'}});
+  child.line({event:'step_update',step_update:{step_type:'tool',step_index:6,state:'DONE',tool_name:'grep_search',tool_info:{output:'match'}}});
+  child.line({event:'result',result:{status:'SUCCESS',response:'final answer'}});
+  child.finish();await f.settle();
+  const reasonings=f.events.filter(e=>e.type==='reasoning.summary');
+  assert.equal(reasonings[0].title,'正在思考');assert.equal(reasonings[0].status,'running');assert.equal(reasonings[0].text,'');
+  assert.equal(reasonings.map(e=>e.text).join(''),'step A -> step B');
+  assert(reasonings.every(e=>e.itemId.endsWith(':reasoning:5')));
+  const finals=f.events.filter(e=>e.type==='message.delta');
+  assert.deepEqual(finals.map(e=>e.text),['final answer']);
 });

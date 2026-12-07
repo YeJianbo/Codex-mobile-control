@@ -21,8 +21,16 @@ function tokens(value){
 function toolCategory(name){
   if(/^(write|edit|multiedit|apply_patch)$/.test(name))return 'write';
   if(/^(read|glob|grep|list|webfetch|websearch|codesearch|lsp)$/.test(name))return 'read';
-  if(name==='bash')return 'command';
+  if(name==='bash'||name==='shell')return 'command';
   return classifyTool(name);
+}
+
+// V2 keeps content in the message, or in session_part after content extraction.
+// Callers project only the metering/tool fields they need from this relation.
+export function openCodeV2ContentSql(tables){
+  const inline=`SELECT m.id message_id,m.session_id,m.time_created,m.time_updated,p.key ordinal,p.value data
+    FROM session_message m,json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,'$.content') p`;
+  return tables.has('session_part')?inline+` UNION ALL SELECT message_id,session_id,time_created,time_updated,ordinal,data FROM session_part WHERE json_valid(data)`:inline;
 }
 
 export function readOpenCodeUsage(home){
@@ -33,24 +41,25 @@ export function readOpenCodeUsage(home){
   try{
     db.exec('PRAGMA query_only=ON;PRAGMA busy_timeout=1000;BEGIN');
     const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
-    if(!['session','message','part'].every(name=>tables.has(name)))throw new Error('OpenCode 统计数据库格式不受支持');
-    const sessions=new Map(db.prepare('SELECT id,time_created FROM session').all().map(row=>[row.id,row]));
+    const legacy=['session','message','part'].every(name=>tables.has(name)),v2=['session_v2','session_message'].every(name=>tables.has(name));
+    if(!legacy&&!v2)throw new Error('OpenCode 统计数据库格式不受支持');
+    const sessions=new Map([...(legacy?db.prepare('SELECT id,time_created FROM session').all():[]),...(v2?db.prepare('SELECT id,time_created FROM session_v2').all():[])].map(row=>[row.id,row]));
     // Project only metering fields; prompt bodies, tool input and tool output never leave SQLite.
-    const messages=db.prepare(`SELECT id,session_id,time_created,
+    const messages=legacy?db.prepare(`SELECT id,session_id,time_created,
       json_extract(data,'$.role') role,json_extract(data,'$.parentID') parent_id,
       json_extract(data,'$.time.created') created,json_extract(data,'$.time.completed') completed,
       json_extract(data,'$.modelID') model,json_extract(data,'$.providerID') provider,
       json_extract(data,'$.tokens') tokens,json_extract(data,'$.cost') cost,
       json_extract(data,'$.finish') finish,json_type(data,'$.error') error
-      FROM message WHERE json_valid(data) ORDER BY time_created,id`).all();
+      FROM message WHERE json_valid(data) ORDER BY time_created,id`).all():[];
     const byMessage=new Map(messages.map(row=>[row.id,row]));
-    const parts=db.prepare(`SELECT id,message_id,session_id,time_created,time_updated,
+    const parts=legacy?db.prepare(`SELECT id,message_id,session_id,time_created,time_updated,
       json_extract(data,'$.type') type,json_extract(data,'$.tokens') tokens,
       json_extract(data,'$.cost') cost,json_extract(data,'$.tool') tool,
       json_extract(data,'$.time.start') start,json_extract(data,'$.time.end') end,
       json_extract(data,'$.state.time.start') tool_start,json_extract(data,'$.state.time.end') tool_end
       FROM part WHERE json_valid(data) AND json_extract(data,'$.type') IN ('step-start','step-finish','tool','text','reasoning')
-      ORDER BY time_created,id`).all();
+      ORDER BY time_created,id`).all():[];
     const rows=[],events=new Map(),steps=new Map(),stepStarts=new Map(),responseParts=new Map();
     const event=(kind,sessionId,at,extra={})=>{
       if(!time(at))return;
@@ -119,42 +128,114 @@ export function readOpenCodeUsage(home){
           ...usage,durationMs,firstOutputMs:first(),firstTextMs:first('text'),requests:1,turns:firstTurn?1:0,cost:{usd,basis:usd===null?'unknown':'native_estimate'}});
       }
     }
-    return {rows,events:[...events.values()],coverage:{...coverage,available:true,stepRecords,messageFallbacks,skippedInheritedMessages,failedMessages}};
+    let v2Records=0;
+    if(v2){
+      const metered=new Set(rows.map(row=>row.nativeMessageId)),v2Messages=new Map(),lastUsers=new Map(),seenTurns=new Set(),responseTimes=new Map();
+      const current=db.prepare(`SELECT id,session_id,type,seq,time_created,
+        json_extract(data,'$.time.created') created,json_extract(data,'$.time.completed') completed,json_extract(data,'$.time.streamed') streamed,
+        json_extract(data,'$.model.id') model,json_extract(data,'$.model.providerID') provider,json_extract(data,'$.model.variant') effort,
+        json_extract(data,'$.tokens') tokens,json_extract(data,'$.cost') cost,json_extract(data,'$.finish') finish,
+        json_extract(data,'$.error.type') error_code,json_extract(data,'$.error.status') status
+        FROM session_message WHERE json_valid(data) ORDER BY session_id,seq`).all();
+      for(const message of current){
+        message.created=time(message.created)||time(message.time_created);
+        message.inherited=message.created<sessions.get(message.session_id)?.time_created;
+        v2Messages.set(message.id,message);
+        if(message.inherited)continue;
+        event('activity',message.session_id,message.created);event('activity',message.session_id,message.completed);
+        if(message.type==='user')lastUsers.set(message.session_id,message.id);
+        message.parent=lastUsers.get(message.session_id);
+      }
+      const content=db.prepare(`SELECT message_id,session_id,ordinal,time_created,time_updated,
+        json_extract(data,'$.type') type,json_extract(data,'$.id') call_id,json_extract(data,'$.name') tool,
+        json_extract(data,'$.time.created') start,json_extract(data,'$.time.completed') end,
+        json_extract(data,'$.state.time.start') old_start,json_extract(data,'$.state.time.end') old_end
+        FROM (${openCodeV2ContentSql(tables)}) WHERE json_valid(data) AND json_extract(data,'$.type') IN ('tool','text','reasoning')`).iterate();
+      for(const part of content){
+        const message=v2Messages.get(part.message_id);
+        if(!message||message.inherited||metered.has(message.id))continue;
+        for(const at of [part.start,part.end,part.old_start,part.old_end])event('activity',part.session_id,at);
+        if(part.type==='tool'){
+          const name=label(part.tool)||'unknown';event('tool',part.session_id,time(part.start)||time(part.old_start)||message.created,{partId:'v2:'+part.message_id+':'+(part.call_id??part.ordinal),tool:name,category:toolCategory(name)});
+        }else if(time(part.start)){
+          if(!responseTimes.has(message.id))responseTimes.set(message.id,[]);
+          responseTimes.get(message.id).push({type:part.type,time:part.start});
+        }
+      }
+      for(const message of current){
+        if(message.inherited||message.type!=='assistant'||metered.has(message.id))continue;
+        let usage;try{usage=tokens(JSON.parse(message.tokens));}catch{}
+        const failed=message.finish==='error'||Boolean(message.error_code);
+        if(failed)failedMessages++;
+        if(!usage&&!failed)continue;
+        if(!failed&&!message.finish&&!time(message.completed)&&usage.input+usage.output===0&&!(amount(message.cost)>0))continue;
+        const started=message.created,ended=time(message.streamed)||time(message.completed),at=time(message.completed)||started;
+        if(!at)continue;
+        const durationMs=started&&ended&&ended>started?ended-started:null;
+        const first=type=>{
+          const moments=(responseTimes.get(message.id)||[]).filter(p=>(!type||p.type===type)&&p.time>=started&&p.time<=ended).map(p=>p.time);
+          return durationMs!==null&&moments.length?Math.min(...moments)-started:null;
+        };
+        const turn=message.parent?JSON.stringify([message.session_id,message.parent]):null,firstTurn=Boolean(turn&&!seenTurns.has(turn));
+        if(turn)seenTurns.add(turn);
+        rows.push({usageId:JSON.stringify(['opencode',file,message.session_id,message.id,'message']),nativeMessageId:message.id,measurement:'message',nativeVersion:2,
+          time:at,firstTime:started,sessionId:message.session_id,model:label(message.model)||'未知模型',provider:label(message.provider)||'未知供应商',
+          ...(message.effort?{effort:label(message.effort)}:{}),...(failed?{errorCode:label(message.error_code)||'provider_error',status:amount(message.status)}:{}),
+          ...(usage||{input:null,output:null,cacheRead:null,cacheWrite:null,reasoning:null,partialUsage:true}),
+          durationMs,firstOutputMs:first(),firstTextMs:first('text'),timingBasis:message.streamed?'native-stream':'native-recorded',requests:1,turns:firstTurn?1:0,
+          cost:{usd:amount(message.cost),basis:amount(message.cost)===null?'unknown':'native_estimate'}});
+        v2Records++;
+      }
+    }
+    rows.sort((a,b)=>a.time-b.time||a.usageId.localeCompare(b.usageId));
+    return {rows,events:[...events.values()],coverage:{...coverage,available:true,stepRecords,messageFallbacks,v2Records,skippedInheritedMessages,failedMessages}};
   }finally{db.close();}
 }
 
-export function openCodeActivitySummary(events,rows,{since,until},coverage){
-  const empty=()=>({activeMinutes:0,activeSessions:0,newSessions:0,input:0,cached:0,output:0,reasoning:0,reads:0,writes:0,commands:0,other:0});
-  const days=new Map(),minutes=new Set(),sessions=new Set(),tools=new Map();
-  const dayAt=at=>{const date=localDate(at);if(!days.has(date))days.set(date,{date,...empty(),minutes:new Set(),sessions:new Set()});return days.get(date);};
+const emptyActivity=()=>({activeMinutes:0,activeSessions:0,newSessions:0,input:0,cached:0,output:0,reasoning:0,reads:0,writes:0,commands:0,other:0});
+
+export function collectOpenCodeActivity(events){
+  const metrics=emptyActivity(),minutes=new Set(),sessions=new Set(),tools=new Map();
   for(const event of events){
-    if(event.time<since||event.time>until)continue;
-    const day=dayAt(event.time);
-    if(event.kind==='session')day.newSessions++;
+    if(event.kind==='session')metrics.newSessions++;
     if(event.kind==='activity'){
-      day.minutes.add(event.time);day.sessions.add(event.sessionId);minutes.add(event.time);sessions.add(event.sessionId);
+      minutes.add(event.time);sessions.add(event.sessionId);
     }
     if(event.kind==='tool'){
       const category=['read','write','command'].includes(event.category)?event.category:'other';
-      day[{read:'reads',write:'writes',command:'commands',other:'other'}[category]]++;
+      metrics[{read:'reads',write:'writes',command:'commands',other:'other'}[category]]++;
       const key=JSON.stringify([event.tool,category]),tool=tools.get(key)||{name:event.tool,category,count:0};tool.count++;tools.set(key,tool);
     }
   }
-  for(const row of rows){
-    if(row.time<since||row.time>until)continue;
-    const day=dayAt(row.time);day.input+=count(row.input);day.cached+=count(row.cacheRead);day.output+=count(row.output);day.reasoning+=count(row.reasoning);
+  return {date:events.length?localDate(events[0].time):null,metrics:{...metrics,activeMinutes:minutes.size,activeSessions:sessions.size},sessions,tools};
+}
+
+export function openCodeActivitySummary(activityDays,modelSeries,{since,until},coverage,scope){
+  const days=new Map(),sessions=new Set(),tools=new Map();
+  for(const item of activityDays){
+    if(!item.date)continue;
+    days.set(item.date,{date:item.date,...item.metrics});
+    for(const session of item.sessions)sessions.add(session);
+    for(const [key,row] of item.tools){
+      const tool=tools.get(key)||{...row,count:0};
+      tool.count+=row.count;tools.set(key,tool);
+    }
+  }
+  for(const row of modelSeries){
+    const day=days.get(row.date)||{date:row.date,...emptyActivity()};
+    day.input+=count(row.input);day.cached+=count(row.cacheRead);day.output+=count(row.output);day.reasoning+=count(row.reasoning);
+    days.set(row.date,day);
   }
   const series=[],start=new Date(since);start.setHours(0,0,0,0);
   for(const date=new Date(start);date.getTime()<=until;date.setDate(date.getDate()+1)){
-    const key=localDate(date.getTime()),day=days.get(key);
-    if(day){const {minutes,sessions,...item}=day;series.push({...item,activeMinutes:minutes.size,activeSessions:sessions.size});}
-    else series.push({date:key,...empty()});
+    const key=localDate(date.getTime());
+    series.push(days.get(key)||{date:key,...emptyActivity()});
   }
-  const totals=empty();
+  const totals=emptyActivity();
   for(const day of series)for(const field of Object.keys(totals))totals[field]+=day[field];
-  Object.assign(totals,{activeMinutes:minutes.size,activeSessions:sessions.size,activeDays:series.filter(row=>row.activeMinutes>0).length});
+  Object.assign(totals,{activeSessions:sessions.size,activeDays:series.filter(row=>row.activeMinutes>0).length});
   totals.toolCalls=totals.reads+totals.writes+totals.commands+totals.other;totals.totalTokens=totals.input+totals.output;
   return {source:'opencode',since,until,totals,series,tools:[...tools.values()].sort((a,b)=>b.count-a.count).slice(0,30),
-    scope:{source:'opencode-native-sqlite',sessions:new Set(events.map(row=>row.sessionId)).size,usageRecords:rows.length},coverage,
+    scope,coverage,
     activityDefinition:'原生消息、部件与工具时间点所在的分钟数（不是连续工作时长）',changeDefinition:'原生工具调用分类'};
 }

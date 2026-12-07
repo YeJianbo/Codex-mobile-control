@@ -1,12 +1,19 @@
-import type {FastifyInstance, FastifyReply} from 'fastify';
+import type {FastifyInstance, FastifyReply, FastifyRequest} from 'fastify';
+import {mkdirSync} from 'node:fs';
+import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {z} from 'zod';
-import {LocalConsoleClient, consoleStatistics} from './localConsole.js';
+import {LocalConsoleClient, consoleStatistics, mergeUsageParts, usageModelKey} from './localConsole.js';
+import {appHome} from './paths.js';
 import {creditBalance} from './usage.js';
 
 type Data=Record<string,any>;
 const sourceIds=['codex','agy','claude','zcode','grok','hermes','deepseek','opencode','pi','research'] as const;
+// Quota lanes are not token sources: ECNU's school balance has its own overview
+// source but no token accounting of its own.
+const quotaSourceIds=[...sourceIds,'ecnu'] as const;
 type Source=typeof sourceIds[number];
-const sourceNames:Record<Source,string>={codex:'Codex',agy:'Antigravity',claude:'Claude Code',zcode:'ZCode',grok:'Grok',hermes:'Hermes',deepseek:'DeepSeek',opencode:'OpenCode',pi:'Pi',research:'自动科研 Agent'};
+const sourceNames:Record<Source,string>={codex:'Codex',agy:'Antigravity',claude:'Claude Code',zcode:'ZCode',grok:'Grok',hermes:'Hermes',deepseek:'DeepSeek Harness',opencode:'OpenCode',pi:'Pi',research:'自动科研 Agent'};
 const object=(value:unknown):Data=>value&&typeof value==='object'&&!Array.isArray(value)?value as Data:{};
 const rows=(value:unknown,max=500):Data[]=>Array.isArray(value)?value.slice(0,max).map(object):[];
 const number=(value:unknown):number|null=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
@@ -21,6 +28,7 @@ const moment=z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?$/).refine(val
   return year!>=1970&&parsed.getFullYear()===year&&parsed.getMonth()===month!-1&&parsed.getDate()===date&&parsed.getHours()===hour&&parsed.getMinutes()===minute;
 },'时间无效');
 const rangeFields={range:z.enum(['today','yesterday','week','month','year','custom']).default('week'),from:moment.optional(),to:moment.optional()};
+const requestThreadId=z.string().min(1).max(300).regex(/^[a-zA-Z0-9_.:-]+$/);
 const validateBounds=(value:{range?:string;from?:string;to?:string},ctx:z.RefinementCtx)=>{
   if(value.range==='custom'){
     if(!value.from||!value.to)ctx.addIssue({code:'custom',message:'请选择开始与结束时间'});
@@ -36,7 +44,7 @@ const tokenQuery=z.object({...rangeFields,source:z.enum(['all',...sourceIds]).de
   if(value.source!=='codex'&&[value.model,value.tier,value.effort].some(item=>item!=='all'))ctx.addIssue({code:'custom',message:'模型、等级与推理强度筛选只适用于 Codex'});
 });
 const activityQuery=z.object({...rangeFields,view:z.enum(['activity','sessions','tools','skills','changes']).default('activity'),source:z.enum(['all',...sourceIds]).default('all')}).strict().superRefine(validateBounds);
-const speedQuery=z.object({...rangeFields,source:z.enum(['native','router']).default('native'),model:speedDimension.default('all'),provider:speedDimension.default('all')}).strict().superRefine((value,ctx)=>{
+const speedQuery=z.object({...rangeFields,source:z.enum(['native','router']).default('native'),model:speedDimension.default('all'),provider:speedDimension.default('all'),detail:z.literal('summary').optional()}).strict().superRefine((value,ctx)=>{
   validateBounds(value,ctx);
   if(value.source==='native'&&value.provider!=='all')ctx.addIssue({code:'custom',message:'原生回复不支持提供商筛选'});
 });
@@ -56,6 +64,19 @@ const indexState=(value:unknown)=>{
 // Native reported costs and Codex server-side pricing remain authoritative.
 const referenceRates:[RegExp,[number,number,number|null,number,('USD'|'CNY')?]][]=[
   [/^(?:.*::)?ecnu-plus$|qwen3[.-]8-flash(?:-next)?$/,[.15,.016,.2,.47]],
+  [/^(?:.*::)?ecnu-max$/,[.30,.006,0,1.20]],
+  // LongCat's free variants bill at zero; the paid preview/2.0 tiers use
+  // Meituan's list price (USD per million tokens).
+  [/longcat-2[.-]5-free$|longcat-2[.-]5-preview-free$|longcat-2[.-]0-free$/,[0,0,0,0]],
+  [/longcat-2[.-]5-preview$|longcat-2[.-]0$/,[.3,.006,0,1.2]],
+  // Muse ships one list price per family (USD per million tokens). The free
+  // contributor mirrors bill at zero, so they must be matched before the paid
+  // contributor tier and before the bare Spark prices.
+  [/muse-spark-1[.-]\d(?:-contributor)?-free$/,[0,0,0,0]],
+  [/muse-spark-1[.-]\d-contributor$/,[.1,.002,0,.2]],
+  [/muse-spark-1[.-]\d$|muse-spark-open$/,[1.25,.15,0,4.25]],
+  [/muse-ember-1[.-]0$/,[.1,.004,0,.5]],
+  [/muse-wonder(?:-1[.-]0)?$/,[4,.2,0,20]],
   [/fable[- ]5[.-]1/,[10,.25,12.5,50]],[/fable[- ]5(?!\.1)/,[10,1,12.5,50]],
   [/opus[- ]5[.-]5/,[4,.2,5,20]],[/opus[- ]5(?!\.5)|opus[- ]4[.-][5-8]/,[5,.5,6.25,25]],
   [/sonnet[- ]5(?!\.\d)/,[2,.2,2.5,10]],[/sonnet[- ]4[.-][56]/,[3,.3,3.75,15]],[/haiku[- ]4[.-]5/,[1,.1,1.25,5]],
@@ -80,29 +101,51 @@ function referenceQuote(row:Data,folded:boolean){
 
 function tokenResult(raw:Data,source:Source,query:z.infer<typeof tokenQuery>){
   const result=consoleStatistics(raw,source,query.range,query.pricing),tokens=object(raw.tokens);
+  const dimensionGroups=new Map<string,Data>();
+  if(source==='codex')for(const row of rows(tokens.groups)){
+    const model=usageModelKey(row.model),tier=text(row.tier),pending=row.pending===true||row.pending===1;
+    const key=JSON.stringify([model,tier,pending]);
+    const group=dimensionGroups.get(key)||{model,tier,pending,samples:0,input:0,cached:0,output:0,reasoning:0,total:0,cost:{usd:null,pricedSamples:0,unpricedSamples:0}};
+    for(const field of ['samples','input','cached','output','reasoning','total'])group[field]+=count(row[field]);
+    const cost=object(row.cost),usd=number(cost.usd);
+    if(usd!==null)group.cost.usd=(group.cost.usd??0)+usd;
+    for(const field of ['pricedSamples','unpricedSamples'])group.cost[field]+=count(cost[field]);
+    group.cacheHitRate=group.input>0?group.cached/group.input:null;
+    dimensionGroups.set(key,group);
+  }
   const models=result.models.map(row=>{
-    const quote=row.usd===null&&!['codex','hermes','deepseek','opencode','pi','research'].includes(source)?referenceQuote(row,source==='agy'||source==='claude'):null;
-    return {...row,usd:row.usd??(quote?.currency==='USD'?quote.value:null),cny:quote?.currency==='CNY'?quote.value:null};
+    const quote=row.usd===null&&row.cny===null&&!['codex','hermes','deepseek','opencode','pi','research'].includes(source)?referenceQuote(row,source==='agy'||source==='claude'):null;
+    return {...row,usd:row.usd??(quote?.currency==='USD'?quote.value:null),cny:row.cny??(quote?.currency==='CNY'?quote.value:null)};
   });
   const reference=!['codex','agy','hermes','deepseek','opencode','pi','research'].includes(source),usd=models.filter(row=>row.usd!==null),cny=models.filter(row=>row.cny!==null);
-  const cost=reference?{...result.cost,usd:usd.length?usd.reduce((sum,row)=>sum+count(row.usd),0):null,cny:cny.length?cny.reduce((sum,row)=>sum+count(row.cny),0):null,basis:'api-reference',priceDate:models.some(row=>/glm-5[.]3/i.test(row.id))?'2026-10-24':result.cost.priceDate||'2026-09-24',unpricedRecords:models.filter(row=>row.usd===null&&row.cny===null).reduce((sum,row)=>sum+row.records,0)}:result.cost;
+  // ECNU bills its own credits, not dollars: keep the source's own figure and
+  // windows instead of folding it into a USD subtotal.
+  const nativeCost=object(result.cost),credits=count(nativeCost.credits),peakCredits=count(nativeCost.peakCredits),offPeakCredits=count(nativeCost.offPeakCredits),creditRecords=count(nativeCost.creditRecords);
+  const cost=reference?{...result.cost,usd:usd.length?usd.reduce((sum,row)=>sum+count(row.usd),0):null,cny:cny.length?cny.reduce((sum,row)=>sum+count(row.cny),0):null,basis:'api-reference',priceDate:models.some(row=>/glm-5[.]3/i.test(row.id))?'2026-10-24':result.cost.priceDate||'2026-09-24',unpricedRecords:models.filter(row=>row.usd===null&&row.cny===null).reduce((sum,row)=>sum+row.records,0),
+    ...(creditRecords?{credits,peakCredits,offPeakCredits,creditRecords,currency:nativeCost.currency||'credits'}:{})}:result.cost;
   return {...result,
     models,cost,
     costDetail:source==='codex'?{...scalar(object(tokens.cost),['basis','date','inputUsd','cachedUsd','outputUsd','pricedSamples','unpricedSamples','longContextSamples','unpricedTokens','astraExemptSamples','solExemptSamples','assumedStandardSamples']),rates:rows(object(tokens.cost).rates,500).map(row=>({model:text(row.model),...scalar(row,['input','cached','output'])}))}:null,
     options:source==='codex'?{model:options(object(tokens.options).model),tier:options(object(tokens.options).tier),effort:options(object(tokens.options).effort)}:{},
-    dimensions:source==='codex'?rows(tokens.groups,100).map(row=>({
-      model:text(row.model),tier:text(row.tier),effort:text(row.effort),pending:row.pending===true||row.pending===1,
-      ...scalar(row,['samples','input','cached','output','reasoning','total','cacheHitRate']),cost:scalar(object(row.cost),['usd','pricedSamples','unpricedSamples']),
-    })):[],
-    dimensionsTruncated:tokens.groupsTruncated===true,tokenCoverage:scalar(object(tokens.coverage),['samples','enriched']),
+    dimensions:[...dimensionGroups.values()].sort((a,b)=>b.total-a.total).slice(0,100),
+    dimensionsTruncated:tokens.groupsTruncated===true||dimensionGroups.size>100,tokenCoverage:scalar(object(tokens.coverage),['samples','enriched']),
     coverage:{...result.coverage,available:object(raw.coverage).available!==false},
   };
 }
 
 async function tokenSource(client:LocalConsoleClient,source:Source,query:z.infer<typeof tokenQuery>,calendar=false){
   const params=queryParams(query,source==='codex'?{view:calendar?'calendar':'tokens',pricing:query.pricing,...(query.source==='codex'?{model:query.model,tier:query.tier,effort:query.effort}:{})}:source==='agy'?{}:{source});
+  const external=source!=='codex'&&source!=='agy';
   const route=(source==='codex'?'/api/analytics':source==='agy'?'/api/agy/usage':'/api/external/usage')+'?'+params;
-  const raw=await client.managementRequest(route);
+  const deadline=Date.now()+15000;
+  const raw=await client.managementRequest(route).catch(error=>{
+    // A terminated metering worker rejects every outstanding source read.
+    // Its next query starts a fresh worker. Keep both attempts within the
+    // original read budget and leave persistent source errors visible.
+    const remaining=deadline-Date.now();
+    if(!external||object(error).status!==502||remaining<=0)throw error;
+    return client.managementRequest(route,undefined,remaining);
+  });
   if(calendar)return {source,points:rows(source==='codex'?object(raw.tokens).modelSeries:raw.modelSeries,50000).map(row=>({date:text(row.date),total:count(row.input)+count(row.output)+(source==='agy'?count(row.cached)+count(row.cacheWrite):source==='claude'?count(row.cacheRead)+count(row.cacheWrite):0)})),available:object(raw.coverage).available!==false};
   if(!raw.totals||source==='codex'&&!raw.tokens?.totals)throw new Error('统计数据尚未完整');
   return tokenResult(raw,source,query);
@@ -113,18 +156,14 @@ async function tokens(client:LocalConsoleClient,query:z.infer<typeof tokenQuery>
   const settled=await Promise.allSettled(sourceIds.map(source=>tokenSource(client,source,query)));
   const parts:Data[]=settled.flatMap(result=>result.status==='fulfilled'?[result.value]:[]);
   if(!parts.length)throw new Error('统计数据暂不可用');
-  const totalFields=['input','cached','cacheWrite','output','reasoning','total','records'];
-  const totals=Object.fromEntries(totalFields.map(key=>[key,parts.reduce((sum,part)=>sum+count(part.totals[key]),0)]));
-  const daily=new Map<string,Data>();
-  for(const part of parts)for(const point of part.series){const previous=daily.get(point.date)??{date:point.date,...Object.fromEntries(totalFields.map(key=>[key,0])),activeMinutes:null};for(const key of totalFields)previous[key]+=count(point[key]);daily.set(point.date,previous);}
-  return {source:'all',range:query.range,since:Math.min(...parts.map(part=>count(part.since))),until:Math.max(...parts.map(part=>count(part.until))),updatedAt:new Date().toISOString(),totals,
-    cost:{usd:null,basis:'mixed'},activity:null,models:parts.flatMap(part=>part.models.map((row:Data)=>({...row,source:part.source,id:sourceNames[part.source as Source]+' · '+row.id}))).sort((a,b)=>b.total-a.total),
-    series:[...daily.values()].sort((a,b)=>a.date.localeCompare(b.date)),modelSeries:parts.flatMap(part=>part.modelSeries.map((row:Data)=>({...row,model:sourceNames[part.source as Source]+' · '+row.model}))),tools:[],
-    index:{running:parts.some(part=>part.index.running),error:parts.some(part=>part.index.error)?'部分统计索引未完成':null},coverage:{available:parts.some(part=>part.coverage.available)},options:{},dimensions:[],
-    sourceTotals:parts.map(part=>({source:part.source,label:sourceNames[part.source as Source],totals:part.totals,cost:part.cost,coverage:part.coverage})),
+  return {...mergeUsageParts(parts,sourceNames),range:query.range,
     failedSources:settled.flatMap((result,index)=>result.status==='rejected'?[sourceIds[index]]:[]),
   };
 }
+
+const yesterdayRecheckMs=60*60*1000;
+const yesterdayRetryMs=60*1000;
+const yesterdayMaxBytes=256*1024;
 
 const speedFields=['samples','outputTokens','durationMs','averageTPS','p50TPS','p95TPS','p50DurationMs','p95DurationMs','firstOutputSamples','p50FirstOutputMs','p95FirstOutputMs','firstTextSamples','p50FirstTextMs','p95FirstTextMs'] as const;
 function speedResult(raw:Data,query:z.infer<typeof speedQuery>){
@@ -182,13 +221,83 @@ function quotaResult(raw:Data,query:z.infer<typeof quotaQuery>){
 }
 
 /** Fixed paired-device statistics surface. The local process token and arbitrary routes stay server-side. */
-export function registerMobileStatistics(app:FastifyInstance,client=new LocalConsoleClient()){
+export function registerMobileStatistics(app:FastifyInstance,client=new LocalConsoleClient(),
+  requestThreadScope?:(threadId:string,request:FastifyRequest)=>Promise<{source:string;nativeSessionId?:string}>){
+  const tokenReads=new Map<string,ReturnType<typeof tokens>>();
+  let yesterdayDb:DatabaseSync|undefined;
+  function yesterdayDatabase(){
+    if(yesterdayDb)return yesterdayDb;
+    const directory=path.join(appHome(),'cache');
+    mkdirSync(directory,{recursive:true});
+    const db=new DatabaseSync(path.join(directory,'yesterday-tokens-v1.sqlite'));
+    try{
+      db.exec(`PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS snapshot (
+          key TEXT PRIMARY KEY, day INTEGER NOT NULL, checkedAt INTEGER NOT NULL,
+          nextCheckAt INTEGER NOT NULL, body TEXT NOT NULL
+        );`);
+      return yesterdayDb=db;
+    }catch(error){db.close();throw error;}
+  }
+  app.addHook('onClose',async()=>{
+    yesterdayDb?.close();
+    yesterdayDb=undefined;
+  });
+  function readTokens(query:z.infer<typeof tokenQuery>,key:string,day:number,db?:DatabaseSync){
+    const existing=tokenReads.get(key);
+    if(existing)return existing;
+    const pending=tokens(client,query).then(value=>{
+      if(db&&!value.failedSources.length&&new Date().setHours(0,0,0,0)===day){
+        const body=JSON.stringify(value);
+        if(Buffer.byteLength(body)<=yesterdayMaxBytes)try{
+          const checkedAt=Date.now();
+          db.prepare('INSERT OR REPLACE INTO snapshot VALUES (?,?,?,?,?)').run(key,day,checkedAt,checkedAt+yesterdayRecheckMs,body);
+          db.prepare('DELETE FROM snapshot WHERE day<>? OR key IN (SELECT key FROM snapshot WHERE day=? ORDER BY checkedAt DESC,key LIMIT -1 OFFSET 24)')
+            .run(day,day);
+        }catch{/* A completed statistics response does not depend on writing its cache. */}
+      }
+      return value;
+    }).finally(()=>tokenReads.delete(key));
+    tokenReads.set(key,pending);
+    return pending;
+  }
+  async function yesterdayTokens(query:z.infer<typeof tokenQuery>,key:string,day:number){
+    let db:DatabaseSync|undefined,cached:Data|undefined,recheck=false;
+    const now=Date.now();
+    try{
+      db=yesterdayDatabase();
+      const saved=db.prepare('SELECT body,nextCheckAt FROM snapshot WHERE key=? AND day=?').get(key,day);
+      if(typeof saved?.body==='string'){
+        const candidate=object(JSON.parse(saved.body));
+        if(candidate.range==='yesterday'&&candidate.source===query.source&&Array.isArray(candidate.failedSources)&&!candidate.failedSources.length){
+          cached=candidate;
+          if(Number(saved.nextCheckAt)<=now&&!tokenReads.has(key)){
+            recheck=db.prepare('UPDATE snapshot SET nextCheckAt=? WHERE key=? AND day=? AND nextCheckAt<=?')
+              .run(now+yesterdayRetryMs,key,day,now).changes>0;
+          }
+        }
+      }
+    }catch{/* The live read is still available when the local cache cannot be opened. */}
+    if(cached&&!recheck)return cached;
+    const pending=readTokens(query,key,day,db);
+    if(!cached)return pending;
+    // Recheck old snapshots only in the background, for records backfilled
+    // after their day closed. A partial response never replaces a full one.
+    void pending.catch(()=>{});
+    return cached;
+  }
   app.get('/api/mobile-management/statistics/quotas',(request,reply)=>respond(reply,async()=>{
-    const {source,catalog}=z.object({source:z.enum(['all',...sourceIds]).default('all'),catalog:z.literal('1').optional()}).strict().parse(request.query);
+    const {source,catalog}=z.object({source:z.enum(['all',...quotaSourceIds]).default('all'),catalog:z.literal('1').optional()}).strict().parse(request.query);
     return client.managementRequest('/api/quota-overview?'+new URLSearchParams(catalog?{catalog}:{source}));
   }));
+  app.get('/api/mobile-management/statistics/quotas/history',(request,reply)=>respond(reply,async()=>{
+    const query=z.object({source:z.enum(['all',...quotaSourceIds]).default('all'),accountId:z.string().min(1).max(200).optional(),days:z.enum(['1','7','30','90']).default('7')}).strict().parse(request.query);
+    const params=new URLSearchParams({source:query.source,days:query.days});
+    if(query.accountId)params.set('accountId',query.accountId);
+    return client.managementRequest('/api/quotas/history?'+params);
+  }));
   app.post('/api/mobile-management/statistics/quotas/refresh',(request,reply)=>respond(reply,async()=>{
-    const body=z.object({source:z.enum(['all',...sourceIds]).default('all')}).strict().parse(request.body);
+    const body=z.object({source:z.enum(['all',...quotaSourceIds]).default('all')}).strict().parse(request.body);
     return client.managementRequest('/api/quota-overview/refresh',body);
   }));
   app.get('/api/mobile-management/statistics/quota/warmup',(request,reply)=>respond(reply,async()=>{
@@ -209,20 +318,50 @@ export function registerMobileStatistics(app:FastifyInstance,client=new LocalCon
       return reply.code(status).send({error:status===503?'电脑控制台暂不可用，请检查电脑连接':'统计读取或操作未完成，请重试或在电脑控制台检查'});
     }
   };
-  app.get('/api/mobile-management/statistics/tokens',(request,reply)=>respond(reply,()=>tokens(client,tokenQuery.parse(request.query))));
+  // A year of per-day/per-model token series is ~600KB of JSON that compresses
+  // to ~130KB. Phones always send Accept-Encoding: gzip, so the transfer saving
+  // is real while tiny answers stay uncompressed below the threshold.
+  app.get('/api/mobile-management/statistics/tokens',{compress:{threshold:16*1024,syncThreshold:0,encodings:['gzip' as const]}},(request,reply)=>respond(reply,()=>{
+    const query=tokenQuery.parse(request.query),now=new Date();
+    const utcDay=Math.floor(now.getTime()/86400000),day=now.setHours(0,0,0,0);
+    const key=JSON.stringify([query,query.range==='yesterday'?day:utcDay,day]);
+    return query.range==='yesterday'?yesterdayTokens(query,key,day):readTokens(query,key,day);
+  }));
   app.get('/api/mobile-management/statistics/requests',(request,reply)=>respond(reply,async()=>{
-    const query=z.object({...rangeFields,source:z.enum(['all','router',...sourceIds]).default('all'),model:z.string().max(300).default('all'),
-      pricing:z.enum(['codex','api']).default('codex'),purpose:z.enum(['all','normal','warmup','test']).default('all'),cursor:z.string().max(8192).default(''),limit:z.coerce.number().int().min(1).max(100).default(50)}).strict().superRefine(validateBounds).parse(request.query);
+    const query=z.object({...rangeFields,range:z.enum(['all','today','yesterday','week','month','year','custom']).optional(),threadId:requestThreadId.optional(),source:z.enum(['all','router',...sourceIds]).default('all'),model:z.string().max(300).default('all'),
+      pricing:z.enum(['codex','api']).default('codex'),purpose:z.enum(['all','normal','warmup','test','compact','branch-summary']).default('all'),
+      protocol:z.enum(['all','response','anthropic','completion','gemini']).default('all'),cursor:z.string().max(8192).default(''),limit:z.coerce.number().int().min(1).max(100).default(50)}).strict().superRefine((value,ctx)=>{
+      validateBounds(value,ctx);
+      if(value.range==='all'&&!value.threadId)ctx.addIssue({code:'custom',message:'全部时间仅适用于会话请求记录'});
+    }).parse(request.query);
     const params=new URLSearchParams();for(const [key,value] of Object.entries(query))if(value!==undefined)params.set(key,String(value));
+    params.set('range',query.range??(query.threadId?'all':'week'));
+    if(query.threadId){
+      if(!requestThreadScope)throw Error('网关暂不支持会话请求记录');
+      const scope=await requestThreadScope(query.threadId,request);
+      params.set('sessionSource',scope.source);
+      if(scope.nativeSessionId)params.set('nativeSessionId',scope.nativeSessionId);
+    }
     const raw=await client.managementRequest('/api/usage/requests?'+params);
-    return {...scalar(raw,['range','source','model','pricing','purpose','refreshing','updatedAt']),hasMore:raw.hasMore===true,nextCursor:text(raw.nextCursor,8192),
+    const summary=object(raw.rangeSummary);
+    const summaryFields=['requestCount','failedCount','inputTokens','outputTokens','cachedTokens','totalTokens','reasoningTokens'];
+    const cacheHitRate=number(summary.cacheHitRate);
+    const rangeSummary=query.threadId&&number(summary.requestCount)!==null?{
+      ...Object.fromEntries(summaryFields.map(key=>[key,number(summary[key])])),
+      cacheHitRate:cacheHitRate!==null&&cacheHitRate<=1?cacheHitRate:null,
+      partialFields:summaryFields.filter(key=>Array.isArray(summary.partialFields)&&summary.partialFields.includes(key)),
+    }:undefined;
+    return {...scalar(raw,['range','source','model','pricing','purpose','protocol','refreshing','updatedAt']),hasMore:raw.hasMore===true,nextCursor:text(raw.nextCursor,8192),
+      ...(rangeSummary?{rangeSummary}:{}),
+      modelOptions:options(raw.modelOptions),modelOptionsTruncated:raw.modelOptionsTruncated===true,
       coverage:rows(raw.coverage,20).map(row=>({source:text(row.source),available:row.available===true})),
-      rows:rows(raw.rows,100).map(row=>({...scalar(row,['id','source','time','model','provider','tier','requestedTier','tierBasis','effort','purpose','kind','requestCount','sessionId','status','failed','errorCode','inputTokens','cachedTokens','cacheWriteTokens','outputTokens','reasoningTokens','totalTokens','durationMs','firstByteMs','firstTextMs','firstOutputMs','afterFirstOutputMs','speedTokens','cacheHitRate','averageTPS','timingBasis']),cost:row.cost?scalar(object(row.cost),['usd','basis','pricing']):null}))};
+      rows:rows(raw.rows,100).map(row=>({...scalar(row,['id','source','time','model','protocol','resource','provider','providerName','tier','requestedTier','tierBasis','effort','purpose','kind','requestCount','sessionId','status','failed','errorCode','inputTokens','cachedTokens','cacheWriteTokens','outputTokens','reasoningTokens','totalTokens','durationMs','firstByteMs','firstTextMs','firstOutputMs','afterFirstOutputMs','speedTokens','cacheHitRate','averageTPS','timingBasis','timingUnavailableReason','speedUnavailableReason']),cost:row.cost?{...scalar(row.cost as Data,['usd','credits','currency','window','referenceUsd','basis','pricing']),free:object(row.cost).free===true}:null}))};
   }));
   app.get('/api/mobile-management/statistics/activity',(request,reply)=>respond(reply,()=>activity(client,activityQuery.parse(request.query))));
   app.get('/api/mobile-management/statistics/speed',(request,reply)=>respond(reply,async()=>{
     const query=speedQuery.parse(request.query);
-    const raw=await client.managementRequest('/api/usage/speed?'+queryParams(query,{source:query.source,model:query.model,provider:query.provider}));
+    const raw=await client.managementRequest('/api/usage/speed?'+queryParams(query,{source:query.source,model:query.model,provider:query.provider,...(query.detail?{detail:query.detail}:{})}));
+    if(query.detail==='summary')return {groups:rows(raw.groups,500).map(row=>scalar(row,['model','provider','outputTokens','durationMs']))};
     return speedResult(raw,query);
   }));
   app.get('/api/mobile-management/statistics/accounts',(request,reply)=>respond(reply,async()=>{

@@ -15,6 +15,15 @@ internal val nativeCommands=listOf(
     NativeCommand("plan","下一条消息使用计划模式"),
     NativeCommand("fast","切换快速模式，可能增加用量")
 )
+internal fun nativeGoalAvailable(harness:String,backends:List<NativeBackend>)=harness=="codex"||backends.any{it.agent==harness&&it.supportsGoal}
+internal fun nativeCompactAvailable(harness:String,backends:List<NativeBackend>)=harness=="codex"||backends.any{it.agent==harness&&it.supportsCompact}
+internal fun nativeCommandAvailable(name:String,harness:String,backends:List<NativeBackend>)=when(name){
+    "goal"->nativeGoalAvailable(harness,backends)
+    "compact"->nativeCompactAvailable(harness,backends)
+    "plan"->nativePlanAvailable(harness,backends)
+    "fast"->harness=="codex"
+    else->true
+}
 internal fun nativeCommandMatches(draft:String):List<NativeCommand> {
     if(!draft.startsWith('/')||draft.any{it.isWhitespace()})return emptyList()
     return nativeCommands.filter{it.name.startsWith(draft.drop(1),ignoreCase=true)}

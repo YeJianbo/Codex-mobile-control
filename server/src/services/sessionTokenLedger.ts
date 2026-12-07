@@ -1,4 +1,4 @@
-import {DatabaseSync} from 'node:sqlite';
+import {DatabaseSync,type StatementSync} from 'node:sqlite';
 import path from 'node:path';
 import {codexHome} from './paths.js';
 import {subagentMetadata} from './subagentThreads.js';
@@ -17,30 +17,57 @@ export function usageCounts(value:any):Counts{
   return result;
 }
 function sum(rows:Counts[]):Counts{
+  // Partial coverage sums what is known instead of blanking the whole column.
+  // A single unreported descendant used to turn input/output/cached into null,
+  // which blanked the phone's usage card even though most children reported.
   return Object.fromEntries(fields.map(key=>{
     const values=rows.map(row=>row[key]).filter((value):value is number=>value!==null);
-    if(key!=='total'&&values.length!==rows.length)return [key,null];
     return [key,values.length?values.reduce((a,b)=>a+b,0):null];
   })) as Counts;
+}
+// True when some row lacks a field that at least one sibling reported.
+function incomplete(rows:Counts[]):boolean{
+  return fields.some(key=>{
+    const known=rows.filter(row=>row[key]!==null).length;
+    return known>0&&known<rows.length;
+  });
 }
 
 // Accounting is independent of sidebar/history retention. Each thread owns one
 // cumulative snapshot; descendants are selected once, never summed as subtrees.
 export class SessionTokenLedger{
+  private readonly readTokens:StatementSync;
+  private readonly writeTokens:StatementSync;
   constructor(private db:DatabaseSync){
     db.exec(`CREATE TABLE IF NOT EXISTS session_usage_relations(
       thread_id TEXT PRIMARY KEY,parent_id TEXT NOT NULL,name TEXT NOT NULL,agent TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS session_usage_parent ON session_usage_relations(parent_id);
       CREATE TABLE IF NOT EXISTS session_usage_tokens(
       thread_id TEXT PRIMARY KEY,input REAL,cached REAL,output REAL,reasoning REAL,total REAL,updated_at TEXT NOT NULL);`);
+    this.readTokens=db.prepare('SELECT * FROM session_usage_tokens WHERE thread_id=?');
+    this.writeTokens=db.prepare(`INSERT INTO session_usage_tokens VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(thread_id) DO UPDATE SET
+      input=COALESCE(excluded.input,input),cached=COALESCE(excluded.cached,cached),
+      output=COALESCE(excluded.output,output),reasoning=COALESCE(excluded.reasoning,reasoning),
+      total=COALESCE(excluded.total,total),updated_at=excluded.updated_at
+      WHERE excluded.updated_at>=updated_at AND (updated_at<>excluded.updated_at OR
+      ${fields.map(key=>`COALESCE(excluded.${key},${key}) IS NOT ${key}`).join(' OR ')})`);
   }
   relate(threadId:string,parentId:string,name='子代理',agent='codex'){
     if(!threadId||!parentId||threadId===parentId)return;
+    const current=this.db.prepare('SELECT parent_id,name,agent FROM session_usage_relations WHERE thread_id=?').get(threadId) as {parent_id:string;name:string;agent:string}|undefined;
+    if(current&&(current.parent_id!==parentId||current.name===(name||'子代理')&&current.agent===agent))return;
     this.db.prepare(`INSERT INTO session_usage_relations VALUES(?,?,?,?)
       ON CONFLICT(thread_id) DO UPDATE SET name=excluded.name,agent=excluded.agent
       WHERE parent_id=excluded.parent_id AND (name<>excluded.name OR agent<>excluded.agent)`).run(threadId,parentId,name||'子代理',agent);
   }
   relateMany(children:Child[]){
+    const known=new Map((this.db.prepare('SELECT thread_id,parent_id,name,agent FROM session_usage_relations').all() as {thread_id:string;parent_id:string;name:string;agent:string}[]).map(row=>[row.thread_id,row]));
+    children=children.filter(child=>{
+      if(!child.threadId||!child.parentThreadId||child.threadId===child.parentThreadId)return false;
+      const row=known.get(child.threadId);
+      return !row||row.parent_id===child.parentThreadId&&(row.name!==(child.name||'子代理')||row.agent!==child.agent);
+    });
     if(!children.length)return;
     this.db.exec('BEGIN IMMEDIATE');
     try{
@@ -54,15 +81,13 @@ export class SessionTokenLedger{
   record(threadId:string,tokens:any,updatedAt:string){
     const values=usageCounts(tokens);
     if(!fields.some(key=>values[key]!==null))return;
+    const current=this.readTokens.get(threadId) as UsageRow|undefined;
+    // Even a no-op UPDATE acquires SQLite's writer lock. Polling old snapshots
+    // must remain a read while the independent agent host is persisting events.
+    if(current&&(updatedAt<current.updated_at||updatedAt===current.updated_at&&fields.every(key=>values[key]===null||values[key]===current[key])))return;
     // Replayed or older file snapshots cannot roll the ledger back. Missing
     // fields preserve a previously reported value instead of turning it to zero.
-    this.db.prepare(`INSERT INTO session_usage_tokens VALUES(?,?,?,?,?,?,?)
-      ON CONFLICT(thread_id) DO UPDATE SET
-      input=COALESCE(excluded.input,input),cached=COALESCE(excluded.cached,cached),
-      output=COALESCE(excluded.output,output),reasoning=COALESCE(excluded.reasoning,reasoning),
-      total=COALESCE(excluded.total,total),updated_at=excluded.updated_at
-      WHERE excluded.updated_at>=updated_at AND (updated_at<>excluded.updated_at OR
-      ${fields.map(key=>`COALESCE(excluded.${key},${key}) IS NOT ${key}`).join(' OR ')})`).run(threadId,...fields.map(key=>values[key]),updatedAt);
+    this.writeTokens.run(threadId,...fields.map(key=>values[key]),updatedAt);
   }
   recordSnapshot(threadId:string,snapshot:TokenSnapshot){
     const total=snapshot.info.total_token_usage;
@@ -93,8 +118,16 @@ export class SessionTokenLedger{
       return {...child,...usageCounts(row),updatedAt:row?.updated_at||null};
     });
     const subagents={...sum(threads),count:threads.length,knownCount:threads.filter(row=>row.total!==null).length,threads};
-    return {...current,...sum([self,...threads]),self,subagents,
-      partial:self.total===null||subagents.knownCount<subagents.count};
+    const all=[self,...threads],totals=sum(all);
+    return {...current,...totals,self,subagents,
+      // `partial` keeps its original meaning (the session total itself is
+      // incomplete); `partialFields` names the columns that are lower bounds so
+      // the client can label them instead of showing a bare dash.
+      partial:self.total===null||subagents.knownCount<subagents.count,
+      partialFields:incomplete(all)?fields.filter(key=>{
+        const known=all.filter(row=>row[key]!==null).length;
+        return known>0&&known<all.length;
+      }):[]};
   }
 }
 

@@ -32,6 +32,9 @@ export const CONTROL_CAPABILITIES = [
   "thread-read-state",
   "thread-sidebar-filters",
   "sidebar-pin-sync",
+  "thread-subagent-history",
+  "thread-request-records",
+  "statistics-speed-summary",
   "files",
   "diff",
   "diff-hunks",
@@ -52,9 +55,13 @@ export const CONTROL_CAPABILITIES = [
   "automations",
   "local-task-receipts",
   "harness-durable-submissions",
+  "cross-harness-tasks",
   "local-thread-output-files",
   "local-thread-output-directories",
   "new-thread-goals",
+  "ws-bearer-auth",
+  "ws-ticket-auth",
+  "web-session-cookie",
 ] as const;
 
 export function protocolMetadata() {

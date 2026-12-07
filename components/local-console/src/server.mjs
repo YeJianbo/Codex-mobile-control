@@ -1,88 +1,88 @@
 import {AgyUsage} from './agy-usage.mjs';
-import {relayDesktop,applyDesktop,setDesktopOfficial,desktopStatus} from './claude-desktop.mjs';
+import {listWorkflowRuns,readWorkflowRun} from './workflows.mjs';
+import {AppUpdate} from './app-update.mjs';
+import {applyDesktop,setDesktopOfficial} from './claude-desktop.mjs';
+import {mixedDesktopStatus as desktopStatus,desktopMixedActive,desktopRelayPort,applyDesktopMixed,updateDesktopMixedLabels} from './claude-mixed-runtime.mjs';
+import {activateHotBridge,hotBridgeInfo,switchHotProvider} from './claude-mixed-hot-bridge.mjs';
+import {MIXED_ID,readDesktopMixedRoute,saveDesktopMixedRoute,legacyEcnuHaiku} from './claude-desktop-mixed-route.mjs';
+import {readClaudeContext,saveClaudeContext} from './claude-context-settings.mjs';
+import {CodexClaudeBridge} from './codex-claude-bridge.mjs';
+import {ensureMixedRelay} from './claude-mixed-relay.mjs';
+import {ensureDesktopRelay} from './claude-relay.mjs';
 import {HarnessProfiles} from './harness-profiles.mjs';
 import {PersonalAssistant} from './personal-assistant.mjs';
+import {WorkflowStudio} from './workflow-studio.mjs';
 import {AssistantEngine,createAssistantEngineAdapter} from './assistant-engine.mjs';
 import {AgyAccountManager} from './agy-account-manager.mjs';
 import {ClaudeAccountManager} from './claude-account-manager.mjs';
 import {AccountSwitchControl} from './account-switch-control.mjs';
 import {ModelAccounts} from './model-accounts.mjs';
+import {claudeProfileModels,claudeProfileSpeed} from './claude-profile-probe.mjs';
 import {QuotaOverview} from './quota-overview.mjs';
+import {createHarnessSwitchReader,disabledQuotaSources as disabledQuotaSourcesOf} from './harness-switches.mjs';
+import {ZcodeQuota} from './zcode-quota.mjs';
+import {EcnuQuota} from './ecnu-quota.mjs';
+import {OpenCodeQuota} from './opencode-quota.mjs';
+import {piProviders,warmPiCredentials} from './pi-providers.mjs';
+import {refreshZcodeDesktop} from './zcode-desktop-refresh.mjs';
 import {discoverProviderModels} from './provider-models.mjs';
-import {readErrorResponse,summarizeError} from './upstream-errors.mjs';
 import {networkError} from './network-error.mjs';
-import {officialRequestHeaders,upstreamResponseHeaders} from './passthrough.mjs';
-import {officialDirect,relayProfile} from './routing-config.mjs';
+import {relayProfile} from './routing-config.mjs';
 import {RoutingMigration} from './routing-migration.mjs';
 import {SharedBackendControl,backendActivity} from './shared-backend-control.mjs';
 import {parse as parseToml} from 'smol-toml';
 import http from 'node:http';
-import {zstdDecompressSync} from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {fileURLToPath} from 'node:url';
-import {Readable} from 'node:stream';
-import {pipeline} from 'node:stream/promises';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {Store,json} from './store.mjs';
 import {GatewayService} from './gateway.mjs';
 import {AccessControl} from './access-control.mjs';
 import {SessionService} from './sessions.mjs';
-import {UsageService,usageObserver,activeAccount} from './usage.mjs';
+import {UsageService} from './usage.mjs';
 import {QuotaWarmup,sendQuotaWarmup} from './quota-warmup.mjs';
-import {RequestRecords} from './request-records.mjs';
+import {createSourceWarmups} from './quota-warmup-sources.mjs';
+import {RequestRecords,REQUEST_SOURCES} from './request-records.mjs';
 import {ExternalUsageIndexer} from './external-usage-worker.mjs';
-import {NativeSpeedService} from './native-speed.mjs';
+import {AnalyticsQueries} from './analytics-query-worker.mjs';
+import {NativeSpeedService,modelSpeedGroups} from './native-speed.mjs';
 import {Maintenance} from './maintenance.mjs';
-import {filterRelayTools} from './compatibility.mjs';
-import {Analytics} from './analytics.mjs';
+import {calendarRange} from './analytics-core.mjs';
 import {OfficialCatalogUpdater} from './official-refresh.mjs';
-import {attachResponsesWebSocket} from './responses-websocket.mjs';
+import {upstream} from './relay-core.mjs';
+export {endpoint,trimHistoricalImages,upstream} from './relay-core.mjs';
 const here=path.dirname(fileURLToPath(import.meta.url));
 const consoleVersion=json(path.join(here,'..','package.json')).version;
-export function endpoint(base){const u=new URL(base);let pathname=u.pathname.replace(/\/$/,'');if(!pathname.endsWith('/v1'))pathname+='/v1';u.pathname=pathname+'/responses';return u.href;}
-export function decodeModelBody(raw,encoding){
-  const value=String(encoding||'identity').trim().toLowerCase();
-  if(value==='identity')return raw;
-  if(value==='zstd')return zstdDecompressSync(raw,{maxOutputLength:64*1024*1024});
-  throw new Error('不支持的请求压缩格式：'+value);
-}
-export function trimHistoricalImages(body){
-  if(!Array.isArray(body.input))return 0;
-  let latestUser=-1;
-  for(let i=0;i<body.input.length;i++)if(body.input[i]?.type==='message'&&body.input[i].role==='user')latestUser=i;
-  if(latestUser<0)return 0;
-  let removed=0;
-  function trim(value){
-    if(Array.isArray(value))return value.map(trim);
-    if(value&&typeof value==='object'){
-      if(value.type==='input_image'||value.type==='image'){removed++;return {type:'input_text',text:'[历史图片已省略；沿用已有文字结论，需要视觉细节时再读取对应图片。]'};}
-      return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,trim(v)]));
-    }
-    return value;
+const appUpdate=new AppUpdate({root:path.join(here,'..')});
+let agentUpdatesPromise;
+function getAgentUpdates(){
+  if(!agentUpdatesPromise){
+    const installed=path.join(here,'..','gateway','dist','services');
+    const directory=fs.existsSync(path.join(installed,'agentUpdates.js'))?installed:path.resolve(here,'../../../server/dist/services');
+    agentUpdatesPromise=Promise.all(['agentUpdates.js','agentHealthMonitor.js'].map(file=>import(pathToFileURL(path.join(directory,file)).href)))
+      .then(([{AgentUpdates},{AgentHealthMonitor}])=>new AgentUpdates(new AgentHealthMonitor()))
+      .catch(error=>{agentUpdatesPromise=null;throw error;});
   }
-  for(let i=0;i<latestUser;i++)body.input[i]=trim(body.input[i]);
-  return removed;
+  return agentUpdatesPromise;
 }
-export async function upstream(store,body,signal,{onRoute,rawBody,requestHeaders={},resource='responses',fetchImpl=fetch}={}){
-  if(typeof body.model!=='string')throw new Error('缺少模型 ID');
-  if(!['responses','responses/compact'].includes(resource))throw new Error('不支持的模型接口');
-  const imagePolicy=json(path.join(store.dir,'image-context.json'),{threadIds:[]});
-  const requestIds=['session-id','conversation-id','thread-id'].map(key=>requestHeaders[key]).filter(Boolean);
-  if(imagePolicy.threadIds.some(id=>requestIds.includes(id))){
-    const removed=trimHistoricalImages(body);
-    if(removed){rawBody=undefined;console.log('Historical image filtering: '+JSON.stringify({threadId:requestIds.find(id=>imagePolicy.threadIds.includes(id)),removed,forwardedBytes:Buffer.byteLength(JSON.stringify(body))}));}
-  }
-  let url,headers=new Headers({'Content-Type':'application/json',Accept:body.stream?'text/event-stream':'application/json'});let payload={...body},outgoing;
-  const route=store.resolveRoute(body.model);onRoute?.({...route,accountKey:route.provider?null:activeAccount(store)});
-  if(route.provider){payload=filterRelayTools(payload,store.data.compatibility);url=endpoint(route.provider.baseUrl)+(resource==='responses/compact'?'/compact':'');headers.set('Authorization','Bearer '+await store.key(route.provider.id));payload.model=route.model;outgoing=JSON.stringify(payload);}
-  else {const a=store.auth();url='https://chatgpt.com/backend-api/codex/'+resource;headers=officialRequestHeaders(requestHeaders);headers.set('Authorization','Bearer '+a.tokens.access_token);if(!headers.has('ChatGPT-Account-Id')&&a.tokens.account_id)headers.set('ChatGPT-Account-Id',a.tokens.account_id);if(headers.get('ChatGPT-Account-Id')!==a.tokens.account_id)onRoute?.({...route,accountKey:headers.get('ChatGPT-Account-Id')||null});if(!headers.has('Content-Type'))headers.set('Content-Type','application/json');if(!headers.has('Accept'))headers.set('Accept',body.stream?'text/event-stream':'application/json');outgoing=rawBody??JSON.stringify(body);}
-  return fetchImpl(url,{method:'POST',headers,body:outgoing,redirect:'error',signal});
-}
-async function readBody(req,limit=512*1024,raw=false){let total=0;const chunks=[];for await(const c of req){total+=c.length;if(total>limit)throw new Error('请求过大');chunks.push(c);}const bytes=Buffer.concat(chunks);return raw?bytes:JSON.parse(bytes.toString()||'{}');}
-export function createServer({home,port=25819,webDir=path.join(here,'..','dist'),gateway,sessions,usage,maintenance,processAdapter,upstreamFetch=fetch,officialUpdater}){
- const store=new Store(home);let modelError=null;try{store.rebuild();}catch(e){modelError=e.message;}const metrics={requests:0,errors:0,lastRequest:null,activeRequests:0,startedAt:new Date().toISOString()};
+async function readBody(req,limit=512*1024,raw=false){let total=0;const chunks=[];for await(const c of req){total+=c.length;if(total>limit)throw new Error(`请求过大（超过 ${Math.max(1,Math.round(limit/1024/1024))} MB）`);chunks.push(c);}const bytes=Buffer.concat(chunks);return raw?bytes:JSON.parse(bytes.toString()||'{}');}
+export function createServer({home,port=Number(process.env.LOCAL_CONSOLE_UI_PORT||25818),relayPort=Number(process.env.LOCAL_RELAY_PORT||25819),webDir=path.join(here,'..','dist'),gateway,sessions,usage,maintenance,processAdapter,officialUpdater}){
+  if(!Number.isInteger(port)||port<1||port>65535)throw new Error('网页服务端口无效');
+  if(!Number.isInteger(relayPort)||relayPort<1||relayPort>65535||relayPort===port)throw new Error('模型中转端口无效或与网页服务冲突');
+ const store=new Store(home);
+ // Harness switches are owned by the gateway and mirrored into this directory.
+ // A switched-off harness must not be sampled: its quota sources report
+ // `disabled` instead of paying a background read every tick.
+ const harnessSwitches=createHarnessSwitchReader({file:path.join(home,'codexmate','local-console','harness-switches.json')});
+ const disabledQuotaSources=()=>disabledQuotaSourcesOf(harnessSwitches.disabled());
+ // The gateway reads the process token from this restricted file instead of
+ // scraping it out of the console HTML.
+ try{fs.writeFileSync(path.join(store.dir,'.local-token'),store.secret+'\n',{encoding:'utf8',mode:0o600});}
+ catch(error){console.error('Local token file: '+error.message);}let modelError=null;try{store.rebuild();}catch(e){modelError=e.message;}const metrics={requests:0,errors:0,lastRequest:null,activeRequests:0,startedAt:new Date().toISOString()};
  const harnessProfiles=new HarnessProfiles({storeDir:store.dir});
+ const codexClaudeBridge=new CodexClaudeBridge({dir:store.dir,profiles:harnessProfiles});
+ if(fs.existsSync(path.join(codexClaudeBridge.dir,'provider-id')))void codexClaudeBridge.ensure().catch(error=>console.error('Codex Claude bridge:',error.message));
  const opencode=harnessProfiles.opencode;
  const modelAccounts=new ModelAccounts();
  const catalogUpdater=officialUpdater||new OfficialCatalogUpdater(store);
@@ -99,9 +99,13 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
   return assistantEngine.catalog();
  };
  const personalAssistant=new PersonalAssistant({directory:store.dir,gateway:listener,adapters:[engineAdapter]});
+ // Workflow definitions and runs are console-owned state; model execution still
+ // goes through the gateway so native AGY threads and approvals behave exactly
+ // like any other assistant task.
+ const workflowStudio=new WorkflowStudio({directory:path.join(store.dir,'workflow-studio'),transport:(route,body,method)=>personalAssistant.request(route,body,method)});
  const sessionService=sessions||new SessionService(home);
  const usageService=usage||new UsageService(store);const tools=maintenance||new Maintenance(store,{listener,metrics,processAdapter});
- const routingMigration=new RoutingMigration(store,tools.processAdapter,port);
+ const routingMigration=new RoutingMigration(store,tools.processAdapter,relayPort);
  const sharedBackend=new SharedBackendControl(store,tools.processAdapter);
  const quotaWarmup=new QuotaWarmup(store,usageService,{
   idle:async()=>{
@@ -118,14 +122,41 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
   },
  });
  quotaWarmup.start();
- const agyAccounts=new AgyAccountManager({directory:store.dir,acpCredentialFile:null});
+ const agyAccounts=new AgyAccountManager({directory:store.dir,acpCredentialFile:null,desktopRuntime:path.join(listener.root,'dist/services')});
  const claudeAccounts=new ClaudeAccountManager({dir:store.dir,harnessProfiles});
- const invalidateAgy=()=>{modelAccounts.readonlyAccounts.cached=null;modelAccounts.readonlyAccounts.at=0;modelAccounts.readonlyAccounts.agySnapshot=null;};
- const readModelAccounts=()=>agyAccounts.withQuotaRefresh(()=>modelAccounts.list(),{invalidateCache:invalidateAgy});
- const quotaOverview=new QuotaOverview({store,usage:usageService,agy:agyAccounts,claude:claudeAccounts,agyUsage:()=>getAgy(),refreshAgy:async()=>{
+ const invalidateAgy=()=>{modelAccounts.readonlyAccounts.cached=null;modelAccounts.readonlyAccounts.at=0;modelAccounts.readonlyAccounts.agySnapshot=null;modelAccounts.readonlyAccounts.agyDesktopSnapshot=null;};
+ const accountsCache={at:0,data:null,pending:null,timer:null};
+const refreshAccounts=()=>accountsCache.pending??=(async()=>{try{const data=await agyAccounts.withQuotaRefresh(()=>modelAccounts.list(),{invalidateCache:invalidateAgy});accountsCache.data=data;accountsCache.at=Date.now();return data;}finally{accountsCache.pending=null;}})();
+const readModelAccounts=async()=>{
+  if(accountsCache.data){
+    if(Date.now()-accountsCache.at>30000)refreshAccounts();
+    return accountsCache.data;
+  }
+  return refreshAccounts();
+};
+ const quotaOverview=new QuotaOverview({store,usage:usageService,agy:agyAccounts,claude:claudeAccounts,zcode:new ZcodeQuota(),ecnu:new EcnuQuota(),opencode:new OpenCodeQuota(),agyUsage:()=>getAgy(),home,disabled:()=>disabledQuotaSources(),refreshAgy:async()=>{
   const result=await agyAccounts.withQuotaRefresh(async()=>({accounts:[await modelAccounts.readonlyAccounts.agy()]}),{invalidateCache:invalidateAgy});
-  const row=result.accounts[0];if(!row?.windows?.length||row.stale)throw Error(row?.note||'AGY 未返回额度');
+  const row=result.accounts[0];
+  if(!row?.desktop){if(!row?.windows?.length||row.stale)throw Error(row?.note||'AGY 未返回额度');return;}
+  return {
+   ...(!row.windows?.length||row.stale?{cli:row.note||'CLI 账号额度读取失败'}:{}),
+   ...(!row.desktop.windows?.length||row.desktop.stale?{desktop:row.desktop.note||'桌面账号额度读取失败'}:{}),
+  };
  }});
+ // OpenCode Go 与 AGY 没有和 Codex 一样的官方窗口接口，只能靠额度回升判断
+ // 窗口是否刚重置。两条通道的配置与状态各自保存，互不影响。
+ const sourceWarmups=createSourceWarmups({
+  directory:store.dir,
+  history:quotaOverview,
+  idle:async()=>{
+   if(metrics.activeRequests||assistantEngine.live.size)return false;
+   const before=sharedBackend.endpoint();if(!before)return false;
+   const threads=await backendActivity(before);
+   const after=sharedBackend.endpoint();
+   return before.url===after?.url&&before.token===after?.token&&!metrics.activeRequests&&!assistantEngine.live.size&&threads.every(thread=>thread.status==='idle');
+  },
+ });
+ for(const warmup of Object.values(sourceWarmups))warmup.start();
  const switches=new AccountSwitchControl({inspectActivity:async agent=>{
   const blocking=[];
   if(agent==='codex'){
@@ -147,35 +178,70 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
   const snapshot=json(file,{}),auth=snapshot.auth||snapshot;if(!auth.tokens?.access_token)throw new Error('账号快照没有可用登录，请重新登录');
   return {view:{id,accountId:id,target:'codex',label:target.alias||target.email,from:{email:state.email},to:target,message:'切换本机 Codex 登录凭据；新建连接使用该账号'},revision:JSON.stringify([json(path.join(home,'auth.json'),{}),auth])};
  };
- const agySelection=async body=>{const state=await agyAccounts.list(),target=state.items.find(item=>item.id===body.accountId),destination=state.targets.find(item=>item.id===body.target);if(!target)throw new Error('AGY 账号不存在');return {view:{id:target.id,accountId:target.id,target:body.target,label:target.email||target.name,from:state.current,to:target,canSwitch:!!destination?.available&&!target.disabled,message:destination?.available?'切换后新建 AGY 进程使用此账号':'此目标尚未完成登录配置'},revision:JSON.stringify([await agyAccounts.current(),(await agyAccounts.vault()).accounts.find(item=>item.id===target.id),body.target])};};
+ const agySelection=async body=>{const state=await agyAccounts.list(),target=state.items.find(item=>item.id===body.accountId),destination=state.targets.find(item=>item.id===body.target),missingCli=body.target==='cli'&&!fs.existsSync(agyAccounts.cliFile),current=missingCli?'missing':await agyAccounts.current(body.target),available=!!destination?.available||missingCli;if(!target)throw new Error('AGY 账号不存在');return {view:{id:target.id,accountId:target.id,target:body.target,label:target.email||target.name,from:body.target==='desktop'?state.desktop:state.current,to:target,canSwitch:available&&!target.disabled,message:available?`切换 ${destination?.name||(body.target==='cli'?'AGY CLI':body.target)} 账号`:'此目标尚未完成登录配置'},revision:JSON.stringify([current,(await agyAccounts.vault()).accounts.find(item=>item.id===target.id),body.target])};};
  const claudeSelection=async id=>{const view=await claudeAccounts.act('preview-switch',{id});return {view,revision:JSON.stringify([claudeAccounts.native(),claudeAccounts.state().items.find(item=>item.id===id)])};};
- const harnessSelection=async body=>{if(body.app==='opencode')return opencode.profileSelection(harnessProfiles.profile('opencode',body.id));const state=harnessProfiles.list(),item=state.apps[body.app],target=item?.profiles.find(profile=>profile.id===body.id);if(!target)throw new Error('配置不存在');return {view:{app:body.app,id:body.id,label:target.name,from:item.profiles.find(profile=>profile.id===item.activeId)||null,to:target,canSwitch:item.managed,message:'切换后新建进程使用此配置'},revision:JSON.stringify([harnessProfiles.live(body.app),harnessProfiles.profile(body.app,body.id)])};};
+ const harnessSelection=async body=>{if(body.app==='opencode')return opencode.profileSelection(harnessProfiles.profile('opencode',body.id));const state=harnessProfiles.list(),item=state.apps[body.app],mixed=body.app==='claude-desktop'&&body.id===MIXED_ID,config=mixed?readDesktopMixedRoute(store.dir):null,target=mixed?{id:MIXED_ID,name:'混合供应商',category:'custom'}:item?.profiles.find(profile=>profile.id===body.id);if(!target)throw new Error('配置不存在');const desktop=body.app==='claude-desktop'?desktopStatus({dir:store.dir}):null,hot=desktop&&desktopRelayPort()===25820&&target.category!=='official';return {view:{app:body.app,id:body.id,label:target.name,from:item.profiles.find(profile=>profile.id===(desktop?.profileApplied?desktop.providerId:item.activeId))||null,to:target,canSwitch:item.managed&&(!mixed||config.configured),hotSwitch:!!hot,message:mixed&&!config.configured?'请先编辑并保存混合供应商':hot?'新请求使用所选供应商，正在进行的请求继续执行':desktop?'切换后重新打开 Claude Desktop':'切换后新建进程使用此配置'},revision:JSON.stringify([desktop||harnessProfiles.live(body.app),mixed?config:harnessProfiles.profile(body.app,body.id)])};};
  const harnessAgent=app=>app==='codex'?'codex':app==='claude'?'claude':app==='gemini'?'antigravity':app;
  let agy;const getAgy=()=>agy??=new AgyUsage(path.join(store.dir,'analytics'));
- let analytics;const getAnalytics=()=>analytics??=new Analytics(home,path.join(store.dir,'analytics'));
+ let analytics;const getAnalytics=()=>analytics??=new AnalyticsQueries(home,path.join(store.dir,'analytics'));
+ // Provider ids are internal handles (`local_4ff882e7c5cb`, `opencode-go-responses`).
+ // Resolve them to the name the user configured, so rows never show a handle.
+ const providerNames=()=>{
+   const names=new Map((store.data.providers||[]).filter(p=>p&&p.id).map(p=>[p.id,p.name||p.id]));
+   try{
+     // `home` is the Codex home, not the OS user directory where ZCode keeps
+     // its provider names.
+     const file=path.join(os.homedir(),'.zcode','v2','provider_config.json');
+     const rules=JSON.parse(fs.readFileSync(file,'utf8'))?.config?.providerConfigRules?.providerRules;
+     for(const rule of Array.isArray(rules)?rules:[]){
+       // `OpenCode Go (Responses)` and `OpenCode Go (Anthropic)` differ only by
+       // wire protocol, which the row already shows as a chip.
+       const label=String(rule?.providerName||'').replace(/\s*\([^)]*\)\s*$/,'').trim();
+       if(rule?.providerId&&label)names.set(rule.providerId,label);
+     }
+   }catch{}
+   return names;
+ };
+ const withProviderNames=summary=>{
+   const tokens=summary?.tokens;if(!tokens)return summary;
+   const names=providerNames();
+   const fix=rows=>(rows||[]).map(row=>row&&row.provider&&names.get(row.provider)?{...row,providerName:names.get(row.provider)}:row);
+   return {...summary,tokens:{...tokens,modelSeries:fix(tokens.modelSeries),groups:fix(tokens.groups),modelGroups:fix(tokens.modelGroups)}};
+ };
  let nativeSpeed;const getNativeSpeed=()=>nativeSpeed??=new NativeSpeedService(home,store.dir);
  const externalUsageIndexer=new ExternalUsageIndexer(path.join(store.dir,'analytics'));
+ // Warm every statistics source off the request path — but 10s after boot
+ // and staggered inside the worker, or the scans saturate a core right at
+ // startup and freeze the whole desktop.
+ const bootWarmTimer=setTimeout(()=>{void externalUsageIndexer.start().catch(()=>{});},10000);
+ bootWarmTimer.unref();
  const requestRecords=new RequestRecords({directory:store.dir,usage:usageService,refresh:async()=>{
-  if(!getAnalytics().paused)getAnalytics().start();getAgy().refresh();getNativeSpeed().start();
+  if(!getAnalytics().paused)await getAnalytics().start();getAgy().refresh();getNativeSpeed().start();
   await externalUsageIndexer.start();
  },indexing:()=>!!(analytics?.progress.running||agy?.progress.running||nativeSpeed?.progress.running||externalUsageIndexer.progress.running)});
+ const scopedRequestRefresh=new Map();
  const origin=`http://127.0.0.1:${port}`;
+ const slowLog=path.join(store.dir,'logs','slow-api.log');
+ const recordSlow=(method,pathname,status,ms,source)=>{try{
+   if(fs.existsSync(slowLog)&&fs.statSync(slowLog).size>1048576){fs.rmSync(slowLog+'.previous',{force:true});fs.renameSync(slowLog,slowLog+'.previous');}
+   fs.appendFileSync(slowLog,JSON.stringify({at:new Date().toISOString(),method,path:pathname,status,ms:Math.round(ms),source,rssMiB:Math.round(process.memoryUsage.rss()/1048576)})+'\n');
+ }catch{}};
  const server=http.createServer(async(req,res)=>{
-  const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
-  if(![`127.0.0.1:${port}`,`localhost:${port}`].includes(req.headers.host)){send(403,{error:'仅允许本机访问'});return;}
   const pathname=new URL(req.url,origin).pathname;
+  const started=performance.now();
+  let usageSource;
+  const send=(status,value)=>{
+   const body=JSON.stringify(value);
+   const duration=performance.now()-started;
+   if(pathname.startsWith('/api/')&&duration>=500)recordSlow(req.method,pathname,status,duration,usageSource);
+   res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(body);
+  };
+  if(![`127.0.0.1:${port}`,`localhost:${port}`].includes(req.headers.host)){send(403,{error:'仅允许本机访问'});return;}
   try {
-   if(pathname.startsWith('/claude-desktop/')){await relayDesktop(req,res,{dir:store.dir});return;}
-   if(routingMigration.busy&&req.method==='POST'){send(409,{error:'会话迁移正在进行，请稍后操作'});return;}
-   if(sharedBackend.busy&&req.method==='POST'){send(409,{error:'共享后端正在重启，请稍后操作'});return;}
-   if(pathname==='/health'&&req.method==='GET'){send(200,{ok:true,application:'local-console',version:consoleVersion});return;}
-   if(['/v1/responses','/v1/responses/compact','/relay/v1/responses','/relay/v1/responses/compact'].includes(pathname)&&req.method==='POST'){
-    const a=store.auth();if(req.headers.authorization!=='Bearer '+a.tokens.access_token){send(401,{error:{message:'本地认证失败'}});return;}
-    if(req.headers.origin&&![origin,`http://localhost:${port}`].includes(req.headers.origin)){send(403,{error:'来源不允许'});return;}
-    const rawBody=decodeModelBody(await readBody(req,16*1024*1024,true),req.headers['content-encoding']);const body=JSON.parse(rawBody.toString());if(pathname.startsWith('/relay/')&&(!String(body.model).includes('::')||!store.resolveRoute(body.model).provider))throw new Error('独立中转入口只接受新增中转模型');const controller=new AbortController();const timer=setTimeout(()=>controller.abort(Object.assign(new Error('Upstream timeout'),{code:'UPSTREAM_TIMEOUT'})),300000);res.on('close',()=>{if(!res.writableEnded)controller.abort(Object.assign(new Error('Client closed'),{code:'CLIENT_CLOSED'}));});metrics.requests++;metrics.activeRequests++;metrics.lastRequest={at:new Date().toISOString(),model:body.model};
-    const started=performance.now(),startedAt=Date.now();let accountKey=null,status=0,provider='openai',errorCode=null,errorSummary=null;const observer=usageObserver({startedAt:started});try{const r=await upstream(store,body,controller.signal,{onRoute:route=>{provider=route.provider?.id||'openai';accountKey=route.accountKey;},rawBody,requestHeaders:req.headers,resource:pathname.endsWith('/compact')?'responses/compact':'responses',fetchImpl:upstreamFetch});status=r.status;const responseHeaders=upstreamResponseHeaders(r.headers);responseHeaders['x-local-console-route']=provider==='openai'?'openai-passthrough':'relay';if(!r.ok){const failure=await readErrorResponse(r);errorSummary=failure.summary;errorCode=errorSummary.code||'UPSTREAM_HTTP_ERROR';responseHeaders['content-type']='application/json; charset=utf-8';delete responseHeaders['content-length'];res.writeHead(r.status,responseHeaders);res.end(JSON.stringify(failure.body));}else {observer.expectSSE(r.headers.get('content-type')?.includes('text/event-stream'));res.writeHead(r.status,responseHeaders);if(r.body)await pipeline(Readable.fromWeb(r.body),observer.stream,res);else res.end();errorSummary=observer.getFailure();if(errorSummary)errorCode=errorSummary.code||'UPSTREAM_STREAM_ERROR';}}catch(e){const failure=networkError(controller.signal.aborted?controller.signal.reason:e)||networkError(e);errorCode=failure?.code||'UPSTREAM_STREAM_ERROR';if(!status)status=failure?.status||502;errorSummary=summarizeError(status,{error:{code:errorCode,message:failure?.message||'上游响应流中断'}});throw e;}finally{clearTimeout(timer);metrics.activeRequests--;if(errorCode||status>=400)metrics.errors++;try{usageService.recordRequest({accountKey,startedAt,model:body.model,effort:body.reasoning?.effort,requestedTier:body.service_tier,sessionId:req.headers['session-id']||req.headers['thread-id']||req.headers['conversation-id'],provider,status,errorCode,errorSummary,durationMs:performance.now()-started,resource:pathname.endsWith('/compact')?'responses/compact':'responses',usage:observer.getUsage(),tier:observer.getTier(),timings:observer.getTimings()});}catch{}}return;
-   }
-   if(pathname.startsWith('/api/')){
+    if(pathname==='/health'&&req.method==='GET'){send(200,{ok:true,application:'local-console',version:consoleVersion});return;}
+    if(routingMigration.busy&&req.method==='POST'){send(409,{error:'会话迁移正在进行，请稍后操作'});return;}
+    if(sharedBackend.busy&&req.method==='POST'){send(409,{error:'共享后端正在重启，请稍后操作'});return;}
+    if(pathname.startsWith('/api/')){
     if(req.headers.origin&&![origin,`http://localhost:${port}`].includes(req.headers.origin)){send(403,{error:'来源不允许'});return;}
     if(req.headers['x-local-token']!==store.secret){send(403,{error:'请重新打开控制台'});return;}
     if(pathname==='/api/access'&&req.method==='GET'){send(200,await access.state());return;}
@@ -184,30 +250,149 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
       const body=await readBody(req);const action=pathname.split('/').at(-1);
       send(200,await (action==='pair'?access.pair(body):action==='remote'?access.remote(body):action==='revoke'?access.revoke(body):access.channel(body)));return;
     }
-    if(req.method==='GET'&&pathname==='/api/agy/usage'){const q=new URL(req.url,origin).searchParams;send(200,getAgy().summary(q.get('range')||'week',{from:q.get('from'),to:q.get('to')}));return;}
-    if(req.method==='GET'&&pathname==='/api/external/usage'){const q=new URL(req.url,origin).searchParams;send(200,await externalUsageIndexer.summary(q.get('source')||'zcode',q.get('range')||'week',{from:q.get('from'),to:q.get('to')}));return;}
-    if(req.method==='GET'&&pathname==='/api/analytics'){const q=new URL(req.url,origin).searchParams;send(200,getAnalytics().summary(q.get('range')||'week',{view:q.get('view')||'all',model:q.get('model')||'all',tier:q.get('tier')||'all',effort:q.get('effort')||'all',pricing:q.get('pricing')||'codex'},{from:q.get('from'),to:q.get('to')}));return;}
-    if(req.method==='GET'&&pathname==='/api/usage/speed'){const q=new URL(req.url,origin).searchParams,source=q.get('source')||'router',range=q.get('range')||'week',bounds={from:q.get('from'),to:q.get('to')},filters={model:q.get('model')||'all',provider:q.get('provider')||'all'};if(!['native','router'].includes(source))throw new Error('速度来源无效');if(source==='native'){const service=getNativeSpeed();const result=service.summary(range,bounds,filters);service.start();send(200,{...result,progress:service.progress});}else send(200,{...usageService.speed(range,bounds,filters),source:'router'});return;}
+    if(req.method==='GET'&&pathname==='/api/agy/usage'){const q=new URL(req.url,origin).searchParams;const usage=getAgy();usage.refresh();const result=await getAnalytics().agySummary(q.get('range')||'week',{from:q.get('from'),to:q.get('to')});send(200,{...result,progress:usage.progress});return;}
+    if(req.method==='GET'&&pathname==='/api/external/usage'){
+     const q=new URL(req.url,origin).searchParams,source=q.get('source')||'zcode';
+     if(REQUEST_SOURCES.includes(source))usageSource=source;
+     const summary=await externalUsageIndexer.summary(source,q.get('range')||'week',{from:q.get('from'),to:q.get('to')});
+     // Same reason as the request list: rows carry raw provider ids.
+     const names=providerNames(),fix=rows=>(rows||[]).map(row=>row?.provider&&names.has(row.provider)?{...row,providerName:names.get(row.provider)}:row);
+     send(200,{...summary,groups:fix(summary.groups)});return;
+    }
+    if(req.method==='GET'&&pathname==='/api/harness-analytics'){
+     const q=new URL(req.url,origin).searchParams,source=q.get('source')||'all',range=q.get('range')||'week',view=q.get('view')||'tools',bounds={from:q.get('from'),to:q.get('to')};
+     calendarRange(range,Date.now(),bounds);
+     if(source==='all'||source==='agy')getAgy().refresh();
+     send(200,await externalUsageIndexer.analytics(source,range,bounds,view,{model:q.get('model')||'all',provider:q.get('provider')||'all'}));return;
+    }
+    if(req.method==='GET'&&pathname==='/api/analytics'){const q=new URL(req.url,origin).searchParams;send(200,withProviderNames(await getAnalytics().summary(q.get('range')||'week',{view:q.get('view')||'all',model:q.get('model')||'all',tier:q.get('tier')||'all',effort:q.get('effort')||'all',pricing:q.get('pricing')||'codex'},{from:q.get('from'),to:q.get('to')})));return;}
+    if(req.method==='GET'&&pathname==='/api/usage/session-speed'){
+      const q=new URL(req.url,origin).searchParams,source=q.get('source'),sessionId=q.get('sessionId');
+      if(!REQUEST_SOURCES.includes(source)||!sessionId||sessionId.length>200)throw new Error('会话速度参数无效');
+      if(source==='codex'){const service=getNativeSpeed();const result=await getAnalytics().nativeSpeedSession(sessionId);service.start(false,sessionId);send(200,result);}
+      // Every source goes through the query worker: a large session used to
+      // run this synchronous scan on the HTTP event loop.
+      else send(200,await getAnalytics().sessionSpeed(source,sessionId));
+      return;
+    }
+    if(req.method==='GET'&&pathname==='/api/usage/speed'){
+     const q=new URL(req.url,origin).searchParams,source=q.get('source')||'router',range=q.get('range')||'week',bounds={from:q.get('from'),to:q.get('to')},filters={model:q.get('model')||'all',provider:q.get('provider')||'all'},compact=q.get('detail')==='summary';
+     if(!['native','router'].includes(source))throw new Error('速度来源无效');
+     if(source==='native'){
+      const service=getNativeSpeed(),result=await getAnalytics().nativeSpeedSummary(range,bounds,filters,compact);
+      service.start();send(200,compact?result:{...result,progress:service.progress});
+     }else{
+      const result=usageService.speed(range,bounds,filters);
+      send(200,compact?modelSpeedGroups(result):{...result,source:'router'});
+     }
+     return;
+    }
     if(req.method==='GET'&&pathname==='/api/sessions'){const q=new URL(req.url,origin).searchParams;send(200,await sessionService.list({archived:q.get('archived')==='true',cursor:q.get('cursor'),search:q.get('search')||'',source:q.get('source')||'interactive',cwd:q.get('cwd')||'',olderThanDays:q.get('olderThanDays')||0,minBytes:q.get('minBytes')||0,onlyIdle:q.get('onlyIdle')==='true'}));return;}
     if(req.method==='GET'&&pathname==='/api/routing/progress'){send(200,routingMigration.status());return;}
+    // Dynamic-workflow runs live in ZCode's own database; the phone reads them here.
+    if(req.method==='GET'&&pathname==='/api/workflows'){
+      const q=new URL(req.url,origin).searchParams;
+      send(200,{runs:await listWorkflowRuns({cwd:q.get('cwd')||undefined,limit:Number(q.get('limit')||30)})});return;
+    }
+    if(req.method==='GET'&&pathname.startsWith('/api/workflows/')){
+      const id=decodeURIComponent(pathname.slice('/api/workflows/'.length));
+      const detail=await readWorkflowRun(id);
+      if(!detail){send(404,{error:'工作流运行不存在'});return;}
+      send(200,detail);return;
+    }
     if(req.method==='GET'&&pathname==='/api/state'){
       let configuredModels=[];try{configuredModels=store.models();modelError=null;}catch(e){modelError=e.message;}let config;try{config=store.configInfo();}catch{config={provider:'unknown',model:null,owned:false,nativeCatalog:false,error:'配置语法异常'};}
       const models=configuredModels.map(m=>({id:m.slug,name:m.display_name||m.slug,context:m.context_window,official:!m.slug.includes('::'),enabled:m.visibility!=='hide',route:store.data.modelSettings?.[m.slug]?.route||null}));
-      send(200,{home,port,version:consoleVersion,config,routingPreferences:{includeOfficial:store.data.includeOfficialInRelay===true},modelError,catalogSource:store.catalogSource,catalogRefresh:catalogUpdater.status(),compatibility:store.data.compatibility||{},accounts:store.accounts(),models,providers:store.providers(),metrics,backups:store.backups(),events:store.events(),processOperation:tools.processOperation(),sharedBackend:sharedBackend.summary(),gateway:{...await listener.status(),autoStart:store.data.gatewayAutoStart!==false},memoryMB:Math.round(process.memoryUsage().rss/1048576)});return;
+      send(200,{home,port,relayPort,version:consoleVersion,config,routingPreferences:{includeOfficial:store.data.includeOfficialInRelay===true},modelError,catalogSource:store.catalogSource,catalogRefresh:catalogUpdater.status(),compatibility:store.data.compatibility||{},accounts:store.accounts(),models,providers:store.providers(),metrics,backups:store.backups(),events:store.events(),processOperation:tools.processOperation(),sharedBackend:sharedBackend.summary(),gateway:{...await listener.status(),autoStart:store.data.gatewayAutoStart!==false},memoryMB:Math.round(process.memoryUsage().rss/1048576)});return;
     }
     if(req.method==='GET'&&pathname==='/api/usage/warmup'){send(200,quotaWarmup.state());return;}
+    // Codex 之外的服务各自一份预热状态；前端按 sourceId 区分。
+    if(req.method==='GET'&&pathname==='/api/usage/warmup-sources'){
+     send(200,{sources:Object.entries(sourceWarmups).map(([id,warmup])=>({sourceId:id,label:id==='agy'?'Antigravity':'OpenCode',...warmup.state()}))});
+     return;
+    }
     if(req.method==='GET'&&pathname==='/api/usage/requests'){
-     if(Date.now()-requestRecords.lastRefresh>60000)void requestRecords.update().catch(()=>{});
-     send(200,requestRecords.read(Object.fromEntries(new URL(req.url,origin).searchParams)));return;
+     const query=Object.fromEntries(new URL(req.url,origin).searchParams);
+     const page=await getAnalytics().requestPage(query);
+     let refreshing;
+     if(query.threadId){
+      const source=query.sessionSource;
+      if(source==='codex'||source==='agy'){
+       const last=scopedRequestRefresh.get(source)?.at||0;
+       if(Date.now()-last>=60000){
+        scopedRequestRefresh.set(source,{at:Date.now()});
+        if(source==='codex'&&!getAnalytics().paused)void getAnalytics().start().catch(()=>{});
+        if(source==='agy')getAgy().refresh();
+       }
+       refreshing=source==='codex'?analytics?.progress.running:agy?.progress.running;
+      }else if(source!=='router'){
+       let job=scopedRequestRefresh.get(source);
+       if(!job?.pending&&Date.now()-(job?.at||0)>=60000){
+        job={at:Date.now(),pending:true};scopedRequestRefresh.set(source,job);
+        void externalUsageIndexer.refreshSource(source).catch(()=>{}).finally(()=>{job.at=Date.now();job.pending=false;});
+       }
+       refreshing=job?.pending;
+      }
+     }else{
+      if(Date.now()-requestRecords.lastRefresh>60000)void requestRecords.update().catch(()=>{});
+      refreshing=!!requestRecords.refreshing||requestRecords.indexing();
+     }
+     // Rows store the internal provider id (e.g. `local_4ff882e7c5cb` for a
+     // relay, `opencode-go-responses` for ZCode); the label the user configured
+     // lives in settings. Resolve it here because the query worker cannot see
+     // this process's store.
+     const names=providerNames();
+     const rows=page.rows?.map(row=>row.provider&&names.has(row.provider)?{...row,providerName:names.get(row.provider)}:row);
+     send(200,{...page,rows,refreshing:!!refreshing});return;
     }
     if(req.method==='GET'&&pathname==='/api/usage/history'){const q=new URL(req.url,origin).searchParams,bounds={from:q.get('from'),to:q.get('to')};send(200,{...usageService.history(q.get('account')||undefined,Number(q.get('days')||7),q.get('range'),bounds),routing:usageService.requests(Number(q.get('days')||7),q.get('range'),bounds)});return;}
     if(req.method==='GET'&&pathname==='/api/maintenance/report'){send(200,await tools.exportReport());return;}
     if(req.method==='GET'&&pathname==='/api/maintenance/process-status'){send(200,tools.processOperation());return;}
     if(req.method==='GET'&&pathname==='/api/extensions'){send(200,store.extensions());return;}
-    if(req.method==='GET'&&pathname==='/api/harnesses'){send(200,{...harnessProfiles.list(),desktop:desktopStatus({dir:store.dir}),opencode:opencode.state(harnessProfiles.rows('opencode'))});return;}
+    if(req.method==='GET'&&pathname==='/api/harnesses'){let mixedRoute;try{mixedRoute={...readDesktopMixedRoute(store.dir),legacyHaiku:legacyEcnuHaiku(store.dir)};}catch(error){mixedRoute={error:error.message};}const listing=harnessProfiles.list(),bridgeId=hotBridgeInfo(store.dir).bridgeId;for(const app of ['claude','claude-desktop'])listing.apps[app].profiles=listing.apps[app].profiles.filter(profile=>profile.id!==bridgeId);listing.apps['claude-desktop'].profiles.unshift({id:MIXED_ID,name:'混合供应商',category:'custom',source:'Local Console',editable:true});send(200,{...listing,desktop:{...desktopStatus({dir:store.dir}),mixedRoute},opencode:opencode.state(harnessProfiles.rows('opencode'))});return;}
     if(req.method==='GET'&&pathname==='/api/harnesses/health'){send(200,await personalAssistant.request('/api/agents/health'));return;}
+    if(req.method==='GET'&&pathname==='/api/claude-context'){send(200,readClaudeContext());return;}
+    if(req.method==='GET'&&pathname==='/api/codex-claude-bridge'){send(200,codexClaudeBridge.status());return;}
     if(req.method==='GET'&&pathname==='/api/harnesses/updates'){const q=new URL(req.url,origin).searchParams;send(200,await personalAssistant.request('/api/agents/updates'+(q.get('refresh')==='1'?'?refresh=1':'')));return;}
+    if(req.method==='GET'&&pathname==='/api/app/update'){const q=new URL(req.url,origin).searchParams;send(200,await appUpdate.check(q.get('refresh')==='1'));return;}
+    if(req.method==='GET'&&pathname==='/api/harnesses/update-jobs'){send(200,(await getAgentUpdates()).status());return;}
     if(req.method==='GET'&&pathname==='/api/opencode'){send(200,opencode.state(harnessProfiles.rows('opencode')));return;}
+    // Pi keeps its providers in its own models.json. The console owns that file
+    // here so the provider/model editor works from this port as well as the
+    // gateway's; both writers share one validation and one atomic write.
+    if(pathname.startsWith('/api/pi/providers')){
+      if(req.method==='GET'&&pathname==='/api/pi/providers'){send(200,{providers:await piProviders.list(),file:piProviders.file()});return;}
+      // The console frontend's request helper only speaks GET and POST (its
+      // second argument becomes the JSON body), so writes arrive as POST on a
+      // named action rather than as PUT/DELETE on the provider path.
+      if(req.method==='POST'&&pathname==='/api/pi/providers/save'){
+        const body=await readBody(req);
+        const providerId=String(body.providerId??'').trim();
+        const {providerId:ignored,...rest}=body;
+        send(200,{providers:await piProviders.save(providerId,rest)});return;
+      }
+      if(req.method==='POST'&&pathname==='/api/pi/providers/remove'){
+        const body=await readBody(req);
+        send(200,{providers:await piProviders.remove(String(body.providerId??'').trim())});return;
+      }
+      // Ask the endpoint what it serves, so adding a provider is one pass instead
+      // of save-then-discover. The key may be one typed but not yet stored.
+      if(req.method==='POST'&&pathname==='/api/pi/providers/probe'){
+        const body=await readBody(req);
+        send(200,await piProviders.probeModels({
+          baseUrl:String(body.baseUrl??''),
+          apiKey:typeof body.apiKey==='string'?body.apiKey:undefined,
+          providerId:typeof body.providerId==='string'?body.providerId:undefined,
+        }));return;
+      }
+      // Pi ships free built-in models that need no key. This lists them so the
+      // editor can offer them as one-click additions instead of asking the user
+      // to retype ids they cannot see anywhere in this console.
+      if(req.method==='GET'&&pathname==='/api/pi/providers/builtin-free'){
+        send(200,await piProviders.builtinFreeModels());return;
+      }
+      send(404,{error:'未找到 Pi 供应商接口'});return;
+    }
     if(req.method==='GET'&&pathname==='/api/agy/accounts'){send(200,await agyAccounts.list());return;}
     if(req.method==='GET'&&pathname==='/api/agy/history'){const q=new URL(req.url,origin).searchParams;send(200,agyAccounts.history({days:q.get('days'),accountId:q.get('accountId')}));return;}
     if(req.method==='GET'&&pathname==='/api/claude-accounts'){send(200,await claudeAccounts.list());return;}
@@ -226,13 +411,76 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
      }
      send(404,{error:'未找到助理接口'});return;
     }
-    if(req.method==='GET'&&pathname==='/api/model-accounts'){const q=new URL(req.url,origin).searchParams;send(200,q.get('editable')==='1'?await modelAccounts.list({editableOnly:true}):await readModelAccounts());return;}
+    if(pathname.startsWith('/api/workflow-studio/')){
+     const query=new URL(req.url,origin).searchParams;
+     if(req.method==='GET'){
+      if(pathname==='/api/workflow-studio/bootstrap'){send(200,await workflowStudio.bootstrap(query.get('workflowId')||''));return;}
+      if(pathname==='/api/workflow-studio/catalog'){send(200,await workflowStudio.catalog(query.get('refresh')==='1'));return;}
+      if(pathname==='/api/workflow-studio/workflows'){send(200,{workflows:workflowStudio.listWorkflows()});return;}
+      if(pathname==='/api/workflow-studio/chat'){send(200,await workflowStudio.chat(query.get('workflowId')||''));return;}
+      if(pathname==='/api/workflow-studio/runs'){send(200,{runs:workflowStudio.listRuns(query.get('workflowId')||'',query.get('limit'))});return;}
+      if(pathname==='/api/workflow-studio/runs/detail'){send(200,await workflowStudio.runDetail(query.get('runId')||''));return;}
+      send(404,{error:'未找到工作流接口'});return;
+     }
+     if(req.method==='POST'){
+      const body=await readBody(req);
+      if(pathname==='/api/workflow-studio/workflows/new'){send(201,await workflowStudio.create(body));return;}
+      if(pathname==='/api/workflow-studio/workflows/save'){send(200,workflowStudio.save(body));return;}
+      if(pathname==='/api/workflow-studio/workflows/delete'){send(200,workflowStudio.delete(body));return;}
+      if(pathname==='/api/workflow-studio/workflows/chat'){send(202,await workflowStudio.sendChat(body));return;}
+      if(pathname==='/api/workflow-studio/workflows/generate'){send(202,await workflowStudio.sendChat({...body,generate:true}));return;}
+      if(pathname==='/api/workflow-studio/workflows/apply'){send(200,workflowStudio.apply(body));return;}
+      if(pathname==='/api/workflow-studio/workflows/reset-chat'){send(200,workflowStudio.resetChat(body.workflowId));return;}
+      if(pathname==='/api/workflow-studio/workflows/approve'){send(200,await workflowStudio.approveChat(body));return;}
+      if(pathname==='/api/workflow-studio/runs/start'){send(202,await workflowStudio.startRun(body));return;}
+      if(pathname==='/api/workflow-studio/runs/stop'){send(200,await workflowStudio.stopRun(body.runId));return;}
+      if(pathname==='/api/workflow-studio/runs/retry'){send(202,await workflowStudio.retryNode(body));return;}
+      if(pathname==='/api/workflow-studio/runs/approve'){send(200,await workflowStudio.approve(body));return;}
+      send(404,{error:'未找到工作流接口'});return;
+     }
+     send(405,{error:'不支持该方法'});return;
+    }
+    if(req.method==='GET'&&pathname==='/api/model-accounts'){const q=new URL(req.url,origin).searchParams;send(200,q.get('editable')==='1'?await modelAccounts.list({editableOnly:true,refresh:q.get('refresh')==='1'}):await readModelAccounts());return;}
     if(req.method==='GET'&&pathname==='/api/model-accounts/oauth'){send(200,modelAccounts.oauthStatus());return;}
-    if(req.method==='GET'&&pathname==='/api/quota-overview'){const query=new URL(req.url,origin).searchParams;send(200,query.get('catalog')==='1'?quotaOverview.catalog():await quotaOverview.read(query.get('source')||'all'));return;}
+    if(req.method==='GET'&&pathname==='/api/quota-overview'){const query=new URL(req.url,origin).searchParams;send(200,query.get('catalog')==='1'?quotaOverview.catalog():query.has('harness')?await quotaOverview.forHarness(query.get('harness')):await quotaOverview.read(query.get('source')||'all'));return;}
+    // Unified quota contract consumed by the gateway, the Web UI and the phone.
+    // `sourceId` labels the source so callers never have to know which provider
+    // name a particular page used historically.
+    if(req.method==='GET'&&pathname==='/api/quotas'){
+      const query=new URL(req.url,origin).searchParams;
+      if(query.get('catalog')==='1')send(200,quotaOverview.catalog());
+      else{const value=await quotaOverview.read(query.get('source')||'all');send(200,{...value,sources:value.sources.map(row=>({sourceId:row.source,...row}))});}
+      return;
+    }
+    // One trend contract for the Web chart and the phone; each source keeps its
+    // own native history and is projected to the same sample shape here.
+    if(req.method==='GET'&&pathname==='/api/quotas/history'){const query=new URL(req.url,origin).searchParams;send(200,await quotaOverview.history({source:query.get('source')||'all',accountId:query.get('accountId')||null,days:query.get('days')||7}));return;}
     if(req.method==='GET'&&pathname==='/api/harnesses/catalog'){const refresh=new URL(req.url,origin).searchParams.get('refresh')==='1';send(200,await personalAssistant.request('/api/models?agents=all&partial=1'+(refresh?'&refresh=1':'')));return;}
+    if(pathname==='/api/settings/harnesses'){
+      // Harness lifecycle switches are owned by the gateway: it is the process
+      // that starts the watchers and scoped agent hosts. The console only
+      // forwards, so the Web page and the phone read and change one setting.
+      if(req.method==='GET'){send(200,await personalAssistant.request('/api/settings/harnesses'));return;}
+      // POST carries the toggle from the web UI because the gateway's /manage
+      // forwarder registers only GET and POST; PUT stays for direct callers.
+      if(req.method==='POST'||req.method==='PUT'){send(200,await personalAssistant.request('/api/settings/harnesses',await readBody(req),'PUT'));return;}
+      send(405,{error:'不支持该方法'});return;
+    }
+    if(pathname.startsWith('/api/subagent-management/')){
+      const route=pathname.slice('/api/subagent-management/'.length),query=new URL(req.url,origin).searchParams;
+      if(req.method==='GET'&&['models','roles','overview'].includes(route)){send(200,{...await personalAssistant.request((route==='roles'?'/api/cross-harness/roles':'/api/subagents/'+route)+(route==='models'&&query.get('refresh')==='1'?'?refresh=1':'')),consoleUrl:personalAssistant.gateway.origin()+'/console'});return;}
+      if(req.method==='POST'&&route==='roles'){send(200,await personalAssistant.request('/api/cross-harness/roles',(await readBody(req)).roles,'PUT'));return;}
+      const action=/^tasks\/([a-zA-Z0-9_-]{8,160})\/(stop|archive)$/.exec(route);
+      if(req.method==='POST'&&action){send(200,await personalAssistant.request('/api/subagents/tasks/'+encodeURIComponent(action[1])+'/'+(action[2]==='archive'?'hide':action[2]),await readBody(req)));return;}
+      send(404,{error:'未提供此子代理操作'});return;
+    }
     if(req.method!=='POST'){send(404,{error:'未找到接口'});return;}
     const b=await readBody(req);let result;
-    if(pathname==='/api/quota-overview/refresh')result=quotaOverview.refresh(b.source||'all');
+    if(pathname==='/api/claude-context')result=saveClaudeContext(b);
+    else if(pathname==='/api/codex-claude-bridge/prepare')result=await codexClaudeBridge.prepare();
+    else if(pathname==='/api/codex-claude-bridge/login')result=await codexClaudeBridge.startLogin(b.phase);
+    else if(pathname==='/api/quota-overview/refresh')result=quotaOverview.refresh(b.source||'all');
+    else if(pathname==='/api/zcode/desktop/refresh')result=await refreshZcodeDesktop({force:true});
     else if(pathname==='/api/agy/accounts/import')result=await agyAccounts.import(b);
     else if(pathname==='/api/agy/accounts/refresh'){
      const quota=await agyAccounts.withQuotaRefresh(async()=>{invalidateAgy();return {accounts:await modelAccounts.readonlyAccounts.list()};},{invalidateCache:invalidateAgy});
@@ -240,17 +488,19 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
      result={...await agyAccounts.list(),windows:row?.windows||[],history:agyAccounts.history(),message:row?.windows?.length&&!row.stale?'AGY 额度已刷新并记录历史':row?.note||row?.status||'AGY 额度暂不可读取'};
     }
     else if(pathname==='/api/agy/accounts/select-preview')result=await switches.preview('agy:'+b.target+':'+b.accountId,'antigravity',()=>agySelection(b));
-    else if(pathname==='/api/agy/accounts/select')result=await switches.apply('agy:'+b.target+':'+b.accountId,'antigravity',b.planId,()=>agySelection(b),async()=>{const value=await agyAccounts.select(b);invalidateAgy();return value;});
+    else if(pathname==='/api/agy/accounts/select')result=await switches.apply('agy:'+b.target+':'+b.accountId,'antigravity',b.planId,()=>agySelection(b),async()=>{const value=await agyAccounts.select(b);invalidateAgy();quotaOverview.invalidate('agy');quotaOverview.refresh('agy');return value;});
+    else if(pathname==='/api/agy/accounts/isolation'){result=await agyAccounts.updateIsolation(b);invalidateAgy();quotaOverview.invalidate('agy');quotaOverview.refresh('agy');}
     else if(pathname==='/api/claude-accounts/preview-switch')result=await switches.preview('claude:'+b.id,'claude',()=>claudeSelection(b.id));
-    else if(pathname==='/api/claude-accounts/switch')result=await switches.apply('claude:'+b.id,'claude',b.planId,()=>claudeSelection(b.id),()=>claudeAccounts.act('switch',b));
+    else if(pathname==='/api/claude-accounts/switch')result=await switches.apply('claude:'+b.id,'claude',b.planId,()=>claudeSelection(b.id),async()=>{const value=await claudeAccounts.act('switch',b);quotaOverview.invalidate('claude');return value;});
     else if(/^\/api\/claude-accounts\/(import-current|import|import-cc-switch|select|refresh)$/.test(pathname))result=await claudeAccounts.act(pathname.split('/').at(-1),b);
     else if(pathname==='/api/model-accounts/save')result=await modelAccounts.act('save',b);
-    else if(pathname==='/api/model-accounts/test')result=await modelAccounts.act('test',b);
-    else if(pathname==='/api/model-accounts/models')result=await modelAccounts.act('models',b);
+    else if(pathname==='/api/model-accounts/test')result=b.app==='claude'?await claudeProfileSpeed(harnessProfiles,b):await modelAccounts.act('test',b);
+    else if(pathname==='/api/model-accounts/models')result=b.app==='claude'?await claudeProfileModels(harnessProfiles,b):await modelAccounts.act('models',b);
     else if(pathname==='/api/model-accounts/oauth/start')result=modelAccounts.startOAuth();
     else if(pathname==='/api/model-accounts/oauth/cancel')result=modelAccounts.cancelOAuth();
-    else if(pathname==='/api/analytics/refresh')result=getAnalytics().start(b.rebuild===true);
-    else if(pathname==='/api/analytics/pause')result=getAnalytics().pause();
+    else if(pathname==='/api/harness-analytics/refresh')result=await externalUsageIndexer.analytics(b.source||'all','week',{},'refresh');
+    else if(pathname==='/api/analytics/refresh')result=await getAnalytics().start(b.rebuild===true);
+    else if(pathname==='/api/analytics/pause')result=await getAnalytics().pause();
     else if(pathname==='/api/maintenance/diagnose')result=await tools.diagnose();
     else if(pathname==='/api/maintenance/repair-preview')result=await tools.repairPreview();
     else if(pathname==='/api/maintenance/repair')result=await tools.repair(b.planId);
@@ -264,23 +514,41 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
     else if(pathname==='/api/compatibility'){if(typeof b.filterImages!=='boolean'||typeof b.filterWebSearch!=='boolean')throw new Error('过滤开关无效');store.data.compatibility={filterImages:b.filterImages,filterWebSearch:b.filterWebSearch};store.save();result=store.data.compatibility;}
     else if(pathname==='/api/usage/auto'){if(typeof b.enabled!=='boolean')throw new Error('自动采样开关无效');store.data.usageAutoSample=b.enabled;store.save();result={enabled:b.enabled};}
     else if(pathname==='/api/usage/warmup')result=quotaWarmup.configure(b);
+    else if(pathname==='/api/usage/warmup-sources'){
+     // sourceId 决定改哪一个服务的配置；未知 sourceId 直接拒绝，不做静默兜底。
+     const warmup=sourceWarmups[String(b.sourceId||'')];
+     if(!warmup)throw new Error('该服务暂不支持自动预热');
+     result={sources:Object.entries(sourceWarmups).map(([id,item])=>({sourceId:id,label:id==='agy'?'Antigravity':'OpenCode',...(id===b.sourceId?warmup.configure(b):item.state())}))};
+    }
     else if(pathname==='/api/sessions/delete-preview')result=await sessionService.previewDelete(b.ids,{source:b.source||'interactive'});
     else if(pathname==='/api/sessions/change')result=await sessionService.change(b.ids,b.action,{source:b.source||'interactive',planId:b.planId});
     else if(pathname==='/api/opencode/provider-preview')result=await opencode.preview('provider',b,switches);
     else if(pathname==='/api/opencode/model-preview')result=await opencode.preview('model',b,switches);
     else if(pathname==='/api/opencode/provider-apply'||pathname==='/api/opencode/model-apply'){if(b.confirmed!==true)throw new Error('请明确确认 OpenCode 配置预览');result=await opencode.apply(pathname.includes('provider-apply')?'provider':'model',b.planId,switches);}
     else if(pathname==='/api/harnesses/read')result=harnessProfiles.read(b.app,b.id);
-    else if(pathname==='/api/harnesses/save')result=await harnessProfiles.save(b);
-    else if(pathname==='/api/harnesses/delete')result=harnessProfiles.delete(b.app,b.id);
+    else if(pathname==='/api/harnesses/save'){
+     if(b.app==='claude-desktop-mixed-route'){result=saveDesktopMixedRoute(store.dir,b,harnessProfiles);try{result.labelsUpdated=updateDesktopMixedLabels({dir:store.dir});}catch(error){throw Error('混合路由已保存，但显示名称更新失败：'+error.message);}}
+     else {
+     const desktop=b.app==='claude'&&b.id?desktopStatus({dir:store.dir}):null;
+     result=await harnessProfiles.save(b);
+     if(desktop?.mode==='3p'&&desktop.profileApplied&&desktop.providerId===result.id){
+      try{const profile=await harnessProfiles.resolvedProfile('claude-desktop',result.id);if(desktopRelayPort()===25820&&profile.category!=='official'){result.message+='；新请求使用更新后的配置';}else{if(profile.category==='official')setDesktopOfficial({dir:store.dir});else applyDesktop({dir:store.dir,providerId:result.id,resolvedProfile:profile,port});result.message+='；Claude Desktop 配置已更新，重新打开后生效';}}
+      catch(error){throw new Error('配置已保存，但 Claude Desktop 更新失败：'+error.message);}
+     }
+     }
+    }
+    else if(pathname==='/api/harnesses/delete'){const desktop=desktopStatus({dir:store.dir});if(b.app==='claude'&&desktop.mode==='3p'&&desktop.profileApplied&&desktop.providerId===b.id)throw Error('Claude Desktop 正在使用此配置，请先切换到其他配置');result=harnessProfiles.delete(b.app,b.id);}
     else if(pathname==='/api/harnesses/switch-preview')result=await switches.preview('harness:'+b.app+':'+b.id,harnessAgent(b.app),()=>harnessSelection(b));
-    else if(pathname==='/api/harnesses/switch')result=await switches.apply('harness:'+b.app+':'+b.id,harnessAgent(b.app),b.planId,()=>harnessSelection(b),async()=>{if(b.app==='claude-desktop'){const profile=harnessProfiles.profile('claude-desktop',b.id);return profile.category==='official'?setDesktopOfficial({dir:store.dir}):applyDesktop({dir:store.dir,providerId:b.id,port});}return await harnessProfiles.switch(b.app,b.id);});
+    else if(pathname==='/api/harnesses/switch')result=await switches.apply('harness:'+b.app+':'+b.id,harnessAgent(b.app),b.planId,()=>harnessSelection(b),async()=>{if(b.app==='claude-desktop'){if(b.id===MIXED_ID){if(desktopRelayPort()===25820){await activateHotBridge({dir:store.dir,profiles:harnessProfiles,ensureRelay:()=>ensureMixedRelay(home)});const status=desktopStatus({dir:store.dir});try{updateDesktopMixedLabels({dir:store.dir});}catch(error){status.warning='路由已切换，显示名称更新失败：'+error.message;}return status;}await ensureMixedRelay(home);return applyDesktopMixed({dir:store.dir});}const profile=await harnessProfiles.resolvedProfile('claude-desktop',b.id);if(profile.category!=='official'&&desktopRelayPort()===25820){switchHotProvider(store.dir,b.id);return desktopStatus({dir:store.dir});}return profile.category==='official'?setDesktopOfficial({dir:store.dir}):applyDesktop({dir:store.dir,providerId:b.id,resolvedProfile:profile,port});}return await harnessProfiles.switch(b.app,b.id);});
     else if(pathname==='/api/gateway/start')result=await listener.ensure();
     else if(pathname==='/api/gateway/autostart'){if(typeof b.enabled!=='boolean')throw new Error('开关值无效');store.data.gatewayAutoStart=b.enabled;store.save();result={enabled:b.enabled};}
     else if(pathname==='/api/providers/import')result=store.importProviders();
     else if(pathname==='/api/providers/discover')result=await discoverProviderModels(store,b);
     else if(pathname==='/api/providers/save')result=await store.updateProvider(b);
     else if(pathname==='/api/providers/delete')result=store.deleteProvider(b.id);
-    else if(pathname==='/api/model/settings'){if(b.connect===true&&!store.configInfo().owned)throw new Error('请先通过“连接中转路由”关闭 Codex 并迁移会话，再设置中转');result=store.updateModelSettings(b.id,b.settings,{connect:false,port});}
+    else if(pathname==='/api/providers/key'){const id=String(b.id||'');if(!id||!store.data.providers.some(p=>p.id===id))throw new Error('中转不存在');result={key:await store.key(id,String(b.keyId||''))};}
+    else if(pathname==='/api/harnesses/update')result=await (await getAgentUpdates()).start(b.agent);
+    else if(pathname==='/api/model/settings'){if(b.connect===true&&!store.configInfo().owned)throw new Error('请先通过“连接中转路由”关闭 Codex 并迁移会话，再设置中转');result=store.updateModelSettings(b.id,b.settings,{connect:false,port:relayPort});}
     else if(pathname==='/api/model/toggle')result=store.toggleModel(b.id,b.enabled);
     else if(pathname==='/api/model/order')result=store.moveModel(b.id,{beforeId:b.beforeId,afterId:b.afterId});
     else if(pathname==='/api/model')result=store.setModel(b.id);
@@ -288,11 +556,11 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
     else if(pathname==='/api/takeover'){if(b.confirm!==true)throw new Error('请确认已退出原 AiMaMi，避免配置冲突');result=await routingMigration.apply(true,{restart:b.restart===true,includeOfficial:b.includeOfficial});}
     else if(pathname==='/api/routing/direct')result=await routingMigration.apply(false,{restart:b.restart===true});
     else if(pathname==='/api/routing/http'){if(b.confirm!==true)throw new Error('请确认关闭 Codex、迁移会话并切换官方 HTTPS');result=await routingMigration.apply(false,{restart:b.restart===true,transport:'http'});}
-    else if(pathname==='/api/routing/profile')result=relayProfile(store,port);
+    else if(pathname==='/api/routing/profile')result=relayProfile(store,relayPort);
     else if(pathname==='/api/backup')result={id:store.backup()};
     else if(pathname==='/api/restore'){if(!/^[0-9]+-[a-f0-9]+$/.test(b.id||''))throw new Error('无效备份');const saved=JSON.parse(fs.readFileSync(path.join(store.dir,'backups',b.id+'.json'),'utf8'));if(saved.kind==='config'&&(parseToml(saved.content).model_provider||'openai')!==store.configInfo().provider)throw new Error('该备份会改变会话入口，请先使用接管或恢复官方直连完成会话迁移');result=store.restore(b.id);}
-    else if(pathname==='/api/account/switch-preview')result=await switches.preview('codex:'+b.id,'codex',()=>codexSelection(b.id));
-    else if(pathname==='/api/account/switch')result=await switches.apply('codex:'+b.id,'codex',b.planId,()=>codexSelection(b.id),()=>store.switchAccount(b.id));
+    else if(pathname==='/api/account/switch-preview'){const id=b.id||b.accountId;result=await switches.preview('codex:'+id,'codex',()=>codexSelection(id));}
+    else if(pathname==='/api/account/switch'){const id=b.id||b.accountId;result=await switches.apply('codex:'+id,'codex',b.planId,()=>codexSelection(id),()=>store.switchAccount(id));}
     else if(pathname==='/api/catalog/rebuild')result={count:store.rebuild().length};
     else if(pathname==='/api/catalog/refresh')result=await catalogUpdater.refresh();
     else if(pathname==='/api/mcp')result=store.toggleMcp(b.id,b.enabled);
@@ -304,31 +572,44 @@ export function createServer({home,port=25819,webDir=path.join(here,'..','dist')
       result={status:r.status,completed:completed&&!error,text:text.slice(0,200),ms:Date.now()-start};
     }else {send(404,{error:'未找到接口'});return;}send(200,result);return;
    }
-   if(req.method!=='GET'){send(405,{error:'不支持该方法'});return;}
-   const files={'/':'index.html',...Object.fromEntries(['app.js','app.css','management.css','quota-warmup.js','request-records.js','request-records.css','channel-auth.js','management-overview.js','management-overview.css','relay-management.js','credit-history.js','console-management-client.js','console-management-ui.css'].map(file=>['/'+file,file]))};const file=files[pathname];if(!file){res.writeHead(404);res.end();return;}
+    if(req.method!=='GET'){send(405,{error:'不支持该方法'});return;}
+   const files={'/':'index.html',...Object.fromEntries(['app.js','harness-statistics.js','app.css','management.css','quota-warmup.js','request-records.js','request-records.css','channel-auth.js','console-panels.js','console-panels.css','relay-management.js','credit-history.js','harness-rail.js','harness-config.js','endpoint-presets.js','account-consolidate.js','console-recovery.js','accounts-tiles.js','accounts-tiles.css','harness-tiles.js','harness-tiles.css','harness-switches.js','shell-banner.js','subagent-management.js','subagent-management.css','console-management-client.js','console-management-ui.css','provider-panel.js','provider-panel.css','console-pages.css','workflow-studio.js','workflow-studio.css'].map(file=>['/'+file,file]))};const file=files[pathname];if(!file){res.writeHead(404);res.end();return;}
    let content=fs.readFileSync(path.join(webDir,file));if(file==='index.html')content=content.toString().replace('__LOCAL_TOKEN__',store.secret);
-   res.writeHead(200,{'Content-Type':file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});res.end(content);
-  }catch(e){if(!res.headersSent){const failure=networkError(e);if(failure){res.setHeader('Retry-After','1');send(failure.status,{error:{message:failure.message,type:'upstream_connection_error',code:failure.code}});}else send(Number.isInteger(e.statusCode)&&e.statusCode>=400&&e.statusCode<600?e.statusCode:400,{error:e.message});}else res.destroy();}
+   const etag='"'+Buffer.from(String(file)).toString('base64url')+'-'+content.length.toString(36)+'-'+Number(fs.statSync(path.join(webDir,file)).mtimeMs).toString(36)+'"';
+   if(req.headers['if-none-match']===etag){res.writeHead(304,{'ETag':etag,'Cache-Control':'no-cache'});res.end();return;}
+   // An open tab keeps the stylesheet it loaded until something forces a re-fetch.
+   // A deployment that replaces a .css file would otherwise only reach people who
+   // happened to reload, which reads as "the fix got reverted". Stamp the asset
+   // URLs with the same mtime the ETag already uses so a reload picks them up.
+   if(file==='index.html'){
+     const stamp=String(Number(fs.statSync(path.join(webDir,file)).mtimeMs).toString(36));
+     content=content.toString().replace(/="\/([a-z0-9-]+\.(?:css|js))"/g,(_,name)=>{
+       let version=stamp;
+       try{version=Number(fs.statSync(path.join(webDir,name)).mtimeMs).toString(36);}catch{}
+       return `="/${name}?v=${version}"`;
+     });
+   }
+   res.writeHead(200,{'Content-Type':file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html; charset=utf-8','Cache-Control':'no-cache','ETag':etag,'X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});res.end(content);
+  }catch(e){if(!res.headersSent){const failure=networkError(e);if(failure){res.setHeader('Retry-After','1');send(failure.status,{error:{message:failure.message,type:'upstream_connection_error',code:failure.code}});}else{const upstream=Number.isInteger(e.statusCode)?e.statusCode:Number.isInteger(e.status)?e.status:null;
+      // personal-assistant attaches `status`; local throw sites use `statusCode`.
+      send(upstream&&upstream>=400&&upstream<600?upstream:400,{error:e.message});}}else res.destroy();}
  });
  // Record quota observations without sending model messages.
- let agySampleTimer;
- server.on('listening',()=>{agySampleTimer=setInterval(async()=>{try{if((await agyAccounts.list()).current.configured)quotaOverview.refresh('agy');}catch{}},15*60000);agySampleTimer.unref();});
- server.on('close',()=>{clearInterval(agySampleTimer);quotaWarmup.stop();});
- attachResponsesWebSocket(server,{
-  authorize:req=>{
-   if(![`127.0.0.1:${port}`,`localhost:${port}`].includes(req.headers.host))return 403;
-   if(new URL(req.url,origin).pathname!=='/v1/responses')return 404;
-   if(req.headers.origin&&![origin,`http://localhost:${port}`].includes(req.headers.origin))return 403;
-   try{return req.headers.authorization==='Bearer '+store.auth().tokens.access_token?200:401;}catch{return 401;}
-  },
-  request:(body,signal,requestHeaders,onRoute)=>upstream(store,body,signal,{requestHeaders,onRoute,fetchImpl:upstreamFetch}),
-  onRequest:model=>{metrics.requests++;metrics.activeRequests++;metrics.lastRequest={at:new Date().toISOString(),model};},
-  onFinish:result=>{metrics.activeRequests--;if(result.errorCode||result.status>=400)metrics.errors++;try{usageService.recordRequest({...result,resource:'responses',transport:'local-websocket'});}catch{}},
+ let agySampleTimer,mixedRelayTimer,sourceSampleTimer,sourceSampleInflight=false;
+ server.on('listening',()=>{const checkMixed=()=>{try{if(desktopRelayPort()===25820)void ensureDesktopRelay(home).catch(error=>console.error('Claude desktop relay: '+error.message));if(desktopMixedActive({dir:store.dir})&&readDesktopMixedRoute(store.dir).configured)void ensureMixedRelay(home).catch(error=>console.error('Claude mixed relay: '+error.message));}catch(error){console.error('Claude relay configuration: '+error.message);}};checkMixed();mixedRelayTimer=setInterval(checkMixed,10000);mixedRelayTimer.unref();agySampleTimer=setInterval(async()=>{try{if((await agyAccounts.list()).current.configured)quotaOverview.refresh('agy');}catch{}},15*60000);agySampleTimer.unref();
+  // ZCode/ECNU/OpenCode have no native series, so the trend only had points
+  // from page reloads and manual refreshes — that is what left the gaps. Sample
+  // them on a fixed ten-minute tick, one pass at a time.
+  const sampleSources=()=>{if(sourceSampleInflight)return;sourceSampleInflight=true;void quotaOverview.sampleSources().catch(()=>{}).finally(()=>{sourceSampleInflight=false;});};
+  setTimeout(sampleSources,20000).unref();
+  sourceSampleTimer=setInterval(sampleSources,10*60000);sourceSampleTimer.unref();
  });
- server.on('close',()=>{modelAccounts.cancelOAuth();usageService.stop();sessionService.close?.();analytics?.close();nativeSpeed?.close();catalogUpdater.stop();void assistantEngine.close();});server.on('close',()=>{agy?.close();externalUsageIndexer.close();});return {server,store,metrics,listener,usageService,getAnalytics,catalogUpdater};
+ server.on('close',()=>{clearInterval(agySampleTimer);clearInterval(mixedRelayTimer);clearInterval(sourceSampleTimer);quotaWarmup.stop();for(const warmup of Object.values(sourceWarmups))warmup.stop();});
+ server.on('close',()=>{modelAccounts.cancelOAuth();usageService.stop();sessionService.close?.();analytics?.close();nativeSpeed?.close();catalogUpdater.stop();void assistantEngine.close();});server.on('close',()=>{agy?.close();externalUsageIndexer.close();try{workflowStudio.close();}catch{}});return {server,store,metrics,listener,usageService,getAnalytics,catalogUpdater,warmAccounts:()=>{try{refreshAccounts().catch(()=>{});void quotaOverview.read().catch(()=>{});}catch{}}};
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- const args=process.argv.slice(2);const home=args.includes('--home')?args[args.indexOf('--home')+1]:process.env.CODEX_HOME||path.join(os.homedir(),'.codex');const port=Number(process.env.LOCAL_CONSOLE_PORT||25819);const {server,store,listener,usageService,getAnalytics,catalogUpdater}=createServer({home,port});server.on('error',e=>{console.error(e.code==='EADDRINUSE'?'控制台端口已占用':e.message);process.exitCode=1;});server.listen(port,'127.0.0.1',()=>{console.log(`Local Console http://127.0.0.1:${port}`);usageService.start();catalogUpdater.start();if(process.env.LOCAL_CONSOLE_DISABLE_ANALYTICS!=='1'){try{getAnalytics().startSchedule();}catch(e){console.error('Analytics: '+e.message);}}if(store.data.gatewayAutoStart!==false)listener.ensure().catch(e=>console.error('Gateway: '+e.message));});
+ const args=process.argv.slice(2);const home=args.includes('--home')?args[args.indexOf('--home')+1]:process.env.CODEX_HOME||path.join(os.homedir(),'.codex');const relayPort=Number(process.env.LOCAL_RELAY_PORT||25819);const port=Number(process.env.LOCAL_CONSOLE_UI_PORT||25818);const {server,store,listener,usageService,getAnalytics,catalogUpdater,warmAccounts}=createServer({home,port,relayPort});server.on('error',e=>{console.error(e.code==='EADDRINUSE'?'网页服务端口已占用':e.message);process.exitCode=1;});server.listen(port,'127.0.0.1',()=>{console.log(`Local Console http://127.0.0.1:${port}`);setTimeout(()=>{warmAccounts?.();warmPiCredentials();},1500);usageService.start();catalogUpdater.start();if(process.env.LOCAL_CONSOLE_DISABLE_ANALYTICS!=='1'){void getAnalytics().startSchedule().catch(e=>console.error('Analytics: '+e.message));}if(store.data.gatewayAutoStart!==false)listener.ensure().catch(e=>console.error('Gateway: '+e.message));});
 }
 
 
+// static assets are served from the dist allowlist above

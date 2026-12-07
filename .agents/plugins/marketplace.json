@@ -1,0 +1,11 @@
+{
+  "name": "codex-mobile-control",
+  "plugins": [
+    {
+      "name": "cross-harness-subagents",
+      "source": {"source": "local", "path": "./server/plugins/cross-harness-subagents"},
+      "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+      "category": "Productivity"
+    }
+  ]
+}

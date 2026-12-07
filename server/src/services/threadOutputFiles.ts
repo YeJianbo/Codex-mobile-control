@@ -8,7 +8,7 @@ const marked=new Marked({extensions:[fileCitationExtension]});
 export function activityOutputImageText(event:{type:string;title?:string;detail?:string;text?:string}|undefined|null):string|null {
   if(!event||!['tool.started','tool.completed'].includes(event.type)||!/查看图片|view_image|imageview/i.test(event.title||''))return null;
   const images:string[]=[];
-  marked.walkTokens(marked.lexer(event.detail||event.text||''),token=>{
+  marked.walkTokens(marked.lexer(repairMarkdownWindowsLinks(event.detail||event.text||'')),token=>{
     if(token.type==='image'&&token.text==='查看图片'&&!/[<>\r\n]/.test(token.href))images.push(`![查看图片](<${token.href}>)`);
   });
   return images.length?images.join('\n'):null;
@@ -22,9 +22,18 @@ export function storedOutputMessage(events:Array<{type:string;eventId?:string;it
   for(let next=index+1;next<events.length;next++){
     const event=events[next];
     if(event.type!=='message.delta'||event.itemId!==first.itemId)break;
-    text+=event.text||'';
+    if((event as {textComplete?:boolean;textSnapshot?:boolean}).textComplete||(event as {textSnapshot?:boolean}).textSnapshot)text=event.text||'';
+    else text+=event.text||'';
   }
   return {type:'message.delta' as const,text};
+}
+
+// CommonMark treats a backslash before punctuation as an escape. A Windows
+// path such as C:\Users\name\.dsh\AGENTS.md therefore arrives as
+// C:\Users\name.dsh\AGENTS.md after parsing. Normalize separators in visible
+// Windows link destinations before lexing; fenced code remains ignored.
+export function repairMarkdownWindowsLinks(text:string):string {
+  return text.replace(/(\]\(\s*<?)([A-Za-z]:\\[^)\n>]*)(>?\s*\))/g,(_match,start,target,end)=>start+target.replaceAll('\\','/')+end);
 }
 
 export function localOutputPath(href:string,cwd:string):string {
@@ -41,7 +50,7 @@ async function resolveReferencedOutput(text:string,href:string,cwd:string){
   const requested=localOutputPath(href,cwd);
   const normalize=(file:string)=>process.platform==='win32'?file.toLowerCase():file;
   const links:string[]=[];
-  marked.walkTokens(marked.lexer(text),token=>{if(token.type==='link'||token.type==='image')links.push(token.href);});
+  marked.walkTokens(marked.lexer(repairMarkdownWindowsLinks(text)),token=>{if(token.type==='link'||token.type==='image')links.push(token.href);});
   const referenced=links.some(href=>{try{return normalize(localOutputPath(href,cwd))===normalize(requested);}catch{return false;}});
   if(!referenced)throw new Error('文件不是这条可见回复中的链接');
   const absolutePath=await fs.realpath(requested);
@@ -107,7 +116,7 @@ export async function resolvePublicOutputImage(text:string,href:string,cwd:strin
   if(!/\.(png|jpe?g|webp|gif)$/i.test(requested))throw new Error('公网会话输出只支持图片');
   const normalize=(file:string)=>process.platform==='win32'?file.toLowerCase():file;
   let referenced=false;
-  marked.walkTokens(marked.lexer(text),token=>{
+  marked.walkTokens(marked.lexer(repairMarkdownWindowsLinks(text)),token=>{
     if(token.type==='image')try{if(normalize(localOutputPath(token.href,cwd))===normalize(requested))referenced=true;}catch{}
   });
   if(!referenced)throw new Error('图片不是这条可见回复中的图片');

@@ -5,7 +5,7 @@ import https from 'node:https';
 import http from 'node:http';
 import net from 'node:net';
 import {fileURLToPath} from 'node:url';
-import {spawn} from 'node:child_process';
+import {spawnBackgroundNode} from './background-node.mjs';
 import {json} from './store.mjs';
 
 export function portListening(port){
@@ -89,7 +89,7 @@ export class GatewayService {
     if(fs.existsSync(log)&&fs.statSync(log).size>5242880)fs.renameSync(log,log+'.previous');
     const fd=fs.openSync(log,'a');
     try{
-      const child=spawn(process.execPath,[entry],{cwd:this.root,detached:true,windowsHide:true,stdio:['ignore',fd,fd],env:{...process.env,CODEX_HOME:this.codexHome,CODEX_MOBILE_CONTROL_HOME:path.dirname(this.configFile)}});
+      const child=spawnBackgroundNode([entry],{cwd:this.root,detached:true,windowsHide:true,stdio:['ignore',fd,fd],env:{...process.env,CODEX_HOME:this.codexHome,CODEX_MOBILE_CONTROL_HOME:path.dirname(this.configFile)}});
       await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',()=>reject(new Error('无法启动后台监听模块')));});
       child.unref();
       this.startedPid=child.pid;

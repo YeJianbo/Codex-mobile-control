@@ -107,6 +107,46 @@ function mergedTrend(local:ReturnType<UsageTrends['read']>,history:QuotaHistoryR
   for(const row of local) samples.set(`${Math.floor(row.at/300000)}:${row.durationMins}`,row);
   return [...samples.values()].sort((a,b)=>a.at-b.at||a.durationMins-b.durationMins);
 }
+// A 7-day window already carries ~4,000 five-minute samples (313KB of JSON) and
+// 30 days ~16,000 (1.5MB). The phone chart is a few hundred pixels wide, so the
+// extra points cost transfer and parse time without adding detail. Bucket each
+// series in time order and keep its first, last, minimum and maximum point: the
+// shape (including a spike and a recovery inside one bucket) stays truthful
+// while the payload shrinks by an order of magnitude.
+export const TREND_MAX_POINTS=600;
+export function decimateTrend<T extends {at:number}>(rows:T[],max=TREND_MAX_POINTS,series:(row:T)=>string,vary:(row:T)=>number):T[]{
+  if(rows.length<=max)return rows;
+  const groups=new Map<string,T[]>();
+  // Bucketing per series keeps a 5h line and a 7d line from stealing each
+  // other's budget; the caller's sort order is preserved inside each group.
+  for(const row of rows){
+    const key=series(row),list=groups.get(key);
+    if(list)list.push(row);else groups.set(key,[row]);
+  }
+  const kept=new Set<T>();
+  // Each bucket can contribute up to four rows, so the point budget has to be
+  // split into buckets, not rows: budgeting rows would still emit 4x the limit.
+  const seriesCount=Math.max(1,groups.size);
+  for(const list of groups.values()){
+    const buckets=Math.max(1,Math.floor(max/(seriesCount*4)));
+    if(list.length<=buckets*4){for(const row of list)kept.add(row);continue;}
+    for(let at=0;at<buckets;at++){
+      const from=Math.floor(at*list.length/buckets),to=Math.max(from+1,Math.floor((at+1)*list.length/buckets));
+      const slice=list.slice(from,to);
+      let low=slice[0]!,high=slice[0]!;
+      for(const row of slice){
+        if(vary(row)<vary(low))low=row;
+        if(vary(row)>vary(high))high=row;
+      }
+      // Keep both endpoints: the bucket's last point is the value the chart's
+      // "current" label and the next bucket's connector both read.
+      for(const row of [slice[0]!,low,high,slice.at(-1)!])kept.add(row);
+    }
+  }
+  // The input is already time-sorted, so filtering preserves that order and the
+  // chart's gap detection keeps working on uneven spacing.
+  return rows.filter(row=>kept.has(row));
+}
 export class UsageReader {
   private family?:CodexSubagentUsage;
   private trends=new UsageTrends();
@@ -221,9 +261,10 @@ export class UsageReader {
     const credits=history.credits;
     if(current&&identity.account&&!quota.credits?.unlimited&&typeof balance==='number'&&creditAt>=Date.now()-days*86400000&&creditAt>(credits.at(-1)?.at??0))credits.push({at:creditAt,balance});
     const tokens=usage?{...tokenCounts(usage.info,usage.contextPending),updatedAt:usage.updatedAt}:null;
+    const trend=current&&identity.account?mergedTrend(this.trends.read(days,Date.now(),identity.key),history.windows):[];
     return {quota:current?quota:emptyQuota(),tokens:threadId&&this.ledger?this.ledger.combine(threadId,tokens):tokens,
-      quotaTrend:current&&identity.account?mergedTrend(this.trends.read(days,Date.now(),identity.key),history.windows):[],
-      creditTrend:current&&identity.account?credits:[]};
+      quotaTrend:trend.length?decimateTrend(trend,TREND_MAX_POINTS,row=>String(row.durationMins),row=>row.remainingPercent):[],
+      creditTrend:current&&identity.account?decimateTrend(credits,TREND_MAX_POINTS,()=> 'credits',row=>row.balance):[]};
   }
   async capture(threadId:string){await this.family?.capture(threadId,true);}
   close():void{if(typeof this.codex.off==='function')this.codex.off('notification',this.notification);this.live.clear();this.compactions.clear();this.trends.close();}

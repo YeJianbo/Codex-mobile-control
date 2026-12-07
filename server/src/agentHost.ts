@@ -21,12 +21,26 @@ const methods:Record<string,(params:unknown[])=>Promise<unknown>>={
   officialModels:async([agent,refresh])=>agents.officialModels(agent as 'claude'|'antigravity',refresh===true),
   health:async([refresh,viaPublic])=>agents.health(refresh===true,viaPublic===true),
   usage:async([id,agent,model])=>agents.usage(id as string,agent as never,model as string|undefined),
-  steer:async([id,text,images,files])=>agents.steer(id as string,text as string,images as never,files as never),
+  steer:async([id,text,images,files,requestId,permission])=>agents.steer(id as string,text as string,images as never,files as never,requestId as string|undefined,permission as string|undefined),
   settings:async([id])=>agents.settings(id as string),
+  deepseekSteerable:async([id])=>agents.deepseekSteerable(id as string),
+  interruptDesktop:async([id])=>{
+    if(typeof id!=='string'||!id)throw Error('缺少要停止的会话');
+    await agents.handle({type:'turn.interrupt',threadId:id});
+  },
   handle:async([command])=>{await agents.handle(command);},
+  interruptExpected:async([id,turnId])=>{
+    if(typeof id!=='string'||typeof turnId!=='string'||!id||!turnId)throw Error('缺少要停止的会话或轮次');
+    await agents.handle({type:'turn.interrupt',threadId:id,expectedTurnId:turnId});
+  },
   resume:async([id])=>{await agents.resume(id as string);},
+  control:async([id,operation])=>agents.control(id as string,operation as Parameters<AgentSessions['control']>[1]),
   resolveApproval:async([id,decision])=>{await agents.resolveApproval(id as string,decision as 'accept'|'decline');},
   answerQuestions:async([id,answers])=>{await agents.answerQuestions(id as string,answers as never);},
+  // Native interactions of turns whose send this host owns: ZCode routes them
+  // back here, and the gateway forwards them to the phone.
+  askQuestionsPublic:async([id,input])=>agents.askQuestionsPublic(id as string,input),
+  approveToolCallPublic:async([id,params])=>agents.approveToolCallPublic(id as string,params),
   forget:async([id])=>{await agents.forget(id as string);},
 };
 server=new AgentHostServer(randomHostToken(),version,async(method,params)=>{
@@ -36,7 +50,9 @@ server=new AgentHostServer(randomHostToken(),version,async(method,params)=>{
 try{
   // ZCode runtime state belongs to its native shared backend, including desktop turns.
   // A scoped host must not reset another host's persisted tasks during startup.
-  for(const thread of store.threads.filter(item=>!process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE&&threadAgent(item.id)!=='codex'&&threadAgent(item.id)!=='zcode'&&item.status==='running')){
+  // Desktop DSH turns outlive this host. Their status comes from native history;
+  // scanning every native log here would delay the host's control listener.
+  for(const thread of store.threads.filter(item=>!process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE&&threadAgent(item.id)!=='codex'&&threadAgent(item.id)!=='zcode'&&!item.id.startsWith('claude-desktop-')&&!(threadAgent(item.id)==='deepseek'&&!store.readAgentMeta(item.id)?.subagentPolicy)&&item.status==='running')){
     await store.upsertThread({id:thread.id,status:'interrupted'});
     server.publish({type:'turn.completed',threadId:thread.id,status:'interrupted'});
   }

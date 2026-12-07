@@ -31,7 +31,8 @@ class NativeSocketDiagnosticsTest {
     @Test fun socketFailureCategoriesKeepRawExceptionTextOutOfReports(){
         assertEquals("ping_timeout",nativeSocketFailureCause(java.net.SocketTimeoutException("sent ping but didn't receive pong within 20000ms")))
         assertEquals("socket_timeout",nativeSocketFailureCause(java.net.SocketTimeoutException("private URL")))
-        assertEquals("socket_error",nativeSocketFailureCause(java.net.SocketException("Connection reset")))
+        assertEquals("connection_reset",nativeSocketFailureCause(java.net.SocketException("Connection reset")))
+        assertEquals("socket_error",nativeSocketFailureCause(java.net.SocketException("other error")))
         assertEquals("tls_error",nativeSocketFailureCause(javax.net.ssl.SSLException("private certificate")))
     }
 }

@@ -15,20 +15,35 @@ export async function readPiUsage(home,environment=process.env){
   let configured;try{configured=JSON.parse(fs.readFileSync(path.join(agentDir,'settings.json'),'utf8')).sessionDir;}catch{}
   const root=typeof configured==='string'&&configured.trim()?path.resolve(agentDir,configured):path.join(agentDir,'sessions'),rows=[];let skippedFiles=0;
   for(const file of files(root)){
-    let sessionId=file;
+    let sessionId=file,thinkingLevel,selectedModel,selectedProvider,selectedApi;
     try{
       const input=fs.createReadStream(file,{encoding:'utf8'}),lines=readline.createInterface({input,crlfDelay:Infinity});
       try{for await(const line of lines){
         if(line.length>1024*1024)continue;
         let entry;try{entry=JSON.parse(line);}catch{continue;}
-        if(entry.type==='session'){sessionId=entry.id||file;continue;}
+        if(entry.type==='session'){sessionId=entry.id||file;thinkingLevel=undefined;continue;}
+        if(entry.type==='thinking_level_change'){thinkingLevel=entry.thinkingLevel;continue;}
+        if(entry.type==='model_change'){
+          if(entry.modelId!==selectedModel||entry.provider!==selectedProvider)selectedApi=undefined;
+          selectedModel=entry.modelId;selectedProvider=entry.provider;continue;
+        }
         const message=entry.type==='message'&&entry.message?.role==='assistant'?entry.message:null;
-        const usage=message?.usage??(entry.type==='usage'?entry.usage:null);
-        const model=message?.model??entry.model,provider=message?.provider??entry.provider,at=Date.parse(entry.timestamp);
+        if(message){selectedModel=message.model;selectedProvider=message.provider;selectedApi=message.api;}
+        const summary=['compaction','branch_summary'].includes(entry.type);
+        const usage=message?.usage??(entry.type==='usage'||summary?entry.usage:null);
+        const model=message?.model??entry.model??(summary?selectedModel:undefined),provider=message?.provider??entry.provider??(summary?selectedProvider:undefined),at=Date.parse(entry.timestamp);
         if(!usage||!model||!Number.isFinite(at)||!entry.id)continue;
         const fresh=count(usage.input),cacheRead=count(usage.cacheRead),cacheWrite=count(usage.cacheWrite),output=count(usage.output);
         if(!fresh&&!cacheRead&&!cacheWrite&&!output)continue;
-        const row={usageId:JSON.stringify(['pi',sessionId,entry.id]),sessionId,time:at,model,provider:provider||'',input:fresh+cacheRead+cacheWrite,cacheRead,cacheWrite,output,reasoning:count(usage.reasoning),requests:1,turns:0};
+        // Pi records the model call's own elapsed time on the assistant
+        // message; without it the session-speed card can only show a dash.
+        const durationMs=Number.isFinite(message?.durationMs)&&message.durationMs>0?Math.round(message.durationMs):null;
+        const api=message?.api??entry.api??(summary?selectedApi:undefined),effort=message?.thinkingLevel??entry.thinkingLevel??thinkingLevel;
+        const row={usageId:JSON.stringify(['pi',sessionId,entry.id]),sessionId,time:at,model,provider:provider||'',input:fresh+cacheRead+cacheWrite,cacheRead,cacheWrite,output,reasoning:count(usage.reasoning),requests:1,turns:0,
+          ...(typeof api==='string'?{api}:{}),...(typeof effort==='string'?{effort}:{}),
+          ...(summary?{purpose:entry.type==='compaction'?'compact':'branch-summary'}:{}),
+          ...Object.fromEntries(['firstTextMs','firstOutputMs'].filter(key=>Number.isFinite(message?.[key])&&message[key]>=0&&durationMs!==null&&message[key]<=durationMs).map(key=>[key,message[key]])),
+          ...(durationMs!==null?{durationMs,timingBasis:'native-recorded'}:{})};
         // Pi computes cost from local model configuration; zero can mean no price configured.
         if(Number.isFinite(usage.cost?.total)&&usage.cost.total>0)row.cost={basis:'native_estimate',usd:usage.cost.total};
         rows.push(row);
@@ -39,6 +54,7 @@ export async function readPiUsage(home,environment=process.env){
 }
 
 export function readResearchAgentUsage(dataDir){
+  if(!dataDir)return {rows:[],coverage:{available:false,periodBasis:'native_requests',databases:0,errors:0}};
   const dbs=[path.join(dataDir,'agent','agent.sqlite')],disciplines=path.join(dataDir,'disciplines');
   if(fs.existsSync(disciplines))for(const entry of fs.readdirSync(disciplines,{withFileTypes:true}))if(entry.isDirectory())dbs.push(path.join(disciplines,entry.name,'agent','agent.sqlite'));
   const rows=new Map();let databases=0,errors=0;

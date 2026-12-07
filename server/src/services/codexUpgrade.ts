@@ -13,8 +13,19 @@ export type CodexUpgradeCheck = {
 };
 
 const defaultPackageName = "@openai/codex";
+let cachedCheck:{key:string;at:number;value:CodexUpgradeCheck}|undefined;
+let pendingCheck:{key:string;promise:Promise<CodexUpgradeCheck>}|undefined;
 
 export async function checkCodexUpgrade(installedRaw: string | null): Promise<CodexUpgradeCheck> {
+  const key=JSON.stringify([installedRaw,process.env.CODEX_MOBILE_CONTROL_CODEX_NPM_PACKAGE,process.env.CODEX_MOBILE_CONTROL_CODEX_LATEST_VERSION,process.env.CODEX_MOBILE_CONTROL_DISABLE_UPGRADE_CHECK]);
+  if(cachedCheck?.key===key&&Date.now()-cachedCheck.at<(cachedCheck.value.error?30000:300000))return {...cachedCheck.value};
+  if(pendingCheck?.key===key)return {...await pendingCheck.promise};
+  const promise=readCodexUpgrade(installedRaw),pending={key,promise};pendingCheck=pending;
+  try{const value=await promise;if(pendingCheck===pending)cachedCheck={key,at:Date.now(),value};return {...value};}
+  finally{if(pendingCheck===pending)pendingCheck=undefined;}
+}
+
+async function readCodexUpgrade(installedRaw:string|null):Promise<CodexUpgradeCheck>{
   const checkedAt = new Date().toISOString();
   const packageName = process.env.CODEX_MOBILE_CONTROL_CODEX_NPM_PACKAGE || defaultPackageName;
   const installedVersion = parseVersion(installedRaw);

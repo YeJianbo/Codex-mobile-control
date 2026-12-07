@@ -1,3 +1,2817 @@
-.cm-heading{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.cm-heading>div:first-child{flex:1}.cm-heading h2,.cm-heading h3{margin:0;font-size:17px;letter-spacing:-.025em}.cm-heading p{margin:5px 0 0}.cm-muted{color:var(--muted,#687970);font-size:12px;line-height:1.65}.cm-error{color:#ad3e3e;font-size:13px;white-space:pre-wrap;max-height:90px;overflow:auto}.cm-filters{display:flex;gap:10px;margin:16px 0}.cm-filters input{min-width:0;flex:1}.cm-filters select{max-width:48%;min-width:120px}.credit-history{margin:20px 0;padding:20px 22px}.credit-history .cm-heading h2{font-size:14px}.credit-metrics{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:20px 0}.credit-metrics>div{display:flex;flex-direction:column;gap:7px;padding:16px 18px;border:1px solid var(--border);border-radius:16px;background:color-mix(in srgb,var(--surface,#fff) 60%,transparent)}.credit-metrics span{font-size:12px;color:var(--muted)}.credit-metrics b{font-size:27px;font-weight:600;letter-spacing:-.035em;font-variant-numeric:tabular-nums}.credit-metrics b small{font-size:12px;font-weight:400;letter-spacing:0}.credit-metrics>div>small{color:var(--muted);font-size:11px}.credit-plot{position:relative;min-height:120px}.credit-plot svg{display:block;width:100%;height:auto;aspect-ratio:1140/315;touch-action:pan-y}.credit-line{fill:none;stroke:var(--green,#285c46);stroke-width:2.5;stroke-linejoin:round;vector-effect:non-scaling-stroke}.credit-dot{fill:var(--green,#285c46)}.credit-crosshair{stroke:var(--muted);stroke-dasharray:3 4}.credit-tooltip{position:absolute;top:0;pointer-events:none;background:var(--green,#285c46);color:#fff;border-radius:10px;padding:8px 10px;font-size:12px;max-width:240px;box-shadow:0 4px 16px #0002}.credit-estimates{margin-top:24px;border-top:1px solid var(--border);padding-top:16px}.credit-estimates summary{cursor:pointer;font-size:13px}.credit-estimates .credit-metrics b{font-size:21px}.credit-estimates a{font-size:12px;color:var(--green)}.relay-management{margin:20px 0}.relay-management [data-relay-error]{color:#ad3e3e;font-size:13px}.relay-row{display:flex;align-items:center;gap:24px;padding:20px 4px;border-bottom:1px solid var(--border)}.relay-identity{min-width:0;flex:1}.relay-identity strong{font-weight:600;font-size:15px}.relay-identity small{display:block;margin-top:7px;font-size:12px;color:var(--muted);overflow-wrap:anywhere}.relay-state{display:inline-block;font-size:10px;border-radius:20px;background:#ecefeb;color:var(--muted);padding:3px 8px;margin-left:9px}.relay-state.is-on{color:var(--green);background:#dfebe2}.relay-model-summary{display:flex;flex-direction:column;gap:7px;min-width:0;flex:1}.relay-model-summary b{font-size:12px;font-weight:500}.relay-model-summary span{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:330px}.relay-row-actions{display:flex;gap:6px}.relay-row-actions button{font-size:12px;white-space:nowrap}.relay-row-actions [data-action=delete-provider]{color:var(--muted);background:transparent;border-color:transparent}.relay-routing{margin:24px 0}.relay-routing summary{cursor:pointer;font-size:14px;font-weight:500}.relay-routing>.panel{padding:12px 0 0;border:0;box-shadow:none;margin:0;background:transparent}.cm-dialog{box-sizing:border-box;overflow:hidden;width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 40px);padding:0;border:1px solid var(--border);border-radius:24px;background:var(--surface,#fff);color:inherit;box-shadow:0 24px 80px #14291f30}.cm-dialog::backdrop{background:#15231c66;backdrop-filter:blur(5px)}.cm-dialog form{display:flex;flex-direction:column;max-height:calc(100dvh - 42px);margin:0}.cm-dialog header{flex:none;padding:22px 24px;border-bottom:1px solid var(--border)}.cm-dialog header h3{font-size:15px}.cm-dialog header small{font-size:11px;color:var(--muted);font-weight:400}.cm-dialog button{border-radius:10px}.relay-editor-body{overflow:auto;overscroll-behavior:contain;padding:24px;min-height:0}.relay-connection{display:grid;grid-template-columns:1fr 1fr;gap:16px}.relay-connection>label:nth-child(2),.relay-connection>label:nth-child(3){grid-column:1/-1}.relay-editor label{display:flex;flex-direction:column;gap:7px;font-size:12px;font-weight:500;min-width:0;margin:0}.relay-editor input:not([type=checkbox]),.relay-editor textarea{width:100%;box-sizing:border-box}.relay-secret{display:flex;gap:8px}.relay-secret input{min-width:0;flex:1}.relay-secret button{font-size:12px;white-space:nowrap}.relay-editor .relay-enabled{flex-direction:row;align-items:center;gap:8px;grid-column:1/-1}.relay-enabled input{accent-color:var(--green)}.relay-models{margin-top:24px}.relay-models>header{padding:16px 0;border-bottom:0}.relay-discovered{max-height:230px;overflow:auto;border-radius:12px}.relay-discovered:empty{display:none}.relay-discovered label{flex-direction:row;align-items:center;gap:8px;padding:9px 10px;border-bottom:1px solid var(--border);font-weight:400}.relay-discovered label span{overflow-wrap:anywhere}.relay-manual{padding:14px 0;font-size:12px}.relay-manual summary,.relay-selected-model summary{cursor:pointer}.relay-manual textarea{margin:10px 0}.relay-selected-model{border:1px solid var(--border);border-radius:14px;padding:16px;margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:12px}.relay-selected-model>div{grid-column:1/-1;display:flex;align-items:center;gap:12px}.relay-selected-model strong{flex:1;font-size:13px;overflow-wrap:anywhere}.relay-selected-model [data-relay-remove]{font-size:11px;padding:5px 9px;background:transparent;color:var(--muted);border-color:transparent}.relay-selected-model details{font-size:12px}.relay-selected-model details label{margin-top:10px}.relay-editor footer{flex:none;display:flex;justify-content:flex-end;align-items:center;gap:10px;border-top:1px solid var(--border);padding:16px 24px;background:var(--surface)}.relay-editor footer [role=alert]{flex:1}.relay-editor footer [type=submit]{background:var(--green);color:#fff;border-color:var(--green)}.relay-editor [data-relay-discovery-status]:empty{display:none}[data-relay-enhanced][hidden],[hidden].relay-selected-model{display:none!important}
+.cm-heading{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.cm-heading>div:first-child{flex:1}.cm-heading h2,.cm-heading h3{margin:0;font-size:17px;letter-spacing:-.025em}.cm-heading p{margin:5px 0 0}.cm-muted{color:var(--muted,#687970);font-size:14px;line-height:1.65}.cm-error{color:#ad3e3e;font-size:15px;white-space:pre-wrap;max-height:90px;overflow:auto}.cm-filters{display:flex;gap:10px;margin:16px 0}.cm-filters input{min-width:0;flex:1}.cm-filters select{max-width:48%;min-width:120px}.credit-history{margin:20px 0;padding:20px 22px}.credit-history .cm-heading h2{font-size:16px}.credit-metrics{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:20px 0}.credit-metrics>div{display:flex;flex-direction:column;gap:7px;padding:16px 18px;border:1px solid var(--border);border-radius:16px;background:color-mix(in srgb,var(--surface,#fff) 60%,transparent)}.credit-metrics span{font-size:14px;color:var(--muted)}.credit-metrics b{font-size:27px;font-weight:600;letter-spacing:-.035em;font-variant-numeric:tabular-nums}.credit-metrics b small{font-size:14px;font-weight:400;letter-spacing:0}.credit-metrics>div>small{color:var(--muted);font-size:13px}.credit-plot{position:relative;min-height:120px}.credit-plot svg{display:block;width:100%;height:auto;aspect-ratio:1140/315;touch-action:pan-y}.credit-line{fill:none;stroke:var(--green,#285c46);stroke-width:2.5;stroke-linejoin:round;vector-effect:non-scaling-stroke}.credit-dot{fill:var(--green,#285c46)}.credit-crosshair{stroke:var(--muted);stroke-dasharray:3 4}.credit-tooltip{position:absolute;top:0;pointer-events:none;background:var(--green,#285c46);color:#fff;border-radius:10px;padding:8px 10px;font-size:14px;max-width:240px;box-shadow:0 4px 16px #0002}.credit-estimates{margin-top:24px;border-top:1px solid var(--border);padding-top:16px}.credit-estimates summary{cursor:pointer;font-size:15px}.credit-estimates .credit-metrics b{font-size:21px}.credit-estimates a{font-size:14px;color:var(--green)}.relay-management{margin:20px 0}.relay-management [data-relay-error]{color:#ad3e3e;font-size:15px}.relay-row{display:flex;align-items:center;gap:24px;padding:20px 4px;border-bottom:1px solid var(--border)}.relay-identity{min-width:0;flex:1}.relay-identity strong{font-weight:600;font-size:16px}.relay-identity small{display:block;margin-top:7px;font-size:14px;color:var(--muted);overflow-wrap:anywhere}.relay-state{display:inline-block;font-size:12px;border-radius:20px;background:#ecefeb;color:var(--muted);padding:3px 8px;margin-left:9px}.relay-state.is-on{color:var(--green);background:#dfebe2}.relay-model-summary{display:flex;flex-direction:column;gap:7px;min-width:0;flex:1}.relay-model-summary b{font-size:14px;font-weight:500}.relay-model-summary span{font-size:14px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:330px}.relay-row-actions{display:flex;gap:6px}.relay-row-actions button{font-size:14px;white-space:nowrap}.relay-row-actions [data-action=delete-provider]{color:var(--muted);background:transparent;border-color:transparent}.relay-routing{margin:24px 0}.relay-routing summary{cursor:pointer;font-size:16px;font-weight:500}.relay-routing>.panel{padding:12px 0 0;border:0;box-shadow:none;margin:0;background:transparent}.cm-dialog{box-sizing:border-box;overflow:hidden;width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 40px);padding:0;border:1px solid var(--border);border-radius:24px;background:var(--surface,#fff);color:inherit;box-shadow:0 24px 80px #14291f30}.cm-dialog::backdrop{background:#15231c66;backdrop-filter:blur(5px)}.cm-dialog form{display:flex;flex-direction:column;max-height:calc(100dvh - 42px);margin:0}.cm-dialog header{flex:none;padding:22px 24px;border-bottom:1px solid var(--border)}.cm-dialog header h3{font-size:16px}.cm-dialog header small{font-size:13px;color:var(--muted);font-weight:400}.cm-dialog button{border-radius:10px}.relay-editor-body{overflow:auto;overscroll-behavior:contain;padding:24px;min-height:0}.relay-connection{display:grid;grid-template-columns:1fr 1fr;gap:16px}.relay-connection>label:nth-child(2),.relay-connection>label:nth-child(3){grid-column:1/-1}.relay-editor label{display:flex;flex-direction:column;gap:7px;font-size:14px;font-weight:500;min-width:0;margin:0}.relay-editor input:not([type=checkbox]),.relay-editor textarea{width:100%;box-sizing:border-box}.relay-secret{display:flex;gap:8px}.relay-secret input{min-width:0;flex:1}.relay-secret button{font-size:14px;white-space:nowrap}.relay-editor .relay-enabled{flex-direction:row;align-items:center;gap:8px;grid-column:1/-1}.relay-enabled input{accent-color:var(--green)}.relay-models{margin-top:24px}.relay-models>header{padding:16px 0;border-bottom:0}.relay-discovered{max-height:230px;overflow:auto;border-radius:12px}.relay-discovered:empty{display:none}.relay-discovered label{flex-direction:row;align-items:center;gap:8px;padding:9px 10px;border-bottom:1px solid var(--border);font-weight:400}.relay-discovered label span{overflow-wrap:anywhere}.relay-manual{padding:14px 0;font-size:14px}.relay-manual summary,.relay-selected-model summary{cursor:pointer}.relay-manual textarea{margin:10px 0}.relay-selected-model{border:1px solid var(--border);border-radius:14px;padding:16px;margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:12px}.relay-selected-model>div{grid-column:1/-1;display:flex;align-items:center;gap:12px}.relay-selected-model strong{flex:1;font-size:15px;overflow-wrap:anywhere}.relay-selected-model [data-relay-remove]{font-size:13px;padding:5px 9px;background:transparent;color:var(--muted);border-color:transparent}.relay-selected-model details{font-size:14px}.relay-selected-model details label{margin-top:10px}.relay-editor footer{flex:none;display:flex;justify-content:flex-end;align-items:center;gap:10px;border-top:1px solid var(--border);padding:16px 24px;background:var(--surface)}.relay-editor footer [role=alert]{flex:1}.relay-editor footer [type=submit]{background:var(--green);color:#fff;border-color:var(--green)}.relay-editor [data-relay-discovery-status]:empty{display:none}[data-relay-enhanced][hidden],[hidden].relay-selected-model{display:none!important}
 @media(max-width:700px){.relay-row{flex-wrap:wrap;gap:14px}.relay-identity{flex-basis:55%}.relay-model-summary{flex-basis:30%}.relay-row-actions{width:100%}.relay-model-summary span{max-width:170px}.cm-dialog{width:calc(100vw - 16px);border-radius:20px}.cm-dialog header{padding:18px}.relay-editor-body{padding:18px}.relay-editor footer{padding:14px 18px}.relay-selected-model{grid-template-columns:1fr}.relay-connection{grid-template-columns:1fr}.credit-metrics{gap:8px}.credit-metrics>div{padding:13px}.credit-metrics b{font-size:23px}.credit-metrics b small{display:block;margin-top:4px}.credit-history{padding:18px 16px}}
 @media(prefers-reduced-motion:reduce){.cm-dialog{animation:none}}
+
+/* Service configuration: keep navigation compact and related controls together. */
+.harness-workspace{margin:18px 0 28px;min-width:0}
+.harness-workspace-nav{display:flex;flex-direction:row;align-items:center;gap:6px;overflow-x:auto;overscroll-behavior-inline:contain;padding:0 0 12px;border-bottom:1px solid var(--border);scrollbar-width:none}
+.harness-workspace-nav::-webkit-scrollbar{display:none}
+
+
+
+.harness-workspace-content{max-width:1040px;padding-top:16px;min-width:0}
+.harness-workspace-pane[hidden]{display:none!important}
+.harness-workspace-pane>.panel{margin:0 0 14px;min-width:0}
+.desktop-mixed-route .panel-head{gap:12px;align-items:center;flex-wrap:wrap}
+.desktop-mixed-route h3{margin:0 0 5px}
+.desktop-mixed-route form{display:grid;gap:14px;margin-top:16px}
+.desktop-mixed-route form[hidden]{display:none}
+.desktop-mixed-route [data-mixed-edit][hidden]{display:none}
+.desktop-mixed-route [data-mixed-rows]{display:grid;gap:12px}
+.desktop-mixed-route .desktop-mixed-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;min-width:0;margin:0;padding:12px;border:1px solid var(--border);border-radius:10px}
+.desktop-mixed-route .desktop-mixed-row legend{padding:0 5px;font-weight:600}
+.desktop-mixed-route form label{display:grid;gap:6px;min-width:0;margin:0;font-size:14px}
+.desktop-mixed-route form :is(input,select){width:100%}
+.desktop-mixed-actions{display:flex;gap:8px}
+.desktop-mixed-route [data-mixed-status]:not(:empty){display:block;margin-top:10px;color:var(--muted)}
+@media(max-width:700px){.desktop-mixed-route .desktop-mixed-row{grid-template-columns:repeat(2,minmax(0,1fr))}.desktop-mixed-route .desktop-mixed-row label:last-child{grid-column:1/-1}}
+@media(max-width:380px){.desktop-mixed-route .desktop-mixed-row{grid-template-columns:1fr}.desktop-mixed-route .desktop-mixed-row label:last-child{grid-column:auto}}
+.harness-workspace-pane dl dd,.harness-workspace-pane .harness-profile small,.harness-workspace-pane .claude-profile-row small{overflow-wrap:anywhere}
+.harness-codex-entry{display:flex;align-items:center;justify-content:space-between;gap:20px}
+.harness-codex-entry h3{margin:0;font-size:16px}.harness-codex-entry p{margin:6px 0 0;font-size:14px}
+.harness-codex-entry a{flex:none;color:var(--green);font-size:15px;font-weight:600;text-decoration:none}.harness-codex-entry a:hover{text-decoration:underline}
+.harness-workspace .claude-profile-row,.harness-workspace .harness-profile{min-width:0}
+.harness-workspace .claude-profile-row>div:first-child,.harness-workspace .harness-profile>div:first-child{min-width:0}
+.relay-management{margin-top:12px}.relay-row{gap:18px;padding:16px 4px}.relay-row-actions{flex-wrap:wrap;justify-content:flex-end}
+.harness-health-grid{align-items:stretch}
+@media(max-width:700px){.harness-workspace{margin-top:12px}.harness-workspace-nav{margin-inline:-2px;padding-inline:2px}.harness-workspace-content{padding-top:12px}.harness-codex-entry{align-items:flex-start;flex-wrap:wrap;gap:12px}.relay-row-actions{justify-content:flex-start}.sidebar-nav>.overview-nav-button{flex:0 0 auto;white-space:nowrap}.sidebar-nav>.overview-nav-button span{white-space:nowrap}}
+@media(min-width:420px) and (max-width:600px){.harness-workspace .claude-profile-row{flex-direction:row;align-items:center;gap:8px}.harness-workspace .claude-profile-row>div:last-child{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px}}
+
+.harness-provider-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.harness-provider-heading h3{font-size:16px;margin:0}.harness-provider-heading>div{display:flex;align-items:center;gap:12px}
+.harness-provider-heading a{font-size:15px;color:var(--muted);text-decoration:none}.harness-provider-heading a:hover{color:var(--green)}
+.harness-codex-providers .relay-management{margin:8px 0 0}.harness-codex-providers .cm-filters{margin:12px 0}
+.harness-codex-providers [data-relay-list]{display:grid;gap:8px}
+.harness-codex-providers .relay-row{border:1px solid var(--border);border-radius:12px;background:var(--surface,#fff);padding:14px 16px;gap:14px}
+.harness-codex-providers .relay-row:hover{border-color:color-mix(in srgb,var(--green) 35%,var(--border))}
+.harness-codex-providers .relay-identity{flex:1.25}.harness-codex-providers .relay-model-summary{flex:1}
+.harness-profile-search{display:flex;align-items:center;gap:10px;padding:4px 22px 12px}
+.harness-profile-search input{width:min(100%,320px);min-width:0}.harness-profile-search [role=status]{font-size:14px;color:var(--muted)}
+.harness-workspace .claude-profile-row[hidden],.harness-workspace .harness-profile[hidden]{display:none!important}
+.harness-workspace .claude-profile-list,.harness-workspace .harness-profiles{padding-bottom:12px}
+.harness-workspace .claude-profile-row:has(small){border-bottom:1px solid var(--border)}
+.harness-workspace .claude-profile-row.is-current,.harness-workspace .harness-profile.is-current{background:color-mix(in srgb,var(--green) 6%,transparent);border-radius:9px;padding-inline:10px}
+.harness-workspace .harness-switch-section .panel-head{gap:10px;flex-wrap:wrap}
+.harness-profile-dialog{width:min(780px,calc(100vw - 32px))}
+.harness-profile-dialog>header h2{flex:1}.harness-profile-dialog-body{overflow:auto;overscroll-behavior:contain;max-height:calc(100dvh - 120px);padding:22px 24px}
+.harness-profile-dialog form{display:block;max-height:none}.harness-profile-dialog form[hidden]{display:none!important}
+.harness-profile-dialog .claude-profile-form-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+@media(max-width:700px){.harness-provider-heading{align-items:flex-start}.harness-profile-search{padding-inline:16px}.harness-profile-dialog-body{padding:16px}.harness-codex-providers .relay-row{padding:14px}.harness-codex-providers .relay-row-actions{width:auto;flex:1 1 100%}}
+
+/* One control size and spacing scale across provider lists and editors. */
+:is(.harness-workspace,.relay-management,.relay-editor,.harness-profile-dialog) :is(button,input:not([type=checkbox]):not([type=radio]):not([type=hidden]),select){box-sizing:border-box;min-height:42px;height:42px;border-radius:10px;font-size:15px}
+:is(.harness-workspace,.relay-management,.relay-editor,.harness-profile-dialog) button{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:0 14px;line-height:1.2;white-space:nowrap}
+:is(.harness-workspace,.relay-management,.relay-editor,.harness-profile-dialog) :is(input:not([type=checkbox]):not([type=radio]):not([type=hidden]),select){padding:0 12px;line-height:normal;min-width:0}
+
+.harness-profile-dialog>header button,.relay-editor>form>header button{width:42px;min-width:42px;padding:0}
+.harness-profile-dialog .claude-profile-fields,[data-opencode-configuration] .claude-profile-fields{gap:14px 16px}
+.harness-profile-dialog .claude-profile-fields label,[data-opencode-configuration] .claude-profile-fields label{margin:0;min-width:0}
+.harness-profile-dialog .claude-profile-form-actions{align-items:end;gap:10px;margin-top:18px}
+.harness-profile-dialog .claude-profile-form-actions label{display:flex;flex-direction:column;gap:6px;margin:0;min-width:130px}
+.harness-profile-dialog .claude-profile-form-actions small{flex-basis:100%;line-height:1.5}
+.harness-profile-dialog .claude-profile-form-actions [role=status]:empty{display:none}
+.harness-profile-dialog [data-claude-profile-key-status]{margin:14px 0 0}
+.harness-profile-dialog-body{box-sizing:border-box}
+.harness-profile-dialog form>.claude-profile-form-actions:last-of-type{position:sticky;bottom:-16px;padding:14px 0 16px;background:var(--surface,#fff);border-top:1px solid var(--border)}
+.relay-row-actions,.claude-profile-row>div:last-child{align-items:center}
+@media(max-width:700px){.harness-profile-dialog .claude-profile-fields,[data-opencode-configuration] .claude-profile-fields{gap:14px}.harness-profile-dialog .claude-profile-form-actions label{flex:1 1 130px}}
+.mixed-context{grid-column:1/-1;display:flex;align-items:end;flex-wrap:wrap;gap:8px}.mixed-context label{flex:1 1 200px}.mixed-context small{flex-basis:100%;color:var(--muted);font-size:13px}.mixed-context button,.bridge-actions button,.bridge-link,.profile-context-control button{box-sizing:border-box;min-height:42px;white-space:nowrap}.bridge-actions{align-items:center;flex-wrap:wrap}.bridge-link{display:inline-flex;align-items:center;padding:0 14px;border:1px solid var(--border);border-radius:10px;color:inherit;text-decoration:none}.profile-model-entry{display:grid;align-content:start;gap:10px;min-width:0}.profile-context-control{min-width:0;display:grid;gap:6px;font-size:14px}.profile-context-control>div{display:flex;gap:8px}.profile-context-control input{min-width:0;flex:1;width:100%}.profile-context-control small{color:var(--muted)}.profile-context-note{font-size:14px;margin:12px 0 0}
+.harness-workspace .bridge-actions{margin:0 22px 16px}.harness-workspace .bridge-actions+p:has([hidden]){display:none}
+.harness-workspace .harness-profile-dialog{position:fixed;inset:0;margin:auto;max-height:calc(100dvh - 48px)}
+.harness-profile-dialog[open]{display:flex;flex-direction:column}.harness-profile-dialog-body{flex:1 1 auto;min-height:0;max-height:none}
+@media(max-width:700px){.harness-workspace .bridge-actions{margin-inline:16px}.harness-workspace .harness-profile-dialog{max-height:calc(100dvh - 24px)}}
+
+.codex-model-heading{margin:14px 0 12px;align-items:stretch}.codex-model-heading h1{font-size:20px;letter-spacing:-.02em;margin-bottom:3px}.codex-model-heading p{font-size:14px}.codex-model-notice{display:inline-flex;align-items:center;min-height:28px;padding:4px 10px;margin:0 0 12px;border:1px solid var(--border);border-radius:8px;background:transparent;color:var(--muted);font-size:13px;line-height:1.45}
+.codex-model-toolbar{gap:10px;margin-bottom:14px}.codex-model-toolbar input[type=search]{max-width:none}.codex-model-toolbar [data-model-count]{white-space:nowrap}
+[data-model-results] .model-table{width:100%;table-layout:fixed}[data-model-results] .model-table th,[data-model-results] .model-table td{padding:11px 14px}[data-model-results] .model-table th:first-child{width:36%}[data-model-results] .model-table th:nth-child(2){width:19%}[data-model-results] .model-table th:nth-child(3){width:11%}[data-model-results] .model-table th:nth-child(4){width:13%}[data-model-results] .model-table th:last-child{width:21%;min-width:170px}[data-model-results] .model-table tbody tr:hover{background:color-mix(in srgb,var(--green) 3%,var(--surface,#fff))}[data-model-results] .model-name{min-width:0;max-width:none}[data-model-results] .model-table [data-cell=context]{font-variant-numeric:tabular-nums}[data-model-results] .model-table [data-cell=actions]{white-space:nowrap}
+/* 1100–1240px 区间里 fixed 布局给「操作」列的分宽低于按钮实宽，
+   nowrap 会把「设为默认」整段裁掉；这段里允许换行而不是裁切。 */
+@media(max-width:1240px){[data-model-results] .model-table [data-cell=actions]{white-space:normal}}
+[data-sessions-page]>.toolbar{align-items:center}[data-sessions-page]>.toolbar>label:has(#sessionSource){display:inline-flex;flex-direction:row;align-items:center;gap:8px;margin:0;white-space:nowrap}[data-sessions-page]>.toolbar #sessionSource{width:auto;min-width:128px;margin:0}
+@media(max-width:1100px){[data-model-results] .model-table{table-layout:auto}[data-model-results] .model-table th,[data-model-results] .model-table td{padding:0}[data-model-results] .model-table [data-cell=actions]{white-space:normal;padding-top:10px}}
+@media(max-width:760px){.codex-model-heading{align-items:flex-start;flex-direction:column}.codex-model-heading .actions{justify-content:flex-start}.codex-model-toolbar input[type=search]{flex-basis:100%}[data-sessions-page]>.toolbar>label:has(#sessionSource){width:100%}}
+
+/* ============================================================
+   模型目录页（#models）
+   之前：更新状态是一条通栏 notice，筛选条又单独一块，
+   两层卡片之间留着大片空白，首个模型卡被推到很下面；
+   每行 6 个文字按钮（上移/下移/停用/设置/测试/设为默认）挤在一起。
+   现在：状态压成一行，筛选与结果并进同一张面板，
+   行内只留「设为默认」与「更多」，其余收进菜单。
+   ============================================================ */
+.model-panel{margin-bottom:20px;padding:0;overflow:visible}
+.model-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--border)}
+.model-toolbar .segments{flex:none}
+.model-toolbar input[type=search]{flex:1 1 220px;max-width:360px;min-width:0}
+.model-count{flex:none;font-size:14px;color:var(--muted);white-space:nowrap}
+.model-catalog-status{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0;padding:8px 16px;border-bottom:1px solid var(--border);background:#f7faf8;color:var(--muted);font-size:13.5px;line-height:1.6}
+.model-catalog-status .model-count{color:inherit;font-weight:600}
+.model-catalog-status.is-error{background:#fbf0ed;color:#97503f}
+.model-panel .table-wrap{max-width:100%;overflow:auto}
+.model-panel .empty{padding:28px 16px;text-align:center;font-size:14px}
+
+/* 模型 ID：能读、能复制，不再是 9px 灰字 */
+.model-id-line{display:flex;align-items:center;gap:6px;margin-top:4px;min-width:0}
+.model-id{display:block;min-width:0;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.5;color:#4a574d;background:#f2f6f3;border:1px solid #e4ebe6;border-radius:6px;padding:1px 6px}
+.model-copy{flex:none;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--muted);font-size:14px;line-height:1;cursor:pointer}
+.model-copy:hover{background:color-mix(in srgb,var(--green) 10%,var(--surface,#fff));color:var(--green)}
+.model-copy.is-copied{color:var(--green);border-color:color-mix(in srgb,var(--green) 35%,transparent)}
+.model-copy:focus-visible{outline:2px solid var(--green);outline-offset:1px}
+
+/* 行内次要操作：菜单 */
+.model-menu{position:relative;display:inline-flex;vertical-align:middle}
+.model-menu-trigger{width:34px;min-width:34px;height:34px;min-height:34px;padding:0;font-size:16px;line-height:1;color:var(--muted);letter-spacing:1px}
+.model-menu-trigger:hover:not(:disabled){background:color-mix(in srgb,var(--green) 9%,var(--surface,#fff));color:var(--green)}
+.model-menu-list{position:absolute;right:0;top:calc(100% + 4px);z-index:40;display:grid;min-width:132px;padding:5px;border:1px solid var(--border);border-radius:10px;background:var(--surface,#fff);box-shadow:0 10px 28px #14291f22;gap:2px}
+.model-menu-list[hidden]{display:none}
+.model-menu-list button{display:block;width:100%;min-height:34px;height:auto;padding:0 10px;border:0;border-radius:8px;background:transparent;text-align:left;font-size:14px;box-shadow:none}
+.model-menu-list button:hover:not(:disabled){background:color-mix(in srgb,var(--green) 8%,transparent)}
+.model-menu-list button:disabled{opacity:.45;cursor:default}
+.model-primary{min-height:34px;white-space:nowrap}
+
+
+main h1[tabindex="-1"]:focus,main[tabindex="-1"]:focus{outline:none}
+@media(max-width:760px){.model-toolbar{gap:10px;flex-wrap:nowrap}.model-toolbar .segments{flex:none;flex-wrap:nowrap}.model-toolbar .segments button{padding:6px 10px}.model-toolbar input[type=search]{order:2;flex:1 1 100px;min-width:0;max-width:none}}
+[data-quota-warmup]{padding:12px 16px;margin-bottom:12px}
+[data-quota-warmup] summary{cursor:pointer;font-size:15px;font-weight:600}
+[data-quota-warmup] summary span{font-size:14px;font-weight:400;color:var(--muted);margin-left:8px}
+[data-quota-warmup] details[open]>.quota-warmup-heading{margin-top:16px}
+[data-quota-warmup] .quota-warmup-model{justify-content:flex-start}
+.agy-account-manager>.agy-history-head,.agy-account-manager>.agy-history-model,.agy-account-manager>.agy-quota-chart,.agy-account-manager>.agy-quota-legend,.agy-account-manager>.agy-history-note{display:none}
+.quota-platform-history{margin-top:24px;padding:18px;border:1px solid var(--border);box-shadow:none}
+.quota-platform-history header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.quota-platform-history h3{font-size:16px;margin:0}
+.quota-platform-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.quota-platform-controls label{display:flex;flex-direction:row;align-items:center;gap:6px;margin:0;font-size:14px;white-space:nowrap;color:var(--muted)}
+.quota-platform-controls select{width:auto;min-height:36px;max-width:220px;margin:0;padding:6px 10px}
+.quota-platform-history>.muted{font-size:14px}
+.quota-platform-plot{margin-top:16px;min-width:0}
+.quota-platform-legend{display:flex;flex-wrap:wrap;gap:8px 18px;color:var(--muted);font-size:14px;line-height:1.5}
+.quota-platform-legend span{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow-wrap:anywhere}
+.quota-platform-legend i,.quota-platform-tooltip i{width:8px;height:8px;border-radius:50%;flex:none}
+.quota-platform-graph{position:relative;min-width:0}
+.quota-platform-graph .quota-chart{width:100%;min-height:140px;touch-action:pan-y}
+.quota-platform-tooltip{position:absolute;top:12%;z-index:2;max-width:min(340px,80%);max-height:75%;overflow:hidden;padding:10px 12px;border:1px solid var(--border);border-radius:9px;background:#fff;box-shadow:0 4px 7px #00000013;color:#55555a;font-size:14px;pointer-events:none}
+.quota-platform-tooltip[hidden]{display:none}.quota-platform-tooltip strong{display:block;margin-bottom:6px;color:#28282c}.quota-platform-tooltip>span{display:flex;align-items:baseline;gap:6px;line-height:1.5}.quota-platform-tooltip>span>span{min-width:0;overflow-wrap:anywhere}.quota-platform-tooltip b{margin-left:auto;white-space:nowrap}
+.harness-update-action{display:flex;align-items:center;gap:10px;margin-top:12px}.harness-update-action button,.harness-update-button{flex:none}.harness-update-action span{font-size:14px;color:var(--muted);overflow-wrap:anywhere}.harness-update-button{display:inline-flex;align-items:center;min-height:34px;padding:6px 12px;border:1px solid var(--border);border-radius:8px;color:inherit}.harness-update-button:hover{background:#f4f6f5}
+.analytics-panel>.quota-platform-history{margin:0;padding:10px 24px 6px;border:0;border-radius:0}
+.analytics-panel:has(>.quota-platform-history)>.analytics-panel-title{display:flex}
+.analytics-panel>.quota-platform-history .analytics-title-actions{display:flex;align-items:center;margin:0}
+.analytics-panel.quota-non-codex>.quota-platform-history .analytics-title-actions{display:none}
+.analytics-panel.quota-non-codex>:not(.quota-platform-history){display:none}
+.analytics-panel.quota-non-codex .analytics-range{display:none}
+.analytics-panel.quota-non-codex~.credit-history{display:none}
+[data-usage-page]>.stats{gap:10px;margin:12px 0 18px}
+[data-usage-page]>.stats>.stat{padding:14px 16px}
+[data-usage-page]>.stats>.stat strong{font-size:24px}
+.quota-platform-legend{gap:8px 14px}
+.quota-legend-item{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border:1px solid var(--border);border-radius:999px;background:var(--surface,#fff);color:var(--ink,#22352c);font-size:13px}
+.quota-legend-val{font-variant-numeric:tabular-nums;color:var(--workbench-ink,#183f32)}
+.quota-legend-more{margin-top:8px}
+.quota-legend-more summary{cursor:pointer;font-size:13px;color:var(--green,#285c46)}
+.quota-empty-card{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:16px;border:1px dashed var(--border);border-radius:12px;margin-top:12px}
+.quota-empty-card .empty{margin:0;padding:0;text-align:left}
+.quota-plot-caption{font-size:13px;color:var(--muted);margin:6px 0 0}
+.quota-samples-details{margin-top:12px;border-top:1px solid var(--border);padding-top:10px}
+.quota-samples-details summary{cursor:pointer;font-size:13px;color:var(--green,#285c46);min-block-size:32px;display:inline-flex;align-items:center}
+.quota-platform-controls :is(select,button):focus-visible,.quota-legend-more summary:focus-visible,.quota-samples-details summary:focus-visible,.qtable-wrap:focus-visible,.q-history-btn:focus-visible{outline:2px solid var(--green,#285c46);outline-offset:2px}
+.q-history-btn{font-size:12px;min-block-size:30px;padding:4px 10px;border:1px solid var(--border);border-radius:8px;background:#fff;color:var(--workbench-ink,#183f32);cursor:pointer;white-space:nowrap}
+.q-history-btn:hover{background:var(--workbench-tint,#eff4f0);border-color:color-mix(in srgb,var(--green,#285c46) 40%,var(--border))}
+@media(pointer:coarse){.quota-platform-controls :is(select,button),.q-history-btn,.quota-samples-details summary{min-block-size:44px}}
+@media(forced-colors:active){.quota-legend-item,.quota-empty-card,.q-history-btn,.quota-platform-tooltip{border:1px solid CanvasText}.quota-platform-controls :is(select,button):focus-visible,.q-history-btn:focus-visible{outline:2px solid Highlight;outline-offset:2px}}
+@media(max-width:760px){.analytics-panel>.quota-platform-history{padding-inline:16px}.quota-platform-controls{width:100%}.quota-platform-controls label{flex:1 1 145px}.quota-platform-controls select{min-width:0;max-width:100%;flex:1}}
+
+.analytics-panel:has(>.quota-platform-history[data-platform]:not([data-platform="codex"]))>:not(.quota-platform-history){display:none!important}
+
+/* Executor picker: a single dropdown replaces the horizontal executor tab
+   strip, keeping all executor panes one selection away. */
+.harness-workspace-select{display:inline-flex;flex-direction:row;align-items:center;gap:8px;font-size:15px;color:var(--muted,#687970);margin:0}
+.harness-workspace-select select{min-width:190px;max-width:70vw}
+
+/* ---- 2026-11-07 layout rework (subagent 1): page head, card flattening, relay rows ---- */
+
+/* A: one-line page head (h1 left, primary action right) with tabs directly beneath. */
+.heading{display:flex;flex-direction:column;gap:0;margin-bottom:14px;min-width:0}
+.heading .page-head-row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:34px;flex-wrap:wrap;row-gap:6px}
+.heading .page-head-row h1{margin:0;font-size:18px;font-weight:600;letter-spacing:-.01em;min-width:0;overflow-wrap:anywhere}
+.heading .actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.heading .actions .page-head-filter{display:flex;align-items:center;gap:6px}.heading .actions .page-head-filter label{margin:0;flex-direction:row;align-items:center;gap:6px}.heading .actions .page-head-filter select{width:auto;min-width:120px;max-width:180px;margin:0}
+.heading .management-tabs{margin:2px 0 0}
+.harness-workspace-nav[hidden]{display:none!important}
+
+/* C: statistics metric tabs as a secondary nav strip above the single content card. */
+main>.analytics-tabs{flex-direction:row;flex-wrap:nowrap;align-items:center;margin:0 0 12px;padding:2px 0;overflow-x:auto;scrollbar-width:none}
+main>.analytics-tabs::-webkit-scrollbar{display:none}
+main>.analytics-tabs button{white-space:nowrap}
+
+
+
+/* B: usage trend card head — title/legend left, all filters inline right. */
+.quota-panel-heading{display:flex;align-items:baseline;gap:14px;min-width:0;flex-wrap:wrap}
+.quota-panel-heading .legend{margin:0}
+.quota-panel-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.quota-panel-controls select{width:auto;min-width:0;max-width:220px;margin:0}
+.quota-panel-controls .segments{flex-wrap:nowrap}
+.quota-panel-top .quota-platform-history{margin:0;padding:0;border:0;background:transparent;box-shadow:none;overflow:visible;min-width:0}
+.quota-panel-top .quota-platform-history header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.quota-panel-top .quota-platform-history .quota-platform-controls{margin:0}
+[data-usage-page] .quota-panel-top:has(.quota-platform-history[data-platform]:not([data-platform="codex"])){flex-wrap:wrap}
+[data-usage-page] .quota-panel-top:has(.quota-platform-history[data-platform]:not([data-platform="codex"])) .quota-panel-top>.quota-panel-controls,
+[data-usage-page] .quota-panel-top:has(.quota-platform-history[data-platform]:not([data-platform="codex"])) .quota-platform-history{flex:1 1 100%}
+[data-usage-page] .quota-panel-top:has(.quota-platform-history[data-platform]:not([data-platform="codex"])) .quota-platform-history header{margin-bottom:10px}
+
+/* D: provider rows — 56px, edit inline, rest in a trailing "..." menu. */
+.harness-codex-providers [data-relay-list]{gap:6px}
+.relay-row{min-height:56px;align-content:center}
+.harness-codex-providers .relay-row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(180px,.9fr) auto;align-items:center;column-gap:18px;padding:8px 16px;border-radius:12px}
+.harness-codex-providers .relay-identity,.harness-codex-providers .relay-model-summary{min-width:0}
+.harness-codex-providers .relay-model-summary b{font-variant-numeric:tabular-nums}
+.harness-codex-providers .relay-model-summary span{max-width:none}
+.relay-row-actions{display:flex;align-items:center;gap:6px;justify-content:flex-end;opacity:0;transition:opacity .12s}
+.relay-row:hover .relay-row-actions,.relay-row:focus-within .relay-row-actions,.relay-row:has(.relay-menu.is-open) .relay-row-actions{opacity:1}
+@media(hover:none){.relay-row-actions{opacity:1}}
+.relay-menu{position:relative;display:inline-flex}
+.relay-menu-trigger{min-width:34px;width:34px;min-height:34px;height:34px;padding:0;font-size:16px;letter-spacing:1px;color:var(--muted)}
+.relay-menu-list{position:absolute;right:0;top:calc(100% + 4px);z-index:30;display:grid;min-width:128px;padding:5px;border:1px solid var(--border);border-radius:10px;background:var(--surface,#fff);box-shadow:0 10px 28px #14291f22;gap:2px}
+.relay-menu-list[hidden]{display:none}
+.relay-menu-list button{width:100%;min-height:34px;height:34px;padding:0 10px;justify-content:flex-start;border:0;background:transparent;box-shadow:none}
+.relay-menu-list button:hover{background:color-mix(in srgb,var(--green) 8%,transparent)}
+.relay-menu-list [data-action=delete-provider]{color:#b63737}
+.relay-menu-list [data-action=delete-provider]:hover{background:#b6373714}
+
+/* G: embedded in the gateway — the container already provides context. */
+body.embedded-gateway .workspace>header{display:none}
+body.embedded-gateway main{padding-top:18px}
+
+@media(max-width:760px){
+  .harness-codex-providers .relay-row{grid-template-columns:minmax(0,1fr) auto;row-gap:8px}
+  .harness-codex-providers .relay-model-summary{grid-column:1/-1}
+  .relay-row-actions{opacity:1}
+  .heading .page-head-row .actions{width:100%;justify-content:flex-start}
+}
+/* Page-level executor filter is inert on the quota tab (quota card has its own platform switch). */
+main:has(.analytics-tabs button[data-tab="quota"][aria-pressed="true"]) .page-head-filter{display:none}
+/* Daily usage is primary; connection settings remain a compact secondary strip. */
+.workbench-overview{--workbench-ink:#183f32;--workbench-tint:#eff4f0;min-width:0}
+.workbench-overview .heading{margin-bottom:24px}
+.workbench-overview .heading .page-head-row h1{font-size:26px;letter-spacing:-.04em}
+.workbench-overview a{color:var(--workbench-ink);text-decoration:none}
+.workbench-overview a:hover{text-decoration:underline}
+.workbench-overview a:focus-visible{outline:2px solid var(--green,#285c46);outline-offset:3px}
+.workbench-usage-heading{display:flex;align-items:baseline;flex-wrap:wrap;gap:12px;margin-bottom:16px}
+.workbench-usage-heading h2{font-size:17px;font-weight:600;margin:0}
+.workbench-usage-heading>span{font-size:14px;color:var(--muted)}
+.workbench-usage-heading .workbench-update-status{margin-left:auto}
+.workbench-usage-metrics{display:grid;grid-template-columns:1.25fr 1fr 1fr 1fr;border:1px solid var(--border);border-radius:16px;overflow:hidden;background:var(--surface,#fff)}
+.workbench-usage-metrics>article{padding:24px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.workbench-usage-metrics>article+article{border-left:1px solid var(--border)}
+.workbench-usage-metrics>article>span{font-size:14px;color:var(--muted)}
+.workbench-usage-metrics>article>strong{font-size:32px;font-weight:600;letter-spacing:-.035em;line-height:1.25;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.workbench-usage-metrics>article>small{font-size:14px;color:var(--muted);line-height:1.5}
+.workbench-usage-metrics>.workbench-token-total{background:var(--workbench-ink);color:#fff}
+.workbench-usage-metrics>.workbench-token-total>span,.workbench-usage-metrics>.workbench-token-total>small{color:#54665c}
+.workbench-usage-metrics>.workbench-token-total>strong{font-size:38px}
+.workbench-usage-charts{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(280px,1fr);gap:20px;margin-top:20px}
+.workbench-usage-charts>section{min-width:0;border:1px solid var(--border);border-radius:16px;padding:22px 24px;background:var(--surface,#fff)}
+.workbench-usage-charts>section>header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:20px}
+.workbench-usage-charts h3{margin:0;font-size:16px;font-weight:600}
+.workbench-usage-charts header>a,.workbench-usage-charts header>span{font-size:14px}
+.workbench-usage-charts header>span{color:var(--muted)}
+.workbench-chart-scroll{overflow-x:auto;scrollbar-width:thin}
+.workbench-hour-chart{display:block;width:100%;min-width:560px;min-height:220px;overflow:visible}
+.workbench-chart-grid line{stroke:var(--border);stroke-dasharray:3 5}
+.workbench-chart-grid text,.workbench-chart-hours text{font-size:14px;fill:var(--muted)}
+.workbench-chart-bars rect{fill:#39765b}
+.workbench-chart-bars rect:hover{fill:#183f32}
+.workbench-chart-empty{display:flex;align-items:center;justify-content:center;min-height:180px;font-size:14px;line-height:1.6;color:var(--muted)}
+.workbench-harness-rows{display:grid;gap:18px}
+.workbench-harness-row>div:first-child{display:flex;align-items:baseline;justify-content:space-between;gap:14px;margin-bottom:8px;font-size:14px}
+.workbench-harness-row strong{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.workbench-harness-bar{display:block;width:100%;height:5px}
+.workbench-harness-track{fill:var(--workbench-tint)}
+.workbench-harness-fill{fill:#6b937d}
+.workbench-connection-strip{display:flex;align-items:center;gap:20px 36px;flex-wrap:wrap;margin-top:24px;padding:20px 0;border-top:1px solid var(--border)}
+.workbench-connection-strip>div{display:flex;align-items:baseline;gap:12px;min-width:0}
+.workbench-connection-strip>div>span{font-size:14px;color:var(--muted);white-space:nowrap}
+.workbench-connection-strip strong{font-size:15px;font-weight:500;overflow-wrap:anywhere}
+.workbench-connection-strip nav{display:flex;flex-direction:row;flex:none;align-items:center;flex-wrap:wrap;gap:20px;margin-left:auto;padding:0;font-size:14px}
+.workbench-connection-strip nav a{padding:4px 0;border-radius:0;min-height:0}
+.workbench-loading{padding:30px 0;color:var(--muted);font-size:15px}
+@media(max-width:1100px){
+ .workbench-usage-metrics>article{padding:20px 16px}
+ .workbench-usage-metrics>article>strong{font-size:28px}
+ .workbench-usage-metrics>.workbench-token-total>strong{font-size:32px}
+ .workbench-usage-charts{grid-template-columns:minmax(0,1.3fr) minmax(250px,1fr)}
+ .workbench-connection-strip nav{margin-left:0}
+}
+@media(max-width:760px){
+ .workbench-overview .heading .page-head-row{flex-wrap:nowrap}
+ .workbench-overview .heading .actions{width:auto;flex:none}
+ .workbench-usage-heading{gap:8px 12px}
+ .workbench-usage-heading .workbench-update-status{width:100%;margin-left:0}
+ .workbench-usage-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .workbench-usage-metrics>article{padding:20px 16px}
+ .workbench-usage-metrics>article:nth-child(3){border-left:0}
+ .workbench-usage-metrics>article:nth-child(n+3){border-top:1px solid var(--border)}
+ .workbench-usage-metrics>article>strong,.workbench-usage-metrics>.workbench-token-total>strong{font-size:29px}
+ .workbench-usage-charts{grid-template-columns:minmax(0,1fr);gap:16px;margin-top:16px}
+ .workbench-usage-charts>section{padding:20px 16px}
+ .workbench-hour-chart{min-height:160px}
+ .workbench-connection-strip{gap:16px;margin-top:20px}
+ .workbench-connection-strip>div{width:100%}
+ .workbench-connection-strip nav{gap:16px}
+}
+
+.analytics-index-details{margin-top:8px;font-size:14px;color:var(--muted);line-height:1.6}
+.analytics-index-details summary{cursor:pointer;width:fit-content}
+.analytics-index-details summary:hover{color:var(--text,#20342d)}
+.analytics-index-details p{max-width:70ch;margin:8px 0 0;font-size:14px;line-height:1.6}
+/* Mobile quota page: the trend curve is the primary content. Reorder the
+   page so the chart card follows the page head directly, compress the
+   chart filter row into one scrollable line, and shrink the summary cards. */
+@media(max-width:760px){
+  main>[data-usage-page]{display:flex;flex-direction:column}
+  main>[data-usage-page]>.heading{order:0}
+  main>[data-usage-page]>.panel.quota-panel{order:1}
+  main>[data-usage-page]>.stats{order:2;gap:8px;margin:10px 0}
+  main>[data-usage-page]>.stats .stat{padding:8px 10px;min-height:0}
+  main>[data-usage-page]>.quota-warmup-panel{order:3}
+  main>[data-usage-page]>.quota-page-feedback{order:4}
+  main>[data-usage-page]>:not(.heading):not(.panel.quota-panel):not(.stats):not(.quota-warmup-panel):not(.quota-page-feedback){order:5}
+  .quota-panel-top{padding:10px 14px}
+  .quota-panel-controls{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:8px}
+  .quota-panel-controls::-webkit-scrollbar{display:none}
+  .quota-panel-controls>*{flex:none}
+  .quota-panel-controls label{flex:none;margin:0}
+  .quota-panel-controls select{min-height:34px}
+  /* The in-card summary repeats the 5h/7d numbers; drop those two cards on
+     mobile and keep the distinct sampled-points / forwarded-requests pair. */
+  main>[data-usage-page]>.stats .stat:nth-child(-n+2){display:none}
+}
+
+/* >>> UI-TWEAK:admin:begin v1 >>> */
+/* ============================================================================
+   后台微调 —— 只改 5 处文字颜色，让文字达到 AA 可读性
+   ----------------------------------------------------------------------------
+   明确不动：侧栏宽度、导航圆角、卡片圆角、字号、字体、间距、阴影、布局。
+   只把原本过淡的文字调深，色相保持在原设计的灰绿系里。
+
+   原始测量（纸面 #fbfdfb）：
+     工作空间        2.47:1  #9aa69d   → 调深
+     导航文字        3.93:1  #758279   → 调深
+     v0.12.11        2.23:1  #a3afa5   → 调深
+     面包屑          3.50:1  #7d8b80   → 调深
+     面包屑分隔符 /  1.63:1  #c2cbc1   → 调深
+   ========================================================================== */
+
+/* 导航文字：3.93 → 约 5.3 */
+.sidebar-nav a { color: #5b665f; }
+.sidebar-nav a:hover { color: #3d4642; }
+.sidebar-nav a.current { color: #28523f; }
+
+/* 分组标题：2.47 → 约 4.7（仍比导航弱一档，保持层级） */
+.nav-caption { color: #66716a; }
+
+/* 页脚版本号：2.23 → 约 4.7
+   原版对 .sidebar-bottom > div > span 有更高优先级的规则，这里用同选择器 + !important 精确覆盖 */
+.sidebar-bottom > div > span { color: #66716a !important; }
+.sidebar-bottom,
+.sidebar-bottom small { color: #66716a; }
+
+/* 顶栏面包屑：3.50 → 约 5.3 */
+.workspace header { color: #5b665f; }
+
+/* 面包屑分隔符：1.63 → 约 4.7（原来几乎看不见） */
+.workspace header b { color: #66716a; }
+/* <<< UI-TWEAK:admin:end <<< */
+
+/* harness 切换条：替换页面头部的下拉，一行看到全部 harness 和当前模型 */
+.harness-select-hidden{display:none}
+.harness-rail{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 2px}
+.harness-chip{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:11px;background:var(--surface,#fff);padding:8px 12px;font:inherit;font-size:13px;color:var(--ink);cursor:pointer;text-align:left}
+.harness-chip:hover{border-color:color-mix(in srgb,var(--green) 35%,var(--border))}
+.harness-chip b{font-size:13.5px;font-weight:600;white-space:nowrap}
+.harness-chip small{color:var(--muted);font-size:12px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.harness-chip.is-active{border-color:var(--green);background:color-mix(in srgb,var(--green) 7%,#fff);box-shadow:inset 0 0 0 1px var(--green)}
+.harness-dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.harness-chip[data-level="ok"] .harness-dot{background:#2f8f5b}
+.harness-chip[data-level="warn"] .harness-dot{background:#c98a2e}
+.harness-chip[data-level="unknown"] .harness-dot{background:#b8c3bd}
+.harness-chip[data-level="muted"]{opacity:.6}
+@media (max-width:900px){.harness-chip small{display:none}}
+/* 图标式 harness 切换条 + 统一的服务配置卡片 */
+.harness-rail{gap:6px;margin:12px 0 2px;align-items:center}
+.harness-chip{width:38px;height:38px;padding:0;justify-content:center;border-radius:11px;position:relative;gap:0}
+.harness-chip svg{width:17px;height:17px;fill:none;stroke:var(--ink);stroke-width:1.3;stroke-linejoin:round;stroke-linecap:round;opacity:.82}
+.harness-chip:hover svg{opacity:1}
+.harness-chip.is-active{border-color:var(--green);background:color-mix(in srgb,var(--green) 8%,#fff);box-shadow:inset 0 0 0 1px var(--green)}
+.harness-chip.is-active svg{stroke:var(--green);opacity:1}
+.harness-chip .harness-dot{position:absolute;right:5px;bottom:5px;width:7px;height:7px;border-radius:50%;background:transparent}
+.harness-chip[data-level="ok"] .harness-dot{background:#2f8f5b}
+.harness-chip[data-level="warn"] .harness-dot{background:#c98a2e}
+.harness-chip[data-level="unknown"] .harness-dot{background:#b8c3bd}
+.harness-chip[data-level="muted"]{opacity:.45}
+.harness-chip[data-level="loading"] .harness-dot{background:#cfd8d2;animation:harness-pulse 1.2s ease-in-out infinite}
+@keyframes harness-pulse{50%{opacity:.25}}
+.harness-panel{border:1px solid var(--border);border-radius:14px;padding:16px 18px;margin:0 0 12px;background:var(--surface,#fff)}
+.harness-panel .panel-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px}
+.harness-panel .panel-head h3{font-size:15px;margin:0}
+.harness-panel .muted,.harness-panel small{color:var(--muted);font-size:12.5px}
+.harness-panel button{font-size:13px;border-radius:8px;padding:6px 11px}
+.harness-panel dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0;font-size:13px}
+.harness-panel dt{color:var(--muted)}
+.harness-panel dd{margin:0;overflow-wrap:anywhere}
+.harness-chip svg{width:19px;height:19px;stroke-width:1.7;opacity:.95}
+.harness-rail{margin:14px 0 10px}
+.harness-rail+.cm-tabs,.harness-rail+.tabs,.harness-rail+nav{margin-top:2px}
+/* 来源卡里的地址与密钥面板 */
+.src-access{margin-top:10px;border-top:1px solid var(--border);padding-top:8px;font-size:13px}
+.src-access summary{cursor:pointer;color:var(--muted);list-style:none;padding:2px 0}
+.src-access summary::-webkit-details-marker{display:none}
+.src-access-body{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:10px}
+.src-access-body h5{margin:0 0 6px;font-size:13.5px;color:var(--muted);font-weight:600}
+.src-access-body ul{list-style:none;margin:0 0 8px;padding:0;display:flex;flex-direction:column;gap:4px}
+.src-access-body li{display:flex;align-items:center;gap:8px;min-width:0}
+.src-access-body code{font-size:13px;background:var(--surface-2,#f4f6f5);padding:2px 6px;border-radius:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px}
+.src-access-body li span{min-width:56px}
+.src-access-body button{font-size:13px;padding:2px 8px;border-radius:6px}
+.src-access-body form{display:flex;gap:6px;flex-wrap:wrap}
+.src-access-body input{font-size:14px;padding:5px 8px;border:1px solid var(--border);border-radius:7px;min-width:0;flex:1}
+.src-key-value{max-width:none;word-break:break-all;white-space:normal}
+/* 统一 harness 配置卡：标题行、行列表、页脚说明 */
+.harness-panel .hcard-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:0 0 12px;margin:0 0 4px;border-bottom:1px solid var(--border)}
+.harness-panel .hcard-head h3{font-size:15px;margin:0;font-weight:650}
+.harness-panel .hcard-head .muted{font-size:12.5px;color:var(--muted)}
+.harness-panel .hcard-head>button,.harness-panel .hcard-head>.hcard-primary{margin-left:auto}
+.harness-panel .hlist{display:flex;flex-direction:column;margin:6px 0 0;padding:0;list-style:none}
+.harness-panel .hrow{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;padding:12px 2px;border-top:1px solid var(--border)}
+.harness-panel .hrow:first-child{border-top:0}
+.harness-panel .hrow:hover{background:var(--surface-2,#f7f9f8)}
+.harness-panel .hrow>div:first-child{min-width:0}
+.harness-panel .hrow strong,.harness-panel .hrow b{font-size:13.5px;font-weight:600}
+.harness-panel .hrow small,.harness-panel .hrow span{font-size:12.5px;color:var(--muted)}
+.harness-panel .hrow.is-current{background:color-mix(in srgb,var(--green) 6%,#fff);border-radius:10px;padding-left:10px;padding-right:10px}
+.harness-panel .panel-foot{display:flex;align-items:center;justify-content:flex-end;gap:10px;padding-top:12px;margin-top:8px;border-top:1px solid var(--border)}
+.harness-panel .panel-foot small{color:var(--muted);font-size:12.5px}
+.hcard-toggle{font-size:13px;border-radius:8px;padding:6px 11px;border:1px solid var(--border);background:#fff;margin-left:auto}
+.hcard-toggle.is-on{border-color:var(--green);color:var(--green)}
+.hcard-head>.hcard-primary{margin-left:8px}
+/* 真实品牌图标（24×24 填充） */
+.harness-chip svg{width:20px;height:20px;fill:currentColor;stroke:none}
+.harness-chip[data-harness="claude-desktop"] svg{width:17px;height:17px;margin-right:2px}
+.harness-chip[data-harness="claude-desktop"]::after{content:"";position:absolute;right:5px;bottom:5px;width:8px;height:6px;border:1.4px solid currentColor;border-radius:1.5px;opacity:.75}
+.harness-chip{position:relative}
+
+/* 常用地址选择 */
+.ep-presets{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px}
+.ep-label{font-size:11.5px;color:var(--muted);margin-right:2px}
+.ep-chip{font-size:12px;line-height:1;padding:6px 10px;border:1px solid var(--border);border-radius:999px;background:#fff;color:var(--ink,#1f2a24);cursor:pointer}
+.ep-chip:hover{border-color:color-mix(in srgb,var(--green) 45%,var(--border));background:color-mix(in srgb,var(--green) 6%,#fff)}
+.ep-chip.is-used{color:var(--muted);border-style:dashed}
+.ep-chip.is-on{border-color:var(--green);color:var(--green);background:color-mix(in srgb,var(--green) 8%,#fff)}
+/* 图标条：去掉状态点与彩色，保持单色 */
+.harness-chip .harness-dot,.harness-chip::after{display:none}
+.harness-chip{background:#fff;border:1px solid var(--border);color:var(--ink,#1f2a24)}
+.harness-chip svg{fill:currentColor;stroke:none}
+.harness-chip.is-active{background:#eef1ef;border-color:#c9d2cc;color:#1f2a24}
+.harness-chip.is-active svg{fill:#1f2a24}
+.harness-chip:hover{background:#f4f6f5}
+/* Codex 页：卡片与标题收紧 */
+.harness-workspace-content>.panel,.harness-workspace-pane>.panel,.harness-workspace-content .panel{padding:14px 16px;margin-bottom:10px;border-radius:12px;box-shadow:none}
+.harness-panel .hcard-head,.harness-panel .panel-head{padding-bottom:8px;margin-bottom:6px;border-bottom:1px solid var(--border)}
+.harness-panel .hcard-head h3,.harness-panel .panel-head h3{font-size:14.5px;font-weight:650}
+.harness-panel .hcard-head .muted,.harness-panel .panel-head .muted{font-size:12px}
+.harness-panel button{font-size:12.5px;padding:6px 11px;border-radius:8px}
+.harness-panel .panel-foot{padding-top:8px;margin-top:6px}
+.harness-codex-providers h2,.harness-codex-providers .heading h2{font-size:16px;margin:0 0 4px}
+.harness-codex-providers .heading{margin-bottom:8px}
+/* 各服务额度表 */
+.quota-table-panel{padding:14px 16px}
+.qtable-wrap{overflow:auto}
+.qtable{width:100%;border-collapse:collapse;font-size:12.5px}
+.qtable th{text-align:left;font-weight:600;color:var(--muted);font-size:11.5px;padding:6px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
+.qtable td{padding:7px 10px;border-bottom:1px solid var(--border);vertical-align:middle}
+.qtable tr:last-child td{border-bottom:0}
+.qtable .q-service{font-weight:600;white-space:nowrap}
+.qtable .q-window{color:var(--muted)}
+.qtable .q-percent{font-variant-numeric:tabular-nums;font-weight:600;text-align:right;white-space:nowrap}
+.qtable .q-percent.is-ok{color:#2f7a4d}
+.qtable .q-percent.is-warn{color:#855300}
+.qtable .q-percent.is-danger{color:#a33a33}
+.qtable .q-percent.is-muted{color:var(--muted)}
+.qtable .q-reset{color:var(--muted);white-space:nowrap}
+.qtable .q-current{display:inline-block;font-size:10.5px;line-height:1;padding:3px 6px;border-radius:999px;background:color-mix(in srgb,var(--green) 12%,#fff);color:var(--green);margin-left:4px}
+.qtable-empty{color:var(--muted);text-align:center;padding:18px 0}
+.qtable-actions{display:flex;gap:8px;align-items:center}
+.qtable-actions button{font-size:12px;padding:5px 10px}
+/* 账号页：小块卡片 */
+html[data-acct-tab="accounts"] .panel.account{min-height:0;justify-content:flex-start;gap:10px;padding:16px}
+html[data-acct-tab="accounts"] .panel.account .quota-row{display:none}
+html[data-acct-tab="accounts"] .panel.account .chips{margin:0}
+html[data-acct-tab="accounts"] .panel.account .panel-foot{padding-top:6px;border-top:0}
+html[data-acct-tab="accounts"] .agy-account-list,
+html[data-acct-tab="accounts"] [class*="account-list"]{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px}
+html[data-acct-tab="accounts"] .agy-account-row,
+html[data-acct-tab="accounts"] [class*="account-row"]{border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:#fff;display:flex;flex-direction:column;gap:10px}
+html[data-acct-tab="accounts"] .agy-account-row:hover{border-color:color-mix(in srgb,var(--green) 35%,var(--border))}
+html[data-acct-tab="accounts"] .panel.agy-account-manager,
+html[data-acct-tab="accounts"] .panel.claude-account-manager{padding:16px;gap:12px}
+html[data-acct-tab="accounts"] .panel.account .panel-foot{margin-top:0;padding-top:0}
+html[data-acct-tab="accounts"] .panel.account .chips{min-height:0}
+.qtable td.q-muted,.qtable tr.is-muted td{color:var(--muted)}
+html[data-acct-tab="accounts"] .panel.account .panel-head{padding-bottom:0}
+html[data-acct-tab="accounts"] .panel.account .panel-foot{height:auto;min-height:0;padding:0;font-size:12px}
+/* 账号页：紧凑区块 */
+html[data-acct-tab="accounts"] main{gap:12px}
+html[data-acct-tab="accounts"] section.panel{border-radius:12px;padding:16px}
+html[data-acct-tab="accounts"] section.panel .panel-head{padding-bottom:6px;margin-bottom:4px}
+html[data-acct-tab="accounts"] .claude-account-toolbar,
+html[data-acct-tab="accounts"] .agy-target-picker{gap:8px;margin:6px 0}
+html[data-acct-tab="accounts"] .claude-account-description,
+html[data-acct-tab="accounts"] .claude-account-status,
+html[data-acct-tab="accounts"] .claude-account-manager>.muted,
+html[data-acct-tab="accounts"] .agy-history-note{font-size:12px;color:var(--muted);margin:2px 0}
+html[data-acct-tab="accounts"] .acct-history{margin-top:10px;border-top:1px dashed var(--border);padding-top:8px}
+html[data-acct-tab="accounts"] .acct-history>summary{cursor:pointer;font-size:12.5px;color:var(--muted);list-style:none}
+html[data-acct-tab="accounts"] .acct-history>summary::-webkit-details-marker{display:none}
+html[data-acct-tab="accounts"] .acct-history>summary::before{content:"▸ ";color:var(--muted)}
+html[data-acct-tab="accounts"] .acct-history[open]>summary::before{content:"▾ "}
+html[data-acct-tab="accounts"] .claude-import{display:flex;flex-wrap:wrap;gap:8px;align-items:end;border-top:1px dashed var(--border);padding-top:10px;margin-top:6px}
+/* 账号页：分组不再套大卡片，直接铺小块 */
+html[data-acct-tab="accounts"] section.panel:not(.account){background:transparent;border:0;box-shadow:none;padding:0}
+html[data-acct-tab="accounts"] section.panel:not(.account) .panel-head{border-bottom:1px solid var(--border);padding-bottom:10px;margin-bottom:10px}
+html[data-acct-tab="accounts"] section.panel:not(.account) .panel-head h3{font-size:15px}
+html[data-acct-tab="accounts"] .agy-account-row{box-shadow:0 1px 2px rgba(16,24,20,.04)}
+/* 请求记录：协议标签 */
+.protocol-chip{display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:6px;font-size:11px;font-weight:600;letter-spacing:.2px;border:1px solid transparent;white-space:nowrap}
+.protocol-chip.is-response{background:#eef3ff;color:#2f5bb7;border-color:#dbe6ff}
+.protocol-chip.is-anthropic{background:#fdf0e7;color:#a55a22;border-color:#f6e0cf}
+.protocol-chip.is-completion{background:#eef7ef;color:#2f7a4d;border-color:#d8ebdc}
+.protocol-chip.is-gemini{background:#eef1fb;color:#4356a8;border-color:#dee3f6}
+.protocol-chip.is-unknown{background:#f2f3f2;color:#5d6561;border-color:var(--border)}
+/* ---- 各模块密度与配色收口（追加，覆盖前序文件） ---- */
+.activity-cell{background:#f3f6f3;color:#4c5f54;border:1px solid var(--border);border-radius:8px;padding:12px 10px;min-height:84px}
+.activity-cell small{color:#516056;font-size:12px}
+.activity-cell b{font-size:21px;margin:6px 0;color:#22483a;font-weight:600}
+.heat-1{background:#eef3ef}
+.heat-2{background:#dbe7de;color:#3f5a4c}
+.heat-3{background:#aec9b8;color:#1f3d30}
+.heat-4{background:#6b937d;color:#fff}
+.usage-heat-1{background:#dbe7de}
+.usage-heat-2{background:#aec9b8}
+.panel>div:has(> .access-device){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:16px 22px 20px}
+.panel>div:has(> .access-device)>.access-device{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid var(--border);border-top:1px solid var(--border);border-radius:10px;background:#fff}
+.access-device b{font-size:14px}
+.access-device small{font-size:12px;margin-top:3px;color:var(--muted)}
+.access-device button{min-height:28px;padding:0 10px;font-size:12px}
+.session-table tbody td{padding:7px 10px;font-size:13px;line-height:1.45}
+.session-table tbody tr{height:auto}
+.session-table td small,.session-table .session-path{font-size:11px;color:var(--muted)}
+.session-table tbody td.right{white-space:nowrap}
+.session-table tbody td.right button{min-height:26px;padding:0 8px;font-size:12px;color:var(--muted);border-color:transparent;background:transparent}
+.session-table tbody td.right button:hover{color:#1f3d30;border-color:var(--border);background:#f4f7f5}
+.extension-row{padding:11px 16px;gap:12px}
+.extension-row b{font-size:13px}
+.extension-row small{margin-top:3px;font-size:12px;line-height:1.5}
+.extension-row button{min-height:28px;padding:0 10px;font-size:12px}
+.session-table tbody td{white-space:nowrap;padding:6px 10px}
+.session-table tbody td:nth-child(2){white-space:normal;min-width:0}
+.session-table tbody td b{display:block;font-size:13px;font-weight:500;line-height:1.45;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.session-table td[data-cell="title"] b.session-title{color:#23261f}
+.session-table tbody td small{display:block;font-size:11px;line-height:1.35;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.session-table .tag{padding:0 7px;font-size:11px;line-height:18px;min-height:0;border-radius:6px}
+.session-table tbody td.right{gap:4px}
+.session-table tbody td.right{display:flex;flex-wrap:nowrap;align-items:center;justify-content:flex-end;gap:2px}
+.session-table tbody td.right button{min-height:22px;padding:0 6px;font-size:11px;line-height:20px;border-radius:6px}
+.session-table tbody td.right button[disabled]{opacity:.45}
+.session-table input[type=checkbox]{width:15px;height:15px;min-height:0;margin:0}
+.session-table .session-choice{display:inline-flex;align-items:center;gap:0;padding:0;min-height:0}
+.session-table .tag{white-space:nowrap;display:inline-block;padding:0 7px;font-size:11px;line-height:18px;min-height:0}
+.event{padding:9px 16px;gap:10px}
+.diag-more{display:block;width:100%;min-height:32px;border:0;border-top:1px solid var(--border);background:#fff;color:#526157;font-size:12px;cursor:pointer}
+.diag-more:hover{background:#f5f7f5;color:#1f3d30}
+.diag-note{margin:0;padding:8px 16px;font-size:11px;color:#526157;border-top:1px solid var(--border)}
+main [hidden]{display:none!important}
+.maintenance-row{padding:10px 16px;gap:12px}
+.maintenance-row b{font-size:13px}
+.maintenance-row small{font-size:12px;margin-top:3px}
+.maintenance-row button{min-height:28px;padding:0 10px;font-size:12px}
+.extension-row{padding:8px 16px}
+.extension-row small{margin-top:2px}
+.extension-row button{min-height:26px;padding:0 9px;font-size:12px}
+.maintenance-row{padding:8px 16px}
+.maintenance-row>div{flex:1 1 auto;min-width:0}
+.maintenance-row p{margin:2px 0 0;font-size:12px;line-height:1.5;color:#526157}
+
+/* 统计：14 天格子改为描边中性卡，用边框深浅表示强度，不再整块填色 */
+.activity-cell{background:#fff;border:1px solid var(--border);border-radius:10px}
+.activity-cell.heat-1{background:#fff;color:inherit}
+.activity-cell.heat-2{background:#fff;border-color:var(--border);color:inherit}
+.activity-cell.heat-3{background:#fff;border-color:#c8cabf;color:inherit}
+.activity-cell.heat-4{background:#fff;border-color:#a6a89b;color:inherit}
+.activity-cell b{color:#23261f}
+.activity-cell small{color:#54564e}
+
+/* 统计：年度 Token 热力格改为中性灰阶，去掉青色 */
+
+
+/* 接入：两张卡等高，二维码收紧 */
+.access-grid{align-items:stretch}
+.access-grid > .panel{height:100%}
+.access-qr img,.access-qr canvas,.access-qr svg{width:156px!important;height:156px!important}
+.access-qr{padding:10px 0 4px;min-height:176px}
+
+/* ---------- 版式节奏：页标题 / 区块间距 / 卡片内边距 全局统一 ---------- */
+main h1{font-size:18px!important;line-min-height:26px;font-weight:600!important;letter-spacing:-.2px!important}
+main .heading{margin:0 0 16px!important;min-height:26px}
+main .heading + *{margin-top:0!important}
+main > .management-tabs{margin:0 0 16px!important}
+main > section{align-self:stretch}
+main .panel{padding:20px 22px}
+main .panel > .panel-head{margin:0 0 14px}
+main h3,main .panel h3,main .panel-head h3{font-size:15px!important;line-min-height:24px;font-weight:600!important;letter-spacing:0!important}
+
+/* 会话：行密度 */
+.session-table td{padding-top:8px!important;padding-bottom:8px!important}
+.session-table td[data-cell=title] .session-title{font-size:13px}
+.session-table small.session-path{font-size:11px;line-height:16px}
+
+
+/* 主区块间距统一为 16（官方 margin 折叠，覆盖 12/14/20 混用） */
+main:has(> .heading) > * + *{margin-top:16px!important}
+main:has(> .heading) > .heading + *{margin-top:16px!important}
+
+/* ---------- 去色：分段控件 / 主按钮 / 状态标签统一中性 ---------- */
+.segments,nav.segments,.segments.analytics-tabs{background:transparent!important;border-color:transparent!important;box-shadow:none!important}
+.segments button,.segments a,nav.segments button,nav.segments a{background:transparent!important;color:#5c5f54!important;border-color:transparent!important}
+.segments button.selected,.segments a.selected,nav.segments button.selected,nav.segments a.selected,[aria-selected=true].segment{background:#fff!important;color:#22251d!important;border:1px solid var(--border)!important;box-shadow:none!important}
+
+/* 会话表格：固定列宽，标题列省略，操作列不再溢出可视区 */
+section.panel > .table-wrap{overflow-x:auto;scrollbar-gutter:stable}
+table.session-table{table-layout:fixed!important;width:100%!important}
+table.session-table th:nth-child(1),table.session-table td:nth-child(1){width:54px}
+table.session-table th:nth-child(3),table.session-table td[data-cell=updated]{width:96px}
+table.session-table th:nth-child(4),table.session-table td[data-cell=size]{width:80px}
+table.session-table th:nth-child(5),table.session-table td[data-cell=status]{width:88px}
+table.session-table th:nth-child(6),table.session-table td[data-cell=actions]{width:72px}
+table.session-table td[data-cell=actions]{display:table-cell!important;text-align:right;white-space:nowrap}
+table.session-table td[data-cell=title] b,table.session-table td[data-cell=title] small{display:block!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+table.session-table th{font-weight:500;color:#6c6f64;font-size:12px}
+
+table.session-table th:nth-child(3),table.session-table td[data-cell=updated]{width:92px}
+table.session-table th:nth-child(4),table.session-table td[data-cell=size]{width:90px}
+table.session-table th{white-space:nowrap}
+
+/* 开关与输入：中性化 + 长地址省略 */
+main input[readonly],main .access-qr input,main input[value^="https://"]{text-overflow:ellipsis}
+
+/* 开关：按 aria-checked 区分开/关，保持单色 */
+
+/* ---------- 统计页：标题 / 一级标签 / 二级标签 / harness 合并为一行 ---------- */
+main:has(> nav.segments.analytics-tabs){display:flex!important;flex-wrap:wrap!important;align-items:center!important;column-gap:18px!important;row-gap:10px!important}
+main:has(> nav.segments.analytics-tabs) > .heading{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:18px!important;margin:0!important;min-height:0!important;flex:0 1 auto!important}
+main:has(> nav.segments.analytics-tabs) > .heading > .page-head-row{display:contents!important}
+main:has(> nav.segments.analytics-tabs) > .heading h1{order:1;font-size:16px!important;line-min-height:24px}
+main:has(> nav.segments.analytics-tabs) > .heading > nav.management-tabs{order:2;margin:0!important;border:0!important;gap:14px!important}
+main:has(> nav.segments.analytics-tabs) > .heading > nav.management-tabs a{padding:0!important;min-height:24px;display:inline-flex;align-items:center;font-size:13px}
+main:has(> nav.segments.analytics-tabs) > .heading > .page-head-row > .actions{order:99;margin-left:auto!important;display:flex;align-items:center}
+main:has(> nav.segments.analytics-tabs) > .heading .harness-filter{min-height:32px;min-height:0!important}
+main:has(> nav.segments.analytics-tabs) > nav.segments.analytics-tabs{flex:0 1 auto!important;margin:0!important;min-height:32px;border:0!important;background:transparent!important;gap:4px!important}
+main:has(> nav.segments.analytics-tabs) > section.panel{flex:0 0 100%!important;margin-top:2px!important}
+
+/* 统计页头部：不再被挤压换行 */
+main:has(> nav.segments.analytics-tabs) > .heading{flex:0 0 auto!important;flex-wrap:nowrap!important}
+main:has(> nav.segments.analytics-tabs) > .heading > .page-head-row > .actions{margin-left:0!important;flex:0 0 auto!important}
+main:has(> nav.segments.analytics-tabs) > .heading > nav.management-tabs{flex:0 0 auto!important}
+
+main:has(> nav.segments.analytics-tabs){flex-direction:row!important}
+main:has(> nav.segments.analytics-tabs) > .heading{flex-direction:row!important;width:auto!important}
+main:has(> nav.segments.analytics-tabs) > .heading > nav.management-tabs{flex-direction:row!important}
+main:has(> nav.segments.analytics-tabs) > .heading > .page-head-row{flex-direction:row!important}
+
+/* 模型名后的供应商前缀：弱化显示 */
+main .usage-model-prefix{font-style:normal;margin-left:6px;font-size:11px;color:#55584d}
+
+/* 统计页头部：标题+分类+右侧控件同一行，面板内不再保留空标题 */
+main:has(> nav.segments.analytics-tabs) > .heading{display:flex!important;align-items:center!important;flex-wrap:wrap!important;gap:18px!important;margin:0 0 12px!important;min-height:0!important}
+main:has(> nav.segments.analytics-tabs) > .heading > div{display:contents!important}
+main:has(> nav.segments.analytics-tabs) > .heading h1{order:1;margin:0!important;font-size:18px!important;line-min-height:26px}
+main:has(> nav.segments.analytics-tabs) > .heading > nav.management-tabs{order:2;margin:0!important;border:0!important;gap:16px!important}
+main:has(> nav.segments.analytics-tabs) > .heading > nav.management-tabs a{padding:0!important;min-height:26px;display:inline-flex;align-items:center}
+main:has(> nav.segments.analytics-tabs) > .heading > div > .actions{order:3;margin-left:auto!important;display:flex;align-items:center;gap:10px!important}
+main .analytics-controls{display:flex;align-items:center;gap:10px}
+main .analytics-controls .analytics-range{display:inline-flex;align-items:center;gap:2px;padding:2px;background:#f4f3ee;border-radius:8px;height:32px}
+main .analytics-controls .analytics-range button{min-height:26px;padding:0 9px!important;border:1px solid transparent!important;background:transparent!important;font-size:12px!important;font-weight:400!important}
+main .analytics-controls .analytics-range button[aria-pressed=true]{background:#fff!important;border-color:var(--border)!important}
+/* 面板头不再自带内边距，避免出现双重边框和空白带 */
+main .panel > .panel-head{padding:0!important;margin:0 0 14px!important;background:transparent!important;border:0!important;border-radius:0!important}
+
+/* 选中态保持正常字重 */
+main [aria-selected=true],main [aria-pressed=true],main .selected{font-weight:400!important}
+
+/* 模型明细：模型名后的供应商小字 */
+main .token-group-table td .token-provider{margin-left:6px;font-size:11px;line-height:16px;color:#55584d;white-space:nowrap}
+
+/* 统计页：harness 图标标签行 + 子标签/时间筛选同排 */
+main .stats-harness-chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 14px}
+main .stats-harness-chips .harness-chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:#fff;font-size:12px;font-weight:400;color:#4a4d43}
+main .stats-harness-chips .harness-chip svg{width:14px;height:14px;flex:none;opacity:.75}
+main .stats-harness-chips .harness-chip[aria-selected=true]{border-color:#c9ccc0;background:#f4f3ee;color:#23261f}
+main .stats-harness-chips .harness-dot{display:none}
+main .stats-tab-row{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0 0 14px}
+main .stats-tab-row > nav.segments.analytics-tabs{margin:0!important}
+main .stats-tab-row .analytics-range{display:inline-flex;align-items:center;gap:2px;padding:2px;background:#f4f3ee;border-radius:8px;height:32px;flex:none}
+main .stats-tab-row .analytics-range button{min-height:26px;padding:0 9px!important;border:1px solid transparent!important;background:transparent!important;font-size:12px!important;font-weight:400!important}
+main .stats-tab-row .analytics-range button[aria-pressed=true]{background:#fff!important;border-color:var(--border)!important}
+
+/* 统计页：隐藏下拉、压缩面板标题、时间筛选右对齐 */
+main .heading .harness-filter{display:none!important}
+/* 首页额度面板独立于右侧请求列表，卡片尺寸在 console-panels.css 中定义。 */
+main .home-lower{align-items:start!important}
+main .home-block{height:auto!important}
+
+/* 模型占比列表：分隔线统一在整行底部，左右不留缩进 */
+main .usage-share-list>div{border-top:0!important;border-bottom:1px solid var(--border)!important;padding:9px 0!important;margin:0!important;min-height:0!important}
+main .usage-share-list>div:last-child{border-bottom:0!important}
+main .usage-share-list{gap:0!important;row-gap:0!important;padding:0!important}
+
+/* 模型明细：供应商紧跟模型名，浅灰小字 */
+main .token-group-table td>small.token-provider{display:inline-block!important;margin:0 0 0 6px!important;font-size:11px!important;line-height:16px!important;color:#54594e!important;font-weight:400}
+
+main .token-group-table td>small.token-provider:before{content:"·";margin-right:5px;color:#5a5e54}
+
+/* 供应商改为模型名下方的小字 */
+main .token-group-table td>small.token-provider{display:block!important;margin:2px 0 0!important;font-size:11px!important;line-height:15px!important;color:#55584d!important}
+main .token-group-table td>small.token-provider:before{content:none!important}
+main .token-group-table td{vertical-align:middle}
+
+/* 模型占比：取消内部滚动，横线整行到底，最后一行不再被裁 */
+main .usage-share-list{max-height:none!important;overflow:visible!important;scrollbar-width:none}
+main .usage-share-list::-webkit-scrollbar{display:none}
+main .usage-share-list>div{min-height:44px;padding:8px 0!important;align-items:center}
+main .usage-share-list>div>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main .usage-share-list>div>small{grid-column:1 / -1;color:#55584d}
+main .usage-share-body{align-items:flex-start!important}
+
+/* 模型明细表：行高统一、数字列右对齐 */
+main .token-group-table tbody td{height:60px;vertical-align:middle}
+main .token-group-table th:nth-child(n+3),main .token-group-table td:nth-child(n+3){text-align:right;font-variant-numeric:tabular-nums}
+main .token-group-table tfoot th,main .token-group-table tfoot td{vertical-align:middle}
+
+/* harness 标签：图标保持一致描边，选中不加粗 */
+main .stats-harness-chips .harness-chip{font-weight:400!important}
+main .stats-harness-chips .harness-chip svg{width:14px;height:14px;flex:none;color:#6f746a;opacity:1!important}
+main .stats-harness-chips .harness-chip[aria-selected=true] svg{color:#3a3f35;font-weight:400!important}
+main .stats-harness-chips .harness-chip .harness-name{font-weight:400!important}
+
+/* harness 标签固定一行，超出横向滚动 */
+main .stats-harness-chips{flex-wrap:nowrap!important;overflow-x:auto!important;overflow-y:hidden!important;scrollbar-width:none;padding-bottom:2px}
+main .stats-harness-chips::-webkit-scrollbar{display:none}
+main .stats-harness-chips .harness-chip{flex:0 0 auto!important;white-space:nowrap}
+
+/* 明细表数字列严格右对齐（含表头与汇总行） */
+main .token-group-table th:nth-child(n+3),main .token-group-table td:nth-child(n+3),main .token-group-table tfoot th:nth-child(n+3),main .token-group-table tfoot td:nth-child(n+3){text-align:right!important;font-variant-numeric:tabular-nums}
+main .token-group-table td:nth-child(2){padding-right:18px}
+
+/* 分类页统一：标题与分类标签同一行，其余内容整行 */
+main:has(> nav.management-tabs){display:flex!important;flex-wrap:wrap!important;align-items:center!important;column-gap:20px!important;row-gap:14px!important}
+main:has(> nav.management-tabs) > .heading{order:1;flex:0 0 auto!important;margin:0!important;min-height:0!important}
+main:has(> nav.management-tabs) > nav.management-tabs{order:2;flex:0 0 auto!important;margin:0!important;border:0!important;height:auto!important}
+main:has(> nav.management-tabs) > nav.management-tabs a{padding:2px 0 6px!important}
+main:has(> nav.management-tabs) > *{min-width:0}
+main:has(> nav.management-tabs) > *:not(.heading):not(nav.management-tabs){flex:1 1 0%!important;min-width:0!important;max-width:100%!important;box-sizing:border-box!important}
+
+/* 标题行内的分类标签与标题同一行 */
+main .heading:has(nav.management-tabs){display:flex!important;align-items:center!important;flex-wrap:wrap!important;column-gap:20px!important;row-gap:8px!important;margin:0 0 16px!important;min-height:0!important}
+main .heading:has(nav.management-tabs) > div{display:contents!important}
+main .heading:has(nav.management-tabs) h1{order:1;margin:0!important}
+main .heading:has(nav.management-tabs) nav.management-tabs{order:2;margin:0!important;border:0!important;height:auto!important}
+main .heading:has(nav.management-tabs) nav.management-tabs a{padding:2px 0 6px!important}
+main .heading:has(nav.management-tabs) .actions{order:3;margin-left:auto!important}
+
+main .heading:has(> nav.management-tabs){flex-direction:row!important;align-items:center!important;gap:20px!important}
+main .heading:has(> nav.management-tabs) > .page-head-row{display:contents!important}
+
+/* 额度条真实反映百分比 */
+main .hq-row i{position:relative;background:#e9efe9!important;overflow:hidden;border-radius:999px}
+main .hq-row i>b{display:block!important;height:100%!important;width:var(--hq-w,0%)!important;max-width:100%!important;background:#5f8f76!important;border-radius:inherit!important}
+
+main .hq-row i>b{width:100%!important;transform-origin:left center!important;transition:none}
+
+/* 标题行固定顺序：标题、分类标签，其余（加载态/操作）靠右，不挤动标题 */
+main .heading h1{order:1!important}
+main .heading nav.management-tabs{order:2!important}
+main .heading .actions{order:3!important;margin-left:auto!important}
+main .heading > *:not(h1):not(nav.management-tabs):not(.page-head-row):not(.actions){order:99!important;margin-left:auto!important}
+
+/* 请求记录页与其他页面共用同一左边缘。
+   早期这里用 -20px 补偿旧的内边距，现在内边距已统一，
+   负边距反而把整页左移，切换标签时会横跳。 */
+main > section.request-records-page > .heading{margin-left:0!important}
+
+/* 供应商卡片：模型行 48px 单行，左侧名称+胶囊可点展开，右侧密钥/开关
+   字号统一由下面「供应商卡片：名称与地址的字号」那段负责，这里只管布局。 */
+main .src-card{display:flex!important;flex-direction:column!important;min-width:0!important;margin:0 0 12px!important;padding:10px 12px!important;border:1px solid var(--border)!important;border-radius:12px!important;background:#fdfdfb!important}
+main .src-models{display:flex!important;flex-direction:column!important;gap:0!important;min-height:0!important;margin:0!important;padding:0!important;list-style:none!important;overflow-x:hidden!important;overflow-y:auto!important;scrollbar-width:thin}
+main .src-model{display:grid!important;grid-template-columns:minmax(0,1fr) 92px 34px!important;grid-template-rows:auto!important;align-items:center!important;column-gap:10px!important;row-gap:0!important;padding:0!important;border:0!important;border-top:1px solid var(--border)!important;border-radius:0!important}
+main .src-model:first-child{border-top:0!important}
+main .src-model:last-child{border-bottom:0!important}
+main .src-model > .src-model-open{grid-column:1!important;display:grid!important;grid-template-columns:minmax(0,1fr) auto!important;grid-template-rows:auto auto!important;align-items:center!important;column-gap:8px!important;row-gap:2px!important;width:100%!important;min-width:0!important;height:100%!important;padding:0!important;border:0!important;border-radius:8px!important;background:transparent!important;color:inherit!important;font:inherit!important;text-align:left!important;cursor:pointer}
+main .src-model > .src-model-open:hover{background:#f6f7f3!important}
+main .src-model > .src-model-open > .src-model-name{grid-column:1!important;grid-row:1!important;align-self:end!important;border:0!important;background:none!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main .src-model > .src-model-open > .src-model-alias{grid-column:1!important;grid-row:2!important;align-self:start!important;border:0!important;background:none!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main .src-model > .src-model-open > .src-model-alias:empty{display:none!important}
+main .src-model > .src-model-open > .src-model-ctx{grid-column:2!important;grid-row:1 / span 2!important;align-self:center!important;justify-self:end!important;display:inline-flex!important;align-items:center!important;min-height:22px;padding:0 7px!important;border:1px solid var(--border)!important;border-radius:11px!important;background:#f6f7f3!important;white-space:nowrap!important;font-variant-numeric:tabular-nums}
+main .src-model > .src-key{grid-column:2!important;grid-row:1!important;align-self:center!important;justify-self:end!important;display:flex!important;justify-content:flex-end!important;width:92px!important;min-height:0!important;margin:0!important;padding:0!important}
+main .src-model > .src-key select{width:92px!important;max-width:92px!important;padding:0 6px!important;border:1px solid var(--border)!important;border-radius:7px!important;background:#fff!important;color:#4c534a!important}
+main .src-model > .src-switch{grid-column:3!important;grid-row:1!important;position:relative!important;display:inline-flex!important;justify-self:end!important;align-self:center!important;width:34px!important;height:18px!important;min-height:18px!important;margin:0!important;padding:0!important;cursor:pointer}
+main .src-model > .src-switch input{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;margin:0!important;opacity:0!important;cursor:pointer}
+main .src-model > .src-switch span{position:absolute!important;inset:0!important;border-radius:999px!important;background:color-mix(in srgb,var(--muted) 38%,transparent)!important;transition:background .15s}
+main .src-model > .src-switch span::after{content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .15s}
+main .src-model > .src-switch input:checked+span{background:var(--green)!important}
+main .src-model > .src-switch input:checked+span::after{transform:translateX(16px)}
+
+/* 行内编辑：两列表单 + 底部操作 */
+main .src-model-edit{display:block!important;padding:10px 0 12px!important;border-top:1px solid var(--border)!important;list-style:none!important}
+main .src-model-edit[hidden]{display:none!important}
+main .src-model-fields{display:grid!important;grid-template-columns:1fr 1fr!important;gap:10px 12px!important}
+main .src-model-fields label{display:flex!important;flex-direction:column!important;gap:5px!important;min-width:0!important;margin:0!important;color:var(--muted,#687970)!important;font-size:13px!important;font-weight:400!important}
+main .src-model-fields input,main .src-model-fields select{box-sizing:border-box!important;width:100%!important;min-width:0!important;min-height:34px;padding:0 9px!important;border:1px solid var(--border)!important;border-radius:8px!important;background:#fff!important;color:inherit!important;font-size:14px!important}
+main .src-model-fields input[readonly]{background:#f6f7f3!important;color:#5f665c!important}
+/* 模型 ID：只读但可读可复制，不靠 9px 灰字 */
+main .src-model-id{display:flex!important;align-items:flex-end!important;gap:8px!important;min-width:0!important}
+main .src-model-id>label{flex:1 1 auto!important;min-width:0!important}
+main .src-model-id>button{flex:none!important;min-height:34px;padding:0 12px!important;border-radius:8px!important;font-size:13px!important;white-space:nowrap!important}
+main .src-model-edit-actions{display:flex!important;align-items:center!important;gap:8px!important;margin-top:10px!important}
+main .src-model-edit-error{flex:1 1 auto!important;min-width:0!important;color:#ad3e3e!important;font-size:13px!important}
+main .src-model-edit-actions button{min-height:32px;padding:0 12px!important;border-radius:8px!important;font-size:13.5px!important;white-space:nowrap!important}
+main .src-model-edit-actions button[type=submit]{border-color:var(--green,#285c46)!important;background:var(--green,#285c46)!important;color:#fff!important}
+
+/* 供应商卡片头部：名称/状态/地址一行放下，按钮不再溢出卡片 */
+main .src-head{display:flex!important;align-items:center!important;gap:8px!important;padding:0!important;height:40px!important;min-height:40px!important;margin:0 0 6px!important;grid-template-columns:none!important;overflow:hidden}
+main .src-head .src-id{display:flex!important;align-items:baseline!important;flex-wrap:wrap!important;gap:6px!important;flex:1 1 auto!important;min-width:0!important}
+main .src-head .src-id strong{flex:none!important;font-size:15px!important}
+main .src-head .src-id .src-state{flex:none!important;font-size:12px!important;color:#5f665c!important}
+main .src-head .src-id small{flex:1 1 100%!important;min-width:0!important;overflow:hidden!important;text-overflow:ellipsis!important;white-space:nowrap!important;color:#6b7367!important;font-size:12.5px!important;line-height:1.4!important}
+main .src-head .src-actions{flex:none!important;display:flex!important;align-items:center!important;gap:6px!important}
+main .src-head .src-actions > button,main .src-head .src-actions .relay-menu > button{min-height:30px;padding:0 12px!important;font-size:13px!important;line-height:1!important;border-radius:8px!important}
+main .src-head .src-actions .relay-menu-trigger{width:30px!important;min-width:30px!important;padding:0!important}
+
+/* 卡片底部：模型统计 + 来源级操作 */
+main .src-foot{display:flex!important;align-items:center!important;gap:8px!important;margin-top:6px!important;padding-top:8px!important;border-top:1px solid var(--border)!important}
+main .src-foot > span{flex:1 1 auto!important;min-width:0!important;overflow:hidden!important;color:#6b7367!important;font-size:12.5px!important;text-overflow:ellipsis!important;white-space:nowrap!important}
+
+/* 折叠区沉底 */
+main .src-access{margin-top:auto!important;padding:8px 0 0!important;border-top:1px solid var(--border)!important;color:#6b7367!important;font-size:13px!important}
+
+/* 卡片不再随悬停上下跳动 */
+main .src-card:hover,main .src-card:focus-within{transform:none!important;box-shadow:none!important;border-color:var(--border)!important}
+
+/* 常用地址只在新增时出现，且横向紧凑排列 */
+main dialog .ep-presets,body dialog .ep-presets{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 14px;max-width:100%}
+main dialog .ep-presets .ep-label,body dialog .ep-presets .ep-label{font-size:12px;color:#55584d;margin-right:4px}
+main dialog .ep-chip,body dialog .ep-chip{height:30px;padding:0 10px;font-size:12px}
+
+/* 模型与供应商：harness 标签一行、放在标题行下面，超出横向滚动 */
+main .harness-rail{display:flex!important;flex-wrap:nowrap!important;align-items:center!important;gap:6px!important;overflow-x:auto!important;overflow-y:hidden!important;scrollbar-width:none;margin:0 0 16px!important;padding:0!important}
+main .harness-rail::-webkit-scrollbar{display:none}
+main .harness-rail .harness-chip{flex:0 0 auto!important;white-space:nowrap;min-height:32px;padding:0 10px!important;border-radius:8px!important;font-weight:400!important}
+main .harness-rail .harness-chip[aria-selected=true]{font-weight:400!important}
+
+/* 模型与供应商：标题行在前，harness 标签行紧随其后 */
+main:has(.harness-rail){display:flex!important;flex-direction:column!important;gap:0!important}
+main:has(.harness-rail) > .heading{order:1!important;margin:0 0 10px!important}
+main:has(.harness-rail) > nav.management-tabs{order:1!important;margin:0 0 10px!important}
+main:has(.harness-rail) > .harness-rail{order:2!important}
+main:has(.harness-rail) > *:not(.heading):not(nav.management-tabs):not(.harness-rail){order:3!important}
+
+/* 模型与供应商：标题行独占一行，harness 标签行紧随其下 */
+main .heading{flex-wrap:wrap!important}
+main .heading > h1{order:1!important}
+main .heading > nav.management-tabs{order:2!important}
+main .heading > .actions{order:3!important;margin-left:auto!important}
+/* 切换条挂在 main 下（不是 heading 里），单行排布、超出横向滚动 */
+main:has(> .harness-rail) > .heading{flex-wrap:nowrap!important}
+main > .harness-rail{flex:0 0 auto!important;width:100%!important;margin:10px 0 16px!important}
+/* 兼容旧挂载点：万一实例仍落在 heading 内，也不能撑破标题行 */
+main .heading > .harness-rail{order:99!important;flex:0 0 100%!important;width:100%!important;margin:10px 0 0!important}
+
+/* 请求记录：思考强度作为模型名后的小标签，不再单独占一行 */
+main .request-record-model{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:6px!important}
+main .request-record-model b{flex:0 0 auto!important}
+main .request-record-meta{flex:1 1 auto!important;min-width:0!important}
+main .effort-chip{display:inline-flex!important;align-items:center;justify-content:center;height:18px;padding:0 6px;border:1px solid var(--border);border-radius:9px;background:#f4f5ef;color:#5c6154;font-size:11px;line-height:16px;font-style:normal;font-weight:400;white-space:nowrap;flex:0 0 auto}
+
+/* 模型/供应商编辑对话框：字段两列紧凑排布（对齐 ZCode / DSH 的密度） */
+/* 两列字段网格只适用于简单表单。.cm-dialog 自带「表头 + 可滚动主体 + 页脚」
+   的单栏骨架，被这条 !important 规则掰成两列后，标题被挤到左栏、表单挤到右栏，
+   就出现了中转编辑对话框的错位。 */
+#modal > form:not(:has(.modal-body)):not(:has(.sa-form-body)):not(:has(.relay-editor-body)):not(:has(.pi-editor)):not(.cmc-confirm-form){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px;align-content:start;align-items:start}
+dialog.cm-dialog.relay-editor form,dialog.harness-profile-dialog form{display:flex!important;flex-direction:column!important;grid-template-columns:none!important;gap:0!important}
+dialog.cm-dialog.relay-editor form>header,dialog.cm-dialog.relay-editor form>.relay-editor-body,dialog.cm-dialog.relay-editor form>footer,dialog.harness-profile-dialog form>*{grid-column:auto!important}
+dialog form > label,dialog form > .field{display:flex!important;flex-direction:column!important;gap:6px!important;margin:0!important;min-width:0!important}
+dialog form > label > span,dialog form > label > strong{font-size:12px!important;color:#53584c!important;font-weight:400!important}
+dialog form > label:has(textarea),dialog form > label:has(input[name=baseUrl]),dialog form > label:has(input[name=models]),dialog form > .form-error,dialog form > .modal-foot,dialog form > footer,dialog form > details,dialog form > .wide,dialog form > .modal-head,dialog form > .modal-body,dialog form > .notice{grid-column:1 / -1!important}
+/* 通用弹窗（o9 生成的「标题 + 可滚动正文 + 页脚」骨架）必须是纵向 flex：
+   两列网格会把标题和正文拆到左右两栏；而 block 又会让 .modal-body 失去
+   min-height:0 的收缩能力，正文不再滚动、sticky 页脚直接压在正文上。 */
+dialog form:has(> .modal-body){display:flex!important;flex-direction:column!important;grid-template-columns:none!important;gap:0!important;max-height:inherit!important;min-height:0!important}
+dialog form:has(> .modal-body)>*{grid-column:auto!important}
+dialog form:has(> .modal-body)>.modal-body{flex:1 1 auto!important;min-height:0!important;overflow:auto!important;overscroll-behavior:contain!important}
+dialog form:has(> .modal-body)>.modal-head,dialog form:has(> .modal-body)>.modal-foot,dialog form:has(> .modal-body)>.form-error{flex:0 0 auto!important}
+/* 弹窗自身的滚动交给 .modal-body：外层再滚会出现两套滚动条，
+   页脚也会随内容滚走。 */
+#modal:has(> form > .modal-body){overflow:hidden!important;max-height:calc(100dvh - 32px)!important}
+dialog form input:not([type=checkbox]):not([type=radio]),dialog form select{min-height:38px;height:auto;font-size:14px}
+dialog form textarea{min-height:84px!important;font-size:13px!important}
+dialog form:has(> .modal-body) .modal-foot{position:static!important;margin-top:0!important;padding:14px 24px!important;border-top:1px solid var(--border)!important;background:#fdfefb!important;flex-wrap:wrap!important}
+dialog form:not(:has(> .modal-body)) .modal-foot{display:flex!important;justify-content:flex-end!important;gap:8px!important;margin-top:4px!important;padding:12px 0 0!important;border-top:1px solid var(--border)!important;background:transparent!important}
+@media (max-width:720px){dialog form{grid-template-columns:minmax(0,1fr)!important}}
+
+/* 请求记录：隐藏缺数据说明，保持单行高度。
+   只针对无类名的缺数据原因小字；带 .stat-label 的列标签
+   （速度/耗时）由 request-records.css 按断点控制显隐。 */
+main .request-record > summary > span:nth-child(3) > small:not(.stat-label),
+main .request-record > summary > span:nth-child(5) > small:not(.stat-label){display:none!important}
+/* ============================================================
+   统计页面板：#statistics .analytics-panel
+   统一四段结构：面板头 / 筛选区 / 指标区 / 明细区
+   所有内容共用同一条左边界（--stats-gutter），区块间距 16px
+   ============================================================ */
+main .analytics-panel{
+  --stats-gutter: 22px;
+  --stats-gap: 16px;
+  display: block;
+  padding: 18px var(--stats-gutter) 20px;
+}
+/* 内部所有块：去掉自带横向内边距，只靠 gutter 对齐 */
+main .analytics-panel > *,
+main .analytics-panel .token-view > *,
+main .analytics-panel .stats-body > *{
+  margin-left: 0;
+  margin-right: 0;
+}
+main .analytics-panel .token-view,
+main .analytics-panel .token-view.harness-merged,
+main .analytics-panel .token-hero,
+main .analytics-panel .token-cards,
+main .analytics-panel .token-cost-panel,
+main .analytics-panel .usage-dashboard,
+main .analytics-panel .table-wrap{
+  padding-left: 0;
+  padding-right: 0;
+  box-sizing: border-box;
+}
+
+/* 1. 面板头：左口径说明 / 右时间范围 + 更新 */
+main .analytics-panel > .stats-head{
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--stats-gap);
+  min-height: 32px;
+  margin: 0 0 var(--stats-gap);
+  padding: 0;
+  border: 0;
+}
+main .analytics-panel > .stats-head .stats-head-text{
+  flex: 1 1 auto;
+  min-width: 0;
+}
+main .analytics-panel > .stats-head h3{
+  display: block;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  color: #23261f;
+}
+main .analytics-panel > .stats-head .stats-caption{
+  margin: 2px 0 0;
+  color: #565950;
+  font-size: 12px;
+  line-height: 18px;
+}
+main .analytics-panel > .stats-head .stats-head-actions{
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+main .analytics-panel > .stats-head .analytics-range{
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 2px;
+  border-radius: 8px;
+  background: #f4f3ee;
+}
+main .analytics-panel > .stats-head .analytics-range button{
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 400;
+}
+main .analytics-panel > .stats-head .analytics-range button[aria-pressed=true]{
+  background: #fff;
+  border-color: var(--border);
+}
+main .analytics-panel > .stats-head > .stats-head-actions > button.text{
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* 2. 筛选区：来源 / 模型两列等宽、34px 高（原 harness 下拉也在此行） */
+main .analytics-panel .token-filters{
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  align-items: end;
+  margin: 0 0 var(--stats-gap);
+  padding: 0;
+}
+main .analytics-panel .token-filters label{
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  color: #565950;
+  font-size: 11px;
+  line-height: 16px;
+}
+main .analytics-panel .token-filters select{
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+  font-size: 12.5px;
+}
+main .analytics-panel .token-filters > button.text{
+  align-self: end;
+  justify-self: start;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 400;
+}
+@media (max-width: 720px){
+  main .analytics-panel .token-filters{grid-template-columns: minmax(0, 1fr)}
+}
+
+/* 3. 指标区：四张卡片等高一排 */
+main .analytics-panel .token-cards{
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0 0 var(--stats-gap);
+  padding: 0;
+  border: 0;
+}
+main .analytics-panel .token-cards article{
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  height: 100%;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+}
+main .analytics-panel .token-cards article > span{
+  color: #565950;
+  font-size: 11px;
+  line-height: 16px;
+}
+main .analytics-panel .token-cards article > b{
+  color: #23261f;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+main .analytics-panel .token-cards article > small{
+  color: #575a51;
+  font-size: 10.5px;
+  line-height: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 900px){
+  main .analytics-panel .token-cards{grid-template-columns: repeat(2, minmax(0, 1fr))}
+}
+
+/* 4. 汇总条 / 缓存环：与卡片同一左边界 */
+main .analytics-panel .token-hero{
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: center;
+  margin: 0 0 var(--stats-gap);
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #f5f8fb;
+}
+@media (max-width: 900px){
+  main .analytics-panel .token-hero{grid-template-columns: minmax(0, 1fr);gap: 12px}
+  main .analytics-panel .token-cache{border-top: 1px solid var(--border);padding-top: 12px}
+}
+
+/* 5. 明细区：表头固定、行高 44px */
+main .analytics-panel .token-group-heading{
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 8px;
+  padding: 0;
+}
+main .analytics-panel .token-group-heading h4{
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: #23261f;
+}
+main .analytics-panel .token-group-heading > span{
+  color: #575a51;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+main .analytics-panel .table-wrap{
+  margin: 0 0 var(--stats-gap);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: auto;
+  overflow-x: auto;
+}
+main .analytics-panel .token-group-table{
+  width: 100%;
+  border-collapse: collapse;
+}
+main .analytics-panel .token-group-table th{
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 36px;
+  padding: 0 12px;
+  background: #f6f8fa;
+  color: #6d7166;
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+main .analytics-panel .token-group-table td{
+  height: 44px;
+  padding: 0 12px;
+  border-top: 1px solid var(--border);
+  color: #3d403a;
+  font-size: 12px;
+  white-space: nowrap;
+}
+main .analytics-panel .token-group-table td:nth-child(n+3){
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+main .analytics-panel .token-group-table tfoot th,
+main .analytics-panel .token-group-table tfoot td{
+  border-top: 1px solid var(--border);
+  background: #fbfcfd;
+  font-weight: 600;
+}
+main .analytics-panel .token-group-table td .token-provider{
+  margin-left: 6px;
+  color: #565950;
+  font-size: 11px;
+}
+
+/* 提示 / 页脚：同一左边界，16px 间距 */
+main .analytics-panel .analytics-note,
+main .analytics-panel > .stats-foot .analytics-note,
+main .analytics-panel .stats-ledger{
+  margin: 0 0 var(--stats-gap);
+  padding: 0;
+  color: #565950;
+  font-size: 11.5px;
+  line-height: 18px;
+}
+main .analytics-panel > .stats-foot{
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+main .analytics-panel > .stats-foot .analytics-note{margin-bottom: 0}
+main .analytics-panel .stats-alert{color: #ad3e3e}
+main .analytics-panel .stats-ledger summary{
+  cursor: pointer;
+  color: #565950;
+  font-size: 11.5px;
+}
+main .analytics-panel .stats-ledger p{margin: 4px 0 0; line-height: 18px}
+main .analytics-panel > .stats-body{display: block}
+main .analytics-panel > .stats-body:empty{display: none}
+
+/* 空态 / 加载态也跟随同一边界 */
+main .analytics-panel > .empty,
+main .analytics-panel .token-view > .empty,
+main .analytics-panel .empty{
+  margin: 0;
+  padding: 24px 0;
+  color: #565950;
+  font-size: 12.5px;
+  text-align: center;
+}
+
+/* 覆盖历史 gap 叠加：间距只由各块 margin 决定，避免 36px / 负间距错位 */
+main .analytics-panel .token-view,
+main .analytics-panel .token-view.harness-merged{
+  display: block;
+  gap: 0;
+  padding: 0;
+}
+main .analytics-panel .token-view > *{
+  margin-top: 0;
+  margin-bottom: var(--stats-gap, 16px);
+}
+main .analytics-panel .token-view > *:last-child{margin-bottom: 0}
+/* 卡片区独立成排：即使在 hero 内部也不缩进 */
+main .analytics-panel .token-hero > .token-cards{
+  grid-column: 1 / -1;
+  margin: var(--stats-gap, 16px) 0 0;
+  padding: 0;
+  border-top: 0;
+}
+
+/* 统计页加载态：等数据时不要撑出整块空面板 */
+main .analytics-panel .analytics-empty{
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 24px;
+  color: #565950;
+  font-size: 12.5px;
+  text-align: center;
+}
+main .analytics-panel .analytics-empty p{margin: 0;line-height: 18px}
+main .analytics-panel .analytics-empty p::before{
+  content: '';
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 8px;
+  vertical-align: -2px;
+  border: 2px solid #cfd4cb;
+  border-top-color: var(--green, #285c46);
+  border-radius: 50%;
+  animation: stats-spin .8s linear infinite;
+}
+main .analytics-panel .analytics-empty[role=alert] p::before{
+  border: 0;
+  background: #d9a0a0;
+  animation: none;
+}
+@keyframes stats-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){
+  main .analytics-panel .analytics-empty p::before{animation: none}
+}
+
+/* 地址 / 密钥折叠区：两列不得被长 URL 撑破卡片 */
+.harness-codex-providers .src-access-body,
+main .src-access-body{
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+  margin-top: 8px;
+  min-width: 0;
+}
+.harness-codex-providers .src-access-body > div,
+main .src-access-body > div{
+  min-width: 0;
+  width: auto;
+}
+.harness-codex-providers .src-access-body ul,
+main .src-access-body ul{
+  min-width: 0;
+  margin: 0 0 6px;
+}
+.harness-codex-providers .src-access-body li,
+main .src-access-body li{
+  min-width: 0;
+  gap: 6px;
+}
+.harness-codex-providers .src-access-body code,
+main .src-access-body code{
+  min-width: 0;
+  flex: 1 1 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+.harness-codex-providers .src-access-body li span,
+main .src-access-body li span{
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.harness-codex-providers .src-access-body form,
+main .src-access-body form{
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.harness-codex-providers .src-access-body input,
+main .src-access-body input{
+  flex: 1 1 100px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+.harness-codex-providers .src-access-body button,
+main .src-access-body button{
+  height: 30px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+/* 卡片内的折叠区默认收起时不要撑高 */
+.harness-codex-providers .src-access{overflow: hidden}
+
+/* 模型与供应商页：统一按钮高度（覆盖 :is(...) 的 42px 通用规则） */
+.harness-workspace-pane .relay-management button:not(.relay-menu-trigger),
+.harness-workspace-pane .harness-provider-heading button,
+.harness-workspace-pane .cm-filters button{
+  min-height:32px;
+  padding: 0 12px !important;
+  border-radius: 8px !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
+}
+.harness-workspace-pane .cm-filters input,
+.harness-workspace-pane .cm-filters select{
+  min-height:34px;
+  border-radius: 8px !important;
+  font-size: 12.5px !important;
+}
+
+/* 磁贴内操作按钮：与其它控件同一尺度 */
+.harness-workspace-pane .bridge-actions button,
+.harness-workspace-pane .desktop-mixed-actions button,
+.harness-workspace-pane .ht-tile button,
+.harness-workspace-pane .ht-refresh{
+  min-height:32px;
+  padding: 0 12px !important;
+  border-radius: 8px !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
+  white-space: nowrap;
+}
+
+/* 供应商卡片：名称与地址的字号做到可读，不再低于 10.5px
+   （这一段是供应商卡片的字号归属处，上面那段只管布局，不再重复写字号） */
+.harness-codex-providers .src-model-name{font-size: 14px !important;line-height: 20px !important}
+.harness-codex-providers .src-model-alias{font-size: 12px !important;line-height: 16px !important}
+.harness-codex-providers .src-model-ctx{font-size: 12px !important;line-height: 18px !important}
+.harness-codex-providers .src-id strong{font-size: 15px !important}
+.harness-codex-providers .src-id small{font-size: 12.5px !important;line-height: 1.4 !important}
+.harness-codex-providers .src-state{font-size: 12px !important}
+.harness-codex-providers .src-foot > span{font-size: 12.5px !important}
+.harness-codex-providers .src-access{font-size: 13px !important}
+.harness-codex-providers .src-key select{font-size: 13px !important}
+main .src-model > .src-model-open > .src-model-name{font-size: 14px !important;line-height: 20px !important;font-weight: 500 !important}
+main .src-model > .src-model-open > .src-model-alias{font-size: 12px !important;line-height: 16px !important;color: #6b7367 !important}
+main .src-model > .src-model-open > .src-model-ctx{font-size: 12px !important;line-height: 18px !important;color: #545b51 !important}
+
+/* 行高随字号微调，保持 48px 总高不挤字 */
+main .src-model{height: 48px !important;min-height: 48px !important;font-size: 13px !important}
+main .src-model > .src-key{min-height:28px}
+main .src-model > .src-key select{min-height:28px}
+
+/* 统计页按钮高度收敛到 32px 一档 */
+main .analytics-panel .stats-head .analytics-range button{min-height:26px}
+main .analytics-panel .stats-head > .stats-head-actions > button.text{min-height:32px;padding: 0 12px !important;font-size: 12px !important;border-radius: 8px !important}
+main .analytics-panel .token-filters > button.text{min-height:34px;padding: 0 12px !important;font-size: 12px !important;border-radius: 8px !important}
+
+/* 地址 / 密钥折叠区：单列紧凑排布，地址完整可读，操作按钮跟在行尾 */
+.harness-codex-providers .src-access-body,
+main .src-access-body{
+  grid-template-columns: minmax(0, 1fr) !important;
+  gap: 10px !important;
+}
+.harness-codex-providers .src-access-body h5,
+main .src-access-body h5{
+  margin: 0 0 4px !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  color: #565950 !important;
+}
+.harness-codex-providers .src-access-body li,
+main .src-access-body li{
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  min-height: 26px;
+  padding: 2px 0;
+}
+.harness-codex-providers .src-access-body code,
+main .src-access-body code{
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  padding: 3px 7px !important;
+  font-size: 10.5px !important;
+  line-height: 16px !important;
+  background: #f6f7f3 !important;
+  border-radius: 6px !important;
+}
+.harness-codex-providers .src-access-body li span,
+main .src-access-body li span{
+  flex: 1 1 auto !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  font-size: 11px !important;
+}
+.harness-codex-providers .src-access-body li button,
+main .src-access-body li button{
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-height:24px;
+  padding: 0 8px !important;
+  font-size: 10.5px !important;
+  border-radius: 6px !important;
+}
+.harness-codex-providers .src-access-body form,
+main .src-access-body form{
+  flex-wrap: nowrap !important;
+  gap: 6px !important;
+  margin-top: 4px !important;
+}
+.harness-codex-providers .src-access-body form input,
+main .src-access-body form input{
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  width: auto !important;
+  min-height:26px;
+  padding: 0 7px !important;
+  font-size: 10.5px !important;
+  border-radius: 6px !important;
+}
+.harness-codex-providers .src-access-body form button,
+main .src-access-body form button{
+  flex: 0 0 auto !important;
+  min-height:26px;
+  padding: 0 8px !important;
+  font-size: 10.5px !important;
+  border-radius: 6px !important;
+}
+/* 折叠区展开后卡片内部滚动，不把整页拉长 */
+.harness-codex-providers .src-card{overflow: hidden}
+.harness-codex-providers .src-access[open] .src-access-body{max-height: 320px;overflow-y: auto}
+
+/* 供应商卡片底部操作：编辑与更多保持 32px，菜单项同尺度 */
+main .src-foot .relay-menu > button,
+main .src-foot .relay-menu-trigger,
+main .src-actions .relay-menu > button,
+main .src-actions .relay-menu-trigger{
+  min-height:32px;
+  padding: 0 12px !important;
+  border-radius: 8px !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
+}
+main .src-actions .relay-menu-trigger{
+  width: 32px !important;
+  min-width: 32px !important;
+  padding: 0 !important;
+}
+main .relay-menu-list{
+  min-width: 132px;
+  padding: 4px;
+  border: 1px solid var(--border, var(--border));
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 10px 28px #14291f1f;
+}
+main .relay-menu-list button{
+  min-height:32px;
+  padding: 0 10px !important;
+  border: 0 !important;
+  border-radius: 7px !important;
+  background: transparent !important;
+  font-size: 12px !important;
+  text-align: left !important;
+  justify-content: flex-start !important;
+}
+main .relay-menu-list button:hover{background: #f4f5ef !important}
+
+/* ============================================================
+   模型明细表（#statistics → Token）
+   字号提到与正文一致；表头/正文/汇总三部分统一右对齐数字列
+   汇总行的 th 带 colspan，所以按「最后一个单元格」定位才对得上
+   ============================================================ */
+main .analytics-panel .token-group-table th{
+  height: 38px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+main .analytics-panel .token-group-table td{
+  height: 52px;
+  padding: 0 14px;
+  font-size: 13.5px;
+}
+main .analytics-panel .token-group-table td .token-provider,
+main .analytics-panel .token-group-table td>small.token-provider{
+  font-size: 12px;
+  line-height: 16px;
+  color: #565950;
+}
+/* 数字列一律右对齐：包括表头、正文与汇总行 */
+main .analytics-panel .token-group-table thead th:not(:first-child),
+main .analytics-panel .token-group-table tbody td:not(:first-child),
+main .analytics-panel .token-group-table tfoot th,
+main .analytics-panel .token-group-table tfoot td{
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+/* 前两列是文字列（来源/模型），保持左对齐 */
+main .analytics-panel .token-group-table thead th:nth-child(2),
+main .analytics-panel .token-group-table tbody td:nth-child(2){
+  text-align: left;
+}
+/* 汇总行：文字标签左对齐，数字跟着列走 */
+main .analytics-panel .token-group-table tfoot th{
+  text-align: left;
+  font-size: 12.5px;
+  color: #6d7166;
+}
+/* 供应商名单独一行时不要留出 20px 缩进 */
+main .analytics-panel .token-group-table td>small{display: block; margin: 2px 0 0}
+
+/* ============================================================
+   统计页所有带边框的块：内边距与左边界
+   1) 带边框 + 背景的块必须有横向内边距，否则内容顶到边框
+   2) 块自身左边缘统一到 --stats-gutter，不靠负 margin 或 0 padding 凑齐
+   ============================================================ */
+main .analytics-panel .token-cost-panel{
+  padding: 20px 22px;
+  box-sizing: border-box;
+}
+/* 面板内的子块统一横向边界，避免 1px 边框带来的 1px 漂移 */
+main .analytics-panel .token-hero,
+main .analytics-panel .token-cost-panel,
+main .analytics-panel .usage-trend,
+main .analytics-panel .usage-share,
+main .analytics-panel .table-wrap{
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+}
+/* 计价口径那一行：空间不够时换行，不裁掉右侧日期 */
+main .analytics-panel .token-cost-head{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px 20px;
+}
+main .analytics-panel .token-cost-head > span{
+  margin-left: auto;
+  white-space: nowrap;
+}
+main .analytics-panel .token-cost-head > label{
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+/* 长说明文字不撑破块 */
+main .analytics-panel .token-cost-panel > p,
+main .analytics-panel .token-cost-panel details p{
+  overflow-wrap: anywhere;
+}
+/* 计价依据里的单价表也跟着收进边框内 */
+main .analytics-panel .token-cost-panel .table-wrap{
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* ============================================================
+   harness 切换条：横向可滚动，且必须看得见滚动条
+   之前 `scrollbar-width:none` 隐藏了滚动条，窄屏下内容被裁
+   用户既看不到还有内容，也拖不动
+   ============================================================ */
+main .stats-harness-chips{
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #c9ccc0 transparent;
+  padding-bottom: 6px;
+}
+main .stats-harness-chips::-webkit-scrollbar{
+  display: block;
+  height: 6px;
+}
+main .stats-harness-chips::-webkit-scrollbar-track{
+  background: transparent;
+}
+main .stats-harness-chips::-webkit-scrollbar-thumb{
+  border-radius: 3px;
+  background: #c9ccc0;
+}
+main .stats-harness-chips::-webkit-scrollbar-thumb:hover{
+  background: #aeb2a4;
+}
+
+/* harness 切换条：常显滚动条 + 右侧渐隐提示还有内容 */
+main .stats-harness-chips{
+  /* 预留滚动条高度，避免出现/消失时布局跳动 */
+  height: 42px;
+  align-items: center;
+  padding-bottom: 0;
+  scrollbar-gutter: stable;
+}
+main .stats-harness-chips::-webkit-scrollbar{
+  height: 8px;
+}
+main .stats-harness-chips::-webkit-scrollbar-thumb{
+  background: #b9bdb0;
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+main .stats-harness-chips::-webkit-scrollbar-thumb:hover{
+  background: #8f9486;
+  background-clip: content-box;
+}
+
+/* harness 切换条外壳：滚动区 + 右侧翻页按钮（overlay 滚动条不可见时的兜底） */
+main .harness-chips-shell{
+  display: flex;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 14px;
+}
+main .harness-chips-shell > .stats-harness-chips{
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+main .harness-chips-nav{
+  display: none;
+  flex: 0 0 auto;
+  gap: 4px;
+}
+/* 有内容被裁时，滚动区右缘加渐隐，提示还能往右滚 */
+main .harness-chips-shell.is-scrollable > .stats-harness-chips{
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+}
+main .harness-chips-shell.is-scrollable > .harness-chips-nav{
+  display: flex;
+}
+main .harness-chips-nav button{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #fff;
+  color: #5c6154;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+main .harness-chips-nav button:hover:not(:disabled){
+  border-color: #c9ccc0;
+  background: #f4f3ee;
+}
+main .harness-chips-nav button:disabled{
+  opacity: .35;
+  cursor: default;
+}
+
+/* 费用面板头：三块成组——金额 / 计价口径 / 核验日期
+   用 grid 的 auto 1fr auto 保持日期始终贴右，换行也不散 */
+main .analytics-panel .token-cost-head{
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 24px;
+}
+main .analytics-panel .token-cost-head > div{
+  grid-column: 1;
+  min-width: 0;
+}
+main .analytics-panel .token-cost-head > label{
+  grid-column: 2;
+  justify-self: start;
+  align-self: end;
+}
+main .analytics-panel .token-cost-head > span{
+  grid-column: 3;
+  justify-self: end;
+  align-self: start;
+  margin: 0;
+}
+/* 窄屏：三块上下堆叠，日期仍贴右 */
+@media (max-width: 900px){
+  main .analytics-panel .token-cost-head{
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  main .analytics-panel .token-cost-head > label{
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: start;
+  }
+  main .analytics-panel .token-cost-head > span{
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
+/* 滚动按钮：贴着列表右缘，不压缩 chip 区宽度 */
+main .harness-chips-shell > .harness-chips-nav{
+  margin-left: 10px;
+  padding-left: 2px;
+}
+main .harness-chips-nav button{
+  width: 28px;
+  height: 28px;
+  font-size: 15px;
+  line-height: 26px;
+}
+
+/* Skills 列表项：图标不要顶到左侧边框 */
+main .skill-list article{padding-left: 18px}
+
+/* ============================================================
+   带分类标签的页面：标题 + 标签行在前，内容在后
+   之前只有 `main:has(.harness-rail)` 才给内容块 order:3，
+   接入页（#channels）没有 harness rail，内容块 order 保持 0，
+   于是设备列表等内容跑到标题上面，视觉上像页面在乱跳。
+   ============================================================ */
+main:has(> nav.management-tabs) > *:not(.heading):not(nav.management-tabs):not(.harness-rail){
+  order: 3;
+  /* 内容块必须独占一行：flex 容器会把它和标题挤在同一行 */
+  flex: 0 0 100% !important;
+  width: 100% !important;
+}
+
+/* ============================================================
+   面包屑已有页面名的页面，不再重复一次 h1
+   顶栏是「工作空间 / 统计」，下面 h1 又写「统计」，紧接着还有
+   「用量统计 / 请求记录」标签——同一件事说三遍，而且 h1 和标签
+   并排时看起来像第三个标签。h1 保留在 DOM 里给读屏。
+   ============================================================ */
+main:has(> .heading > nav.management-tabs) > .heading > .page-head-row > h1{
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+/* 没有 h1 后标题行只剩操作区，让它贴右 */
+main:has(> .heading > nav.management-tabs) > .heading > .page-head-row{
+  justify-content: flex-end;
+  min-height: 0;
+}
+
+/* 同上，覆盖两种不同的标题结构：
+   - 请求记录页的 heading 在 section 里
+   - 接入页的 h1 直接包在 div 里，没有 page-head-row */
+main section.request-records-page .heading > .page-head-row > h1,
+main:has(> nav.management-tabs) > .heading > div > h1{
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+main section.request-records-page .heading > .page-head-row{justify-content: flex-end}
+
+/* h1 隐藏后标题行如果只剩一个空操作区，就不要占高度 */
+main:has(> .heading > nav.management-tabs) > .heading > .page-head-row,
+main:has(> nav.management-tabs) > .heading > .page-head-row{
+  height: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+}
+main:has(> .heading > nav.management-tabs) > .heading,
+main:has(> nav.management-tabs) > .heading{
+  min-height: 0;
+  margin-bottom: 0;
+}
+
+/* 接入页：标签行不能被 flex 居中，要和其它页一样贴左 */
+main:has(> nav.management-tabs) > nav.management-tabs{
+  order: 2;
+  flex: 0 0 auto;
+  margin: 0 !important;
+  align-self: flex-start;
+}
+/* 标题行也贴左，否则 h1 隐藏后整行被 justify-content:flex-end 推到右边 */
+main:has(> nav.management-tabs) > .heading{
+  order: 1;
+  flex: 0 0 auto;
+  align-self: flex-start;
+  margin: 0 !important;
+}
+
+/* ============================================================
+   供应商卡片底部「地址与密钥」
+   原来只写「1 个地址 · 3 个密钥」，地址上方已经显示过，且看不出能点。
+   改成标签 + 数量 + 展开箭头，明确是入口。
+   ============================================================ */
+main .src-access > summary{
+  display: flex !important;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0 2px !important;
+  cursor: pointer;
+  color: #6d7166 !important;
+  list-style: none;
+}
+main .src-access > summary::-webkit-details-marker{display: none}
+main .src-access > summary::marker{content: ''}
+/* 展开箭头：收起朝右，展开朝下 */
+main .src-access > summary::after{
+  content: '›';
+  display: inline-block;
+  margin-left: auto;
+  font-size: 15px;
+  line-height: 1;
+  color: #575c52;
+  transition: transform .15s;
+}
+main .src-access[open] > summary::after{
+  transform: rotate(90deg);
+}
+main .src-access > summary:hover{
+  color: #3d403a !important;
+}
+main .src-access-label{
+  font-weight: 500;
+  color: #4a4d43;
+}
+main .src-access-count{
+  font-size: 11.5px;
+  color: #565950;
+}
+main .src-access[open] > summary{
+  padding-bottom: 8px !important;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 8px;
+}
+
+/* ============================================================
+   供应商卡片：同一行被 stretch 拉齐高度时，空白不要落在模型列表里
+   原来 .src-models{flex:1 1 auto} 吸收了全部剩余高度，模型少的卡片
+   中间出现大片空白。改成列表按内容高度，底部区域用 margin-top:auto
+   贴到卡片底边——空白变成列表与底部之间的自然间隔。
+   ============================================================ */
+main .src-card{
+  display: flex !important;
+  flex-direction: column !important;
+}
+main .src-card > .src-models{
+  flex: 0 0 auto !important;
+}
+/* 卡片按内容高度，不要被网格 stretch 拉高 */
+main .src-card{
+  align-self: start !important;
+}
+
+/* ============================================================
+   供应商模型行：把宽度还给模型名
+   三列原本是 1fr / 88px(档位下拉) / 34px(开关)，下拉偏宽，
+   模型名只剩 91px，长名字被截成 "deepseek-v4...."。
+   下拉内容只有「自动/标准/Fast」，收窄到 64px 足够。
+   ============================================================ */
+main .src-model{
+  grid-template-columns: minmax(0, 1fr) 64px 34px !important;
+}
+main .src-model .src-key{
+  width: 64px !important;
+  min-width: 0 !important;
+  padding: 0 4px !important;
+  font-size: 11.5px !important;
+}
+
+/* 总览页底部两栏：右侧最近请求列表填满面板剩余高度 */
+main .home-lower > [data-home-recent]{
+  display: flex;
+  flex-direction: column;
+}
+main .home-lower > [data-home-recent] > .hr-list{
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+/* ============================================================
+   统计页「工具」视图：工具调用排行
+   1) progress 没有 flex:1，被工具名列挤窄，exec 一家 96% 后
+      其余条几乎不可见——改成占满中间空间，并给最小可见宽度
+   2) 排行条用单一紫色，和统计页其它图表（绿系）不一致
+   3) 行内边距偏松，一屏只放 5 行
+   ============================================================ */
+main .analytics-panel .tool-rank{
+  padding: 4px 0 18px;
+}
+/* 空态提示（"当前范围没有已识别的工具调用。"）也会命中上面的
+   `> div` 网格，整句话被塞进 26px 的序号列里逐字竖排。空态不是
+   排行行，恢复成普通块级排版。 */
+main .analytics-panel .tool-rank > div.empty{
+  display: block;
+  padding: 24px 0;
+  border-bottom: 0;
+}
+main .analytics-panel .tool-rank > div{
+  display: grid;
+  grid-template-columns: 26px minmax(90px, 190px) minmax(0, 1fr) 64px;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+main .analytics-panel .tool-rank > div:last-child{
+  border-bottom: 0;
+}
+main .analytics-panel .tool-rank span{
+  width: auto;
+  color: #575c52;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+main .analytics-panel .tool-rank b{
+  min-width: 0;
+  max-width: none;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+main .analytics-panel .tool-rank progress{
+  width: 100%;
+  min-width: 40px;
+  height: 6px;
+  margin: 0;
+  accent-color: #3f8f6f;
+  appearance: none;
+  border: 0;
+  border-radius: 3px;
+  background: #eef1ea;
+  overflow: hidden;
+}
+main .analytics-panel .tool-rank progress::-webkit-progress-bar{
+  border-radius: 3px;
+  background: #eef1ea;
+}
+main .analytics-panel .tool-rank progress::-webkit-progress-value{
+  border-radius: 3px;
+  background: #3f8f6f;
+}
+main .analytics-panel .tool-rank progress::-moz-progress-bar{
+  border-radius: 3px;
+  background: #3f8f6f;
+}
+main .analytics-panel .tool-rank strong{
+  min-width: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+/* 各 harness 的小节标题：贴左对齐面板内容，不要额外缩进 */
+main .analytics-panel .harness-statistics-section > h4{
+  margin: 16px 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #3d403a;
+}
+
+/* progress 在 grid 布局里是块级元素，显式拉满列宽 */
+main .analytics-panel .tool-rank > div > progress{
+  display: block;
+  justify-self: stretch;
+  align-self: center;
+}
+
+/* ============================================================
+   统计页 Token 子标签：压缩图表区，让明细表进入首屏
+   原本 趋势图 336px + 占比环 509px（12 个模型 ×44px）= 588px,
+   明细表被推到 1296px，视口 900 必须滚动才看得到。
+   1) 趋势图降到 190px
+   2) 占比环列表限制高度并可滚动，只显示前 6 个 + 其余
+   ============================================================ */
+main .analytics-panel .usage-trend-viewport > svg,
+main .analytics-panel .usage-trend > svg{
+  height: 190px !important;
+}
+main .analytics-panel .usage-trend-viewport{
+  min-height: 0;
+}
+main .analytics-panel .usage-trend .trend-zoom{
+  margin-bottom: 4px !important;
+}
+/* 占比环：环缩小 + 列表限高，整块不比趋势图高 */
+main .analytics-panel .usage-share-body{
+  min-height: 0 !important;
+  align-items: flex-start !important;
+}
+main .analytics-panel .usage-share-body > svg{
+  width: 132px !important;
+  height: 132px !important;
+}
+main .analytics-panel .usage-share-list{
+  max-height: 190px !important;
+  overflow-y: auto !important;
+  scrollbar-width: thin;
+}
+
+/* Token 摘要区：hero 与四张指标卡压到紧凑高度 */
+main .analytics-panel .token-hero{
+  padding: 14px 20px !important;
+}
+main .analytics-panel .token-hero .token-total > strong{
+  font-size: 30px !important;
+  line-height: 1.15 !important;
+}
+main .analytics-panel .token-hero .token-cache > div > strong{
+  font-size: 24px !important;
+  line-height: 1.15 !important;
+}
+main .analytics-panel .token-hero .token-cache > svg{
+  width: 76px !important;
+  height: 76px !important;
+}
+main .analytics-panel .token-cards > article{
+  padding: 12px 18px !important;
+  gap: 2px !important;
+}
+main .analytics-panel .token-cards > article > b{
+  font-size: 19px !important;
+  line-height: 1.25 !important;
+}
+
+/* ============================================================
+   总览页「今日用量」：一行摘要 + 每小时柱状图
+   原来这里是四张 32px 大字的指标卡（和统计页完全重复且不可点）
+   + 小时图 + harness 排名。现在指标压成一行紧凑摘要，
+   柱状图保留（它是总览里唯一有时间形态的信息），
+   两者并排，下方留给服务状态与额度。
+   ============================================================ */
+main .home-today{
+  margin: 0 0 16px;
+}
+main .home-today > header{
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 0 0 12px;
+}
+main .home-today > header h3{
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: #183f32;
+}
+main .home-today > header .home-today-status{
+  font-size: 12.5px;
+  color: #565950;
+}
+main .home-today > header > a{
+  margin-left: auto;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+/* 摘要指标：一格一项，分隔线用左边框 */
+main .home-today .hs-metrics{
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #fff;
+  margin: 0 0 14px;
+}
+main .home-today .hs-metric{
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 12px 16px;
+}
+main .home-today .hs-metric + .hs-metric{
+  border-left: 1px solid var(--border);
+}
+main .home-today .hs-metric > span{
+  font-size: 12px;
+  color: #565950;
+}
+main .home-today .hs-metric > strong{
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+main .home-today .hs-metric > small{
+  font-size: 11.5px;
+  color: #575c52;
+  line-height: 1.45;
+}
+
+/* 柱状图：占满宽度、高度收敛，不再和指标卡叠在一列里 */
+main .home-today .home-today-charts{
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #fff;
+  padding: 14px 18px 8px;
+}
+main .home-today .home-today-chart > .workbench-trend > header{
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 0 0 6px;
+}
+main .home-today .home-today-chart > .workbench-trend > header h3{
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #3d403a;
+}
+main .home-today .home-today-chart > .workbench-trend > header > a{
+  margin-left: auto;
+  font-size: 12.5px;
+}
+main .home-today .workbench-hour-chart{
+  min-width: 0;
+  min-height: 0;
+  height: 200px;
+}
+main .home-today .workbench-chart-scroll{
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+@media (max-width: 900px){
+  main .home-today .hs-metrics{
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  main .home-today .hs-metric:nth-child(3){
+    border-left: 0;
+  }
+  main .home-today .hs-metric:nth-child(n+3){
+    border-top: 1px solid var(--border);
+  }
+}
+
+/* 状态条：默认模型名是这排里最长的一项，给它更宽的列
+   六等分时它只能拿到约 194px，"deepseek-v4.1-flash" 会被截成
+   "deepseek-v4.1-fl…"。这一格权重 1.4，其余等分。
+   这条带 !important 的规则会压掉 console-panels.css 里的
+   1240px/760px 响应式断点（3 列 / 2 列），窄屏上六列各剩约
+   55px，文字逐字竖排——所以这里要按同样的断点把它还给窄屏。 */
+main .home-status{
+  grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.4fr) !important;
+}
+@media (max-width: 1240px){
+  main .home-status{
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  }
+}
+@media (max-width: 760px){
+  main .home-status{
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+}
+/* 模型名允许换行到第二行，而不是截断 */
+main .home-status .hs-cell:nth-child(2) > strong{
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  font-size: 17px;
+  line-height: 1.3;
+}
+
+/* 柱状图 + 模型用量排名：两栏并排，右栏比左栏窄 */
+main .home-today .home-today-charts{
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+main .home-today .home-today-charts > section{
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #fff;
+  padding: 14px 18px 10px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+main .home-today .home-today-charts > section > header{
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 0 0 8px;
+}
+main .home-today .home-today-charts > section > header h3{
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #3d403a;
+}
+main .home-today .home-today-charts > section > header > a,
+main .home-today .home-today-charts > section > header > span{
+  margin-left: auto;
+  font-size: 12px;
+  color: #565950;
+  white-space: nowrap;
+}
+/* 模型排名栏：行更紧凑，条形用统一绿色 */
+main .home-today .workbench-harness-rows{
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-height: 0;
+}
+main .home-today .workbench-harness-row{
+  padding: 6px 0;
+}
+main .home-today .workbench-harness-row + .workbench-harness-row{
+  border-top: 1px solid var(--border);
+}
+main .home-today .workbench-harness-row > div{
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+main .home-today .workbench-harness-row > div > span{
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: #3d403a;
+}
+main .home-today .workbench-harness-row > div > strong{
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #23261f;
+}
+main .home-today .workbench-harness-bar{
+  display: block;
+  width: 100%;
+  height: 5px;
+}
+main .home-today .workbench-harness-track{
+  fill: #eef1ea;
+}
+main .home-today .workbench-harness-fill{
+  fill: #3f8f6f;
+}
+@media (max-width: 1000px){
+  main .home-today .home-today-charts{
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 额度进度条：宽度由 JS 设置 transform: scaleX()，这里只定义基线 */
+main .hq-row > i > b[data-hq-w]{
+  display: block;
+  height: 100%;
+  width: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
+  border-radius: inherit;
+  background: var(--workbench-ink, #285c46);
+  transition: transform .3s var(--ui-ease, ease);
+}
+/* 额度趋势图例色块：替代原来的内联 background */
+main .qc-0{background:#285c46}
+main .qc-1{background:#6d59c9}
+main .qc-2{background:#0284c7}
+main .qc-3{background:#c25918}
+main .qc-4{background:#0f766e}
+main .qc-5{background:#a83878}
+main .qc-6{background:#3f6212}
+main .qc-7{background:#1d4ed8}
+main .qc-8{background:#9333ea}
+main .qc-9{background:#b91c1c}
+
+/* ============================================================
+   CSP style-src 'self' 不允许内联 style 属性。
+   下面这些类替代了原来写在 HTML 里的样式，语义完全一致。
+   ============================================================ */
+/* 预格式化文本：保留换行并允许长串折行（日志、命令、审批内容） */
+.cm-pre{
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* 品牌图标：不参与 flex 收缩，行高归一 */
+.brand-icon-flex{
+  flex: none;
+  line-height: 1;
+}
+/* SVG 蒙版类型 */
+.svg-alpha-mask{
+  mask-type: alpha;
+}
+
+/* ============================================================
+   总览「每小时用量」与「模型用量」并排：
+   左栏图表原本固定 200px 高，右栏 8 行排名撑到 360px，
+   左栏底部空出 130px，两栏视觉上不齐。
+   让图表容器吃掉剩余高度，SVG 按 viewBox 等比缩放填满。
+   ============================================================ */
+main .home-today .home-today-charts > section{
+  min-height: 0;
+}
+main .home-today .home-today-charts > .workbench-trend{
+  display: flex;
+  flex-direction: column;
+}
+main .home-today .home-today-charts > .workbench-trend > .workbench-chart-scroll{
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: stretch;
+}
+/* SVG 填满容器；preserveAspectRatio 默认 xMidYMid meet 会等比缩放并居中 */
+main .home-today .home-today-charts > .workbench-trend svg{
+  width: 100%;
+  height: 100%;
+  min-height: 220px;
+  display: block;
+}
+
+/* ============================================================
+   「用量统计 / 请求记录」等分类标签：恢复原始尺度
+   之前隐藏重复 h1 时，为了让标签贴到顶部，加了多条
+   padding/height/font-size 的 !important，把原始设计的
+   15px 字号 + 4px/8px 内边距压成了 13px + 2px/6px，
+   底部分隔线也被 border:0 去掉了。这里统一还原。
+   ============================================================ */
+main nav.management-tabs,
+main > .heading > nav.management-tabs,
+main > nav.management-tabs,
+main .heading:has(nav.management-tabs) nav.management-tabs{
+  gap: 22px !important;
+  border-bottom: 1px solid var(--border) !important;
+  height: auto !important;
+  min-height: 0 !important;
+  margin: 0 0 16px !important;
+  padding: 0 !important;
+  overflow-x: auto !important;
+}
+main nav.management-tabs a,
+main > .heading > nav.management-tabs a,
+main > nav.management-tabs a,
+main .heading:has(nav.management-tabs) nav.management-tabs a{
+  display: inline-flex !important;
+  align-items: center !important;
+  height: auto !important;
+  min-height: 0 !important;
+  padding: 4px 0 8px !important;
+  font-size: 15px !important;
+  font-weight: 400 !important;
+  line-height: 1.35 !important;
+  color: var(--muted) !important;
+  border: 0 !important;
+  border-bottom: 2px solid transparent !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  white-space: nowrap !important;
+}
+main nav.management-tabs a:hover,
+main > .heading > nav.management-tabs a:hover,
+main > nav.management-tabs a:hover{
+  color: var(--green) !important;
+  background: transparent !important;
+}
+main nav.management-tabs a[aria-current],
+main > .heading > nav.management-tabs a[aria-current],
+main > nav.management-tabs a[aria-current]{
+  color: var(--green) !important;
+  border-bottom-color: var(--green) !important;
+  font-weight: 600 !important;
+}
+
+/* ============================================================
+   「模型用量占比」面板：内容比趋势图矮，底部会留一大块空白
+   让环 + 列表在面板内垂直居中，并把列表高度吃到剩余空间，
+   空白均匀分布而不是全堆在底部。
+   ============================================================ */
+main .analytics-panel .usage-share{
+  display: flex !important;
+  flex-direction: column;
+}
+main .analytics-panel .usage-share > .usage-heading{
+  flex: 0 0 auto;
+}
+main .analytics-panel .usage-share > .usage-share-body{
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex !important;
+  flex-direction: column;
+  justify-content: center;
+  gap: 12px;
+}
+main .analytics-panel .usage-share-body > svg{
+  flex: 0 0 auto;
+  align-self: center;
+}
+main .analytics-panel .usage-share-list{
+  flex: 0 1 auto;
+  max-height: none !important;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* 最后兜底：把分类标签的原始尺度强制回来。
+   之前有多条 `height:24px/26px!important` + `padding:0!important`
+   的规则在后，同特异性下后出现的赢，压掉了 15px 字号对应的行高。
+   这里用 main:has(...) + 后代选择器提高特异性。 */
+main:has(> .heading > nav.management-tabs) > .heading > nav.management-tabs > a,
+main:has(> nav.management-tabs) > .heading > nav.management-tabs > a,
+main:has(> nav.management-tabs) > nav.management-tabs > a{
+  height: auto !important;
+  min-height: 0 !important;
+  padding: 4px 0 8px !important;
+  font-size: 15px !important;
+  line-height: 1.35 !important;
+  border-bottom: 2px solid transparent !important;
+}
+main:has(> .heading > nav.management-tabs) > .heading > nav.management-tabs > a[aria-current],
+main:has(> nav.management-tabs) > .heading > nav.management-tabs > a[aria-current],
+main:has(> nav.management-tabs) > nav.management-tabs > a[aria-current]{
+  border-bottom-color: var(--green) !important;
+}
+
+/* 统计页页头的旧 harness 下拉：已由顶部 chip 切换条取代。
+   用类名隐藏，避免 JS 往元素上写 style（CSP style-src 'self'）。 */
+main .token-filters.harness-filter.is-chips-source,
+main .token-filters.harness-filter.page-head-filter{
+  display: none !important;
+}
+
+/* ============================================================
+   harness chip 三处定义互相打架，最终态统一为「图标 + 名称」胶囊
+   （与统计页顶部切换条一致）。
+   历史上这里先有「38px 纯图标方块」，又有「带文字的胶囊」，
+   两套都没写全 padding/尺寸，最终形态是方块里塞文字、被裁切。
+   ============================================================ */
+main .harness-chip,
+.harness-rail .harness-chip{
+  width: auto !important;
+  min-height:32px;
+  padding: 0 12px !important;
+  gap: 7px !important;
+  border-radius: 9px !important;
+  justify-content: center !important;
+  font-size: 13px !important;
+  font-weight: 400 !important;
+  line-height: 1 !important;
+  white-space: nowrap !important;
+  position: relative;
+}
+main .harness-chip svg,
+.harness-rail .harness-chip svg{
+  width: 16px !important;
+  height: 16px !important;
+  flex: 0 0 auto !important;
+  opacity: .8;
+}
+main .harness-chip .harness-dot,
+.harness-rail .harness-chip .harness-dot{
+  position: static !important;
+  width: 6px !important;
+  height: 6px !important;
+  right: auto !important;
+  bottom: auto !important;
+}
+/* 选中态：淡绿底 + 绿色描边，不加粗 */
+main .harness-chip.is-active,
+.harness-rail .harness-chip.is-active{
+  background: #eef4ef !important;
+  border-color: #b6c9bd !important;
+  color: #1f2a24 !important;
+  box-shadow: none !important;
+  font-weight: 400 !important;
+}
+main .harness-chip.is-active svg,
+.harness-rail .harness-chip.is-active svg{
+  stroke: currentColor !important;
+  opacity: 1 !important;
+}
+main .harness-chip:hover,
+.harness-rail .harness-chip:hover{
+  background: #f4f6f5 !important;
+}
+
+/* ============================================================
+   接入 / QQ微信 / 全部额度：分类标签另起一行
+   这三个路由的 nav.management-tabs 是 main 的直接子元素（其他页面
+   在 .heading 内部），而 .heading 是 flex:0 0 auto，宽 280px，
+   于是标签被挤在描述文字右边同一行，位置和别的页面对不上。
+   标题区与标签行都撑满整行，标签自然落到第二行左侧。
+   ============================================================ */
+main:has(> nav.management-tabs) > .heading{
+  flex: 1 1 100% !important;
+  width: 100% !important;
+  order: 1;
+}
+main:has(> nav.management-tabs) > nav.management-tabs{
+  flex: 1 1 100% !important;
+  width: 100% !important;
+  order: 2;
+  align-self: stretch !important;
+  margin: 4px 0 16px !important;
+}
+/* 标签行独占一行后，内容块从下一行开始 */
+main:has(> nav.management-tabs) > *:not(.heading):not(nav.management-tabs){
+  order: 3;
+  flex: 0 0 100% !important;
+}
+/* 全部额度页（#quotas）的 .heading 嵌在 section 里，上面只匹配
+   main 直接子元素的那条隐藏 h1 规则落不到它身上，于是
+   「账号管理」h1 和「额度 / 账号」标签被压在同一行。
+   顶栏面包屑已经写了页面名，这里按同样方式收起 h1。 */
+main .heading:has(> nav.management-tabs) > .page-head-row > h1{
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  clip: rect(0 0 0 0) !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+/* 接入 / QQ微信：标题区改回纵向左对齐
+   标签行独占一行后，.heading 里的描述文字被
+   `main .heading > *:not(...){order:99;margin-left:auto}` 推到了右上角。
+   标题区改成纵向排列，描述贴左，标签行在下面。 */
+main:has(> nav.management-tabs) > .heading{
+  flex-direction: column !important;
+  align-items: flex-start !important;
+  justify-content: flex-start !important;
+  gap: 0 !important;
+}
+main:has(> nav.management-tabs) > .heading > div{
+  display: block !important;
+  width: 100% !important;
+}
+main:has(> nav.management-tabs) > .heading p{
+  order: 0 !important;
+  margin: 0 !important;
+  margin-left: 0 !important;
+  font-size: 14px !important;
+  color: var(--muted) !important;
+}
+/* ============================================================
+   请求记录页标签左侧对齐
+   .page-head-row 是 display:contents，其中的 h1（绝对定位）和
+   空的状态 span 都成了 .heading 的 flex 项；空 span 宽度为 0，
+   但 flex column-gap:20px 仍会在它和标签之间留空隙，标签因此
+   比统计页右移 20px，切换两个标签时页面横跳。
+   ============================================================ */
+main section.request-records-page > .heading.request-records-heading{
+  column-gap: 0 !important;
+  row-gap: 6px !important;
+}
+main section.request-records-page > .heading.request-records-heading > nav.management-tabs{
+  order: 1 !important;
+  margin-left: 0 !important;
+}
+main section.request-records-page > .heading.request-records-heading [data-request-status]{
+  order: 2 !important;
+  margin-left: 12px !important;
+  font-size: 14px !important;
+  color: var(--muted) !important;
+}
+
+/* 协议标签与 tier/effort 标签同排同高，圆角统一 9px */
+.request-records-page .request-title .protocol-chip{border-radius:9px}
+
+/* 空反馈条/状态条占位：内容为空时隐藏，节点保留（app.js 仍写入 textContent） */
+.quota-page-feedback:empty{display:none}
+.session-page-status:empty{display:none}
+
+/* 侧栏分组：子代理/扩展/维护收进「更多」，日常只留五项主入口。 */
+.sidebar-more{margin-top:6px;border-top:1px solid var(--border);padding-top:6px}
+.sidebar-more>summary{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:38px;padding:8px 12px;border-radius:9px;font-size:15px;color:#5b665f;cursor:pointer;list-style:none}
+.sidebar-more>summary::-webkit-details-marker{display:none}
+.sidebar-more>summary:hover{background:var(--workbench-tint,#eff4f0);color:#3d4642}
+.sidebar-more>summary>span{font-size:11px;color:#55584d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sidebar-more[open]>summary{color:#28523f}
+.sidebar-more>a{display:flex;align-items:center;gap:10px;min-height:36px;padding:8px 12px 8px 22px;border-radius:9px;font-size:14px;color:#5b665f;text-decoration:none}
+.sidebar-more>a:hover{background:var(--workbench-tint,#eff4f0);color:#3d4642}
+.sidebar-more>a.current{background:#e7f0e9;color:#224c39;font-weight:600}
+.sidebar-more>a svg{width:16px;height:16px;flex:none}
+@media(max-width:760px){.sidebar-more{margin-top:0;border-top:0;padding-top:0}.sidebar-more>summary{min-height:38px;font-size:14px;padding:8px 10px}.sidebar-more>summary>span{display:none}.sidebar-more>a{padding:8px 10px}}
+
+/* WCAG focus, coarse-pointer targets, and forced-colors resilience */
+main .harness-rail,main .management-tabs,main .analytics-tabs{scroll-padding-inline:12px}
+main .harness-rail :is(button,a):focus-visible,main .management-tabs a:focus-visible,main .analytics-tabs button:focus-visible{outline:2px solid var(--green,#285c46);outline-offset:2px}
+@media(pointer:coarse){
+  main :is(button,select,input:not([type=checkbox]):not([type=radio]):not([type=hidden]),summary,.harness-chip,.management-tabs a,.analytics-tabs button,.relay-menu-trigger){min-height:44px!important}
+}
+@media(forced-colors:active){
+  .protocol-chip,.tier-chip,.effort-chip,.harness-chip,.relay-state,.activity-cell{border:1px solid CanvasText!important}
+  .harness-chip.is-active,.harness-chip[aria-selected=true],.analytics-range button[aria-pressed=true]{border:2px solid Highlight!important}
+}
+
+/* Harness 启停卡片：默认折叠在额度页底部，checkbox 与文案横向对齐 */
+[data-harness-switches] .hs-details{width:100%}
+[data-harness-switches] .hs-summary{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;list-style:none;padding:2px 0;font-weight:600;color:var(--ink,#22352c)}
+[data-harness-switches] .hs-summary::-webkit-details-marker{display:none}
+[data-harness-switches] .hs-summary-meta{font-size:13px;font-weight:400;color:var(--muted)}
+[data-harness-switches] .hs-sub{margin:8px 0 0;font-size:13px;color:var(--muted)}
+[data-harness-switches] .hs-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px 14px;margin-top:12px}
+[data-harness-switches] .hs-row{display:flex;flex-direction:row;align-items:center;gap:10px;margin:0;padding:8px 10px;border:1px solid var(--border);border-radius:10px;background:#fbfcfa;cursor:pointer}
+[data-harness-switches] .hs-name{font-size:13.5px;font-weight:600;color:var(--ink,#22352c)}
+[data-harness-switches] .hs-state{margin-left:auto;font-size:12px;color:var(--muted);white-space:nowrap}
+
+/* 非 Codex 平台额度摘要卡片条 */
+.quota-platform-summary{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:10px;margin:14px 0 6px}
+.quota-platform-stat{display:flex;flex-direction:column;gap:4px;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:#fbfcfa;min-width:0}
+.quota-platform-stat>span{font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.quota-platform-stat>strong{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--ink,#22352c)}
+.quota-platform-stat>small{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ============================================================
+   页头统一（最后一层决定，覆盖上面所有历史规则）
+   带分类标签的页面只有一个信息层：标签行。页面名由顶栏面包屑
+   和侧栏承担，正文不再重复一次 h1。
+   之前 nav.management-tabs 上残留 16px 下边距，在 flex 行里
+   把整行撑到 51px，标签与右侧按钮因此上下错位。
+   ============================================================ */
+main > .heading:has(nav.management-tabs),
+main .heading:has(nav.management-tabs){
+  display:flex!important;
+  flex-direction:row!important;
+  flex-wrap:wrap!important;
+  align-items:center!important;
+  column-gap:20px!important;
+  row-gap:10px!important;
+  margin:0 0 16px!important;
+  min-height:0!important;
+}
+main .heading:has(nav.management-tabs) nav.management-tabs{
+  order:1!important;
+  flex:0 0 auto!important;
+  margin:0!important;
+  border:0!important;
+  height:auto!important;
+  min-height:0!important;
+}
+main .heading:has(nav.management-tabs) nav.management-tabs a{
+  display:inline-flex!important;
+  align-items:center!important;
+  min-height:32px!important;
+  padding:0 0 6px!important;
+  font-size:14px!important;
+}
+main .heading:has(nav.management-tabs) .actions{
+  order:2!important;
+  margin-left:auto!important;
+  display:flex!important;
+  align-items:center!important;
+  gap:8px!important;
+}
+main .heading:has(nav.management-tabs) > .page-head-row{
+  display:contents!important;
+}
+/* 正文不重复页面名：h1 只留给读屏 */
+main .heading:has(nav.management-tabs) .page-head-row > h1{
+  position:absolute!important;
+  width:1px!important;
+  height:1px!important;
+  margin:-1px!important;
+  padding:0!important;
+  overflow:hidden!important;
+  clip:rect(0 0 0 0)!important;
+  clip-path:inset(50%)!important;
+  white-space:nowrap!important;
+  border:0!important;
+}
+/* 接入页（#access）的标签行是 main 的直接子元素。旧规则把标题区和
+   标签行各撑成 100% 宽，于是标签落到第二行、上面留一条 24px 空白。
+   和模型页对齐：标签行紧贴内容顶部，右侧留给操作按钮。 */
+main:has(> nav.management-tabs){
+  display:flex!important;
+  flex-direction:row!important;
+  flex-wrap:wrap!important;
+  align-items:center!important;
+  column-gap:20px!important;
+  row-gap:16px!important;
+}
+main:has(> nav.management-tabs) > .heading{
+  order:2!important;
+  flex:0 1 auto!important;
+  width:auto!important;
+  min-height:0!important;
+  margin:0!important;
+  display:flex!important;
+  align-items:center!important;
+  gap:12px!important;
+}
+main:has(> nav.management-tabs) > .heading > div{
+  display:flex!important;
+  align-items:center!important;
+  gap:12px!important;
+  min-width:0!important;
+}
+main:has(> nav.management-tabs) > .heading p{
+  margin:0!important;
+  font-size:13px!important;
+  line-height:1.5!important;
+  color:var(--muted,#526358)!important;
+}
+main:has(> nav.management-tabs) > nav.management-tabs{
+  order:1!important;
+  flex:0 0 auto!important;
+  width:auto!important;
+  margin:0!important;
+  border:0!important;
+  align-self:center!important;
+}
+/* 间距只由 main 的 row-gap 提供。nav 自带的下边距叠加内容块的
+   margin-top，再叠 row-gap，会把接入页内容推低 26px，和别的页对不齐。 */
+main:has(> nav.management-tabs) > *:not(.heading):not(nav.management-tabs){
+  margin-top:0!important;
+}
+main:has(> nav.management-tabs) > nav.management-tabs a{
+  display:inline-flex!important;
+  align-items:center!important;
+  min-height:32px!important;
+  padding:0 0 6px!important;
+  font-size:14px!important;
+}
+main:has(> nav.management-tabs) > *:not(.heading):not(nav.management-tabs){
+  order:3!important;
+  flex:0 0 100%!important;
+  width:100%!important;
+  min-width:0!important;
+}

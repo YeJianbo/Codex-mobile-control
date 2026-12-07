@@ -46,6 +46,24 @@ test('MCP Computer Use confirmation follows auto approval with action/content, n
  }finally{if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
 });
 
+test('direct and desktop copies of an MCP confirmation are handled once',async()=>{
+ const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-mcp-mirror-')),previous=process.env.CODEX_MOBILE_CONTROL_HOME;
+ process.env.CODEX_MOBILE_CONTROL_HOME=home;
+ try{
+  await writeRemoteAutoApproval(true);
+  const {codex,responses,events,store,sessions}=setup();
+  const params={threadId:'thread',turnId:'turn',serverName:'computer',mode:'form',message:'Allow?',requestedSchema:{type:'object',properties:{}}};
+  codex.emit('serverRequest',{id:5032,method:'mcpServer/elicitation/request',params});
+  codex.emit('serverRequest',{id:'desktop:21628:2:5032',method:'mcpServer/elicitation/request',params});
+  assert.equal(sessions.isApprovalBeingPrepared('mcp-5032'),true);
+  for(let n=0;n<100&&!responses.length;n++)await new Promise(r=>setTimeout(r,10));
+  assert.equal(store.approvals.length,1);
+  assert.deepEqual(responses,[{id:5032,result:{action:'accept',content:{}}}]);
+  assert.equal(events.some(event=>event.type==='approval.requested'),false);
+  assert.equal(sessions.isApprovalBeingPrepared('mcp-5032'),false);
+ }finally{if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
+});
+
 test('MCP form input stays manual under auto approval and validates typed content',async()=>{
  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-mcp-form-')),previous=process.env.CODEX_MOBILE_CONTROL_HOME;
  process.env.CODEX_MOBILE_CONTROL_HOME=home;

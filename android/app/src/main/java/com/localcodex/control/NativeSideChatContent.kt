@@ -11,6 +11,8 @@ import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -136,13 +138,15 @@ import org.json.JSONObject
                 }
                 Spacer(Modifier.weight(1f))
                 val model=models.find{it.id==state.model}
+                val compactModel=model?.let(::nativeCompactModelLabel)
                 Box{
                     TextButton(onClick={modelMenu=true;showModels=false},modifier=Modifier.widthIn(max=180.dp).testTag("sideChatModel")){
-                        Text((model?.let(::nativeModelDisplayName)?:state.model.ifBlank{"选择模型"})+
+                        compactModel?.let{label->NativeModelBrandMark(label,16.dp,NativeInk,Modifier.padding(end=4.dp))}
+                        Text((compactModel?.text?:state.model.ifBlank{"选择模型"})+
                             if(state.effort.isNotBlank())" · ${effortName(state.effort)}" else "",maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=12.sp,color=NativeInk)
                     }
                     ModernDropdown(modelMenu,{modelMenu=false},280.dp,scrollable=false){
-                        NativeModelControls(models.filter{it.available&&it.harness==nativeThreadAgent(state.parentId)},model,state.effort,null,false,false,
+                        NativeModelControls(models.filter{it.available&&it.harness==(model?.harness?:nativeThreadAgent(state.parentId))},model,state.effort,null,false,false,
                             showModels,{showModels=it},{id->models.find{it.id==id}?.let(controller::chooseModel);showModels=false},controller::effort,{},null)
                     }
                 }
@@ -169,7 +173,7 @@ import org.json.JSONObject
             }
         }
         event.type=="approval.requested"->{
-            val resolved=controller.state.events.any{it.type=="approval.resolved"&&it.approvalId==event.approvalId}
+            val resolved=controller.state.events.any{(it.type=="approval.resolved"&&it.approvalId==event.approvalId)||nativeAnsweredApproval(it)==event.approvalId}
             if(!resolved)NativeLiquidSurface(kind=NativeGlassKind.INSET,shape=Radius.Card){Column(Modifier.padding(12.dp)){
                 if(event.approvalType=="question"){
                     val questions=remember(event.detail){runCatching{JSONObject(event.detail).getJSONArray("questions").let{rows->(0 until rows.length()).map{rows.getJSONObject(it)}}}.getOrDefault(emptyList())}
@@ -182,26 +186,25 @@ import org.json.JSONObject
             }}
         }
         block.children.isNotEmpty()||block.activities.isNotEmpty()||event.type in setOf("reasoning.summary","context.compaction","tool.started","tool.output","tool.completed","plan.updated","file.changed","diff.updated")->{
-            var expanded by remember(block.key){mutableStateOf(false)}
-            val title=event.title.ifBlank{when(event.type){
-                "reasoning.summary"->"思考摘要"
+            var expanded by remember(event.threadId,block.key){mutableStateOf(false)}
+            val running=!controller.state.loadingHistory&&(
+                event.type=="context.compaction"&&event.status=="running"||
+                    nativeActivityRunning(block.activities.ifEmpty{listOf(event)},controller.state.events,controller.state.running))
+            val title=if(event.type=="reasoning.summary")nativeActivitySummary(block.activities.ifEmpty{listOf(event)},running) else event.title.ifBlank{when(event.type){
                 "context.compaction"->if(event.status=="running")"正在压缩上下文" else "上下文已压缩"
-                else->nativeActivitySummary(block.activities.ifEmpty{listOf(event)})
+                else->nativeActivitySummary(block.activities.ifEmpty{listOf(event)},running)
             }}
             Column{
                 if(block.children.isNotEmpty())NativeProcessHeader(title,expanded,{expanded=!expanded},Modifier.testTag("sideActivity:${block.key}"))
                 else NativeActivityHeader(title,expanded,{expanded=!expanded},Modifier.testTag("sideActivity:${block.key}"),
-                    running=!controller.state.loadingHistory&&(
-                        event.type=="context.compaction"&&event.status=="running"||
-                            nativeActivityRunning(block.activities,controller.state.events,controller.state.running)),
-                    failed=event.status=="error"||block.activities.any{it.status=="error"})
+                    running=running)
                 AnimatedVisibility(expanded,enter=nativeDisclosureEnter(),exit=nativeDisclosureExit()){
                     Column(Modifier.padding(start=6.dp,top=4.dp,bottom=6.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                         when{
                             block.children.isNotEmpty()->block.children.forEach{key(it.key){NativeSideBlock(it,controller,vm)}}
                             block.activities.isNotEmpty()->{
-                                val entries=remember(block.activities){nativeActivityItems(block.activities)}
-                                entries.forEach{entry->key(entry.key){NativeSideActivityDetail(entry)}}
+                                val entries=remember(block.activities,running){nativeActivityItems(block.activities,running)}
+                                entries.forEach{entry->key(entry.key){NativeSideActivityDetail(entry,event.threadId,vm)}}
                             }
                             else->NativeMarkdown(event.text.ifBlank{event.detail})
                         }
@@ -214,13 +217,13 @@ import org.json.JSONObject
     }
 }
 
-@Composable private fun NativeSideActivityDetail(entry:NativeActivityItem){
+@Composable private fun NativeSideActivityDetail(entry:NativeActivityItem,threadId:String,vm:NativeViewModel?){
     var expanded by remember(entry.key){mutableStateOf(false)}
     Column{
-        NativeActivityHeader(entry.title,expanded,{expanded=!expanded},failed=entry.status=="error")
+        NativeActivityHeader(entry.title,expanded,{expanded=!expanded})
         if(expanded){
             val detail by produceState<NativePreparedActivityDetail?>(null,entry){value=withContext(Dispatchers.Default){prepareNativeActivityDetail(entry)}}
-            detail?.let{NativeMarkdown(it.text)}
+            detail?.let{NativeProcessContent(it,threadId,vm)}
         }
     }
 }

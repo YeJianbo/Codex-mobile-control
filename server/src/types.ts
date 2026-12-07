@@ -39,7 +39,12 @@ export type ServerConfig = {
   token: string;
   projectRoots: string[];
   capacityAutoRetry?: boolean;
+  /** Explicit opt-in: ACP sessions started by the gateway receive the unified
+   *  subagent MCP bridge. Default off; ordinary sessions are unchanged. */
+  crossHarnessMcp?: boolean;
   publicAgents?: Partial<Record<import('./services/agentProtocol.js').Agent,boolean>>;
+  /** Per-harness lifecycle switches. Absent means enabled; `codex` is protected. */
+  harnesses?: Partial<Record<import('./services/agentProtocol.js').Agent,boolean>>;
   https?: {
     enabled: boolean;
     certPath?: string;
@@ -169,13 +174,24 @@ export type GatewayEvent = (
   | { type: "project.changed"; project: Project }
   | { type: "projects.changed" }
   | { type: "thread.started"; threadId: string; thread?: ThreadRecord }
+  | { type: "thread.title.updated"; threadId: string; title: string; updatedAt: string }
   | { type: "thread.settings.updated"; threadId: string; serviceTier:string|null }
-  | { type: "user.message"; threadId: string; text: string; turnId?:string; itemId?:string; status?:string; images?:{id:string;name:string}[]; files?:{id:string;name:string;mime:string;size:number}[]; attachments?:{name:string;path:string;url?:string}[]; userVisible?:true; questionReplyId?:string; questionReplies?:{question:string;answer:string}[] }
-  | { type: "reasoning.summary"; threadId:string; turnId?:string; itemId?:string; text:string }
+  | { type: "user.message"; threadId: string; text: string; turnId?:string; itemId?:string; status?:string; images?:{id:string;name:string}[]; files?:{id:string;name:string;mime:string;size:number}[]; attachments?:{name:string;path:string;url?:string}[]; userVisible?:true; questionReplyId?:string; questionReplies?:{question:string;answer:string}[]; steer?:true; canSendNow?:true }
+  | { type: "reasoning.summary"; threadId:string; turnId?:string; itemId?:string; text:string; title?:string; status?:"running"|"ok"|"error"; textComplete?:boolean; textSnapshot?:boolean }
+  | { type: "queue.updated"; threadId:string; turnId?:string; steering:{text:string;id?:string}[]; followUp:{text:string;id?:string}[] }
+  | { type: "thinking.level"; threadId:string; turnId?:string; level:string }
+  // Pi extension UI state channels (setStatus/setWidget/set_editor_text). The
+  // missing `text`/`lines` field on status/widget means "clear this key".
+  | { type: "ext.status"; threadId:string; turnId?:string; key:string; text?:string }
+  | { type: "ext.widget"; threadId:string; turnId?:string; key:string; lines?:string[]; placement:"aboveComposer"|"belowComposer" }
+  // One-shot composer write from an extension. Delivered live only (never
+  // persisted), so a reconnecting client cannot have its draft clobbered.
+  | { type: "ext.editor"; threadId:string; turnId?:string; text:string }
   | { type: "context.compaction"; threadId:string; itemId?:string; title:string; text?:string; status:"running"|"ok"|"error"|"cancelled" }
   | { type: "usage.updated"; threadId:string }
   | { type: "plan.updated"; threadId:string; turnId?:string; title:string; text:string }
-  | { type: "message.delta"; threadId: string; text: string; itemId?: string; turnId?: string; textComplete?: boolean }
+  | { type: "model.changed"; threadId:string; turnId?:string; itemId?:string; fromModel:string; toModel:string; fromModelRef?:string; toModelRef?:string; fromEffort?:string; toEffort?:string; thinkingLevel?:string; text:string }
+  | { type: "message.delta"; threadId: string; text: string; itemId?: string; turnId?: string; phase?: "commentary" | "final_answer"; textComplete?: boolean; textSnapshot?: boolean }
   | { type: "terminal.output"; threadId: string; stream: "stdout" | "stderr"; text: string; commandId?: string; cwd?: string; command?: string; status?: TerminalCommandHistory["status"]; createdAt?: string }
   | { type: "tool.started"; threadId: string; turnId?: string; itemId?: string; title: string; detail?: string }
   | { type: "tool.output"; threadId: string; turnId?: string; itemId?: string; text: string }
@@ -186,11 +202,11 @@ export type GatewayEvent = (
   | { type: "diff.updated"; threadId: string; turnId?: string; diff: string }
   | { type: "warning"; threadId?: string; title: string; detail?: string }
   | { type: "codex.status"; status: "running" | "stopped" | "error"; detail?: string }
-  | { type: "turn.completed"; threadId: string; turnId?:string; status: string }
+  | { type: "turn.completed"; threadId: string; turnId?:string; status: string; text?:string }
   | { type: "goal.completed"; threadId:string; title:string; text:string; status:'complete'; timeUsedSeconds?:number }
   | { type: "turn.started"; threadId: string; turnId?:string }
   | { type: "error"; threadId?: string;turnId?:string; message: string;title?:string;detail?:string;willRetry?:boolean }
-) & { eventId?: string; createdAt?: string; requestId?: string; replayed?: boolean; subagent?:boolean; detailsDeferred?:boolean; activityGroupId?:string; activitySummary?:string; activityCount?:number; messageSource?:{kind:'thread'|'schedule'|'user';threadId?:string;automationId?:string;name:string;avatar?:string} };
+) & { eventId?: string; createdAt?: string; updatedAt?: string; requestId?: string; replayed?: boolean; subagent?:boolean; toolName?:string; toolKind?:string; exitCode?:number; durationMs?:number; detailsDeferred?:boolean; activityGroupId?:string; activitySummary?:string; activityCount?:number; messageSource?:{kind:'thread'|'schedule'|'user';threadId?:string;automationId?:string;name:string;avatar?:string;resumed?:boolean} };
 
 export type PersistentState = {
   devices: Device[];

@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SubagentSidebarTest {
+    @Test fun crossHarnessChildrenUseTheSameRunningAndFinishedLists(){
+        val main=ThreadRecord("codex-main")
+        val child=ThreadRecord("zcode-child",status="running",subagent=NativeSubagent("codex-main","GLM","跨助手"))
+        val nested=ThreadRecord("deepseek-child",status="completed",subagent=NativeSubagent("zcode-child","DeepSeek","跨助手"))
+        val rows=listOf(main,child,nested)
+        assertEquals(listOf(child),conversationRunningAgents(rows,main.id))
+        assertEquals(listOf(nested),conversationFinishedAgents(rows,main.id))
+        assertEquals(main,conversationParent(rows,child.id))
+        assertEquals(listOf(main),sidebarThreadRoots(rows))
+    }
     private val parent=ThreadRecord("main",title="研究任务")
     private val child=ThreadRecord("child",title="review",subagent=NativeSubagent("main","Sol","sol","review"))
     private val nested=ThreadRecord("nested",subagent=NativeSubagent("child","Terra"))
@@ -33,6 +43,7 @@ class SubagentSidebarTest {
     }
     @Test fun runningDescendantsKeepTheirParentInProgress(){
         assertTrue(threadFamilyRunning(parent,mapOf("main" to listOf(child),"child" to listOf(nested.copy(status="running")))))
+        assertTrue(threadFamilyRunning(parent,mapOf("main" to listOf(child),"child" to listOf(nested.copy(status="starting")))))
         assertFalse(threadFamilyRunning(parent,mapOf("main" to listOf(child),"child" to listOf(nested))))
     }
     @Test fun unreadOnlyIncludesUnreadConversations(){
@@ -62,5 +73,20 @@ class SubagentSidebarTest {
         assertTrue(sidebarThreadRoots(listOf(b,a)).isEmpty())
         assertEquals(listOf(a,b),conversationLineage(listOf(b,a),"a"))
         assertEquals(listOf(b.copy(status="starting")),conversationRunningAgents(listOf(a,b.copy(status="starting")),"a"))
+    }
+    @Test fun historyPagesMergeWithoutRepeatsAndKeepServerOrder(){
+        val first=listOf(
+            ThreadRecord("b",updatedAt="2026-01-01T10:00:00Z",subagent=NativeSubagent("main")),
+            ThreadRecord("a",updatedAt="2026-01-01T10:00:00Z",subagent=NativeSubagent("main")),
+        )
+        val second=listOf(
+            ThreadRecord("a",updatedAt="2026-01-01T10:00:00Z",subagent=NativeSubagent("main")),
+            ThreadRecord("c",updatedAt="2025-12-31T10:00:00Z",subagent=NativeSubagent("main")),
+        )
+        val merged=mergeSubagentHistoryRows(first,second)
+        assertEquals(listOf("b","a","c"),merged.map{it.id})
+        assertEquals(3,merged.size)
+        // Same-second rows sort by id descending, matching the server cursor.
+        assertTrue(compareSubagentHistory(first[0],first[1])<0)
     }
 }

@@ -12,6 +12,7 @@ test('merged history keeps stable chronological order and parses each distinct t
  const fake={state:{events:[upload,undated,{...rows[0],text:'stale duplicate'},{...rows[0],threadId:'other',eventId:'other'}]},codexLiveHistory:{read:()=>complete}};
  const parse=Date.parse,parsed=[];
  t.mock.method(Date,'parse',value=>{parsed.push(value);return parse(value);});
+ fake.transientThreads=new Map();fake.mergeThreadEvents=StateStore.prototype.mergeThreadEvents;
  const result=StateStore.prototype.eventsForThread.call(fake,'t');
  assert.deepEqual(result.map(event=>event.eventId),['undated','upload','early',...rows.map(event=>event.eventId),'late']);
  assert.equal(result.find(event=>event.eventId==='upload'),upload);

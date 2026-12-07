@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {activityOutputImageText,listThreadOutputDirectory,localOutputPath,resolvePublicOutputImage,resolveThreadDirectoryFile,resolveThreadOutputFile,storedOutputMessage} from '../src/services/threadOutputFiles.ts';
 import {pathToFileURL} from 'node:url';
+import {DatabaseSync} from 'node:sqlite';
 import {permittedPublicRequest} from './public-routes.mjs';
+import {readCodexActivityEventsByIds,readCodexOutputSourceEventById} from '../src/services/codexSessions.ts';
 
 test('a visible Codex file citation authorizes only that exact LAN output file',async()=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-file-citation-'));
@@ -45,6 +47,17 @@ test('file URI locations and Windows namespaces normalize without losing encoded
   const root=os.tmpdir(),file=path.join(root,'guide %20#final.md');
   assert.equal(localOutputPath(pathToFileURL(file).href+':12:3?download=1#heading',root),file);
   if(process.platform==='win32'){const simple=path.join(root,'guide.md');assert.equal(localOutputPath('\\\\?\\'+simple+':4',root),simple);}
+});
+
+test('Windows dot-directory links survive Markdown backslash escaping',{skip:process.platform!=='win32'},async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-win-dot-link-'));
+  try{
+    const directory=path.join(root,'.dsh');await fs.mkdir(directory);
+    const file=path.join(directory,'AGENTS.md');await fs.writeFile(file,'rules');
+    const text=`[AGENTS.md](${file})`;
+    assert.equal((await resolveThreadOutputFile(text,file.replaceAll('\\','/'),root)).absolutePath,await fs.realpath(file));
+    assert.equal((await resolveThreadOutputFile(text,file,root)).absolutePath,await fs.realpath(file));
+  }finally{await fs.rm(root,{recursive:true,force:true});}
 });
 
 test('LAN output link reads its exact file without registering a project',async()=>{
@@ -123,4 +136,40 @@ test('a streaming output link uses only the contiguous visible answer',()=>{
   assert.equal(storedOutputMessage(events,'first').text,'![图](preview.jpg)');
   assert.equal(storedOutputMessage(events,'later').text,'[秘密](secret.txt)');
   assert.equal(storedOutputMessage(events,'missing'),undefined);
+});
+
+test('AGY desktop source lookup resolves native message events and directory links',async()=>{
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-agy-output-source-'));
+  const prevProfile=process.env.USERPROFILE;
+  process.env.USERPROFILE=home;
+  const convDir=path.join(home,'.gemini','antigravity','conversations');
+  const photos=path.join(home,'photos','JPG');
+  await fs.mkdir(convDir,{recursive:true});
+  await fs.mkdir(photos,{recursive:true});
+  await fs.writeFile(path.join(photos,'SAM_0001.JPG'),'jpg fixture');
+  const uuid='12345678-1234-1234-1234-1234567890ab';
+  const href=pathToFileURL(photos).href;
+  const integer=value=>{const bytes=[];do{const digit=value%128;value=Math.floor(value/128);bytes.push(digit+(value?128:0));}while(value);return Buffer.from(bytes);};
+  const fieldBytes=(id,value)=>{const data=typeof value==='string'?Buffer.from(value,'utf8'):value;return Buffer.concat([integer(id*8+2),integer(data.length),data]);};
+  const payload=fieldBytes(20,Buffer.concat([
+    fieldBytes(1,`已将照片移入 [JPG](${href})`),
+    fieldBytes(7,Buffer.concat([fieldBytes(1,'call-1'),fieldBytes(2,'manage_subagents'),fieldBytes(3,'{"action":"list"}')])),
+  ]));
+  const db=new DatabaseSync(path.join(convDir,uuid+'.db'));
+  try{
+    db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,status INTEGER,step_payload BLOB)');
+    db.prepare('INSERT INTO steps VALUES(?,?,?,?)').run(7,15,3,payload);
+    db.close();
+    const event=await readCodexOutputSourceEventById('antigravity-'+uuid,`agy-dt-${uuid}:a7`);
+    assert(event&&event.type==='message.delta');
+    const listed=await listThreadOutputDirectory(event.text,href,'','');
+    assert.deepEqual(listed.files.map(file=>file.name),['SAM_0001.JPG']);
+    const [activity]=await readCodexActivityEventsByIds('antigravity-'+uuid,[`agy-dt-${uuid}:7:t0:start`]);
+    assert(activity&&activity.type==='tool.started');
+    assert.equal(activity.detail,'{"action":"list"}');
+  }finally{
+    try{db.close();}catch{}
+    if(prevProfile===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=prevProfile;
+    await fs.rm(home,{recursive:true,force:true});
+  }
 });

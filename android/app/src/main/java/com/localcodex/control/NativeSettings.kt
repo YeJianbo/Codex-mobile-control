@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.sp
                     SettingsRow("会话管理","筛选、批量整理与恢复会话",R.drawable.ic_lucide_messages_square,"sessions",onNavigate,divider=true)
                     SettingsRow("渠道","管理消息渠道与会话绑定",R.drawable.ic_lucide_share_2,"channels",onNavigate,divider=true)
                     SettingsRow("Harness","运行方式与服务配置",R.drawable.ic_lucide_terminal,"harnesses",onNavigate,divider=true)
+                    SettingsRow("Pi 供应商","Pi 会话的供应商、接口与模型",R.drawable.ic_lucide_bot,"pi-providers",onNavigate,divider=true)
                     SettingsRow("助手指令","编辑各助手的全局指令",R.drawable.ic_lucide_file_text,"agent-instructions",onNavigate,divider=true)
                     SettingsRow("详细统计","用量明细、请求表现与筛选",R.drawable.ic_lucide_chart_spline,"statistics",onNavigate,divider=true)
                 }

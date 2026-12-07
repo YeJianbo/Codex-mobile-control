@@ -5,23 +5,89 @@ import os from 'node:os';
 import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {DatabaseSync} from 'node:sqlite';
-import {ZcodeConnection,zcodeRun,readZcodeCatalog} from '../src/services/zcodeClient.ts';
+import {ZcodeConnection,zcodeRun,readZcodeCatalog,controlZcodeSession,configureZcodeControl,closeZcodeConnections} from '../src/services/zcodeClient.ts';
+import {WebSocketServer} from 'ws';
 import {zcodeSessionTokens} from '../src/services/zcodeUsage.ts';
 import {readZcodeUsage} from '../../components/local-console/src/zcode-usage.mjs';
 import {ExternalUsage} from '../../components/local-console/src/external-usage.mjs';
 import {requestRecord} from '../../components/local-console/src/request-records.mjs';
 import {zcodeToolStream} from '../src/services/zcodeStream.ts';
 import {zcodeRecoveryInputPrefix,zcodeRecoveryPrompt} from '../src/services/zcodeRecovery.ts';
+import {readZcodeAccount,resetZcodeAccountCache} from '../src/services/zcodeAccount.ts';
 
 function fixture(t){
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'zcode-native-'));
- const oldBase=process.env.ZCODE_DATA_BASE_DIR,oldConfig=process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE,oldPersonal=process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
+ const oldBase=process.env.ZCODE_DATA_BASE_DIR,oldConfig=process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE,oldPersonal=process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE,oldBridge=process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG;
  const file=path.join(home,'provider.json');fs.writeFileSync(file,JSON.stringify({revision:1,config:{providerConfigRules:{providerRules:[]}}}));
- process.env.ZCODE_DATA_BASE_DIR=home;process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=file;process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=path.join(home,'personal.json');
- t.after(()=>{for(const [key,value] of [['ZCODE_DATA_BASE_DIR',oldBase],['ZCODE_BUILTIN_PROVIDER_CONFIG_FILE',oldConfig],['ZCODE_PERSONAL_PROVIDER_CONFIG_FILE',oldPersonal]])if(value===undefined)delete process.env[key];else process.env[key]=value;fs.rmSync(home,{recursive:true,force:true});});
+ // Point workspace resolution at an absent bridge config so tests never probe
+ // the real shared backend status socket.
+ process.env.ZCODE_DATA_BASE_DIR=home;process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=file;process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=path.join(home,'personal.json');process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG=path.join(home,'zcode-bridge.json');
+ t.after(()=>{for(const [key,value] of [['ZCODE_DATA_BASE_DIR',oldBase],['ZCODE_BUILTIN_PROVIDER_CONFIG_FILE',oldConfig],['ZCODE_PERSONAL_PROVIDER_CONFIG_FILE',oldPersonal],['CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG',oldBridge]])if(value===undefined)delete process.env[key];else process.env[key]=value;fs.rmSync(home,{recursive:true,force:true});});
  return home;
 }
 const usage={inputTokens:120,outputTokens:30,totalTokens:150,reasoningTokens:10,cacheReadTokens:90,cacheCreationTokens:0};
+
+test('native goal control preserves the session and compaction waits for its real terminal notification',async t=>{
+ fixture(t);
+ for(const reason of ['session_compacted','session_compact_failed']){
+  let child,accepted=false;
+  const launch=()=>child=processMock(({id,method,params},emit)=>{
+   assert.notEqual(method,'session/send');assert.notEqual(method,'session/create');assert.notEqual(method,'session/close');
+   if(method==='session/compact'){
+    emit({id,result:{compact:{state:'accepted'}}});
+    setTimeout(()=>emit({method:'state.updated',params:{sessionId:params.sessionId,reason}}),10);
+   }else emit({id,result:method==='session/goal'?{snapshot:{projection:{target:{targetId:'goal-1',objective:params.objective,status:'active'}}}}:{}});
+  });
+  const options=[{command:process.execPath,args:['fixture.cjs'],source:'configured'},process.cwd(),'sess_control'];
+  await assert.rejects(controlZcodeSession(...options,'session/goal',{action:'set',objective:'完整完成任务'},launch),/需要启用共享后端/);
+  assert(!child.requests.some(row=>row.method==='session/goal'||row.method==='session/resume'));
+  const goal=await controlZcodeSession(...options,'session/goal',{action:'show',objective:'完整完成任务'},launch);
+  assert.equal(goal.snapshot.projection.target.objective,'完整完成任务');
+  assert.equal(child.requests.find(row=>row.method==='session/goal').params.sessionId,'sess_control');
+  const operation=controlZcodeSession(...options,'session/compact',{},launch,()=>{accepted=true;});
+  if(reason==='session_compacted')await operation;else await assert.rejects(operation,/压缩失败/);
+  assert(accepted);assert(child.requests.some(row=>row.method==='session/subscribe'));
+ }
+ const settings=[];
+ await configureZcodeControl(async(method,params)=>settings.push({method,params}),'sess_control',{model:'zcode::account%3Astart/GLM-5.3',effort:'max',permission:'full'});
+ assert.deepEqual(settings.map(row=>row.method),['session/setModel','session/setMode']);
+ assert.equal(settings[0].params.model.providerId,'account:start');
+ assert.equal(settings[0].params.model.options.reasoningLevel,'max');
+ assert.equal(settings[1].params.mode,'yolo');
+});
+test('ZCode reads native Coding Plan credential keys and derives idle and highspeed entitlement',async t=>{
+ const home=fixture(t),dir=path.join(home,'.zcode','v2');fs.mkdirSync(dir,{recursive:true});
+ const providerId='account:bigmodel-individual-coding-plan',idle='account:bigmodel-offpeak-idle-plan',fast='account:bigmodel-highspeed-card';
+ const rules=[[providerId,'individual-coding-plan','bigmodel'],[idle,'off-peak','bigmodel'],[fast,'highspeed','bigmodel'],['account:zai-offpeak-idle-plan','off-peak','zai']].map(([providerId,mode,accountType])=>({providerId,config:{access:{type:'zhipu-account',mode,accountType},builtinModelIds:['GLM-5.3']}}));
+ fs.writeFileSync(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE,JSON.stringify({revision:1,config:{providerConfigRules:{providerRules:rules}}}));
+ fs.writeFileSync(path.join(dir,'setting.json'),JSON.stringify({providerFamilyDomain:'bigmodel',providerFamilyConnectionSelections:{bigmodel:{kind:'individual-coding-plan'}}}));
+ const credentials={'oauth:bigmodel:user_info':JSON.stringify({id:'fixture-user'}),[`account-provider:coding-plan:${providerId}:account:fixture-user:api-key`]:'fixture-key'};
+ fs.writeFileSync(path.join(dir,'credentials.json'),JSON.stringify(credentials));
+ const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});let requests=0;
+ globalThis.fetch=async url=>{assert.equal(url,'https://bigmodel.cn/api/biz/subscription/list');requests++;return Response.json({success:true,data:[{status:'VALID',inCurrentPeriod:true,productName:'GLM Coding Plan'}]});};
+ const account=await readZcodeAccount(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+ assert.equal(requests,1);
+ for(const id of [providerId,idle,fast]){
+  assert.equal(account.snapshot.providers[id].access.entitled,true);assert.equal(account.snapshot.states[id].availability,'available');
+  const auth=await account.auth({providerId:id,modelSelection:{providerId:id,modelId:'GLM-5.3'}});
+  assert.equal(auth.headersApplied,true);assert.equal(auth.requestAuth.apiKey,'fixture-key');
+ }
+ assert.equal(account.snapshot.providers['account:zai-offpeak-idle-plan'].access.entitled,false);
+ const unchanged=await readZcodeAccount(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+ assert.equal(unchanged.snapshot.revision,account.snapshot.revision,'unchanged accounts must not trigger a native account reset');
+ credentials[`account-provider:coding-plan:${providerId}:account:fixture-user:api-key`]='next-key';
+ fs.writeFileSync(path.join(dir,'credentials.json'),JSON.stringify(credentials));
+ const switched=await readZcodeAccount(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+ assert.notEqual(switched.snapshot.revision,account.snapshot.revision,'credential changes must invalidate resident account configuration');
+ assert.equal((await account.auth({providerId,modelSelection:{providerId,modelId:'GLM-5.3'}})).headersApplied,false);
+ globalThis.fetch=async()=>Response.json({success:true,data:[]});
+ // Entitlement is account data, not a credential change. The plan cache keeps
+ // the first paid result until its window expires; clear it for this fixture so
+ // the expired plan path is tested explicitly.
+ resetZcodeAccountCache();
+ const expired=await readZcodeAccount(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+ for(const id of [providerId,idle,fast])assert.equal(expired.snapshot.providers[id].access.entitled,false);
+});
 function processMock(onRequest,onResponse=()=>{}){
  let exit;const done=new Promise(resolve=>exit=resolve),stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough();
  let buffer='';const requests=[];
@@ -33,11 +99,13 @@ function processMock(onRequest,onResponse=()=>{}){
 test('ZCode preflight failure keeps the created native session and does not submit a prompt',async t=>{
  fixture(t);let child;
  const launch=()=>child=processMock(({id,method},emit)=>emit(method==='session/setMode'?{id,error:{code:-1,message:'fixture failure'}}:{id,result:{}}));
- const run=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ const run=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),model:'account/GLM-5.3',prompt:'fixture',parentThreadId:'zcode-parent',subagentMcp:true,approve:async()=>true,ask:async()=>null},launch);
  const dispatch=await run.promptDispatch;assert.equal(dispatch.phase,'not_started');assert.match(dispatch.session,/^sess_/);
  assert.equal((await run).exitCode,1);
  assert(!child.requests.some(request=>request.method==='session/send'));
  assert.equal(dispatch.session,child.requests.find(request=>request.method==='session/create').params.sessionId);
+ const server=child.requests.find(request=>request.method==='session/create').params.mcpServers[0];
+ assert.equal(server.isolation,'session');assert.deepEqual(server.env,[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:'zcode-parent'}]);
 });
 
 test('native model catalog reads image capability from the input-format object',async t=>{
@@ -56,6 +124,7 @@ test('ZCode streams a turn, handles approval and questions, and keeps persistent
  const launch=()=>child=processMock((request,emit)=>{
   const {id,method,params}=request;
   if(method==='session/send'){
+   assert.deepEqual(params.attachments,[{kind:'image',localPath:'/fixture/photo.png',mimeType:'image/png',filename:'photo.png',sizeBytes:68}]);
    emit({id,result:{accepted:true}});
    emit({id:'permission',method:'interaction/requestPermission',params:{sessionId:params.sessionId,toolName:'Bash',input:{command:'fixture'}}});
    emit({id:'question',method:'interaction/requestUserInput',params:{sessionId:params.sessionId,questions:[{question:'选择',header:'测试',options:[{label:'A'}]}]}});
@@ -63,7 +132,7 @@ test('ZCode streams a turn, handles approval and questions, and keeps persistent
    emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.completed',payload:{response:'正文',resultType:'success'}}});
   }else emit({id,result:method==='session/usage'?usage:method==='session/read'?{projection:{contextUsed:42,contextWindow:200000}}:{}});
  });
- const run=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account%3Abigmodel-start-plan/GLM-5.3',prompt:'fixture',approve:async()=>{permission=true;return true;},ask:async()=>{question=true;return {'选择':'A'};}},launch);
+ const run=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account%3Abigmodel-start-plan/GLM-5.3',prompt:'fixture',images:[{absolutePath:'/fixture/photo.png',mime:'image/png',name:'photo.png',size:68}],approve:async()=>{permission=true;return true;},ask:async()=>{question=true;return {'选择':'A'};}},launch);
  const output=[];run.stdout.on('data',data=>output.push(...data.toString().trim().split('\n').map(JSON.parse)));
  assert.equal((await run.promptDispatch).phase,'written');
  assert.equal((await run).exitCode,0);assert(permission&&question);
@@ -112,27 +181,39 @@ test('ZCode process exit rejects pending RPC immediately',async()=>{
  const pending=client.request('session/resume',{sessionId:'missing'});child.exit({exitCode:7});await assert.rejects(pending,/退出 \(7\)/);
 });
 
-test('ZCode guides the running session and retains a native fallback queue until its final turn',async t=>{
- fixture(t);let child,queued=false,markReady,markRead;
+test('ZCode promotes a guide its native queue admits instead of leaving it for the turn end',async t=>{
+ fixture(t);let child,queued=false,promoted=false,markReady,markRead;
  const ready=new Promise(resolve=>markReady=resolve),read=new Promise(resolve=>markRead=resolve);
  const launch=()=>child=processMock(({id,method,params},emit)=>{
   if(method==='session/send'){emit({id,result:{accepted:true}});markReady();return;}
   if(method==='v4/command'){
+   if(params.type==='sendQueuedNow'){
+    const sent=child.requests.find(row=>row.method==='v4/command'&&row.params.type==='sendText');
+    assert.equal(params.sessionId,'sess_existing');
+    assert.equal(params.payload.queueItemId,'queue_'+sent.params.commandId);
+    promoted=true;emit({id,result:{status:'accepted'}});return;
+   }
    assert.equal(params.type,'sendText');assert.equal(params.sessionId,'sess_existing');
    assert.equal(params.payload.requestedDelivery,'guide');assert.equal(params.payload.text,'调整方向');
-   queued=true;emit({id,result:{status:'accepted',result:{type:'inputAccepted',delivery:'queue',inputId:params.commandId}}});return;
+   queued=true;
+   emit({method:'session/event',params:{sessionId:'sess_existing',type:'turn.steerQueued',payload:{pendingInputId:'guide',delivery:'queue',intent:{sourceCommandId:params.commandId,admittedDelivery:'queue'}}}});
+   emit({id,result:{status:'accepted',result:{type:'inputAccepted',delivery:'queue',inputId:params.commandId}}});return;
   }
-  emit({id,result:method==='session/usage'?usage:method==='session/read'?{projection:{pendingSteerInputs:queued?[{pendingInputId:'guide'}]:[]}}:{}});
+  if(method==='session/events'){emit({id,result:{events:[{type:'turn.steerQueued',payload:{inputId:child.requests.find(row=>row.method==='v4/command').params.commandId,delivery:'queue'}}]}});return;}
+  emit({id,result:method==='session/usage'?usage:method==='session/read'?{projection:{}}:{}});
   if(method==='session/read')markRead();
  });
  const run=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account%3Abigmodel-start-plan/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
  const output=[];run.stdout.on('data',data=>output.push(...data.toString().trim().split('\n').map(JSON.parse)));
  t.after(()=>run.kill());await ready;
- assert.equal(await run.steer('调整方向'),'queue');
+ assert.equal(await run.steer('调整方向',[{absolutePath:'/fixture/photo.png',mime:'image/png',name:'photo.png',size:68}]),'queue');
+ assert(promoted,'a queued guide must be promoted with sendQueuedNow');
+ assert.deepEqual(child.requests.find(row=>row.method==='v4/command').params.payload.attachments,[{ref:'/fixture/photo.png',mime:'image/png',fileName:'photo.png',bytes:68}]);
  child.emit({method:'session/event',params:{sessionId:'sess_existing',type:'turn.completed',payload:{response:'第一轮',resultType:'success'}}});
  await read;await new Promise(resolve=>setImmediate(resolve));
  assert(!output.some(row=>row.type==='result'));
  queued=false;
+ child.emit({method:'session/event',params:{sessionId:'sess_existing',type:'turn.steerDrained',payload:{pendingInputIds:['guide']}}});
  child.emit({method:'session/event',params:{sessionId:'sess_existing',type:'turn.started',payload:{}}});
  child.emit({method:'session/event',params:{sessionId:'sess_existing',type:'turn.completed',payload:{response:'引导结果',resultType:'success'}}});
  assert.equal((await run).exitCode,0);
@@ -144,7 +225,7 @@ test('ZCode guides the running session and retains a native fallback queue until
 test('ZCode snapshots replace cumulative totals and keep context separate',()=>{
  const first=zcodeSessionTokens({input_tokens:100,output_tokens:20,total_tokens:120,context_used:50,context_window:200000});
  const second=zcodeSessionTokens({input_tokens:140,output_tokens:30,total_tokens:170},first);
- assert.equal(second.total,170);assert.equal(second.input,140);assert.equal(second.last,50);assert.equal(second.context,50);assert.equal(second.contextWindow,200000);
+ assert.equal(second.total,170);assert.equal(second.input,140);assert.equal(second.last,null);assert.equal(second.context,50);assert.equal(second.contextWindow,200000);
  assert.equal(zcodeSessionTokens({input_tokens:140,output_tokens:30,total_tokens:170},second).total,170);
 });
 
@@ -206,7 +287,7 @@ test('ZCode waiting recovery stops immediately and disabling recovery prevents a
  for(const action of ['stop','disable']){
   let child,enabled=true,waiting;const ready=new Promise(resolve=>waiting=resolve);
   const launch=()=>child=processMock(({id,method,params},emit)=>{
-   emit({id,result:method==='session/usage'?usage:method==='session/read'?{projection:{}}:{}});
+   emit({id,result:method==='session/usage'?usage:method==='session/read'?{projection:{sessionId:params.sessionId,status:'idle'}}:{}});
    if(method==='session/send')emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.failed',payload:{error:{message:'Start Plan is busy'}}}});
   });
   const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_original',model:'account/GLM-5.3',prompt:'original',approve:async()=>true,ask:async()=>null,recovery:{enabled:async()=>enabled,delay:()=>action==='stop'?60000:1}},launch);
@@ -215,4 +296,128 @@ test('ZCode waiting recovery stops immediately and disabling recovery prevents a
   assert.equal((await run).exitCode,action==='stop'?0:1);
   assert.equal(child.requests.filter(row=>row.method==='session/send').length,1);
  }
+});
+
+test('ZCode stop confirms an idle native projection without waiting for a terminal notification',async t=>{
+ fixture(t);let child,stopping=false,paused=false;
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read')return emit({id,result:{projection:{sessionId:params.sessionId,status:stopping?'idle':'running',currentTurnId:'turn',target:{status:paused?'paused':'active'}}}});
+  if(method==='session/goal')paused=true;
+  if(method==='session/stop'){assert(paused);stopping=true;}
+  emit({id,result:{}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_original',model:'account/GLM-5.3',prompt:'original',approve:async()=>true,ask:async()=>null},launch,()=>{throw Error('confirmed native stop must not kill a process tree');});
+ await run.promptDispatch;await run.interrupt();assert.equal((await run).exitCode,0);
+ assert.equal(child.requests.filter(r=>r.method==='session/stop').length,1);
+ assert(!child.requests.some(r=>r.method==='session/close'));
+});
+
+test('stopping during account setup closes the pending connection and never submits a turn',async t=>{
+ fixture(t);let child,opened;const ready=new Promise(resolve=>opened=resolve);
+ const launch=()=>child=processMock(({method})=>{assert.equal(method,'provider/updateAccountConfig');opened();});
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),model:'account/GLM-5.3',prompt:'original',approve:async()=>true,ask:async()=>null},launch);
+ await ready;await run.interrupt();assert.equal((await run).exitCode,0);
+ await new Promise(resolve=>setImmediate(resolve));assert(child.stdout.writableEnded);
+ assert(!child.requests.some(r=>r.method==='session/send'||r.method==='session/create'));
+});
+
+test('shared turns reuse a session without spawning proxies and rebind approvals before every turn',async t=>{
+ const home=fixture(t),previous=process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG;
+ const cli=path.join(home,'zcode.cjs'),config=path.join(home,'bridge.json');
+ fs.writeFileSync(cli,'// Codex Mobile Control: shared ZCode entry.\nthrow Error("Must not spawn");');
+ const server=new WebSocketServer({host:'127.0.0.1',port:0});
+ await new Promise(resolve=>server.once('listening',resolve));
+ const gatewayRoot=path.resolve(import.meta.dirname,'..');
+ fs.writeFileSync(config,JSON.stringify({enabled:true,cli,proxyPath:path.join(gatewayRoot,'scripts/zcode-shared-proxy.mjs'),gatewayRoot}));
+ fs.writeFileSync(path.join(home,'endpoint.json'),JSON.stringify({url:'ws://127.0.0.1:'+server.address().port,token:'x'.repeat(64)}));
+ process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG=config;
+ const calls=[],decisions=[],sockets=[];let turns=0,evicted=false;
+ server.on('connection',socket=>{
+  const pending=new Map();let counted=false;
+  socket.on('message',data=>{
+   const row=JSON.parse(data.toString());
+   // Workspace resolution probes status on its own short-lived connection;
+   // only attach connections own sessions, so only those count as sockets.
+   if(row.type==='status'){socket.send(JSON.stringify({type:'status',pid:999,runtimes:[{cwd:home,pid:999,state:'running',clients:sockets.length,activeSessions:[],pendingInteractions:[]}]}));return;}
+   if(!counted&&row.type==='attach'){counted=true;sockets.push(socket);}
+   if(row.type==='attach'){socket.send(JSON.stringify({type:'attached',pid:999}));return;}
+   if(row.result&&pending.has(row.id)){
+    const {sessionId,turn}=pending.get(row.id);pending.delete(row.id);decisions.push(row.result.decision);
+    socket.send(JSON.stringify({method:'session/event',params:{sessionId,type:'model.streaming',payload:{kind:'text_delta',delta:'turn-'+turn}}}));
+    socket.send(JSON.stringify({method:'session/event',params:{sessionId,type:'turn.completed',payload:{response:'done'}}}));return;
+   }
+   calls.push({socket,method:row.method,params:row.params});
+   if(row.method==='session/setMode'&&evicted){evicted=false;socket.send(JSON.stringify({id:row.id,error:{code:-32004,message:'Session not resident'}}));return;}
+   const result=row.method==='session/usage'?usage:row.method==='session/read'?{projection:{sessionId:row.params.sessionId,status:'idle'}}:{};
+   socket.send(JSON.stringify({id:row.id,result}));
+   if(row.method==='session/send'){
+    const turn=++turns,id='approval-'+turn;pending.set(id,{sessionId:row.params.sessionId,turn});
+    socket.send(JSON.stringify({id,method:'interaction/requestPermission',params:{sessionId:row.params.sessionId,toolName:'fixture',input:{}}}));
+   }
+  });
+ });
+ t.after(async()=>{closeZcodeConnections();for(const socket of server.clients)socket.terminate();await new Promise(resolve=>server.close(resolve));if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG;else process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG=previous;});
+ const options={executable:{command:process.execPath,args:[cli],source:'configured'},cwd:home,session:'sess_reuse',model:'fixture/model',prompt:'test',ask:async()=>null};
+ const outputs=[];
+ for(const allow of [true,false]){
+  const run=zcodeRun({...options,approve:async()=>allow});let output='';run.stdout.on('data',data=>output+=data);
+  assert.equal((await run).exitCode,0);outputs.push(output);
+ }
+ assert.equal(sockets.length,1);assert.deepEqual(decisions,['allow','deny']);
+ assert(outputs[0].includes('turn-1'));assert(!outputs[0].includes('turn-2'));assert(outputs[1].includes('turn-2'));assert(!outputs[1].includes('turn-1'));
+ for(const method of ['provider/updateAccountConfig','session/resume','session/subscribe'])assert.equal(calls.filter(row=>row.method===method).length,1,method);
+ assert.equal(calls.filter(row=>row.method==='session/setMode').length,2,'reapply permission mode even for a warm session');
+ // A different session must have its own subscription and interactive owner.
+ const other=zcodeRun({...options,session:'sess_isolated',approve:async()=>true});other.stdout.resume();assert.equal((await other).exitCode,0);assert.equal(sockets.length,2);
+ sockets[0].terminate();await new Promise(resolve=>setTimeout(resolve,30));
+ const recovered=zcodeRun({...options,approve:async()=>true});recovered.stdout.resume();assert.equal((await recovered).exitCode,0);assert.equal(sockets.length,3);
+ const sends=calls.filter(row=>row.method==='session/send').length;
+ evicted=true;const restored=zcodeRun({...options,approve:async()=>true});restored.stdout.resume();assert.equal((await restored).exitCode,0);
+ assert.equal(sockets.length,3);assert.equal(calls.filter(row=>row.method==='session/send').length,sends+1,'resuming an evicted session must not duplicate a prompt');
+ closeZcodeConnections();await new Promise(resolve=>setTimeout(resolve,30));assert.equal(server.clients.size,0);
+});
+
+test('resume falls back to the raw thread path when the registered workspace drifted',async t=>{
+ const home=fixture(t),previous=process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG;
+ const cli=path.join(home,'zcode.cjs'),config=path.join(home,'bridge.json');
+ fs.writeFileSync(cli,'// Codex Mobile Control: shared ZCode entry.\nthrow Error("Must not spawn");');
+ const server=new WebSocketServer({host:'127.0.0.1',port:0});
+ await new Promise(resolve=>server.once('listening',resolve));
+ const gatewayRoot=path.resolve(import.meta.dirname,'..');
+ fs.writeFileSync(config,JSON.stringify({enabled:true,cli,proxyPath:path.join(gatewayRoot,'scripts/zcode-shared-proxy.mjs'),gatewayRoot}));
+ fs.writeFileSync(path.join(home,'endpoint.json'),JSON.stringify({url:'ws://127.0.0.1:'+server.address().port,token:'x'.repeat(64)}));
+ process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG=config;
+ // The runtime registered the repo root; the legacy session was created with
+ // the child launch path before workspace resolution existed. Resuming with
+ // the derived (parent) workspace must fall back to the registered child.
+ const child=path.join(home,'codex');
+ const calls=[];const resumeWorkspaces=[];
+ server.on('connection',socket=>{
+  socket.on('message',data=>{
+   const row=JSON.parse(data.toString());
+   if(row.type==='status'){socket.send(JSON.stringify({type:'status',pid:999,runtimes:[{cwd:home,pid:999,state:'running',clients:1,activeSessions:[],pendingInteractions:[]}]}));return;}
+   if(row.type==='attach'){socket.send(JSON.stringify({type:'attached',pid:999}));return;}
+   calls.push({method:row.method,params:row.params});
+   if(row.method==='session/resume'){
+    resumeWorkspaces.push(row.params?.workspace?.workspacePath);
+    if(row.params?.workspace?.workspacePath===home){socket.send(JSON.stringify({id:row.id,error:{code:-32602,message:'Request workspace is not owned by this CLI'}}));return;}
+    socket.send(JSON.stringify({id:row.id,result:{}}));return;
+   }
+   if(row.method==='session/send'){
+    socket.send(JSON.stringify({id:row.id,result:{}}));
+    socket.send(JSON.stringify({method:'session/event',params:{sessionId:row.params.sessionId,type:'turn.completed',payload:{response:'recovered'}}}));
+    return;
+   }
+   const result=row.method==='session/usage'?{inputTokens:1,outputTokens:1,totalTokens:2}:row.method==='session/read'?{projection:{sessionId:row.params.sessionId,status:'idle'}}:{};
+   socket.send(JSON.stringify({id:row.id,result}));
+  });
+ });
+ t.after(async()=>{closeZcodeConnections();for(const socket of server.clients)socket.terminate();await new Promise(resolve=>server.close(resolve));if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG;else process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG=previous;});
+ const run=zcodeRun({executable:{command:process.execPath,args:[cli],source:'configured'},cwd:child,session:'sess_legacy',model:'fixture/model',prompt:'recover',approve:async()=>true,ask:async()=>null});
+ let output='';run.stdout.on('data',data=>output+=data);
+ assert.equal((await run).exitCode,0);
+ assert(output.includes('recovered'),'the turn must complete after the fallback resume');
+ assert.deepEqual(resumeWorkspaces,[home,child],'first the derived workspace, then the registered raw path');
+ assert.equal(calls.filter(row=>row.method==='session/send').length,1,'exactly one prompt, no duplicate submission');
+ closeZcodeConnections();
 });

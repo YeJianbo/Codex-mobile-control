@@ -43,8 +43,41 @@ class NativeActivityPreparationTest {
         val prepared=prepareNativeActivityDetail(output)
         assertFalse(prepared.isChange);assertEquals("更新完成",prepared.text)
         val thought=item("reasoning.summary","检查配置",listOf(ChatEvent(type="reasoning.summary",text="**检查配置**")))
-        assertEquals("",prepareNativeActivityDetail(thought).text)
+        assertEquals("**检查配置**",prepareNativeActivityDetail(thought).text)
         val detailed=item("reasoning.summary","检查配置",listOf(ChatEvent(type="reasoning.summary",text="检查配置\n保留正文")))
-        assertEquals("保留正文",prepareNativeActivityDetail(detailed).text)
+        assertEquals("检查配置\n保留正文",prepareNativeActivityDetail(detailed).text)
+    }
+
+    @Test fun fragmentedNewlineAndHeadinglessReasoningKeepFullHeadlineAndDetail(){
+        val fragmented=nativeActivityItems(listOf(ChatEvent(type="reasoning.summary",title="The",text="The\nfull reasoning sentence stays intact.\n\nMore details."))).single()
+        val prepared=prepareNativeActivityDetail(fragmented)
+        assertEquals("The\nfull reasoning sentence stays intact.\n\nMore details.",prepared.text)
+        assertEquals("The full reasoning sentence stays intact.",nativeActivityRowHeadline(fragmented).title)
+
+        val chinese=nativeActivityItems(listOf(ChatEvent(type="reasoning.summary",text="中文单段无换行思考内容应该完整保留用于摘要和复制。"))).single()
+        assertEquals("中文单段无换行思考内容应该完整保留用于摘要和复制。",nativeActivityRowHeadline(chinese).title)
+        assertEquals("中文单段无换行思考内容应该完整保留用于摘要和复制。",prepareNativeActivityDetail(chinese).text)
+    }
+
+    @Test fun fragmentTitleFallsBackToRealOperationCountInsteadOfBecomingTheGroupSummary(){
+        val events=listOf(
+            ChatEvent(type="reasoning.summary",threadId="t",turnId="turn",itemId="thinking",eventId="r1",text="",title="precisely.",detailsDeferred=true),
+            ChatEvent(type="tool.started",threadId="t",turnId="turn",itemId="edit",eventId="a",title="edit"),
+            ChatEvent(type="tool.completed",threadId="t",turnId="turn",itemId="edit",eventId="b",status="error"),
+        )
+        val summary=nativeActivitySummary(events,false)
+        assertEquals("1 项操作",summary)
+        assertFalse(nativeReadableActivityTitle("me write it."))
+        assertFalse(nativeReadableActivityTitle("precisely."))
+        assertTrue(nativeReadableActivityTitle("The ZCode send path is being checked."))
+    }
+
+    @Test fun updateFocusReadAndRunCommandKeepReadableTargetHeadlines(){
+        val focusEv=ChatEvent(type="tool.completed",threadId="t",turnId="1",itemId="f1",toolName="update_focus",title="update_focus",detail="""{"focus":"排查展开内容消失"}""",status="ok")
+        val readEv=ChatEvent(type="tool.completed",threadId="t",turnId="1",itemId="r1",toolName="read_file",title="read_file",detail="""{"Path":"f:/code/NativeScreen.kt","StartLine":2830,"EndLine":2915}""",status="ok")
+        val cmdEv=ChatEvent(type="tool.completed",threadId="t",turnId="1",itemId="c1",toolName="run_command",title="运行 · 定位展开详情",detail="""{"CommandLine":"rg -n foo","toolSummary":"定位展开详情"}""",status="ok")
+        val items=nativeActivityItems(listOf(focusEv,readEv,cmdEv),running=true)
+        assertEquals(listOf("更新进度 · 排查展开内容消失","读取文件 · NativeScreen.kt#L2830-2915","定位展开详情"),items.map{nativeActivityRowHeadline(it).title})
+        assertEquals("排查展开内容消失 · 3 项操作",nativeActivitySummary(listOf(focusEv,readEv,cmdEv),true))
     }
 }

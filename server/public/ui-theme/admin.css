@@ -1,0 +1,347 @@
+/* ============================================================================
+   redesign / admin.css — 与聊天端同一套"工作记录"语言
+   ----------------------------------------------------------------------------
+   旧版的问题（看图 + 实测）：
+   - SaaS 卡片套件：每个数字一张同圆角卡片，层级全靠卡片；
+   - 深绿色实心"英雄卡"抢走注意力，但它只是四个指标之一；
+   - 底部"默认模型 / 供应商 / 常用管理"裸文字浮在页面外，像没做完；
+   - 链接与正文同色无下划线，看不出能点。
+
+   新版：一张**工作表**。数字排成一行用竖线分隔（不再一人一张卡），
+   分节用细线，层级靠字号与位置，不靠圆角和阴影。
+   唯一彩色仍是松绿，只用于当前项与状态。
+
+   注入：后台有 CSP（style-src 'self'），必须作为同源文件加载：
+   <link rel="stylesheet" href="/redesign-admin.css">
+   ========================================================================== */
+
+:root {
+  --rd-paper: #f4f5f3;
+  --rd-surface: #ffffff;
+  --rd-ink: #191c1b;
+  --rd-muted: #5b665f;
+  --rd-faint: #6b746e;
+  --rd-line: #dcdfdb;
+  --rd-line-strong: #c5cbc6;
+  --rd-signal: #1f5f4b;
+  --rd-signal-soft: #e9efeb;
+  --rd-rail: #fbfbfa;
+  --rd-hover: #eef0ed;
+  --rd-mono: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+
+  --green: var(--rd-signal);
+  --ink: var(--rd-ink);
+  --muted: var(--rd-muted);
+  --border: var(--rd-line);
+}
+
+html, body { background: var(--rd-paper) !important; color: var(--rd-ink); }
+
+/* ------------------------------------------------------------ 左侧导航 180 */
+.sidebar {
+  width: 180px !important;
+  background: var(--rd-rail) !important;
+  border-right: 1px solid var(--rd-line);
+  padding: 0 0 10px !important;
+}
+.brand {
+  min-height: 48px; padding: 0 14px !important;
+  border-bottom: 1px solid var(--rd-line);
+}
+.brand, .brand span { color: var(--rd-ink) !important; }
+html body .brand-symbol, html body .brand-symbol span, html body .brand-symbol * { color: #fff !important; fill: currentColor; }
+
+.nav-caption {
+  padding: 14px 14px 4px !important;
+  font-size: 11.5px !important;
+  font-weight: 600;
+  color: var(--rd-muted) !important;
+  letter-spacing: .01em;
+}
+.sidebar-nav { padding: 0 8px !important; gap: 1px !important; }
+.sidebar-nav a {
+  height: 34px !important;
+  padding: 0 8px 0 9px !important;
+  border-radius: 4px !important;
+  border-left: 2px solid transparent;
+  font-size: 13.5px !important;
+  font-weight: 450 !important;
+  color: var(--rd-muted) !important;
+  gap: 10px !important;
+}
+.sidebar-nav a svg { width: 16px; height: 16px; opacity: .85; }
+.sidebar-nav a:hover { background: var(--rd-hover) !important; color: var(--rd-ink) !important; }
+.sidebar-nav a.current {
+  background: var(--rd-signal-soft) !important;
+  border-left-color: var(--rd-signal);
+  color: var(--rd-ink) !important;
+  font-weight: 600 !important;
+}
+.sidebar-nav a.current svg { color: var(--rd-signal); opacity: 1; }
+
+.sidebar-bottom span, .sidebar-bottom small, .sidebar-bottom em { color: var(--rd-muted) !important; }
+.sidebar-bottom {
+  border-top: 1px solid var(--rd-line);
+  padding: 10px 14px 0 !important;
+  font-size: 11.5px !important;
+  color: var(--rd-muted) !important;
+}
+
+/* --------------------------------------------------------------- 顶栏 46 */
+.workspace header {
+  height: 46px !important;
+  background: transparent !important;
+  border-bottom: 1px solid var(--rd-line);
+  padding: 0 20px !important;
+  font-size: 12px !important;
+  color: var(--rd-muted) !important;
+  backdrop-filter: none !important;
+}
+.workspace header b { font-weight: 400; opacity: 1; margin: 0 2px; color: var(--rd-muted); }
+.workspace header .status-dot { background: var(--rd-signal) !important; }
+.top-avatar {
+  width: 24px; height: 24px;
+  background: var(--rd-signal-soft) !important; color: var(--rd-signal) !important;
+  font-size: 11px !important;
+  border-radius: 3px !important;
+}
+
+/* ------------------------------------------------------------- 主内容区 */
+main { padding: 20px 24px 40px !important; }
+
+.workbench-overview { max-width: 1080px; }
+
+/* 工作表头：标题 + 日期 + 更新时间，一条线收住 */
+.workbench-usage { border: 1px solid var(--rd-line); background: var(--rd-surface) !important; }
+.workbench-usage-heading {
+  display: flex; align-items: baseline; gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--rd-line);
+}
+.workbench-usage-heading h2 {
+  font-size: 13px !important; font-weight: 600 !important;
+  letter-spacing: .01em;
+  margin: 0;
+}
+.workbench-usage-heading > span {
+  font-family: var(--rd-mono); font-size: 11px; color: var(--rd-faint);
+}
+.workbench-update-status { margin-left: auto; }
+
+/* 四个指标：一行四格，竖线分隔，取消卡片与阴影 */
+.workbench-usage-metrics {
+  background: transparent !important;
+  display: grid !important;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 !important;
+  border-bottom: 1px solid var(--rd-line);
+}
+.workbench-usage-metrics > article {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 16px 18px !important;
+  margin: 0 !important;
+  min-height: 0;
+}
+.workbench-usage-metrics > article + article { border-left: 0 !important; padding-left: 26px !important; }
+.workbench-usage-metrics article > span {
+  display: block;
+  font-size: 11.5px !important; color: var(--rd-faint);
+  margin-bottom: 8px;
+}
+.workbench-usage-metrics article > strong {
+  display: block;
+  font-family: var(--rd-mono) !important;
+  font-size: 26px !important; font-weight: 500 !important;
+  letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--rd-ink) !important;
+  line-height: 1.15;
+}
+.workbench-usage-metrics article > small {
+  display: block; margin-top: 6px;
+  font-size: 11px !important; color: var(--rd-muted) !important;
+}
+/* 旧版那张深绿英雄卡：降级成同列指标，不抢戏 */
+.workbench-token-total {
+  background: transparent !important;
+  color: var(--rd-ink) !important;
+  border-radius: 0 !important;
+}
+/* 旧版这张卡是深绿底浅字，标签色被写死成浅绿(#cfdfd5)；底改白之后必须改回来 */
+.workbench-usage-metrics .workbench-token-total span { color: var(--rd-muted) !important; }
+.workbench-usage-metrics .workbench-token-total strong { color: var(--rd-ink) !important; }
+.workbench-token-total small { color: var(--rd-muted) !important; }
+
+/* 图表区：两块并排，顶边对齐，去掉"半成品"的空洞感 */
+.workbench-usage-charts {
+  display: grid !important;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 0 !important;
+  align-items: stretch;
+}
+.workbench-usage-charts > * { padding: 16px 18px; display: flex; flex-direction: column; background: transparent !important; }
+.workbench-usage-charts > * + * { border-left: 1px solid var(--rd-line); }
+.workbench-trend > header {
+  display: flex; align-items: baseline; justify-content: space-between;
+  margin: 0 0 12px;
+  min-height: 18px;
+}
+/* 让右侧"执行器用量"标题与左侧趋势标题顶线一致 */
+.workbench-usage-charts h3 {
+  font-size: 12px !important; font-weight: 600 !important;
+  margin: 0 0 12px; line-height: 18px; min-height: 18px;
+}
+.workbench-trend svg { width: 100%; height: 240px; display: block; }
+.workbench-trend > header {
+  display: flex; align-items: baseline; justify-content: space-between;
+  margin-bottom: 10px;
+}
+.workbench-trend > header h3 {
+  font-size: 12px !important; font-weight: 600 !important; margin: 0;
+}
+.workbench-trend > header a {
+  font-size: 11.5px; color: var(--rd-signal);
+  text-decoration: underline; text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+.workbench-usage-charts svg text {
+  font-family: var(--rd-mono) !important;
+  font-size: 10px !important;
+  fill: var(--rd-faint) !important;
+}
+
+/* 连接条：做成工作表页脚，一行三段 */
+.workbench-connection-strip {
+  display: flex !important;
+  align-items: center;
+  gap: 32px !important;
+  margin-top: 16px;
+  padding: 14px 20px !important;
+  border: 1px solid var(--rd-line) !important;
+  background: var(--rd-surface) !important;
+  border-radius: 0 !important;
+}
+.workbench-connection-strip > div { display: flex; align-items: baseline; gap: 9px; }
+.workbench-connection-strip > div span {
+  font-size: 11.5px !important; color: var(--rd-faint);
+}
+.workbench-connection-strip > div strong {
+  font-family: var(--rd-mono) !important;
+  font-size: 13px !important; font-weight: 500 !important;
+  color: var(--rd-ink) !important;
+}
+.workbench-connection-strip > nav {
+  margin-left: auto;
+  display: flex; gap: 4px;
+}
+.workbench-connection-strip > nav a {
+  padding: 5px 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--rd-muted);
+  text-decoration: none;
+}
+.workbench-connection-strip > nav a:hover {
+  background: var(--rd-signal-soft);
+  color: var(--rd-signal);
+}
+
+/* 其它页的卡片：统一降噪（面板不再像 SaaS 卡） */
+.panel {
+  background: var(--rd-surface) !important;
+  border: 1px solid var(--rd-line) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+.panel > .panel-head {
+  border-bottom: 1px solid var(--rd-line);
+  padding: 12px 16px;
+}
+.panel > .panel-head h3 { font-size: 13px !important; font-weight: 600 !important; margin: 0; }
+
+/* 正文链接：默认就有下划线（旧版 text-decoration:none） */
+main a:not([class]) {
+  color: var(--rd-signal);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+/* 主按钮：方一点、松绿实心 */
+button.button, .button {
+  border-radius: 6px !important;
+  border-color: var(--rd-signal) !important;
+  background: var(--rd-signal) !important;
+  color: #fff !important;
+  font-size: 13px !important;
+  min-height: 34px !important;
+  padding: 6px 14px !important;
+}
+button.button:hover, .button:hover { background: #184b3b !important; }
+.button.secondary {
+  background: var(--rd-surface) !important;
+  color: var(--rd-ink) !important;
+  border-color: var(--rd-line-strong) !important;
+}
+
+/* 表格：细线、表头不灰底 */
+table { border-collapse: collapse; }
+table th {
+  font-size: 11.5px !important;
+  font-weight: 600;
+  color: var(--rd-muted) !important;
+  background: transparent !important;
+  border-bottom: 1px solid var(--rd-line-strong) !important;
+  padding: 8px 10px !important;
+  text-align: left;
+}
+table td {
+  font-size: 12.5px !important;
+  border-bottom: 1px solid var(--rd-line) !important;
+  padding: 8px 10px !important;
+}
+table td:has(> .mono), table td strong { font-variant-numeric: tabular-nums; }
+
+/* --------------------------------------------------------------- 移动端 */
+@media (max-width: 760px) {
+  .sidebar {
+    width: 100% !important;
+    height: auto !important;
+    position: static !important;
+    border-right: 0;
+    border-bottom: 1px solid var(--rd-line);
+  }
+  .sidebar-nav {
+    display: flex; gap: 0 !important;
+    overflow-x: auto;
+    border-top: 1px solid var(--rd-line);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+            mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  }
+  .sidebar-nav a {
+    border-left: 0 !important;
+    border-bottom: 2px solid transparent;
+    border-radius: 0 !important;
+    padding: 0 12px !important;
+    white-space: nowrap;
+  }
+  .sidebar-nav a.current {
+    border-bottom-color: var(--rd-signal);
+    background: transparent !important;
+  }
+  .workspace { margin-left: 0 !important; }
+  main { padding: 12px 12px 32px !important; }
+  .workbench-usage-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .workbench-usage-metrics > article:nth-child(3) { border-left: 0 !important; }
+  .workbench-usage-charts { grid-template-columns: 1fr; }
+  .workbench-usage-charts > * + * { border-left: 0; border-top: 1px solid var(--rd-line); }
+  .workbench-connection-strip { flex-wrap: wrap; gap: 12px !important; }
+  .workbench-connection-strip > nav { margin-left: 0; width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}

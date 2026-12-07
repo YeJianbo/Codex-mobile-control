@@ -37,6 +37,18 @@ internal fun nativeOutputName(path:String):String {
 internal fun nativeLocalFilePath(path:String)=path.replace(Regex("^file://",RegexOption.IGNORE_CASE),"").replace('\\','/').removePrefix("//?/").replace(Regex("^/([a-zA-Z]:/)"),"$1")
 internal fun nativeOutputLinkPath(href:String)=nativeLocalFilePath(Uri.decode(nativeLocalFilePath(href).substringBefore('?').substringBefore('#'))).replace(Regex(":\\d+(?::\\d+)?$"),"")
 internal fun nativeFilePathHref(path:String)=Uri.encode(nativeLocalFilePath(path),"/")
+private val nativeMarkdownWindowsLink=Regex("""\]\(\s*(?:<([^>\n]+)>|([^)\n]+?))\s*\)""")
+private val nativeMarkdownEscape=Regex("""\\([!"#$%&'()*+,\-./:;<=>?@\[\]^_`{|}~])""")
+internal fun nativeMarkdownWindowsLinkRepairs(text:String):Map<String,String>{
+    val repairs=linkedMapOf<String,String>()
+    for(match in nativeMarkdownWindowsLink.findAll(text)){
+        val raw=(match.groups[1]?.value?:match.groups[2]?.value?:continue).trim()
+        if(!Regex("""^[A-Za-z]:\\""").containsMatchIn(raw))continue
+        val broken=nativeMarkdownEscape.replace(raw,"$1")
+        if(broken!=raw)repairs[broken]=raw.replace('\\','/')
+    }
+    return repairs
+}
 internal fun nativeOutputLinkName(href:String)=nativeOutputName(nativeOutputLinkPath(href))
 internal fun nativeOutputMime(name:String):String {
     val file=nativeOutputName(name)

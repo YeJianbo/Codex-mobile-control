@@ -26,17 +26,28 @@ class HiddenConsoleLauncher {
   b.Append('\\',slashes*2);b.Append('"');return b.ToString();
  }
  static int Main(string[] args) {
+#if PI_NODE_LAUNCHER
+  var node=Environment.GetEnvironmentVariable("CODEX_MOBILE_CONTROL_PI_NODE");
+  if(String.IsNullOrEmpty(node)){Console.Error.WriteLine("Missing Pi Node executable");return 2;}
+  var nodeArgs=new string[args.Length+1];nodeArgs[0]=node;Array.Copy(args,0,nodeArgs,1,args.Length);args=nodeArgs;
+  bool background=false;
+#else
+  bool background=args.Length>0&&args[0]=="--background";
+  if(background){var rest=new string[args.Length-1];Array.Copy(args,1,rest,0,rest.Length);args=rest;}
+#endif
   if(args.Length==0){Console.Error.WriteLine("Missing executable");return 2;}
-  IntPtr job=CreateJobObject(IntPtr.Zero,null);
+  // Independent services must survive the launching gateway going away. Task
+  // wrappers retain the job so cancelling a task still kills its descendants.
+  IntPtr job=background?IntPtr.Zero:CreateJobObject(IntPtr.Zero,null);
   var limits=new EXTENDED_LIMIT();limits.basic.flags=0x2000;
-  if(job==IntPtr.Zero||!SetInformationJobObject(job,9,ref limits,(uint)Marshal.SizeOf(typeof(EXTENDED_LIMIT)))){Console.Error.WriteLine("Cannot create process job: "+Marshal.GetLastWin32Error());if(job!=IntPtr.Zero)CloseHandle(job);return 1;}
+  if(!background&&(job==IntPtr.Zero||!SetInformationJobObject(job,9,ref limits,(uint)Marshal.SizeOf(typeof(EXTENDED_LIMIT))))){Console.Error.WriteLine("Cannot create process job: "+Marshal.GetLastWin32Error());if(job!=IntPtr.Zero)CloseHandle(job);return 1;}
   var si=new STARTUPINFO();si.cb=Marshal.SizeOf(typeof(STARTUPINFO));si.flags=0x101;si.showWindow=0;
   si.stdin=GetStdHandle(-10);si.stdout=GetStdHandle(-11);si.stderr=GetStdHandle(-12);
   foreach(var h in new[]{si.stdin,si.stdout,si.stderr})if(h!=IntPtr.Zero&&h!=new IntPtr(-1))SetHandleInformation(h,1,1);
   var command=new StringBuilder();foreach(var arg in args){if(command.Length>0)command.Append(' ');command.Append(Quote(arg));}
   PROCESS_INFORMATION pi;
   if(!CreateProcess(args[0],command,IntPtr.Zero,IntPtr.Zero,true,0x14,IntPtr.Zero,null,ref si,out pi)){Console.Error.WriteLine("CreateProcess failed: "+Marshal.GetLastWin32Error());CloseHandle(job);return 1;}
-  if(!AssignProcessToJobObject(job,pi.process)||ResumeThread(pi.thread)==0xffffffff){Console.Error.WriteLine("Cannot start process job: "+Marshal.GetLastWin32Error());TerminateProcess(pi.process,1);CloseHandle(pi.thread);CloseHandle(pi.process);CloseHandle(job);return 1;}
+  if((!background&&!AssignProcessToJobObject(job,pi.process))||ResumeThread(pi.thread)==0xffffffff){Console.Error.WriteLine("Cannot start process job: "+Marshal.GetLastWin32Error());TerminateProcess(pi.process,1);CloseHandle(pi.thread);CloseHandle(pi.process);if(job!=IntPtr.Zero)CloseHandle(job);return 1;}
   CloseHandle(pi.thread);WaitForSingleObject(pi.process,0xffffffff);uint code;GetExitCodeProcess(pi.process,out code);CloseHandle(pi.process);CloseHandle(job);return unchecked((int)code);
  }
 }

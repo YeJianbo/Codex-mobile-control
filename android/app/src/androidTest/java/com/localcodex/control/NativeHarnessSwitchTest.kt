@@ -10,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import okhttp3.*
 import okhttp3.mockwebserver.*
+import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.*
@@ -40,7 +41,7 @@ class NativeHarnessSwitchTest {
                     override fun onMessage(socket:WebSocket,text:String){commands.add(JSONObject(text))}
                     override fun onClosing(socket:WebSocket,code:Int,reason:String){socket.close(code,reason)}
                 })
-                "/api/models"->json("""{"models":[{"model":"gpt-6.1-sol","displayName":"Sol"},{"model":"antigravity::default","displayName":"Antigravity"}],"backends":[{"agent":"codex","available":true},{"agent":"antigravity","available":true}]}""")
+                "/api/models"->json("""{"models":[{"model":"gpt-6.1-sol","displayName":"Sol"},{"model":"antigravity::default","displayName":"Antigravity"}],"backends":[{"agent":"codex","available":true},{"agent":"antigravity","available":false,"reason":"模型目录读取超时"}]}""")
                 "/api/sidebar"->json("""{"projects":[],"allowedProjects":[]}""")
                 "/api/threads"->{
                     if(request.requestUrl!!.queryParameter("agent")=="antigravity"){
@@ -69,7 +70,7 @@ class NativeHarnessSwitchTest {
             ui.onNodeWithContentDescription("切换助手").performTouchInput{click()}
             Assert.assertTrue("切换时原消息仍在等待回执",vm.state.sending)
             ui.onNodeWithText("Antigravity").performTouchInput{click()}
-            Assert.assertEquals("等待旧回执时仍应立即切换","antigravity",vm.state.harness)
+            Assert.assertEquals("等待旧回执且模型目录超时时仍应立即切换","antigravity",vm.state.harness)
             Assert.assertTrue("新助手不应继承旧会话或消息",vm.state.threadId.isBlank()&&vm.state.draft.isBlank())
             ui.waitUntil(10000){agyLists.get()>0}
             val sent=commands.single{it.optString("text")=="仅发给原会话"}
@@ -130,8 +131,8 @@ class NativeHarnessSwitchTest {
             screenshot(app,"harness-302-menu.png")
             ui.onNodeWithText("Hermes").performClick()
             ui.waitUntil(10000){vm.state.harness=="hermes"}
-            ui.onNodeWithText("默认模型").performClick()
-            ui.onNode(hasText("默认模型") and hasAnyAncestor(hasTestTag("modelControls"))).performClick()
+            ui.onNodeWithText("默认").performClick()
+            ui.onNode(hasText("默认") and hasAnyAncestor(hasTestTag("modelControls"))).performClick()
             ui.onNodeWithText("6.1 Sol").assertIsDisplayed()
             ui.onNodeWithText("6 Astra").assertIsDisplayed()
             screenshot(app,"harness-303-models.png")
@@ -151,8 +152,8 @@ class NativeHarnessSwitchTest {
             ui.onNodeWithContentDescription("切换助手").performClick()
             ui.onNodeWithText("DeepSeek Harness").performClick()
             ui.waitUntil(10000){vm.state.harness=="deepseek"}
-            ui.onNodeWithText("默认模型").performClick()
-            ui.onNode(hasText("默认模型") and hasAnyAncestor(hasTestTag("modelControls"))).performClick()
+            ui.onNodeWithText("默认").performClick()
+            ui.onNode(hasText("默认") and hasAnyAncestor(hasTestTag("modelControls"))).performClick()
             ui.onNodeWithText("ecnu-max").assertIsDisplayed().performClick()
             Assert.assertEquals(custom,vm.state.model)
             androidx.test.espresso.Espresso.pressBack()
@@ -167,8 +168,77 @@ class NativeHarnessSwitchTest {
             screenshot(app,"harness-302-connection.png")
         }finally{ui.runOnUiThread{vm.disconnect()};server.shutdown()}
     }
+    // Composer-chip fixture: boots NativeApp against a MockWebServer declaring one model
+    // with the gateway's real tier list, then selects it directly on the view model.
+    private fun chipCatalog(harness:String,model:String,displayName:String)=JSONObject()
+        .put("models",JSONArray().put(JSONObject()
+            .put("model",model).put("displayName",displayName).put("harness",harness)
+            .put("defaultReasoningEffort","high")
+            .put("supportedReasoningEfforts",JSONArray(listOf("off","low","high","max").map{JSONObject().put("reasoningEffort",it)}))))
+        .put("backends",JSONArray().put(JSONObject().put("agent",harness).put("available",true)))
+    private fun chipDispatcher(catalog:JSONObject)=object:okhttp3.mockwebserver.Dispatcher(){override fun dispatch(request:RecordedRequest):MockResponse{
+        fun json(value:Any)=MockResponse().setHeader("Content-Type","application/json").setBody(value.toString())
+        return when(request.requestUrl!!.encodedPath){
+            "/health"->json("""{"ok":true,"protocolVersion":1,"minAndroidProtocolVersion":1}""")
+            "/ws"->MockResponse().withWebSocketUpgrade(object:WebSocketListener(){override fun onOpen(socket:WebSocket,response:Response){socket.send("""{"type":"connected"}""")};override fun onClosing(socket:WebSocket,code:Int,reason:String){socket.close(code,reason)}})
+            "/api/models"->json(catalog)
+            "/api/projects"->json("""{"projects":[]}""")
+            "/api/sidebar"->json("""{"projects":[],"allowedProjects":[]}""")
+            "/api/threads"->json("""{"threads":[]}""")
+            else->json("{}")
+        }
+    }}
+    @Test fun piComposerChipShowsEffortBadge(){
+        val app=ApplicationProvider.getApplicationContext<Application>()
+        check(app.packageName.endsWith(".remotecheck"))
+        app.getSharedPreferences("native",0).edit().clear().commit()
+        app.getSharedPreferences("connection",0).edit().clear().commit()
+        app.getSharedPreferences("native",0).edit().putString("harness","pi").commit()
+        val server=MockWebServer()
+        server.dispatcher=chipDispatcher(chipCatalog("pi","pi::ecnu/ecnu-max","Pi · ecnu / ecnu-max"))
+        server.start()
+        val address=server.url("/").toString().trimEnd('/')
+        val vm=NativeViewModel(app)
+        try{
+            ui.setContent{NativeApp(vm)}
+            ui.runOnUiThread{vm.connect(address,"fixture")}
+            ui.waitUntil(10000){vm.state.connected&&vm.state.models.size==1}
+            ui.runOnUiThread{vm.chooseModel("pi::ecnu/ecnu-max");vm.effort("max")}
+            ui.waitUntil(5000){vm.state.effort=="max"&&vm.state.model=="pi::ecnu/ecnu-max"}
+            ui.onNodeWithText("max").assertIsDisplayed()
+            screenshot(app,"pi-chip-badge-max.png")
+        }finally{ui.runOnUiThread{vm.disconnect()};server.shutdown()}
+    }
+    @Test fun dshEcnuComposerChipKeepsPlainTextEffort(){
+        val app=ApplicationProvider.getApplicationContext<Application>()
+        check(app.packageName.endsWith(".remotecheck"))
+        app.getSharedPreferences("native",0).edit().clear().commit()
+        app.getSharedPreferences("connection",0).edit().clear().commit()
+        app.getSharedPreferences("native",0).edit().putString("harness","deepseek").commit()
+        val dshModel="deepseek::[\"deepseek-official\",\"ecnu-max\"]"
+        val server=MockWebServer()
+        server.dispatcher=chipDispatcher(chipCatalog("deepseek",dshModel,"DeepSeek Harness · ecnu-max"))
+        server.start()
+        val address=server.url("/").toString().trimEnd('/')
+        val vm=NativeViewModel(app)
+        try{
+            ui.setContent{NativeApp(vm)}
+            ui.runOnUiThread{vm.connect(address,"fixture")}
+            ui.waitUntil(10000){vm.state.connected&&vm.state.models.size==1}
+            ui.runOnUiThread{vm.chooseModel(dshModel)}
+            ui.waitUntil(5000){vm.state.model==dshModel&&vm.state.effort=="high"}
+            ui.onNodeWithText("高").assertDoesNotExist()
+            ui.onNode(hasText("· 高",substring=true)).assertIsDisplayed()
+            screenshot(app,"dsh-chip-effort-plain.png")
+        }finally{ui.runOnUiThread{vm.disconnect()};server.shutdown()}
+    }
     private fun screenshot(app:Application,name:String){
         val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
-        try{app.getExternalFilesDir(null)!!.resolve(name).outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)}}finally{bitmap.recycle()}
+        try{
+            val directory=InstrumentationRegistry.getArguments().getString("additionalTestOutputDir")?.let(::File)
+                ?:app.getExternalFilesDir(null)!!
+            directory.mkdirs()
+            directory.resolve(name).outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)}
+        }finally{bitmap.recycle()}
     }
 }

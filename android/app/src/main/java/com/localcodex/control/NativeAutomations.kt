@@ -34,10 +34,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 import kotlinx.coroutines.launch
+import android.app.DatePickerDialog
+import androidx.compose.ui.platform.LocalContext
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
-data class NativeAutomation(val id:String,val name:String,val prompt:String,val status:String,val kind:String,val threadId:String,val rrule:String,val nextRunAt:Long?,val lastRunAt:Long?,val threadTitle:String="",val threadPath:String="")
+data class NativeAutomation(val id:String,val name:String,val prompt:String,val status:String,val kind:String,val threadId:String,val rrule:String,val nextRunAt:Long?,val lastRunAt:Long?,val threadTitle:String="",val threadPath:String="",val harness:String="codex",val scheduler:String="native",val canPause:Boolean=true,val ended:Boolean=false,val lastError:String="",val model:String="",val effort:String="",val executionLabel:String="",val updatedAt:Long=0,val executionStatus:String="")
 fun JSONObject.toNativeAutomation()=NativeAutomation(getString("id"),optString("name"),optString("prompt"),optString("status"),optString("kind"),optString("threadId"),optString("rrule"),
-    if(isNull("nextRunAt"))null else optLong("nextRunAt").takeIf{it>0},if(isNull("lastRunAt"))null else optLong("lastRunAt").takeIf{it>0},optString("threadTitle"),optString("threadPath"))
+    if(isNull("nextRunAt"))null else optLong("nextRunAt").takeIf{it>0},if(isNull("lastRunAt"))null else optLong("lastRunAt").takeIf{it>0},optString("threadTitle"),optString("threadPath"),optString("harness","codex"),optString("scheduler","native"),optBoolean("canPause",true),optBoolean("ended"),optString("lastError"),optString("model"),optString("effort"),optJSONObject("execution")?.optString("label").orEmpty(),optLong("updatedAt"),optJSONObject("execution")?.optString("status").orEmpty())
 internal fun nativeScheduledMessage(event:ChatEvent):Pair<String,String>?{
     event.messageSource?.takeIf{it.kind=="schedule"}?.let{return it.automationId to event.text}
     if(!event.text.trim().startsWith("<heartbeat>")||!event.text.trim().endsWith("</heartbeat>"))return null
@@ -81,18 +86,20 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
 
 @Composable internal fun NativeAutomations(vm:NativeViewModel,onClose:()->Unit=vm::closeAutomations,threadId:String="",frame:NativeAutomationFrame=automationPageFrame){
     val s=vm.state
-    NativeAutomationsContent(if(threadId.isBlank())s.automations else s.automations.filter{it.threadId==threadId},s.automationsLoading,s.connected,
+    key(s.harness){
+    NativeAutomationsContent(s.automations.filter{it.harness==s.harness&&(threadId.isBlank()||it.threadId==threadId)},s.automationsLoading,s.connected,
         s.connected,s.automationSaving,s.automationFocus,
         onClose,{vm.loadAutomations(open=false)},{id,body,done->
             vm.saveAutomation(id,body,done)
-        },error=s.automationError,title=if(threadId.isBlank())"定时任务" else "本会话定时任务",frame=frame,
-        newThreadId=threadId.ifBlank{s.threadId.takeIf{s.harness=="codex"&&!vm.isReadOnly()}.orEmpty()},threadInfo={id->s.threads.find{it.id==id}?:s.projectThreads.values.firstNotNullOfOrNull{page->page.rows.find{it.id==id}}},loadTargets=vm::automationTargets)
+        },error=s.automationError,title=nativeAgentName(s.harness)+if(threadId.isBlank())" · 定时任务" else " · 本会话定时任务",frame=frame,
+        newThreadId=threadId.ifBlank{s.threadId.takeIf{!vm.isReadOnly()&&nativeThreadAgent(it)==s.harness}.orEmpty()},threadInfo={id->s.threads.find{it.id==id}?:s.projectThreads.values.firstNotNullOfOrNull{page->page.rows.find{it.id==id}}},loadTargets=vm::automationTargets,onDelete=vm::deleteAutomation,models=(s.automationModels+s.models).distinctBy{it.id},harness=s.harness,onRun=vm::runAutomationNow)
+    }
 }
 
 @Composable internal fun NativeAutomationsContent(
     tasks:List<NativeAutomation>,loading:Boolean,connected:Boolean,canCreate:Boolean,busy:Boolean,focus:String,
     onClose:()->Unit,onRefresh:()->Unit,onSave:(String?,JSONObject,()->Unit)->Unit,error:String="",title:String="定时任务",frame:NativeAutomationFrame=automationPageFrame,
-    newThreadId:String="",threadInfo:(String)->ThreadRecord?={null},loadTargets:suspend (String,Int)->Pair<List<ThreadRecord>,Boolean> = {_,_->emptyList<ThreadRecord>() to false}
+    newThreadId:String="",threadInfo:(String)->ThreadRecord?={null},loadTargets:suspend (String,Int)->Pair<List<ThreadRecord>,Boolean> = {_,_->emptyList<ThreadRecord>() to false},onDelete:((String,()->Unit)->Unit)?=null,models:List<NativeModel> = emptyList(),harness:String="codex",onRun:((NativeAutomation)->Unit)?=null
 ){
     var editing by rememberSaveable(focus){mutableStateOf(focus.ifBlank{null})}
     var creatingThreadId by rememberSaveable{mutableStateOf<String?>(null)}
@@ -121,8 +128,8 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
         if(!editor){
             Column(Modifier.padding(horizontal=4.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                 if(!connected)Text("连接电脑后可编辑与启用任务",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                else if(!canCreate)Text("打开一个可编辑的 Codex 会话后新建任务",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                DashboardTabs(listOf("all" to "全部","active" to "已启用","paused" to "已暂停"),filter,{next->
+                else if(!canCreate)Text("打开一个可编辑的会话后新建任务",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
+                DashboardTabs(listOf("all" to "全部","active" to "已启用","paused" to "已暂停","ended" to "已结束"),filter,{next->
                     if(filter!=next){filter=next;scope.launch{listState.scrollToItem(0)}}
                 })
             }
@@ -132,16 +139,16 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
             val targetId=current?.threadId?:creatingThreadId.orEmpty()
             NativeAutomationEditor(current,connected,busy,{id,body->
                 onSave(id,body){creatingThreadId=null;editing=null}
-            },Modifier.weight(1f).align(Alignment.CenterHorizontally),targetId,threadInfo(targetId),loadTargets)
+            },Modifier.weight(1f).align(Alignment.CenterHorizontally),targetId,threadInfo(targetId),loadTargets,onDelete?.let{remove->{id->remove(id){creatingThreadId=null;editing=null}}},models,harness)
         }else{
             NativeBackdropScrollMotion{31*listState.firstVisibleItemIndex+listState.firstVisibleItemScrollOffset}
-            val filtered=tasks.filter{filter=="all"||(it.status=="ACTIVE")== (filter=="active")}
+            val filtered=tasks.filter{filter=="all"||when(filter){"ended"->it.ended;"active"->it.status=="ACTIVE";else->it.status!="ACTIVE"&&!it.ended}}
             LazyVerticalGrid(columns=GridCells.Adaptive(300.dp),state=listState,modifier=Modifier.weight(1f).clipToBounds().testTag("automationList"),
                 contentPadding=nativeManagementPadding(PaddingValues(horizontal=4.dp,vertical=12.dp)),horizontalArrangement=Arrangement.spacedBy(12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                 if(!loading&&filtered.isEmpty())item(span={GridItemSpan(maxLineSpan)}){
                     Column(Modifier.fillMaxWidth().padding(vertical=48.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
                         Icon(painterResource(R.drawable.ic_lucide_clock_3),null,Modifier.size(32.dp),tint=MaterialTheme.colors.onSurface.copy(alpha=.4f))
-                        Text(if(filter=="all")"还没有定时任务" else if(filter=="active")"没有启用的任务" else "没有暂停的任务",fontSize=15.sp)
+                        Text(if(filter=="all")"还没有定时任务" else if(filter=="active")"没有启用的任务" else if(filter=="ended")"没有结束的任务" else "没有暂停的任务",fontSize=15.sp)
                         if(filter=="all")Text("安排一次定时检查，结果会留在原会话里",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
                     }
                 }
@@ -149,17 +156,22 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                         Column(Modifier.weight(1f).padding(end=10.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
                             Text(task.name,fontSize=16.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
+                            Text(nativeAgentName(task.harness)+" · "+if(task.scheduler=="gateway")"控制台调度" else "原生调度",fontSize=11.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.55f))
                             Text(ruleLabel(task.rrule),fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
                         }
-                        DashboardSwitch(task.status=="ACTIVE",{checked->onSave(task.id,JSONObject().put("status",if(checked)"ACTIVE" else "PAUSED"),{})},enabled=connected&&!busy,
+                        if(task.canPause&&!task.ended)DashboardSwitch(task.status=="ACTIVE",{checked->onSave(task.id,JSONObject().put("status",if(checked)"ACTIVE" else "PAUSED"),{})},enabled=connected&&!busy,
                             modifier=Modifier.semantics{contentDescription="${task.name}，启用定时任务"})
                     }
                     NativeAutomationTarget(task,task.threadId,threadInfo(task.threadId))
+                    if(task.model.isNotBlank())Text("执行模型 · "+(models.find{it.id==task.model}?.let{automationModelName(it)}?:task.model.substringAfterLast('/')),fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
                     Text(task.prompt,fontSize=14.sp,lineHeight=21.sp,maxLines=2,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colors.onSurface.copy(alpha=.75f))
+                    if(task.lastError.isNotBlank())Text(task.lastError,fontSize=12.sp,color=MaterialTheme.colors.error)
+                    if(task.executionLabel.isNotBlank())Text("本次执行 · "+task.executionLabel,fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.75f))
+                    if(onRun!=null)TextButton(onClick={onRun(task)},enabled=connected&&!busy&&!task.ended&&(task.threadId.isNotBlank()||task.harness=="zcode")&&task.executionStatus !in setOf("queued","started","dispatched"),modifier=Modifier.testTag("automationRun:${task.id}")){Text("立即执行")}
                     Divider(color=MaterialTheme.colors.onSurface.copy(alpha=.07f))
                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
                         Icon(painterResource(R.drawable.ic_lucide_clock_3),null,Modifier.size(14.dp),tint=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                        Text(if(task.status=="ACTIVE")"下次运行 · "+(task.nextRunAt?.let{java.text.SimpleDateFormat("M月d日 HH:mm",java.util.Locale.getDefault()).format(java.util.Date(it))}?:"等待安排") else "已暂停",
+                        Text(if(task.status=="ACTIVE")"下次运行 · "+(task.nextRunAt?.let{java.text.SimpleDateFormat("M月d日 HH:mm",java.util.Locale.getDefault()).format(java.util.Date(it))}?:"等待安排") else if(task.ended)"调度已结束" else "已暂停",
                             Modifier.weight(1f),fontSize=12.sp,lineHeight=18.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
                         Icon(painterResource(R.drawable.ic_lucide_chevron_right),null,Modifier.size(16.dp),tint=MaterialTheme.colors.onSurface.copy(alpha=.5f))
                     }
@@ -187,15 +199,27 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
         if(path.isNotBlank())SelectionContainer{Text(nativeDisplayPath(path),fontSize=12.sp,lineHeight=17.sp,maxLines=2,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colors.onSurface.copy(alpha=.6f))}
     }
 }
-@Composable private fun NativeAutomationEditor(task:NativeAutomation?,connected:Boolean,busy:Boolean,onSave:(String?,JSONObject)->Unit,modifier:Modifier=Modifier,targetId:String=task?.threadId.orEmpty(),targetThread:ThreadRecord?=null,loadTargets:suspend (String,Int)->Pair<List<ThreadRecord>,Boolean>){
+private fun automationModelName(model:NativeModel)=(model.providerName.takeIf{it.isNotBlank()}?.plus(" · ").orEmpty())+model.shortName.ifBlank{model.name}
+@Composable private fun NativeAutomationEditor(task:NativeAutomation?,connected:Boolean,busy:Boolean,onSave:(String?,JSONObject)->Unit,modifier:Modifier=Modifier,targetId:String=task?.threadId.orEmpty(),targetThread:ThreadRecord?=null,loadTargets:suspend (String,Int)->Pair<List<ThreadRecord>,Boolean>,onDelete:((String)->Unit)?=null,models:List<NativeModel> = emptyList(),harness:String="codex"){
+    var executionModel by rememberSaveable(task?.id){mutableStateOf(task?.model.orEmpty())}
+    var executionEffort by rememberSaveable(task?.id){mutableStateOf(task?.effort.orEmpty())}
+    var choosingModel by remember{mutableStateOf(false)}
+    val zcodeModels=models.filter{it.harness=="zcode"}
+    val selectedModel=zcodeModels.find{it.id==executionModel}
+    var deleting by remember{mutableStateOf(false)}
+    if(deleting&&task!=null)AlertDialog(onDismissRequest={deleting=false},title={Text("删除定时任务")},text={Text("删除“${task.name}”？"+if(task.harness=="deepseek")"该任务的执行记录也会删除。" else "")},confirmButton={TextButton(onClick={deleting=false;onDelete?.invoke(task.id)}){Text("删除")}},dismissButton={TextButton(onClick={deleting=false}){Text("取消")}})
     var name by rememberSaveable(task?.id){mutableStateOf(task?.name.orEmpty())}
     var prompt by rememberSaveable(task?.id){mutableStateOf(task?.prompt.orEmpty())}
     var changeTime by rememberSaveable(task?.id){mutableStateOf(task==null)}
     var interval by rememberSaveable(task?.id){mutableStateOf(Regex("INTERVAL=(\\d+)").find(task?.rrule.orEmpty())?.groupValues?.get(1)?:"5")}
     var frequency by rememberSaveable(task?.id){mutableStateOf(Regex("FREQ=([A-Z]+)").find(task?.rrule.orEmpty())?.groupValues?.get(1)?:"MINUTELY")}
     val originalRule=task?.rrule.orEmpty()
+    val initialOnce=runCatching{Instant.parse(originalRule.removePrefix("ONCE=")).atZone(ZoneId.systemDefault())}.getOrNull()
+    val context=LocalContext.current
+    var date by rememberSaveable(task?.id){mutableStateOf((initialOnce?.toLocalDate()?:LocalDate.now()).toString())}
     val initialDays=nativeRulePart(originalRule,"BYDAY").ifBlank{"MO"}
     var scheduleMode by rememberSaveable(task?.id){mutableStateOf(when{
+        originalRule.startsWith("ONCE=")->"once"
         frequency=="DAILY"&&interval=="1"->"daily"
         frequency=="DAILY"->"custom"
         frequency=="WEEKLY"&&interval=="1"&&initialDays=="MO,TU,WE,TH,FR"->"weekdays"
@@ -203,10 +227,10 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
         frequency=="WEEKLY"->"custom"
         else->"interval"
     })}
-    var hour by rememberSaveable(task?.id){mutableStateOf(nativeRulePart(originalRule,"BYHOUR").ifBlank{"9"})}
-    var minute by rememberSaveable(task?.id){mutableStateOf(nativeRulePart(originalRule,"BYMINUTE").ifBlank{"00"})}
+    var hour by rememberSaveable(task?.id){mutableStateOf(initialOnce?.hour?.toString()?:nativeRulePart(originalRule,"BYHOUR").ifBlank{"9"})}
+    var minute by rememberSaveable(task?.id){mutableStateOf(initialOnce?.minute?.toString()?:nativeRulePart(originalRule,"BYMINUTE").ifBlank{"00"})}
     var days by rememberSaveable(task?.id){mutableStateOf(initialDays)}
-    val scheduleBody=nativeScheduleBody(scheduleMode,frequency,interval,hour,minute,days)
+    val scheduleBody=nativeScheduleBody(scheduleMode,frequency,interval,hour,minute,days,date)
     var selectedId by rememberSaveable(task?.id){mutableStateOf(targetId)}
     var selectedTitle by rememberSaveable(task?.id){mutableStateOf("")}
     var selectedPath by rememberSaveable(task?.id){mutableStateOf("")}
@@ -217,7 +241,7 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
         Column(Modifier.weight(1f).clipToBounds().nativeManagementScroll(rememberScrollState()).padding(horizontal=4.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
             DashboardCard(color=MaterialTheme.colors.surface){
                 NativeAutomationTarget(task?.takeIf{selectedId==task.threadId},selectedId,if(selectedTitle.isNotBlank())ThreadRecord(selectedId,selectedPath,selectedTitle)else targetThread?.takeIf{it.id==selectedId})
-                if(task?.kind!="cron"){
+                if(task?.kind!="cron"&&(task==null||task.harness !in listOf("zcode","deepseek"))){
                     TextButton(onClick={choosing=!choosing},enabled=connected&&!busy){Text(if(choosing)"收起会话列表" else if(selectedId.isBlank())"指定执行会话" else "更换执行会话")}
                     if(choosing)NativeAutomationThreadPicker(connected,selectedId,loadTargets){thread->selectedId=thread.id;selectedTitle=thread.title;selectedPath=thread.projectPath;choosing=false}
                 }
@@ -227,12 +251,23 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
                 TextField(name,{name=it},label={Text("任务名称")},singleLine=true,shape=Radius.Control,colors=fieldColors,enabled=!busy,modifier=Modifier.fillMaxWidth())
                 TextField(prompt,{prompt=it},label={Text("任务指令")},placeholder={Text("希望助手定时做什么？")},shape=Radius.Control,colors=fieldColors,enabled=!busy,modifier=Modifier.fillMaxWidth().heightIn(min=150.dp,max=280.dp))
             }
+            if(harness=="zcode")DashboardCard(color=MaterialTheme.colors.surface){
+                DashboardHeading("执行模型")
+                Box(Modifier.fillMaxWidth()){
+                    OutlinedButton(onClick={choosingModel=true},enabled=connected&&!busy,modifier=Modifier.fillMaxWidth(),shape=Radius.Control){Text(selectedModel?.let{automationModelName(it)}?:executionModel.takeIf{it.isNotBlank()}?.substringAfterLast('/')?:"使用会话模型",maxLines=2,overflow=TextOverflow.Ellipsis)}
+                    DropdownMenu(expanded=choosingModel,onDismissRequest={choosingModel=false},modifier=Modifier.heightIn(max=360.dp)){
+                        if(task==null)DropdownMenuItem(onClick={executionModel="";executionEffort="";choosingModel=false}){Text("使用会话模型")}
+                        zcodeModels.forEach{model->DropdownMenuItem(onClick={executionModel=model.id;executionEffort=model.defaultEffort;choosingModel=false}){Text(automationModelName(model),maxLines=2,overflow=TextOverflow.Ellipsis)}}
+                    }
+                }
+                if(selectedModel?.efforts?.isNotEmpty()==true)EffortSlider(selectedModel.efforts,executionEffort,{executionEffort=it},compact=true,model=selectedModel)
+            }
             DashboardCard(color=MaterialTheme.colors.surface){
                 DashboardHeading("运行时间"){
                     if(task!=null)DashboardSwitch(changeTime,{changeTime=it},enabled=!busy,modifier=Modifier.semantics{contentDescription="修改运行时间"})
                 }
                 if(changeTime){
-                    listOf("interval" to "间隔","daily" to "每天","weekdays" to "工作日","weekly" to "每周","custom" to "自定义").chunked(3).forEach{row->
+                    listOf("once" to "仅一次","interval" to "间隔","daily" to "每天","weekdays" to "工作日","weekly" to "每周","custom" to "自定义").chunked(3).forEach{row->
                         Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
                             row.forEach{(mode,label)->OutlinedButton(onClick={
                                 scheduleMode=mode
@@ -249,7 +284,14 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
                         DashboardTabs(if(scheduleMode=="interval")listOf("MINUTELY" to "分钟","HOURLY" to "小时") else listOf("DAILY" to "天","WEEKLY" to "周"),frequency,{frequency=it},enabled=!busy)
                     }
                     if(scheduleMode!="interval"){
+                        if(scheduleMode=="once"){
+                            OutlinedButton(onClick={
+                                val selected=LocalDate.parse(date)
+                                DatePickerDialog(context,{_,year,month,day->date=LocalDate.of(year,month+1,day).toString()},selected.year,selected.monthValue-1,selected.dayOfMonth).apply{datePicker.minDate=System.currentTimeMillis();show()}
+                            },enabled=!busy,modifier=Modifier.fillMaxWidth(),shape=Radius.Control){Text("执行日期 · $date")}
+                        }
                         NativeClockFields("运行时间",hour,minute,{hour=it},{minute=it},!busy)
+                        if(scheduleMode=="once"&&scheduleBody==null)Text("请选择未来的日期和时间",fontSize=12.sp,color=MaterialTheme.colors.error)
                         if(scheduleMode=="weekly"||(scheduleMode=="custom"&&frequency=="WEEKLY")){
                             Text("运行星期 · 可多选",fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
                             nativeWeekdays.chunked(4).forEach{row->Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
@@ -260,17 +302,19 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
                                 if(row.size<4)Spacer(Modifier.weight((4-row.size).toFloat()))
                             }}
                         }
-                        Text("按电脑时区运行",fontSize=11.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.55f))
+                        Text(if(scheduleMode=="once")"按手机时区 ${ZoneId.systemDefault().id} 运行" else "按电脑时区运行",fontSize=11.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.55f))
                     }
                 }else Text(ruleLabel(task?.rrule.orEmpty()),fontSize=14.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
             }
         }
+        if(task!=null&&onDelete!=null)TextButton(onClick={deleting=true},enabled=connected&&!busy,modifier=Modifier.fillMaxWidth()){Text("删除任务",color=MaterialTheme.colors.error)}
         DashboardAction(if(busy)"正在保存…" else "保存任务",{
             val body=JSONObject().put("name",name.trim()).put("prompt",prompt.trim())
+            if(harness=="zcode"&&executionModel.isNotBlank())body.put("model",executionModel).put("effort",executionEffort)
             if(task==null||selectedId!=task.threadId)body.put("threadId",selectedId)
             if(changeTime)body.put("schedule",scheduleBody)
             onSave(task?.id,body)
-        },Modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=12.dp),enabled=connected&&!busy&&(selectedId.isNotBlank()||task?.kind=="cron")&&name.isNotBlank()&&prompt.isNotBlank()&&(!changeTime||scheduleBody!=null),primary=true)
+        },Modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=12.dp),enabled=connected&&!busy&&task?.ended!=true&&(selectedId.isNotBlank()||task?.kind=="cron")&&name.isNotBlank()&&prompt.isNotBlank()&&(!changeTime||scheduleBody!=null),primary=true)
     }
 }
 
@@ -300,7 +344,7 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
                     Text(nativeDisplayThreadTitle(thread.title),fontSize=14.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
                     if(thread.projectPath.isNotBlank())Text(nativeDisplayPath(thread.projectPath),fontSize=11.sp,maxLines=2,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colors.onSurface.copy(alpha=.6f))
-                    Text(thread.id,fontSize=10.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colors.onSurface.copy(alpha=.5f))
+                    Text(nativeAgentName(nativeThreadAgent(thread)),fontSize=10.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colors.onSurface.copy(alpha=.5f))
                 }
                 if(thread.id==selectedId)Icon(painterResource(R.drawable.ic_lucide_check),"已选择",Modifier.padding(start=8.dp).size(18.dp),tint=MaterialTheme.colors.primary)
             }

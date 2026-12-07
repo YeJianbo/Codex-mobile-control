@@ -29,5 +29,20 @@ test('a rejected event leaves neither history nor replay and can be retried',asy
   assert.equal(store.events.length,2);
   await store.appendEvent({type:'message.delta',threadId:'codex-fixture',eventId:'after-reopen',text:'still writable'});
   assert.equal(store.events.at(-1).eventId,'after-reopen');
+  const db=store.db,exec=db.exec.bind(db);let commits=0;
+  db.exec=sql=>{if(sql==='COMMIT')commits++;return exec(sql);};
+  const burst=Array.from({length:64},(_,index)=>({type:'message.delta',threadId:'codex-burst',eventId:`burst-${index}`,text:`${index}|`}));
+  await Promise.all(burst.map(event=>store.appendEvent(event)));
+  assert.equal(commits,1,'a burst shares one durable commit');
+  assert.deepEqual(store.eventsForThread('codex-burst').map(event=>event.eventId),burst.map(event=>event.eventId));
+  inspect.exec("CREATE TRIGGER reject_batch BEFORE INSERT ON events WHEN json_extract(NEW.payload,'$.eventId')='batch-bad' BEGIN SELECT RAISE(ABORT,'batch failure'); END");
+  const batch=await Promise.allSettled(['batch-first','batch-bad','batch-last'].map(eventId=>store.appendEvent({type:'message.delta',threadId:'codex-rollback',eventId,text:'rollback'})));
+  assert(batch.every(result=>result.status==='rejected'));
+  assert.deepEqual(store.eventsForThread('codex-rollback'),[]);
+  assert(!store.events.some(event=>event.threadId==='codex-rollback'));
+  inspect.exec('DROP TRIGGER reject_batch');
+  const tail=store.appendEvent({type:'message.delta',threadId:'codex-burst',eventId:'shutdown-tail',text:'end'});
+  store.close();await tail;await store.load();
+  assert.equal(store.eventsForThread('codex-burst').at(-1).eventId,'shutdown-tail');
  }finally{inspect?.close();store.close();assert(home.startsWith(root+path.sep));await fs.rm(home,{recursive:true,force:true})}
 });

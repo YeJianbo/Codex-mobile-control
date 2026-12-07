@@ -1,6 +1,7 @@
 const weekdays=[['MO','一'],['TU','二'],['WE','三'],['TH','四'],['FR','五'],['SA','六'],['SU','日']];
 const part=(rule,key)=>rule.replace(/^RRULE:/,'').split(';').find(value=>value.startsWith(key+'='))?.slice(key.length+1)||'';
 export function automationRuleLabel(rule){
+  if(rule.startsWith('ONCE=')){const at=new Date(rule.slice(5));return Number.isFinite(at.getTime())?'仅一次 · '+at.toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}):'请选择日期和时间';}
   const frequency=part(rule,'FREQ'),interval=Number(part(rule,'INTERVAL'))||1;
   if(['MINUTELY','HOURLY'].includes(frequency)&&!rule.includes('BY'))return `每 ${interval} ${frequency==='MINUTELY'?'分钟':'小时'}`;
   const hour=part(rule,'BYHOUR'),minute=part(rule,'BYMINUTE'),days=part(rule,'BYDAY').split(',');
@@ -14,11 +15,15 @@ export function automationRuleLabel(rule){
 /** Calendar rules use the desktop scheduler's local timezone; intervals remain elapsed time. */
 export function automationScheduleEditor(el,button,rule='',timeZone='电脑时区'){
   const root=el('div','automation-schedule'),presets=el('div','segmented'),units=el('div','segmented'),dayButtons=el('div','segmented automation-weekdays');
-  const interval=el('input'),time=el('input'),details=el('div','automation-interval');
+  const interval=el('input'),time=el('input'),date=el('input'),details=el('div','automation-interval'),zoneLabel=el('small','muted');
   let frequency=part(rule,'FREQ')||'MINUTELY',selectedDays=new Set((part(rule,'BYDAY')||'MO').split(','));
   interval.type='number';interval.min='1';interval.max='10080';interval.value=part(rule,'INTERVAL')||'5';interval.setAttribute('aria-label','每隔');
   time.type='time';time.value=(part(rule,'BYHOUR')||'09').padStart(2,'0')+':'+(part(rule,'BYMINUTE')||'00').padStart(2,'0');time.setAttribute('aria-label','运行时间');
+  date.type='datetime-local';date.setAttribute('aria-label','执行日期和时间');
+  const initial=rule.startsWith('ONCE=')?new Date(rule.slice(5)):new Date(Date.now()+3600000);
+  if(Number.isFinite(initial.getTime()))date.value=new Date(initial.getTime()-initial.getTimezoneOffset()*60000).toISOString().slice(0,16);
   let mode=['DAILY','WEEKLY'].includes(frequency)?Number(interval.value)>1?'custom':frequency==='DAILY'?'daily':selectedDays.size===5&&weekdays.slice(0,5).every(([day])=>selectedDays.has(day))?'weekdays':'weekly':'interval';
+  if(rule.startsWith('ONCE='))mode='once';
   const group=(node,options,selected,select)=>{
     node.replaceChildren();
     for(const [value,label] of options){
@@ -26,17 +31,23 @@ export function automationScheduleEditor(el,button,rule='',timeZone='电脑时�
     }
   };
   const render=()=>{
-    group(presets,[['interval','间隔'],['daily','每天'],['weekdays','工作日'],['weekly','每周'],['custom','自定义']],value=>mode===value,value=>{
+    group(presets,[['once','仅一次'],['interval','间隔'],['daily','每天'],['weekdays','工作日'],['weekly','每周'],['custom','自定义']],value=>mode===value,value=>{
       mode=value;if(mode==='interval'&&!['MINUTELY','HOURLY'].includes(frequency))frequency='HOURLY';
       if(mode==='custom'&&!['DAILY','WEEKLY'].includes(frequency))frequency='WEEKLY';render();
     });
-    const variable=mode==='interval'||mode==='custom';interval.hidden=units.hidden=!variable;time.hidden=mode==='interval';
+    const variable=mode==='interval'||mode==='custom';interval.hidden=units.hidden=!variable;time.hidden=mode==='interval'||mode==='once';date.hidden=mode!=='once';
+    zoneLabel.textContent='按 '+(mode==='once'?Intl.DateTimeFormat().resolvedOptions().timeZone:timeZone)+' 运行';
     group(units,mode==='interval'?[['MINUTELY','分钟'],['HOURLY','小时']]:[['DAILY','天'],['WEEKLY','周']],value=>frequency===value,value=>{frequency=value;render();});
     dayButtons.hidden=!(mode==='weekly'||mode==='custom'&&frequency==='WEEKLY');
     group(dayButtons,weekdays.map(([day,name])=>[day,'周'+name]),day=>selectedDays.has(day),day=>{if(selectedDays.has(day))selectedDays.delete(day);else selectedDays.add(day);render();});
   };
-  details.append(interval,units,time);root.append(presets,details,dayButtons,el('small','muted','按 '+timeZone+' 运行'));render();
+  details.append(interval,units,time,date);root.append(presets,details,dayButtons,zoneLabel);render();
   return {element:root,value(){
+    if(mode==='once'){
+      const at=new Date(date.value).getTime();
+      if(!Number.isFinite(at)||at<=Date.now())throw Error('请选择未来的日期和时间');
+      return {frequency:'ONCE',interval:1,at};
+    }
     const calendar=mode!=='interval',count=mode==='interval'||mode==='custom'?Number(interval.value):1;
     if(!Number.isInteger(count)||count<1||count>10080)throw Error('间隔需要为 1–10080');
     const value={frequency:mode==='daily'?'DAILY':['weekly','weekdays'].includes(mode)?'WEEKLY':frequency,interval:count};

@@ -20,13 +20,17 @@ function Read-Installation {
     $info=Get-Content -LiteralPath (Join-Path $root 'installation.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $env:CODEX_HOME=$info.codexHome
     $env:CODEX_MOBILE_CONTROL_HOME=$info.dataDirectory
-    $env:LOCAL_CONSOLE_PORT=[string]$info.consolePort
+    $env:LOCAL_RELAY_PORT=$(if($info.relayPort){[string]$info.relayPort}else{[string]$info.consolePort})
+    $env:LOCAL_CONSOLE_UI_PORT=$(if($info.consoleUiPort){[string]$info.consoleUiPort}else{[string]$info.consolePort})
     if($info.cloudflaredPath){$env:CLOUDFLARED_PATH=$info.cloudflaredPath}
     $env:PATH=(Join-Path $root 'runtime')+';'+$env:PATH
-    return @{ Root=$root; Info=$info; Node=(Join-Path $root 'runtime\node.exe') }
+    return @{
+        Root=$root; Info=$info; Node=(Join-Path $root 'runtime\node.exe')
+        Launcher=(Join-Path $root 'gateway\dist\services\hidden-console-launcher.exe')
+    }
 }
 function Get-OwnedProcesses($installation) {
     $root=$installation.Root
-    $paths=@((Join-Path $root 'installer\guard.mjs'),(Join-Path $root 'src\supervisor.mjs'),(Join-Path $root 'src\server.mjs'),(Join-Path $root 'gateway\dist\index.js'),(Join-Path $root 'gateway\scripts\public-entry.mjs'))
+    $paths=@((Join-Path $root 'installer\guard.mjs'),(Join-Path $root 'src\supervisor.mjs'),(Join-Path $root 'src\server.mjs'),(Join-Path $root 'src\relay-server.mjs'),(Join-Path $root 'gateway\dist\index.js'),(Join-Path $root 'gateway\scripts\public-entry.mjs'))
     @(Get-CimInstance Win32_Process -Filter "name = 'node.exe'" | Where-Object { $line=$_.CommandLine; @($paths | Where-Object { $line -and $line.Contains($_) }).Count -gt 0 })
 }

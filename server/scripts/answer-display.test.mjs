@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {visibleAnswerText,conversationBlocks} from '../public/console-core.js';
 
-const reference='<oai-mem-citation>\n<citation_entries>\nMEMORY.md:596-601|note=[release workflow]\n</citation_entries>\n<rollout_ids>\n01a07e7c-8f28-7a53-9825-0152b461a685\n</rollout_ids>\n</oai-mem-citation>';
+const reference='<oai-mem-citation>\n<citation_entries>\nMEMORY.md:596-601|note=[release workflow]\n</citation_entries>\n<rollout_ids>\n018f0000-0001-7001-8000-000000000001\n</rollout_ids>\n</oai-mem-citation>';
 test('assistant prose, history and selection omit reference metadata while user text remains literal',()=>{
  const source='已更新。\n\n'+reference;
  const original=[{type:'user.message',threadId:'t',text:source},{type:'message.delta',threadId:'t',text:source}];

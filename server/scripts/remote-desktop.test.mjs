@@ -29,3 +29,20 @@ test('VNC server binds loopback and forwards a real RFB handshake through WebSoc
     client.close();await once(client,'close');
   }finally{desktop.close();for(const client of wss.clients)client.terminate();await new Promise(resolve=>wss.close(resolve));}
 });
+
+for(const mode of ['missing-pong','shutdown'])test(`desktop ${mode} releases the bridge and session`,{skip:process.platform!=='win32',timeout:15000},async()=>{
+  const desktop=new DesktopControl(150);const wss=new WebSocketServer({host:'127.0.0.1',port:0});
+  await once(wss,'listening');
+  try{
+    const session=await desktop.create('owner','127.0.0.1');
+    let serverClosed;
+    wss.on('connection',ws=>{serverClosed=once(ws,'close');desktop.attach(session.id,'owner','127.0.0.1',ws,()=>true);});
+    const client=new WebSocket(`ws://127.0.0.1:${wss.address().port}`,{autoPong:false});
+    await once(client,'message');
+    const closed=once(client,'close');
+    if(mode==='shutdown')desktop.close();
+    await closed;await serverClosed;
+    assert.equal(desktop.sessions.size,0);
+    assert.equal(wss.clients.size,0);
+  }finally{desktop.close();for(const client of wss.clients)client.terminate();await new Promise(resolve=>wss.close(resolve));}
+});

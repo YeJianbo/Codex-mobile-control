@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeEventBufferTest {
+    @Test fun reconnectSnapshotDoesNotFinishOrReplaceAnotherTurn(){
+        val first=ChatEvent(type="message.delta",threadId="t",turnId="turn:1",itemId="reply:1",text="第一轮",textComplete=true)
+        val old=ChatEvent(type="message.delta",threadId="t",turnId="turn:2",itemId="reply:2",text="旧片段")
+        val snapshot=old.copy(text="前半",textSnapshot=true,eventId="snapshot")
+        val tail=old.copy(text="后半",eventId="tail")
+        val events=listOf(ChatEvent(type="user.message",threadId="t",text="第一问"),ChatEvent(type="turn.started",threadId="t",turnId="turn:1"),first,
+            ChatEvent(type="turn.completed",threadId="t",turnId="turn:1",status="completed"),ChatEvent(type="user.message",threadId="t",text="第二问"),
+            ChatEvent(type="turn.started",threadId="t",turnId="turn:2"),old,snapshot,tail)
+        val index=NativeEventIndex()
+        assertFalse(index.messageComplete(events,"reply:2"))
+        assertEquals(listOf("第一轮","前半后半"),nativeTimeline(events,"t").filter{it.event.type=="message.delta"}.map{it.event.text})
+        val final=old.copy(text="第二轮最终",textComplete=true,eventId="final")
+        assertEquals(listOf("第一轮","第二轮最终"),nativeTimeline(events+final,"t").filter{it.event.type=="message.delta"}.map{it.event.text})
+    }
     private fun event(index:Int,type:String="message.delta")=ChatEvent(type=type,threadId="t",eventId="e:$index",itemId="reply",text="段$index🙂|")
 
     @Test fun longActiveReplyKeepsEveryFragmentAndPreviouslyPublishedSnapshots(){

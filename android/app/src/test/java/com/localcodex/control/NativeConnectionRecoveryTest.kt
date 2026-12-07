@@ -6,6 +6,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeConnectionRecoveryTest {
+    @Test fun delayedPongDuringGatewayWorkDoesNotDiscardHealthyConnection()=runBlocking {
+        val reply=CompletableDeferred<Boolean>();var sent=0
+        val responder=launch{delay(60);reply.complete(true)}
+        try{
+            assertTrue(probeNativeConnection(20,{sent++;true},reply,graceMillis=300){false})
+            assertEquals(1,sent)
+            assertFalse(probeNativeConnection(5,{true},CompletableDeferred(),graceMillis=10){false})
+        }finally{responder.cancelAndJoin()}
+    }
     @Test fun restartCancelsPendingRouteProbeBeforeItsTimeout()=runBlocking {
         val wake=Channel<Unit>(Channel.CONFLATED)
         val probing=CompletableDeferred<Unit>()
@@ -83,5 +92,15 @@ class NativeConnectionRecoveryTest {
         }
         withTimeout(2000){sent.await();check.cancelAndJoin()}
         assertFalse(recovered)
+    }
+
+    @Test fun reconnectBackoffUsesFastFirstLossAndJitteredExponentialCap() {
+        assertEquals(125L, nativeReconnectDelayMs(attempts = 1, foreground = true, firstSessionLoss = true, jitter = 0.0))
+        assertEquals(250L, nativeReconnectDelayMs(attempts = 1, foreground = true, firstSessionLoss = true, jitter = 1.0))
+        assertEquals(1000L, nativeReconnectDelayMs(attempts = 1, foreground = true, firstSessionLoss = false, jitter = 0.5))
+        assertEquals(1500L, nativeReconnectDelayMs(attempts = 2, foreground = true, firstSessionLoss = false, jitter = 0.0))
+        assertEquals(2500L, nativeReconnectDelayMs(attempts = 2, foreground = true, firstSessionLoss = false, jitter = 1.0))
+        assertEquals(30_000L, nativeReconnectDelayMs(attempts = 10, foreground = true, firstSessionLoss = false, jitter = 1.0))
+        assertEquals(300_000L, nativeReconnectDelayMs(attempts = 10, foreground = false, firstSessionLoss = false, jitter = 1.0))
     }
 }

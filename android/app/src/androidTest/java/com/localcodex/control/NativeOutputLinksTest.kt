@@ -3,10 +3,45 @@ package com.localcodex.control
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.*
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NativeOutputLinksTest {
+    @Test fun cancellingSlowDownloadClosesTheRequestAndRemovesThePartialFile()=runBlocking {
+        val server=okhttp3.mockwebserver.MockWebServer()
+        val context=androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val target=java.io.File.createTempFile("cancel-download-",".part",context.cacheDir)
+        val bytes=ByteArray(128*1024){7}
+        server.enqueue(okhttp3.mockwebserver.MockResponse().setBody(okio.Buffer().write(bytes)).throttleBody(1024,50,java.util.concurrent.TimeUnit.MILLISECONDS))
+        server.start()
+        try{
+            val progress=java.util.concurrent.CopyOnWriteArrayList<Pair<Long,Long>>()
+            val api=GatewayClient(server.url("/").toString().trimEnd('/'),"fixture")
+            val request=launch{api.nativeDownload("/file",target){done,total->progress.add(done to total)}}
+            withTimeout(5000){while(progress.none{it.first>0})delay(10)}
+            assertEquals(0L,progress.first().first);assertEquals(bytes.size.toLong(),progress.first().second)
+            request.cancelAndJoin()
+            withTimeout(5000){while(target.exists())delay(10)}
+            assertTrue(progress.last().first<bytes.size)
+        }finally{target.delete();server.shutdown()}
+    }
+    @Test fun chunkedDownloadReportsBytesWithoutInventingATotal()=runBlocking {
+        val server=okhttp3.mockwebserver.MockWebServer()
+        val context=androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val target=java.io.File.createTempFile("chunked-download-",".part",context.cacheDir)
+        val bytes=ByteArray(12*1024){3}
+        server.enqueue(okhttp3.mockwebserver.MockResponse().setChunkedBody(okio.Buffer().write(bytes),1024))
+        server.start()
+        try{
+            val progress=java.util.concurrent.CopyOnWriteArrayList<Pair<Long,Long>>()
+            val api=GatewayClient(server.url("/").toString().trimEnd('/'),"fixture")
+            withTimeout(5000){api.nativeDownload("/file",target){done,total->progress.add(done to total)}}
+            assertEquals(0L,progress.first().first);assertEquals(-1L,progress.first().second)
+            assertEquals(bytes.size.toLong(),progress.last().first);assertEquals(-1L,progress.last().second)
+            assertArrayEquals(bytes,target.readBytes())
+        }finally{target.delete();server.shutdown()}
+    }
     private fun documents()=NativeState(projects=listOf(Project("p","文档","E:/Docs",true)),projectId="p")
     @Test fun locationSuffixesDoNotBecomePartOfTheFilePath(){
         val link="file:///E:/Docs/guide.md:12:4#chapter"

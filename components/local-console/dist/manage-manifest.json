@@ -1,0 +1,170 @@
+{
+ "generatedAt": "2026-12-07T01:18:31.126Z",
+ "assets": {
+  "account-consolidate.js": {
+   "contentType": "text/javascript",
+   "sha256": "b0887e18de32353e232a20cc75a3a040ed5bb2e5c6c8c0d147adc591b7212c29",
+   "bytes": 121
+  },
+  "accounts-tiles.css": {
+   "contentType": "text/css",
+   "sha256": "33eb9cd71bebf400d8a18028ec18325af40c5cfcf26e8babe52312ffeb964d30",
+   "bytes": 18555
+  },
+  "accounts-tiles.js": {
+   "contentType": "text/javascript",
+   "sha256": "6ca602933a50dd82f48e48812f3e235d78fceca17c41849d3fc7b3a626223500",
+   "bytes": 64831
+  },
+  "app.css": {
+   "contentType": "text/css",
+   "sha256": "cfcc5516d1f30538d3f586fcb79a40b1065d14297367b5a5ef3f2f5f8fa602ac",
+   "bytes": 79299
+  },
+  "app.js": {
+   "contentType": "text/javascript",
+   "sha256": "b0fdbcb5577c9adc24a2f6b3d9a61627946dc8e866186c601c34b2f548ede020",
+   "bytes": 461465
+  },
+  "channel-auth.js": {
+   "contentType": "text/javascript",
+   "sha256": "c795bfd31ffc71cf806a953a3b2bf65f9da88006c42b764053e1289440895d67",
+   "bytes": 4151
+  },
+  "console-management-client.js": {
+   "contentType": "text/javascript",
+   "sha256": "63a04941fd57202923efd95768a647d91e296a36941da5d3435cf2b3682c81e5",
+   "bytes": 16829
+  },
+  "console-management-ui.css": {
+   "contentType": "text/css",
+   "sha256": "96a74312600f9bad11cd873f5b353c69b2ee4e2f4ed12e508d276af52b9aa892",
+   "bytes": 151937
+  },
+  "console-pages.css": {
+   "contentType": "text/css",
+   "sha256": "3c31cfee82839150d15e29747dd56c20c242254b26baa6af7b6330bd511155ba",
+   "bytes": 19549
+  },
+  "console-panels.css": {
+   "contentType": "text/css",
+   "sha256": "42f0ee8572d5c15f07658ade1f0c16f795689c71c946298af67ba5b5f3d716d6",
+   "bytes": 22674
+  },
+  "console-panels.js": {
+   "contentType": "text/javascript",
+   "sha256": "5e3fd36c8be7f719645ed97b1bba000270e9d18671c6eac2066d43213c01a855",
+   "bytes": 84545
+  },
+  "console-recovery.js": {
+   "contentType": "text/javascript",
+   "sha256": "2581a16594e4013fe4a374df055dd405970f27d5723f5b0d4ba31f12538027f9",
+   "bytes": 2217
+  },
+  "credit-history.js": {
+   "contentType": "text/javascript",
+   "sha256": "b23f9bf4c3969f3283e8be0c64cb9082a4987d666fad813e82d984136023a68b",
+   "bytes": 150
+  },
+  "endpoint-presets.js": {
+   "contentType": "text/javascript",
+   "sha256": "e0b0c784dd7e4a0e834e23b2a06c09d8d9cbf34c33ce262b157f78f190703361",
+   "bytes": 3957
+  },
+  "harness-config.js": {
+   "contentType": "text/javascript",
+   "sha256": "e2f253909cf24f99c8983f0dc2a7f5e697ada676138a0f6a535e5b67be9d1b0d",
+   "bytes": 2569
+  },
+  "harness-rail.js": {
+   "contentType": "text/javascript",
+   "sha256": "da178bdc81efe0d72b996bf05a120f6f359c36af227ddca90c889b99ac229289",
+   "bytes": 155649
+  },
+  "harness-statistics.js": {
+   "contentType": "text/javascript",
+   "sha256": "8d5091a55994e1b54e5ca36e57dea41e04ec371f4e3369c8f19a4c1d70b2f55b",
+   "bytes": 4571
+  },
+  "harness-switches.js": {
+   "contentType": "text/javascript",
+   "sha256": "a2ede007670bcf03f760c3b02a324529667b89f1f34d1ae81a941f251bb4b935",
+   "bytes": 4081
+  },
+  "harness-tiles.css": {
+   "contentType": "text/css",
+   "sha256": "b105668bc3cfd7d67a220d32c8fea93e2fd2a2177153fb63500f0f29aa20bb64",
+   "bytes": 18580
+  },
+  "harness-tiles.js": {
+   "contentType": "text/javascript",
+   "sha256": "3d3397e33a00bfd31c5a3534a298d11e403d06a102a6608a3d429e65530311ef",
+   "bytes": 9795
+  },
+  "index.html": {
+   "contentType": "text/html",
+   "sha256": "309e04ddd74a79b9ddabd1da0a450c796beb4ed7a301e10d23d78190ba961dfd",
+   "bytes": 1913
+  },
+  "management.css": {
+   "contentType": "text/css",
+   "sha256": "abbb5533edeefa369b8fa75ef911089c9841f26beec8a59b9f3647e22b2e322b",
+   "bytes": 30669
+  },
+  "provider-panel.css": {
+   "contentType": "text/css",
+   "sha256": "1f4ab1e7ee3a8cfd1287dee976bd2c6b701289a6bc15caa95a4c4f0f0ce43ddf",
+   "bytes": 15584
+  },
+  "provider-panel.js": {
+   "contentType": "text/javascript",
+   "sha256": "e16939d8a01580a4f0b04c0b9bb80ded32da3eacd73ba131ec45dff8056624af",
+   "bytes": 35926
+  },
+  "quota-warmup.js": {
+   "contentType": "text/javascript",
+   "sha256": "941acf96a18101bd6b814358f68a95a577950016f497b197968c2c79704d4756",
+   "bytes": 145
+  },
+  "relay-management.js": {
+   "contentType": "text/javascript",
+   "sha256": "ec654d42fb98c3b667ceba5368b7124717d849e6e9f658e9ef3526bd4e141755",
+   "bytes": 24557
+  },
+  "request-records.css": {
+   "contentType": "text/css",
+   "sha256": "6257dc22095c6e7e72dcdc64e3197db552b8f707de68c309e73b512dcda4f64d",
+   "bytes": 10474
+  },
+  "request-records.js": {
+   "contentType": "text/javascript",
+   "sha256": "5796867e8cb0224c5699214cddddfe4e81cb29a3bdd1c4b1893693397316c9ad",
+   "bytes": 15118
+  },
+  "shell-banner.js": {
+   "contentType": "text/javascript",
+   "sha256": "f8a0cb10973e6fe62bc3419ba2ce419c9eba68832c7c904c33fc80aabac75d2d",
+   "bytes": 4650
+  },
+  "subagent-management.css": {
+   "contentType": "text/css",
+   "sha256": "6dc6ebfa1f2cfb31eef5e312bed12b92b4c70cf1e31e3693c331810adcdc86d8",
+   "bytes": 10378
+  },
+  "subagent-management.js": {
+   "contentType": "text/javascript",
+   "sha256": "dd7ebb34899bc0b90d8ec12a8b2caff2536fbcaf07f8179c412841d66c35a644",
+   "bytes": 15140
+  },
+  "workflow-studio.css": {
+   "contentType": "text/css",
+   "sha256": "e60582676482bfaff709fec15f864c1a48c997bf55bbfe0c5a20f3afaaac59e3",
+   "bytes": 8926
+  },
+  "workflow-studio.js": {
+   "contentType": "text/javascript",
+   "sha256": "9b21a9dda2c0857e3da036328eb7cb4e7a333ae8e8ed9a3b52097d0ef29a814e",
+   "bytes": 49418
+  }
+ }
+}

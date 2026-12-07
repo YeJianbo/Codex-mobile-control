@@ -14,6 +14,9 @@ const setup=path.resolve(values.setup);
 const work=path.resolve(values['work-root']||path.join(os.tmpdir(),'cmc-release-smoke'));
 await fs.mkdir(work,{recursive:true});
 const qa=await fs.mkdtemp(path.join(work,'isolated-'));
+const windowsSystem32=path.join(process.env.WINDIR||'C:\\Windows','System32');
+const taskkill=path.join(windowsSystem32,'taskkill.exe');
+const powershell=path.join(windowsSystem32,'WindowsPowerShell','v1.0','powershell.exe');
 const installed=path.join(qa,'程序 with spaces'),codex=path.join(qa,'codex'),data=path.join(qa,'mobile-data');
 const reportFile=path.resolve(values.report||path.join(work,'installation-verification.json'));
 const report={setup:path.basename(setup),checks:[],productionChanged:false,modelCallsExecuted:false,physicalOtherMachine:false};
@@ -45,8 +48,8 @@ async function ready(url){
 }
 let request;
 try{
- const gatewayPort=await freePort(),consolePort=await freePort();
- assert.notEqual(consolePort,25819);assert.notEqual(gatewayPort,38457);
+ const gatewayPort=await freePort(),consolePort=await freePort(),relayPort=await freePort();
+ assert.notEqual(consolePort,25819);assert.notEqual(relayPort,25818);assert.notEqual(gatewayPort,38457);
  const mock=path.join(qa,'codex-mock.mjs');
  const source=await fs.readFile(path.join(root,'server/scripts/smoke-test.mjs'),'utf8');
  const startAt=source.indexOf('function mockCodexScript() {');assert(startAt>=0);
@@ -54,24 +57,30 @@ try{
  env.CODEX_MOBILE_CONTROL_CODEX_BIN=process.execPath;
  env.CODEX_MOBILE_CONTROL_CODEX_ARG_PREFIX=JSON.stringify([mock]);
  await fs.writeFile(path.join(codex,'config.toml'),'model = "release-smoke-model"\n');
- await run(setup,['/silent','-InstallDirectory',installed,'-CodexHome',codex,'-DataDirectory',data,'-GatewayPort',String(gatewayPort),'-ConsolePort',String(consolePort),'-NoAutostart','-NoStart','-SkipDesktopBridge','-NoShortcuts']);
+ await run(setup,['/silent','-InstallDirectory',installed,'-CodexHome',codex,'-DataDirectory',data,'-GatewayPort',String(gatewayPort),'-ConsolePort',String(consolePort),'-RelayPort',String(relayPort),'-NoAutostart','-NoStart','-SkipDesktopBridge','-NoShortcuts']);
  check('Actual Setup installs offline into an isolated Unicode/space directory');
  const metadata=JSON.parse(await fs.readFile(path.join(installed,'installation.json'),'utf8'));
  const release=JSON.parse(await fs.readFile(path.join(installed,'release.json'),'utf8'));
- assert.equal(metadata.gatewayVersion,release.gatewayVersion);assert.equal(metadata.consolePort,consolePort);assert.equal(metadata.dataDirectory,data);
+ assert.equal(metadata.gatewayVersion,release.gatewayVersion);assert.equal(metadata.consoleUiPort,consolePort);assert.equal(metadata.relayPort,relayPort);assert.equal(metadata.dataDirectory,data);
  report.version=release.version;report.gatewayVersion=release.gatewayVersion;
  const config=JSON.parse(await fs.readFile(path.join(data,'server.json'),'utf8'));
  assert.equal(config.port,gatewayPort);assert(config.https.enabled);assert(config.https.certPath.startsWith(data));
  check('Fresh installation creates its own HTTPS identity and configured ports');
  config.host='127.0.0.1';await fs.writeFile(path.join(data,'server.json'),JSON.stringify(config,null,2));
- env.LOCAL_CONSOLE_PORT=String(consolePort);
+ env.LOCAL_CONSOLE_UI_PORT=String(consolePort);env.LOCAL_RELAY_PORT=String(relayPort);
  const runtime=path.join(installed,'runtime/node.exe');
  const serverModule=path.join(qa,'console-entry.mjs');
  const moduleUrl=new URL('file:///'+path.join(installed,'src/server.mjs').replaceAll('\\','/')).href;
- await fs.writeFile(serverModule,`import {createServer} from ${JSON.stringify(moduleUrl)};\nconst updater={start(){},stop(){},status(){return {};}};\nconst {server}=createServer({home:process.env.CODEX_HOME,port:Number(process.env.LOCAL_CONSOLE_PORT),officialUpdater:updater});server.listen(Number(process.env.LOCAL_CONSOLE_PORT),'127.0.0.1');`);
+ await fs.writeFile(serverModule,`import {createServer} from ${JSON.stringify(moduleUrl)};\nconst updater={start(){},stop(){},status(){return {};}};\nconst {server}=createServer({home:process.env.CODEX_HOME,port:Number(process.env.LOCAL_CONSOLE_UI_PORT),relayPort:Number(process.env.LOCAL_RELAY_PORT),officialUpdater:updater});server.listen(Number(process.env.LOCAL_CONSOLE_UI_PORT),'127.0.0.1');`);
  await start(runtime,[serverModule],'console');
  await ready(`http://127.0.0.1:${consolePort}/health`);
  check('Bundled Web management service starts on the selected isolated port');
+ const relayModule=path.join(qa,'relay-entry.mjs');
+ const relayUrl=new URL('file:///'+path.join(installed,'src/relay-server.mjs').replaceAll('\\','/')).href;
+ await fs.writeFile(relayModule,`import {createRelayServer} from ${JSON.stringify(relayUrl)};\nconst {server}=createRelayServer({home:process.env.CODEX_HOME,port:Number(process.env.LOCAL_RELAY_PORT)});server.listen(Number(process.env.LOCAL_RELAY_PORT),'127.0.0.1');`);
+ await start(runtime,[relayModule],'relay');
+ await ready(`http://127.0.0.1:${relayPort}/health`);
+ check('Bundled model relay starts independently from the Web management service');
  await start(runtime,[path.join(installed,'gateway/dist/index.js')],'gateway');
  const ca=await fs.readFile(config.https.certPath);
  request=(route,body)=>new Promise((resolve,reject)=>{
@@ -89,11 +98,10 @@ try{
  for(const route of ['/console','/manage/']){
   const response=await request(route);assert.equal(response.status,200,route);assert(response.text.length>100,route);
   if(route==='/manage/'){assert(response.text.includes('/api/console-management/'));assert(!response.text.includes('__LOCAL_TOKEN__'));}
-  const assets=[...response.text.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)=["']([^"']+)["']/gi)].map(match=>new URL(match[1],`https://127.0.0.1:${gatewayPort}${route}`));
-  assert(assets.length>0,route+' entry assets');
-  for(const asset of assets){
-   // Embedded favicons have no origin and require no server-side asset route.
-   if(asset.protocol==='data:'&&asset.href.startsWith('data:image/'))continue;
+  const references=[...response.text.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)=["']([^"']+)["']/gi)].map(match=>match[1]).filter(value=>!value.startsWith('data:'));
+  assert(references.length>0,route+' entry assets');
+  for(const reference of references){
+   const asset=new URL(reference,`https://127.0.0.1:${gatewayPort}${route}`);
    assert.equal(asset.origin,`https://127.0.0.1:${gatewayPort}`);
    const result=await request(asset.pathname+asset.search);assert.equal(result.status,200,asset.pathname);assert(result.text.length>0,asset.pathname);
   }
@@ -115,19 +123,49 @@ try{
  console.error(error.message);
 }finally{
  for(const child of children.reverse())if(child.exitCode===null){
-  await run('taskkill.exe',['/PID',String(child.pid),'/T','/F']).catch(()=>{});
-  await new Promise(resolve=>child.exitCode!==null?resolve():child.once('close',resolve));
+  await run(taskkill,['/PID',String(child.pid),'/T']).catch(()=>{});
+  await Promise.race([new Promise(resolve=>child.exitCode!==null?resolve():child.once('close',resolve)),new Promise(resolve=>setTimeout(resolve,5000))]);
+  if(child.exitCode===null)await run(taskkill,['/PID',String(child.pid),'/T','/F']).catch(()=>{});
+ }
+ // A detached agent host can outlive the Gateway wrapper. Only a process whose
+ // command line names this invocation's unique QA root is eligible for cleanup.
+ const isolatedPrefix=path.resolve(qa)+path.sep;
+ for(let attempt=0;attempt<12;attempt++){
+  const {execFileSync}=await import('node:child_process');
+  const raw=execFileSync(powershell,['-NoProfile','-Command',"Get-CimInstance Win32_Process | Where-Object {$_.ProcessId -ne $PID} | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"],{encoding:'utf8',windowsHide:true}).trim();
+  const rows=raw?JSON.parse(raw):[];
+  // The detached launcher uses a Windows executable extension, not node.exe.
+  // Match every process by the unique QA root so both it and its child host
+  // are gone before SQLite-backed data is removed.
+  const leftovers=(Array.isArray(rows)?rows:[rows]).filter(row=>String(row.CommandLine||'').toLowerCase().includes(isolatedPrefix.toLowerCase()));
+  if(!leftovers.length)break;
+  for(const row of leftovers)await run(taskkill,['/PID',String(row.ProcessId),'/T']).catch(()=>{});
+  await new Promise(resolve=>setTimeout(resolve,750));
+  const rawAfter=execFileSync(powershell,['-NoProfile','-Command',"Get-CimInstance Win32_Process | Where-Object {$_.ProcessId -ne $PID} | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"],{encoding:'utf8',windowsHide:true}).trim();
+  const after=rawAfter?JSON.parse(rawAfter):[];
+  const forced=(Array.isArray(after)?after:[after]).filter(row=>String(row.CommandLine||'').toLowerCase().includes(isolatedPrefix.toLowerCase()));
+  for(const row of forced)await run(taskkill,['/PID',String(row.ProcessId),'/T','/F']).catch(()=>{});
+  await new Promise(resolve=>setTimeout(resolve,250));
  }
  report.sharedCodexEndpointUnchanged=previousEndpoint===await fs.readFile(endpoint,'utf8').catch(()=>null);
  report.checkedAt=new Date().toISOString();
  await fs.mkdir(path.dirname(reportFile),{recursive:true});
- for(const name of ['console','gateway']){
+ for(const name of ['console','relay','gateway']){
   const log=await fs.readFile(path.join(qa,name+'.log')).catch(()=>null);
   if(log)await fs.writeFile(path.join(path.dirname(reportFile),name+'-smoke.log'),log);
  }
  await fs.writeFile(reportFile,JSON.stringify(report,null,2));
  // Only the unique temporary tree created by this invocation is disposable.
  assert(path.dirname(qa)===work&&path.basename(qa).startsWith('isolated-'));
- await fs.rm(qa,{recursive:true,force:true,maxRetries:5,retryDelay:500});
+ // SQLite releases the state file shortly after Node exits. Retry the whole
+ // disposable tree so a transient Windows file lock does not turn a passed
+ // installation verification into a failed process.
+ for(let attempt=0;attempt<20;attempt++){
+  try{await fs.rm(qa,{recursive:true,force:true});break;}
+  catch(error){
+   if(!['EBUSY','EPERM','ENOTEMPTY'].includes(error.code)||attempt===19)throw error;
+   await new Promise(resolve=>setTimeout(resolve,250));
+  }
+ }
  console.log(JSON.stringify({passed:report.passed,checks:report.checks.length,version:report.version,report:reportFile,sharedCodexEndpointUnchanged:report.sharedCodexEndpointUnchanged}));
 }

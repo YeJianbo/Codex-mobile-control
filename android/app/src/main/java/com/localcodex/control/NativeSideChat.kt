@@ -20,13 +20,13 @@ internal data class NativeSideChatState(
 )
 
 /** Each parent owns its draft, submission receipt and focused reader. */
-internal class NativeSideChats(private val scope:CoroutineScope,private val gateway:()->GatewayClient){
+internal class NativeSideChats(private val scope:CoroutineScope,private val store:()->ConnectionStore,private val draftKey:(String)->String,private val gateway:()->GatewayClient){
     private val sessions=mutableMapOf<String,NativeSideChatController>()
     var current by mutableStateOf<NativeSideChatController?>(null);private set
     val state:NativeSideChatState get()=current?.state?:NativeSideChatState()
     fun open(parentId:String,model:String="",effort:String="",permission:String="full"){
         if(parentId.isBlank())return
-        val next=sessions.getOrPut(parentId){NativeSideChatController(scope,gateway).also{it.configure(model,effort,permission)}}
+        val next=sessions.getOrPut(parentId){NativeSideChatController(scope,gateway,store(),draftKey(parentId)).also{it.configure(model,effort,permission)}}
         if(current!==next)current?.minimize()
         current=next
         if(next.state.threadId.isBlank()&&!next.state.busy)next.configure(model,effort,permission)
@@ -42,7 +42,7 @@ internal class NativeSideChats(private val scope:CoroutineScope,private val gate
 }
 
 /** One focused event stream; no sidebar scans, model polling or duplicate notification service. */
-internal class NativeSideChatController(private val scope:CoroutineScope,private val gateway:()->GatewayClient){
+internal class NativeSideChatController(private val scope:CoroutineScope,private val gateway:()->GatewayClient,private val store:ConnectionStore,private val draftKey:String){
     var state by mutableStateOf(NativeSideChatState());private set
     private var reader:Job?=null
     private var api:GatewayClient?=null
@@ -59,6 +59,25 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
     private var activeTurnId=""
     private var stopRequestId=""
     private var stopCheck:Job?=null
+    init{
+        val (images,files)=store.attachmentDraft(draftKey)
+        state=state.copy(draft=store.chatDraft(draftKey),images=images,uploads=files)
+        runCatching{
+            val saved=JSONObject(store.sidePending(draftKey))
+            pendingId=saved.getString("id");pendingText=saved.optString("text")
+            val imageIds=saved.optJSONArray("images")?:JSONArray();val fileIds=saved.optJSONArray("files")?:JSONArray()
+            val ids=(0 until imageIds.length()).map{imageIds.getString(it)}.toSet()
+            val fileSet=(0 until fileIds.length()).map{fileIds.getString(it)}.toSet()
+            pendingImages=images.filter{it.id in ids};pendingFiles=files.filter{it.id in fileSet}
+            state=state.copy(pending=true)
+        }
+    }
+    private fun saveDraft(){store.saveChatDraft(draftKey,state.draft);store.saveAttachmentDraft(draftKey,state.images,state.uploads)}
+    private fun savePending(){
+        val value=if(pendingId.isBlank())"" else JSONObject().put("id",pendingId).put("text",pendingText)
+            .put("images",JSONArray(pendingImages.map{it.id})).put("files",JSONArray(pendingFiles.map{it.id})).toString()
+        store.saveSidePending(draftKey,value)
+    }
     fun configure(model:String,effort:String,permission:String){state=state.copy(model=model,effort=effort,permission=permission)}
     fun chooseModel(model:NativeModel){state=state.copy(model=model.id,effort=state.effort.takeIf{it in model.efforts}?:model.defaultEffort)}
     fun effort(value:String){state=state.copy(effort=value)}
@@ -75,8 +94,8 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
         scope.launch{
             try{
                 val source=gateway()
-                val result=source.nativeJsonAsync("POST","/api/threads/$parentId/fork",JSONObject().put("ephemeral",true))
-                if(epoch!=generation){source.nativeJsonAsync("POST","/api/threads/${result.getJSONObject("thread").getString("id")}/side/close",JSONObject());return@launch}
+                val result=source.nativeJsonAsync("POST","/api/threads/$parentId/side",JSONObject())
+                if(epoch!=generation)return@launch
                 state=state.copy(threadId=result.getJSONObject("thread").getString("id"),busy=false)
                 watch()
             }catch(e:CancellationException){throw e}catch(e:Exception){if(epoch==generation)state=state.copy(busy=false,error=e.message.orEmpty())}
@@ -84,7 +103,7 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
     }
     fun minimize(){finishStop();state=state.copy(visible=false,connected=false);reader?.cancel();api=null}
     fun setForeground(value:Boolean){foreground=value;if(value&&state.visible&&state.threadId.isNotBlank()&&reader?.isActive!=true)watch() else if(!value){finishStop();reader?.cancel()}}
-    fun draft(value:String){state=state.copy(draft=value)}
+    fun draft(value:String){state=state.copy(draft=value);saveDraft()}
     fun pickerFailed(message:String="无法打开文件选择器"){state=state.copy(error=message)}
     fun answer(id:String,key:String,value:String){state=state.copy(answers=state.answers+(id to (state.answers[id].orEmpty()+(key to value))))}
     fun clear(){generation++;readerOwner=null;reader?.cancel();reader=null;upload?.cancel();upload=null;stopCheck?.cancel();stopCheck=null;stopRequestId="";activeTurnId="";lifecycleRevision++;api=null;pendingId="";pendingText="";pendingImages=emptyList();pendingFiles=emptyList();state=NativeSideChatState()}
@@ -93,7 +112,7 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
         if(state.busy||state.threadId.isBlank())return
         val id=state.threadId;val epoch=generation;state=state.copy(busy=true,error="")
         scope.launch{
-            try{gateway().nativeJsonAsync("POST","/api/threads/$id/side/close",JSONObject());if(epoch==generation)clear()}
+            try{gateway().nativeJsonAsync("POST","/api/threads/$id/side/close",JSONObject());if(epoch==generation){store.saveChatDraft(draftKey,"");store.saveAttachmentDraft(draftKey,emptyList(),emptyList());store.saveSidePending(draftKey,"");clear()}}
             catch(e:CancellationException){throw e}catch(e:Exception){if(epoch==generation)state=state.copy(busy=false,error=e.message.orEmpty())}
         }
     }
@@ -149,9 +168,9 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
         if(state.draft==pendingText)state=state.copy(draft="")
         state=state.copy(images=state.images.filterNot{image->pendingImages.any{it.id==image.id}},
             uploads=state.uploads.filterNot{file->pendingFiles.any{it.id==file.id}},busy=false,pending=false,error="")
-        resetPending()
+        saveDraft();resetPending()
     }
-    private fun resetPending(){pendingId="";pendingText="";pendingImages=emptyList();pendingFiles=emptyList()}
+    private fun resetPending(){pendingId="";pendingText="";pendingImages=emptyList();pendingFiles=emptyList();savePending()}
     private fun idleStopMessage(text:String)=text.contains("当前会话没有正在运行的任务")||text.contains("当前没有运行中的任务")
     private fun idleStopError(event:ChatEvent)=event.type=="error"&&idleStopMessage(event.detail.ifBlank{event.text})
     private fun finishStop(){stopRequestId="";stopCheck?.cancel();stopCheck=null;state=state.copy(stopping=false)}
@@ -182,14 +201,15 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
     fun send(){
         if(!state.connected||state.busy||state.pending||state.running||state.uploading||state.draft.isBlank()&&state.images.isEmpty()&&state.uploads.isEmpty())return
         pendingId=UUID.randomUUID().toString();pendingText=state.draft;pendingImages=state.images;pendingFiles=state.uploads
+        savePending()
         state=state.copy(busy=false,pending=true,error="")
         val command=api?.nativeCommand(state.threadId,null,null,pendingText,state.model,state.effort,state.permission,pendingId,pendingImages,pendingFiles)
         if(command==null||api?.sendSocketMessage(command)!=true){
             resetPending();state=state.copy(busy=false,pending=false,error="连接已断开，消息尚未发送")
         }
     }
-    fun removeImage(id:String){if(!state.pending)state=state.copy(images=state.images.filterNot{it.id==id})}
-    fun removeFile(id:String){if(!state.pending)state=state.copy(uploads=state.uploads.filterNot{it.id==id})}
+    fun removeImage(id:String){if(!state.pending){state=state.copy(images=state.images.filterNot{it.id==id});saveDraft()}}
+    fun removeFile(id:String){if(!state.pending){state=state.copy(uploads=state.uploads.filterNot{it.id==id});saveDraft()}}
     fun cancelUpload(){uploadTicket++;upload?.cancel();upload=null;state=state.copy(uploading=false,uploadMessage="",uploadProgress=null)}
     fun upload(resolver:ContentResolver,uris:List<Uri>,media:Boolean,onFinished:()->Unit={}){
         if(uris.isEmpty()||state.uploading||state.pending||state.busy){onFinished();return}
@@ -220,6 +240,7 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
                     }
                     if(epoch!=generation||ticket!=uploadTicket)return@launch
                     when(result){is NativeImage->state=state.copy(images=state.images+result);is NativeUploadedFile->state=state.copy(uploads=state.uploads+result)}
+                    saveDraft()
                 }
             }catch(e:CancellationException){throw e}catch(e:Exception){if(epoch==generation&&ticket==uploadTicket)state=state.copy(error=e.message.orEmpty())}
             finally{if(epoch==generation&&ticket==uploadTicket)state=state.copy(uploading=false,uploadMessage="",uploadProgress=null)}

@@ -1,12 +1,195 @@
-import test from 'node:test';
+import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import Fastify from 'fastify';
 import {z} from 'zod';
-import {LocalConsoleClient,consoleState,consoleStatistics,registerLocalConsole} from '../src/services/localConsole.ts';
+import {LocalConsoleClient,consoleState,consoleStatistics,mergeUsageParts,registerLocalConsole} from '../src/services/localConsole.ts';
+import {registerMobileStatistics} from '../src/services/mobileStatistics.ts';
 
 const token='a'.repeat(64);
 const state={version:'0.12.0',config:{model:'example',provider:'openai',nativeCatalog:true},catalogRefresh:{automatic:true,intervalHours:6,added:['new-model']},models:[{id:'example',name:'Example',context:128000,official:true,enabled:true}],metrics:{requests:4,errors:1,activeRequests:0},accounts:{access_token:'private-account'},providers:[{key:'private-provider'}],home:'private-home',events:[{message:'private-event'}]};
 const json=data=>new Response(JSON.stringify(data),{headers:{'content-type':'application/json'}});
+
+test('mobile request records resolve their native scope inside the gateway',async()=>{
+ const app=Fastify(),calls=[];
+ registerMobileStatistics(app,{managementRequest:async route=>{calls.push(route);return {rows:[]};}},async id=>{
+  assert.equal(id,'zcode-mobile-a');return {source:'zcode',nativeSessionId:'native-a'};
+ });
+ try{
+  const endpoint='/api/mobile-management/statistics/requests';
+  assert.equal((await app.inject(endpoint+'?threadId=zcode-mobile-a&limit=17')).statusCode,200);
+  const params=new URL(calls[0],'http://test').searchParams;
+  assert.equal(params.get('range'),'all');assert.equal(params.get('limit'),'17');
+  assert.equal(params.get('threadId'),'zcode-mobile-a');assert.equal(params.get('sessionSource'),'zcode');
+  assert.equal(params.get('nativeSessionId'),'native-a');
+  assert.equal((await app.inject(endpoint+'?threadId=zcode-mobile-a&nativeSessionId=forged')).statusCode,400);
+  assert.equal((await app.inject(endpoint+'?range=all')).statusCode,400);
+  assert.equal(calls.length,1);
+ }finally{await app.close();}
+});
+
+test('mobile token details combine effort variants before applying the row limit and retain tiers',async()=>{
+ const app=Fastify();
+ const group=(effort,tier,input,cached,output)=>({model:'gemini-4-hydrogen',effort,tier,input,cached,output,total:input+output,samples:1,cost:{usd:.5,pricedSamples:1}});
+ registerMobileStatistics(app,{managementRequest:async()=>({totals:{},tokens:{totals:{},groups:[group('high','standard',100,60,20),group('medium','standard',200,100,30),group('high','fast',20,10,5)]}})});
+ try{
+  const response=await app.inject('/api/mobile-management/statistics/tokens?source=codex');assert.equal(response.statusCode,200);
+  const {dimensions}=response.json();assert.equal(dimensions.length,2);
+  const standard=dimensions.find(row=>row.tier==='standard');assert.equal(standard.total,350);assert.equal(standard.samples,2);assert.equal(standard.cached,160);assert.equal(standard.cacheHitRate,160/300);assert.equal(standard.cost.usd,1);assert.equal(standard.effort,undefined);
+ }finally{await app.close();}
+});
+
+test('simultaneous mobile token reads share one query only when all filters match',async()=>{
+ const app=Fastify(),calls=[];
+ let finish;const wait=new Promise(resolve=>{finish=resolve;});
+ registerMobileStatistics(app,{managementRequest:async route=>{
+  calls.push(route);await wait;return {totals:{},tokens:{totals:{}}};
+ }});
+ try{
+  const endpoint='/api/mobile-management/statistics/tokens?source=codex&range=';
+  const reads=Promise.all([app.inject(endpoint+'today'),app.inject(endpoint+'today'),app.inject(endpoint+'week')]);
+  await new Promise(resolve=>setTimeout(resolve,35));
+  assert.equal(calls.filter(route=>route.includes('range=today')).length,1);
+  assert.equal(calls.filter(route=>route.includes('range=week')).length,1);
+  finish();assert((await reads).every(response=>response.statusCode===200));
+  assert.equal((await app.inject(endpoint+'today')).statusCode,200);
+  assert.equal(calls.length,3);
+ }finally{finish();await app.close();}
+});
+
+test('yesterday survives a gateway restart and serves its complete snapshot during a failed refresh',async t=>{
+ const directory=fs.mkdtempSync(path.join(os.tmpdir(),'yesterday-tokens-'));
+ const previous=process.env.CODEX_MOBILE_CONTROL_HOME;
+ process.env.CODEX_MOBILE_CONTROL_HOME=directory;
+ t.mock.timers.enable({apis:['Date'],now:new Date(2026,11,5,12)});
+ const endpoint='/api/mobile-management/statistics/tokens?range=yesterday';
+ let calls=0,failPi=true,pausePi;
+ const client={managementRequest:async route=>{
+  calls++;
+  if(route.includes('source=pi')){
+   if(pausePi)await pausePi;
+   if(failPi)throw Object.assign(new Error('Pi unavailable'),{status:503});
+  }
+  return {totals:{input:10,output:2},tokens:{totals:{input:10,output:2}}};
+ }};
+ let app=Fastify();
+ registerMobileStatistics(app,client);
+ try{
+  assert.deepEqual((await app.inject(endpoint)).json().failedSources,['pi']);
+  failPi=false;
+  const saved=(await app.inject(endpoint)).json();
+  assert.deepEqual(saved.failedSources,[]);
+  assert.equal(calls,20);
+  assert.deepEqual((await app.inject(endpoint)).json(),saved);
+  assert.equal(calls,20);
+  await app.close();
+  app=Fastify();
+  registerMobileStatistics(app,client);
+  assert.deepEqual((await app.inject(endpoint)).json(),saved);
+  assert.equal(calls,20);
+  assert.equal((await app.inject(endpoint+'&pricing=api')).statusCode,200);
+  assert.equal(calls,30);
+
+  t.mock.timers.setTime(new Date(2026,11,5,13,1).getTime());
+  let finish;
+  pausePi=new Promise(resolve=>{finish=resolve;});
+  failPi=true;
+  try{
+   assert.deepEqual((await app.inject(endpoint)).json(),saved);
+   assert.deepEqual((await app.inject(endpoint)).json(),saved);
+   assert.equal(calls,40,'a stale hit starts a single background read');
+  }finally{finish();}
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual((await app.inject(endpoint)).json(),saved,'partial data cannot overwrite the snapshot');
+  assert.equal(calls,40);
+  t.mock.timers.setTime(new Date(2026,11,6,0,1).getTime());
+  assert.deepEqual((await app.inject(endpoint)).json().failedSources,['pi']);
+  assert.equal(calls,50,'a new local day cannot reuse the preceding yesterday');
+ }finally{
+  await app.close();
+  if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;
+  else process.env.CODEX_MOBILE_CONTROL_HOME=previous;
+  fs.rmSync(directory,{recursive:true,force:true});
+ }
+});
+
+test('mobile token-page speed summaries omit the separate speed page details',async()=>{
+ const app=Fastify(),calls=[];
+ registerMobileStatistics(app,{managementRequest:async route=>{
+  calls.push(route);return {groups:[{model:'m',provider:'p',outputTokens:200,durationMs:1000,sessions:[{id:'session'}]}],recent:[{model:'m'}]};
+ }});
+ try{
+  const endpoint='/api/mobile-management/statistics/speed?source=native&range=today';
+  const response=await app.inject(endpoint+'&detail=summary');
+  assert.equal(response.statusCode,200);assert.match(calls[0],/detail=summary/);
+  assert.deepEqual(response.json(),{groups:[{model:'m',provider:'p',outputTokens:200,durationMs:1000}]});
+  const detail=await app.inject(endpoint);
+  assert.equal(detail.statusCode,200);assert.equal(detail.json().groups[0].sessions[0].id,'session');
+ }finally{await app.close();}
+});
+
+test('model totals and hourly points merge providers and Gemini efforts with separate currencies',()=>{
+ const part=(source,id,usd,cny)=>({source,range:'week',since:1,until:2,totals:{input:100,output:20,total:120,records:1},series:[{date:'2026-11-15',input:100,output:20,total:120,records:1}],models:[{id,provider:source,input:100,output:20,total:120,records:1,usd,cny}],modelSeries:[{model:id,date:'2026-11-15',hour:'2026-11-15T08',input:100,output:20,total:120,records:1}],index:{},coverage:{available:true}});
+ const result=mergeUsageParts([part('agy','Gemini 4 Hydrogen (High)',1,null),part('pi','vendor::gemini-4-hydrogen-medium',null,2),part('zcode','gemini-4-argon',3,null)],{});
+ assert.equal(result.models.length,2);
+ const hydrogen=result.models.find(row=>row.id==='gemini-4-hydrogen');
+ assert.equal(hydrogen.total,240);assert.equal(hydrogen.records,2);assert.equal(hydrogen.usd,1);assert.equal(hydrogen.cny,2);
+ assert.deepEqual(hydrogen.sources,['agy','pi']);assert.deepEqual(hydrogen.partialCostFields,['usd','cny']);
+ const details=result.modelDetails.filter(row=>row.id==='gemini-4-hydrogen');
+ assert.deepEqual(details.map(row=>[row.sources,row.total,row.records,row.usd,row.cny]),[[['agy'],120,1,1,null],[['pi'],120,1,null,2]]);
+ assert.equal(result.modelSeries.find(row=>row.model==='gemini-4-hydrogen').total,240);
+ assert.equal(result.totals.total,360);assert.equal(result.sourceTotals.length,3);
+});
+
+test('phone workflow routes forward bounded reads through the authenticated console client',async()=>{
+ const calls=[],app=Fastify();
+ app.setErrorHandler((error,_request,reply)=>reply.code(error instanceof z.ZodError?400:500).send({error:'invalid'}));
+ app.addHook('preHandler',async(request,reply)=>{if(request.headers.authorization!=='Bearer paired')return reply.code(401).send({error:'unauthorized'});});
+ registerLocalConsole(app,{managementRequest:async route=>{calls.push(route);return route.includes('?')?{runs:[]}:{id:'run-123'};}});
+ try{
+  assert.equal((await app.inject('/api/workflows')).statusCode,401);
+  const headers={authorization:'Bearer paired'};
+  assert.equal((await app.inject({url:'/api/workflows?limit=40',headers})).statusCode,200);
+  assert.equal((await app.inject({url:'/api/workflows/run-123',headers})).json().id,'run-123');
+  assert.deepEqual(calls,['/api/workflows?limit=40','/api/workflows/run-123']);
+  for(const url of ['/api/workflows?limit=10000','/api/workflows?url=https://external.invalid','/api/workflows/run-123?extra=1'])assert.equal((await app.inject({url,headers})).statusCode,400);
+  assert.equal((await app.inject({method:'POST',url:'/api/workflows',headers,payload:{}})).statusCode,404);
+  assert.equal(calls.length,2);
+ }finally{await app.close();}
+});
+const home=fs.mkdtempSync(path.join(os.tmpdir(),'console-client-'));
+const previousHome=process.env.CODEX_HOME;
+process.env.CODEX_HOME=home;
+after(()=>{if(previousHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previousHome;fs.rmSync(home,{recursive:true,force:true});});
+
+test('missing token file bootstraps a running console once for concurrent statistics reads',async()=>{
+ let bootstrap=0,requests=0;
+ const client=new LocalConsoleClient(async(url,init)=>{
+  if(url.endsWith('/')){bootstrap++;await new Promise(resolve=>setTimeout(resolve,5));return new Response(`<meta name="local-token" content="${token}">`);}
+  requests++;assert.equal(init.headers['x-local-token'],token);return json({totals:{input:1}});
+ });
+ const results=await Promise.all(Array.from({length:10},()=>client.managementRequest('/api/analytics?view=tokens')));
+ assert.equal(results.length,10);assert.equal(bootstrap,1);assert.equal(requests,10);
+});
+
+test('token file avoids bootstrap and a stale file recovers from the live console after 403',async()=>{
+ const file=path.join(home,'process-token');fs.writeFileSync(file,token);
+ let bootstrap=0,requests=0;
+ const current='b'.repeat(64);
+ const client=new LocalConsoleClient(async(url,init)=>{
+  if(url.endsWith('/')){bootstrap++;return new Response(`<meta name="local-token" content="${current}">`);}
+  requests++;
+  if(init.headers['x-local-token']!==current)return new Response('{}',{status:403});
+  return json(state);
+ },25818,file);
+ assert.equal((await client.state()).available,true);
+ assert.equal(requests,2);assert.equal(bootstrap,1);
+ assert.equal((await client.state()).available,true);assert.equal(bootstrap,1);
+ const fromFile=new LocalConsoleClient(async url=>{assert(!url.endsWith('/'));return json(state);},25818,file);
+ assert.equal((await fromFile.state()).available,true);
+});
 
 test('console bridge uses the configured loopback management port for token and API reads',async()=>{
  const calls=[];
@@ -23,7 +206,7 @@ test('console bridge keeps credentials and administrative state on the computer'
  const calls=[];
  const client=new LocalConsoleClient(async(url,init)=>{
   calls.push({url,init});
-  assert(url.startsWith('http://127.0.0.1:25819/'));
+  assert(url.startsWith('http://127.0.0.1:25818/'));
   if(url.endsWith('/'))return new Response(`<meta name="local-token" content="${token}">`);
   assert.equal(init.headers['x-local-token'],token);return json(state);
  });
@@ -94,9 +277,9 @@ test('paired endpoints validate actions and statistics without exposing a genera
   assert.equal(calls.length,0);
   const response=await app.inject({method:'POST',url:'/api/local-console/actions',headers,payload:{action:'toggle',id:'example',enabled:false}});
   assert.equal(response.statusCode,200);
-  assert.equal(calls[0].url,'http://127.0.0.1:25819/api/model/toggle');
+  assert.equal(calls[0].url,'http://127.0.0.1:25818/api/model/toggle');
   assert.deepEqual(JSON.parse(calls[0].init.body),{id:'example',enabled:false});
-  assert.equal(calls[1].url,'http://127.0.0.1:25819/api/state');
+  assert.equal(calls[1].url,'http://127.0.0.1:25818/api/state');
  }finally{await app.close();}
 });
 
@@ -114,7 +297,7 @@ test('backend restart proxies only a validated preview plan and filters process 
   assert.equal((await app.inject({method:'POST',url:'/api/local-console/backend/restart',payload:{planId:'bad'}})).statusCode,400);
   const restarted=await app.inject({method:'POST',url:'/api/local-console/backend/restart',payload:{planId}});
   assert.equal(restarted.json().restarted,true);
-  assert.deepEqual(calls.map(c=>c.url),['http://127.0.0.1:25819/api/backend/restart-preview','http://127.0.0.1:25819/api/backend/restart']);
+  assert.deepEqual(calls.map(c=>c.url),['http://127.0.0.1:25818/api/backend/restart-preview','http://127.0.0.1:25818/api/backend/restart']);
   assert.deepEqual(calls[1].body,{planId});
  }finally{await app.close();}
 });

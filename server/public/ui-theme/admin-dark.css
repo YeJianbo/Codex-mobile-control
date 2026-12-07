@@ -1,0 +1,91 @@
+/* ============================================================================
+   UI THEME / admin —— 深色模式 + 外观切换按钮
+   由 scripts/apply-theme.mjs 拼在 admin.css 之后一起注入
+   ========================================================================== */
+
+/* 令牌：与聊天端同一套（paper/surface/ink/muted/faint/line/signal） */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --rd-paper: #101312;
+    --rd-surface: #171a19;
+    --rd-ink: #e7ebe7;
+    --rd-muted: #9aa5a0;
+    --rd-faint: #8b968f;
+    --rd-line: #2a2f2d;
+    --rd-line-strong: #3b423e;
+    --rd-signal: #74bd97;
+    --rd-signal-soft: #1b2a22;
+    --rd-rail: #131615;
+    --rd-hover: #1e2422;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --rd-paper: #101312;
+  --rd-surface: #171a19;
+  --rd-ink: #e7ebe7;
+  --rd-muted: #9aa5a0;
+  --rd-faint: #8b968f;
+  --rd-line: #2a2f2d;
+  --rd-line-strong: #3b423e;
+  --rd-signal: #74bd97;
+  --rd-signal-soft: #1b2a22;
+  --rd-rail: #131615;
+  --rd-hover: #1e2422;
+}
+
+/* 深色下松绿变浅，主按钮文字必须反过来，否则白字压浅绿读不清 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) button.button,
+  :root:not([data-theme="light"]) .button { color: #0d1512 !important; }
+  :root:not([data-theme="light"]) button.button:hover,
+  :root:not([data-theme="light"]) .button:hover { background: #8fcfa9 !important; }
+}
+:root[data-theme="dark"] button.button,
+:root[data-theme="dark"] .button { color: #0d1512 !important; }
+:root[data-theme="dark"] button.button:hover,
+:root[data-theme="dark"] .button:hover { background: #8fcfa9 !important; }
+
+/* 顶栏的外观切换：跟随系统 → 浅色 → 深色 → 跟随系统 */
+.rd-theme-toggle {
+  height: 26px;
+  padding: 0 9px;
+  margin-left: 10px;
+  border: 1px solid var(--rd-line-strong);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--rd-muted);
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+.rd-theme-toggle:hover { background: var(--rd-hover); color: var(--rd-ink); }
+.rd-theme-toggle:focus-visible { outline: 2px solid var(--rd-signal); outline-offset: 2px; }
+
+@media (max-width: 760px) {
+  .rd-theme-toggle { height: 32px; padding: 0 10px; }
+}
+/* 深色下的次级按钮：不要留白底，否则一夜里最亮的就是它 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) button:not(.button):not(.rd-theme-toggle),
+  :root:not([data-theme="light"]) .ghost,
+  :root:not([data-theme="light"]) .icon-button {
+    background: transparent !important;
+    color: var(--rd-ink) !important;
+    border-color: var(--rd-line-strong) !important;
+  }
+  :root:not([data-theme="light"]) button:not(.button):not(.rd-theme-toggle):hover {
+    background: var(--rd-hover) !important;
+  }
+}
+:root[data-theme="dark"] button:not(.button):not(.rd-theme-toggle),
+:root[data-theme="dark"] .ghost,
+:root[data-theme="dark"] .icon-button {
+  background: transparent !important;
+  color: var(--rd-ink) !important;
+  border-color: var(--rd-line-strong) !important;
+}
+:root[data-theme="dark"] button:not(.button):not(.rd-theme-toggle):hover {
+  background: var(--rd-hover) !important;
+}

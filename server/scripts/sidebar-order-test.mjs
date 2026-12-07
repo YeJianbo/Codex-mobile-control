@@ -15,7 +15,7 @@ try {
   INSERT INTO projects VALUES('a','A',0),('b','B',1);INSERT INTO project_roots VALUES('a',0,'C:/a'),('b',0,'C:/b');`);
   db.close();
   await fs.writeFile(path.join(home,'.codex-global-state.json'),JSON.stringify({'pinned-thread-ids':['old'],'project-order':['b','a']}));
-  const threads=await listThreadsWithCodexHistory([]);
+  const threads=await listThreadsWithCodexHistory([],false,[],[]);
   assert.deepEqual(threads.map(t=>t.id),['new','old']);
   assert.equal(threads[1].pinnedIndex,1);
   assert.deepEqual((await desktopSidebar()).projects.map(p=>p.id),['b','a']);

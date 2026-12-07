@@ -37,10 +37,11 @@ test('ordinary RPC errors, a running descendant, changed parent, or failed unsub
   const h=harness(options);await assert.rejects(archiveOrCloseSubagent(root,h.operations));assert.equal(h.saved.length,0);
  }
 });
-test('actual Windows C/D rename failure enters the close branch without moving or changing history',async t=>{
- if(process.platform!=='win32'){t.skip('requires the installed Windows C/D layout');return;}
+test('actual Windows cross-volume rename failure enters the close branch without moving or changing history',async t=>{
+ const otherVolume=process.env.CMC_TEST_OTHER_VOLUME;
+ if(process.platform!=='win32'||!otherVolume){t.skip('requires CMC_TEST_OTHER_VOLUME on another Windows volume');return;}
  const sourceRoot=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-close-cross-volume-'));
- const destinationRoot=await fs.mkdtemp('D:/codex/build/Codex-mobile-control/close-cross-volume-');
+ const destinationRoot=await fs.mkdtemp(path.join(otherVolume,'cmc-close-cross-volume-'));
  const source=path.join(sourceRoot,'history.jsonl'),destination=path.join(destinationRoot,'history.jsonl'),bytes=Buffer.from('{"type":"isolated_archive_fixture"}\n');
  try{
   await fs.writeFile(source,bytes);let error;
@@ -50,7 +51,7 @@ test('actual Windows C/D rename failure enters the close branch without moving o
   assert.equal((await archiveOrCloseSubagent(root,h.operations)).closureKind,'gatewayClosed');
   assert.deepEqual(await fs.readFile(source),bytes);await assert.rejects(fs.access(destination));
  }finally{
-  assert.equal(path.resolve(path.dirname(sourceRoot)),path.resolve(os.tmpdir()));assert.equal(path.resolve(path.dirname(destinationRoot)),path.resolve('D:/codex/build/Codex-mobile-control'));
+  assert.equal(path.resolve(path.dirname(sourceRoot)),path.resolve(os.tmpdir()));assert.equal(path.resolve(path.dirname(destinationRoot)),path.resolve(otherVolume));
   await fs.rm(sourceRoot,{recursive:true,force:true});await fs.rm(destinationRoot,{recursive:true,force:true});
  }
 });

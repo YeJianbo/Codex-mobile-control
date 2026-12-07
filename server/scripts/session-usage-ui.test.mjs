@@ -38,7 +38,8 @@ function fixture(){
   const requests=[],context={state:{generation:1},openUsage:null,thread:{id:'first',title:'First'},URLSearchParams,setTimeout,clearTimeout,displayThreadTitle,sessionUsageValues,BoundedLruMap,document:{body:new Node('body')},errorMessage:error=>error.message,toast:()=>{},onlineRequired:()=>true};
   context.activeThread=()=>context.thread;context.el=(...args)=>new Node(...args);context.button=(label,callback,className)=>Object.assign(new Node('button',className,label),{onclick:callback});
   context.api=url=>new Promise((resolve,reject)=>requests.push({url,resolve,reject}));
-  vm.createContext(context);vm.runInContext(sharedReader+'updateSessionStatus=()=>{};'+controller,context);
+  const backdrop=source.slice(source.indexOf('function closeOnBackdrop(dialog)'),source.indexOf('function showInline(',source.indexOf('function closeOnBackdrop(dialog)')));
+  vm.createContext(context);vm.runInContext(backdrop+sharedReader+'updateSessionStatus=()=>{};'+controller,context);
   return {context,requests};
 }
 
@@ -88,6 +89,14 @@ test('usage invalidation during a read prevents that snapshot from satisfying th
   requests[0].resolve({tokens:{context:1000}});await first;
   const refreshed=context.readSessionUsage('first');assert.equal(requests.length,2);
   requests[1].resolve({tokens:{context:2000}});assert.equal((await refreshed).tokens.context,2000);
+});
+
+test('estimated context window shows current and estimated label in dialog',async()=>{
+  const {context,requests}=fixture();context.showUsage();const owner=context.openUsage;
+  requests[0].resolve({tokens:{context:486926,contextWindow:520000,contextState:'estimated',total:10000}});
+  await until(()=>metric(owner.dialog,'当前上下文')==='486.9K');
+  assert.equal(metric(owner.dialog,'上下文窗口'),'520K (估算)');
+  owner.dialog.close();
 });
 
 test('an old connection cannot fill the current usage cache',async()=>{

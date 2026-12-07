@@ -51,7 +51,7 @@ import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-private val detailTabs=listOf("tokens" to "Token","requests" to "请求","speed" to "速度","activity" to "活跃","sessions" to "会话","tools" to "工具","skills" to "Skills","changes" to "改动","quota" to "配额")
+private val detailTabs=listOf("tokens" to "Token","requests" to "请求","speed" to "速度","health" to "状态","activity" to "活跃","sessions" to "会话","tools" to "工具","skills" to "Skills","changes" to "改动","quota" to "配额")
 private val detailSources=listOf("all" to "全部来源","codex" to "Codex","agy" to "Antigravity","claude" to "Claude Code","zcode" to "ZCode","grok" to "Grok","hermes" to "Hermes","deepseek" to "DeepSeek","opencode" to "OpenCode","pi" to "Pi","research" to "自动科研 Agent")
 private val detailRanges=listOf("today" to "今天","yesterday" to "昨天","week" to "本周","month" to "本月","year" to "今年","custom" to "时间段")
 private val detailMuted:Color @Composable get()=MaterialTheme.colors.onSurface.copy(alpha=.62f)
@@ -59,29 +59,34 @@ private val detailDivider:Color @Composable get()=MaterialTheme.colors.onSurface
 private const val statisticsRoot="/api/mobile-management/statistics/"
 private val minuteFormat=DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm",Locale.ROOT)
 
+private val quotaSupportedSources=listOf("codex" to "Codex","agy" to "Antigravity","claude" to "Claude Code","zcode" to "ZCode","ecnu" to "ECNU","opencode" to "OpenCode")
+private fun initialQuotaSource(initialSource:String)=if(quotaSupportedSources.any{it.first==initialSource})initialSource else "codex"
 private data class StatisticsSelection(
     val tab:String="tokens",val range:String="week",val source:String="all",val model:String="all",val tier:String="all",val effort:String="all",val pricing:String="codex",
     val speedSource:String="native",val speedModel:String="all",val provider:String="all",val account:String="",val days:String="7",
     val from:String=LocalDate.now().minusDays(6).atStartOfDay().format(minuteFormat),val to:String=LocalDateTime.now().format(minuteFormat),
+    val quotaSource:String="codex",
 ){
     fun route():String{
-        val path=when(tab){"tokens"->"tokens";"speed"->"speed";"quota"->"quota";else->"activity"}
+        val path=when(tab){"tokens"->"tokens";"speed"->"speed";"health"->"health";"quota"->if(quotaSource=="codex")"quota" else "quotas/history";else->"activity"}
         val effectiveRange=if(tab=="activity")"year" else range
         val query=Uri.Builder()
-        if(tab!="quota"||effectiveRange!="rolling")query.appendQueryParameter("range",effectiveRange)
-        if(effectiveRange=="custom")query.appendQueryParameter("from",from).appendQueryParameter("to",to)
+        if(tab!="health"&&tab!="quota")query.appendQueryParameter("range",effectiveRange)
+        if(tab=="quota"&&quotaSource=="codex"&&effectiveRange!="rolling")query.appendQueryParameter("range",effectiveRange)
+        if(effectiveRange=="custom"&&(tab!="quota"||quotaSource=="codex"))query.appendQueryParameter("from",from).appendQueryParameter("to",to)
         when(tab){
             "tokens"->{query.appendQueryParameter("source",source).appendQueryParameter("pricing",pricing);if(source=="codex")query.appendQueryParameter("model",model).appendQueryParameter("tier",tier).appendQueryParameter("effort",effort)}
             "speed"->{query.appendQueryParameter("source",speedSource).appendQueryParameter("model",speedModel);if(speedSource=="router")query.appendQueryParameter("provider",provider)}
-            "quota"->{query.appendQueryParameter("days",days);if(account.isNotBlank())query.appendQueryParameter("account",account)}
+            "health"->Unit
+            "quota"->if(quotaSource=="codex"){query.appendQueryParameter("days",days);if(account.isNotBlank())query.appendQueryParameter("account",account)}else{query.appendQueryParameter("source",quotaSource).appendQueryParameter("days",days);if(account.isNotBlank())query.appendQueryParameter("accountId",account)}
             else->query.appendQueryParameter("view",tab).appendQueryParameter("source",if(tab=="activity")source else "codex")
         }
         return statisticsRoot+path+"?"+query.build().encodedQuery
     }
 }
 private val statisticsSelectionSaver=listSaver<StatisticsSelection,String>(
-    save={listOf(it.tab,it.range,it.source,it.model,it.tier,it.effort,it.pricing,it.speedSource,it.speedModel,it.provider,it.account,it.days,it.from,it.to)},
-    restore={StatisticsSelection(it[0],it[1],it[2],it[3],it[4],it[5],it[6],it[7],it[8],it[9],it[10],it[11],it[12],it[13])},
+    save={listOf(it.tab,it.range,it.source,it.model,it.tier,it.effort,it.pricing,it.speedSource,it.speedModel,it.provider,it.account,it.days,it.from,it.to,it.quotaSource)},
+    restore={StatisticsSelection(it[0],it[1],it[2],it[3],it[4],it[5],it[6],it[7],it[8],it[9],it[10],it[11],it[12],it[13],it.getOrElse(14){"codex"})},
 )
 private data class StatisticsPageState(val data:JSONObject?=null,val dataRequest:String="",val loading:Boolean=false,val busy:String="",val error:String="",val message:String="",val accounts:List<Pair<String,String>> = emptyList(),val accountsError:String="")
 // Pricing changes leave token counts, filters and chart geometry unchanged.
@@ -102,6 +107,30 @@ private fun detailPercent(value:Double?)=value?.let{String.format(Locale.ROOT,"%
 private fun detailDate(value:Double?,seconds:Boolean=false):String=value?.let{runCatching{Instant.ofEpochMilli((it*(if(seconds)1000 else 1)).toLong()).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("M月d日 HH:mm",Locale.ROOT))}.getOrNull()}?:"—"
 private fun detailError(error:Exception)=if(error is LocalConsoleRequestException&&error.status==404)"电脑网关需要更新后才能查看详细统计" else error.message?.take(300).orEmpty().ifBlank{"统计暂时不可用，请重试"}
 
+private fun statisticsModelKey(value:String)=statisticsModelName(value).substringAfterLast(" · ").trim().lowercase(Locale.ROOT)
+private fun statisticsProviderDisplay(value:String,source:String):String{
+    val raw=value.trim().takeUnless{it.isBlank()||it=="null"}.orEmpty()
+    if(raw.startsWith("local_"))return "本地网关"
+    if(raw.startsWith("account:"))return source.ifBlank{"账号"}
+    if(raw.isNotBlank())return when(raw.lowercase()){"openai"->"OpenAI";"anthropic"->"Anthropic";"google"->"Google";"deepseek"->"DeepSeek";"xai"->"xAI";else->raw}
+    // Vendor mapping only exists where the harness runs one vendor's models.
+    // Pi/ZCode/OpenCode/Hermes/自动科研 route several suppliers, so an empty
+    // provider must stay empty instead of echoing the harness as a vendor.
+    return when(source){"Codex"->"OpenAI";"Antigravity"->"Google";"Claude Code"->"Anthropic";"Grok"->"xAI";"DeepSeek Harness"->"DeepSeek";else->""}
+}
+private fun statisticsNativeTps(payload:JSONObject):Map<String,Double>{
+    val byModel=linkedMapOf<String,Pair<Double,Double>>()
+    for(row in payload.detailRows("groups")){
+        val model=statisticsModelKey(row.detailText("model"))
+        val output=row.detailNumber("outputTokens")?:0.0
+        val duration=row.detailNumber("durationMs")?:0.0
+        if(model.isBlank()||output<=0||duration<=0)continue
+        val previous=byModel[model]
+        byModel[model]=(previous?.first?:0.0)+output to (previous?.second?:0.0)+duration
+    }
+    return byModel.mapValues{(_,value)->value.first/value.second*1000}.filterValues{it.isFinite()&&it>0}
+}
+
 /** The management destination adds Web detail views while retaining the existing dashboard statistics. */
 @Composable internal fun NativeStatisticsManagement(vm:NativeViewModel,back:()->Unit,initialSource:String="all"){
     val address=vm.state.address
@@ -110,20 +139,28 @@ private fun detailError(error:Exception)=if(error is LocalConsoleRequestExceptio
     val owner=LocalLifecycleOwner.current
     var foreground by remember(owner){mutableStateOf(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))}
     DisposableEffect(owner){val observer=LifecycleEventObserver{_,_->foreground=owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)};owner.lifecycle.addObserver(observer);onDispose{owner.lifecycle.removeObserver(observer)}}
-    var selection by rememberSaveable(initialSource,stateSaver=statisticsSelectionSaver){mutableStateOf(StatisticsSelection(source=initialSource))}
+    var selection by rememberSaveable(initialSource,stateSaver=statisticsSelectionSaver){mutableStateOf(StatisticsSelection(tab=if(initialSource!="all"&&quotaSupportedSources.any{it.first==initialSource})"tokens" else "tokens",source=initialSource,quotaSource=initialQuotaSource(initialSource)))}
     if(selection.tab=="requests"){
-        NativeRequestRecords(vm,back){StatisticsTabStrip(detailTabs,selection.tab,{selection=selection.copy(tab=it)})}
+        NativeRequestRecords(vm,back,tabs={StatisticsTabStrip(detailTabs,selection.tab,{selection=selection.copy(tab=it)})})
         return
     }
     val request=selection.route()
     var page by remember(vm,address){mutableStateOf(StatisticsPageState())}
     val cache=remember(vm,address){mutableMapOf<String,JSONObject>()}
+    val speedSummary="statistics-speed-summary" in vm.state.capabilities
+    val speedRequest=remember(selection.range,selection.from,selection.to,speedSummary){
+        val route=selection.copy(tab="speed",speedSource="native",speedModel="all",provider="all").route()
+        if(speedSummary)route+"&detail=summary" else route
+    }
+    var tpsIndex by remember(vm,address,speedRequest){mutableStateOf(emptyMap<String,Double>())}
+    val tpsCache=remember(vm,address){mutableMapOf<String,Map<String,Double>>()}
     var revision by remember{mutableIntStateOf(0)}
     val scope=rememberCoroutineScope()
     var actionJob by remember{mutableStateOf<Job?>(null)}
     DisposableEffect(connected,active,address){if(!connected||!active)actionJob?.cancel();onDispose{actionJob?.cancel()}}
     LaunchedEffect(vm,connected,active,foreground,address,request,revision){
         if(!connected||!active||!foreground){page=page.copy(loading=false);return@LaunchedEffect}
+        if(selection.tab=="health"){page=page.copy(loading=false,error="");return@LaunchedEffect}
         val requestTab=selection.tab
         while(true){
             page=page.copy(loading=true,error="",data=cache[request]?:page.data?.takeIf{statisticsContentKey(page.dataRequest)==statisticsContentKey(request)},dataRequest=request,message=page.message.takeIf{page.dataRequest==request}.orEmpty())
@@ -138,11 +175,23 @@ private fun detailError(error:Exception)=if(error is LocalConsoleRequestExceptio
             delay(if(requestTab=="speed"&&indexing)2500 else 60000)
         }
     }
-    LaunchedEffect(vm,connected,active,foreground,address,selection.tab){
-        if(connected&&active&&foreground&&selection.tab=="quota")try{
+    LaunchedEffect(vm,connected,active,foreground,address,selection.tab,selection.quotaSource){
+        if(connected&&active&&foreground&&selection.tab=="quota"&&selection.quotaSource=="codex")try{
             val result=vm.managementRequest(statisticsRoot+"accounts")
             page=page.copy(accounts=result.detailRows("items").map{it.detailText("id") to (it.detailText("label")+if(it.optBoolean("active"))" · 当前" else "")},accountsError="")
         }catch(error:CancellationException){throw error}catch(error:Exception){page=page.copy(accountsError=detailError(error))}
+        else if(selection.tab=="quota"&&selection.quotaSource!="codex")page=page.copy(accounts=emptyList(),accountsError="")
+    }
+    val showCodexTokens=selection.tab=="tokens"&&(selection.source=="all"||selection.source=="codex")&&page.dataRequest==request&&page.data!=null
+    LaunchedEffect(vm,connected,active,foreground,address,showCodexTokens,speedRequest){
+        if(!connected||!active||!foreground||!showCodexTokens)return@LaunchedEffect
+        tpsIndex=tpsCache[speedRequest]?:try{
+            val result=statisticsNativeTps(vm.managementRequest(speedRequest))
+            currentCoroutineContext().ensureActive()
+            tpsCache[speedRequest]=result
+            if(tpsCache.size>12)tpsCache.remove(tpsCache.keys.first())
+            result
+        }catch(error:CancellationException){throw error}catch(_:Exception){emptyMap()}
     }
     fun action(name:String,body:JSONObject){
         if(!connected||page.busy.isNotBlank())return
@@ -158,12 +207,12 @@ private fun detailError(error:Exception)=if(error is LocalConsoleRequestExceptio
             finally{page=page.copy(busy="")}
         }
     }
-    StatisticsDetailsContent(selection,page,connected,back,{selection=it},{revision++},::action)
+    StatisticsDetailsContent(vm,selection,page,connected,back,{selection=it},{revision++},::action,tpsIndex)
 }
 
 @Composable private fun StatisticsDetailsContent(
-    selection:StatisticsSelection,state:StatisticsPageState,connected:Boolean,back:()->Unit,
-    onSelection:(StatisticsSelection)->Unit,onRefresh:()->Unit,onAction:(String,JSONObject)->Unit,
+    vm:NativeViewModel,selection:StatisticsSelection,state:StatisticsPageState,connected:Boolean,back:()->Unit,
+    onSelection:(StatisticsSelection)->Unit,onRefresh:()->Unit,onAction:(String,JSONObject)->Unit,tpsIndex:Map<String,Double>,
     modifier:Modifier=Modifier,
 ){
     val data=state.data?.takeIf{statisticsContentKey(state.dataRequest)==statisticsContentKey(selection.route())}
@@ -175,41 +224,44 @@ private fun detailError(error:Exception)=if(error is LocalConsoleRequestExceptio
             if(selection.tab=="tokens")Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
                 StatisticsTabStrip(detailRanges,selection.range,{onSelection(selection.copy(range=it))},Modifier.weight(1f))
                 StatisticsCompactSource(selection.source,{onSelection(selection.copy(source=it,model="all",tier="all",effort="all"))},connected,Modifier.widthIn(max=128.dp))
-            }else if(selection.tab!="activity")StatisticsTabStrip(detailRanges,selection.range,{onSelection(selection.copy(range=it))})
+            }else if(selection.tab!="activity"&&selection.tab!="health")StatisticsTabStrip(detailRanges,selection.range,{onSelection(selection.copy(range=it))})
             if(selection.tab=="quota")StatisticsTabStrip(listOf("1" to "近 24 小时","7" to "近 7 天","30" to "近 30 天","90" to "近 90 天"),if(selection.range=="rolling")selection.days else "",{onSelection(selection.copy(range="rolling",days=it))})
-            if(selection.range=="custom"&&selection.tab!="activity")StatisticsDateRange(selection.from,selection.to,connected){from,to->onSelection(selection.copy(from=from,to=to))}
+            if(selection.range=="custom"&&selection.tab!="activity"&&selection.tab!="health")StatisticsDateRange(selection.from,selection.to,connected){from,to->onSelection(selection.copy(from=from,to=to))}
             when(selection.tab){
                 "activity"->StatisticsPicker("来源",selection.source,detailSources,{onSelection(selection.copy(source=it,model="all",tier="all",effort="all"))},enabled=connected)
                 "speed"->{
-                    StatisticsPicker("速度来源",selection.speedSource,listOf("native" to "Codex 会话（含直连）","router" to "工作台请求"),{onSelection(selection.copy(speedSource=it,speedModel="all",provider="all"))},enabled=connected)
                     val options=data?.optJSONObject("options")
-                    StatisticsPicker("模型",selection.speedModel,statisticsOptions(options,"model"),{onSelection(selection.copy(speedModel=it))},enabled=connected)
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        StatisticsPicker("来源",selection.speedSource,listOf("native" to "Codex 会话","router" to "工作台请求"),{onSelection(selection.copy(speedSource=it,speedModel="all",provider="all"))},Modifier.weight(1f),enabled=connected)
+                        StatisticsPicker("模型",selection.speedModel,statisticsOptions(options,"model"),{onSelection(selection.copy(speedModel=it))},Modifier.weight(1f),enabled=connected)
+                    }
                     if(selection.speedSource=="router")StatisticsPicker("提供商",selection.provider,statisticsOptions(options,"provider"),{onSelection(selection.copy(provider=it))},enabled=connected)
                 }
-                "quota"->{StatisticsPicker("额度账号",selection.account,listOf("" to "当前账号")+state.accounts,{onSelection(selection.copy(account=it))},enabled=connected);if(state.accountsError.isNotBlank())Text(state.accountsError,color=MaterialTheme.colors.error,fontSize=12.sp)}
+                "quota"->{
+                    StatisticsPicker("额度来源",selection.quotaSource,quotaSupportedSources,{onSelection(selection.copy(quotaSource=it,account="",range="rolling"))},enabled=connected)
+                    if(selection.quotaSource=="codex"){
+                        StatisticsPicker("额度账号",selection.account,listOf("" to "当前账号")+state.accounts,{onSelection(selection.copy(account=it))},enabled=connected)
+                        if(state.accountsError.isNotBlank())Text(state.accountsError,color=MaterialTheme.colors.error,fontSize=12.sp)
+                    }
+                }
+                "health"->Unit
             }
             if(selection.tab=="tokens"&&selection.source=="codex"){
                 val options=data?.optJSONObject("options")
-                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                    StatisticsPicker("模型",selection.model,statisticsOptions(options,"model"),{onSelection(selection.copy(model=it))},Modifier.weight(1f),connected)
-                    StatisticsPicker("服务等级",selection.tier,statisticsOptions(options,"tier",listOf("v:fast" to "Fast","v:standard" to "标准")),{onSelection(selection.copy(tier=it))},Modifier.weight(1f),connected)
-                }
-                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                    StatisticsPicker("推理强度",selection.effort,statisticsOptions(options,"effort"),{onSelection(selection.copy(effort=it))},Modifier.weight(1f),connected)
-                    TextButton(onClick={onSelection(selection.copy(model="all",tier="all",effort="all"))},enabled=connected,modifier=Modifier.align(Alignment.CenterVertically)){Text("重置筛选")}
-                }
-                DashboardTabs(listOf("codex" to "Codex 计价","api" to "API 参考价"),selection.pricing,{onSelection(selection.copy(pricing=it))},enabled=connected)
+                StatisticsTokenFilters(selection,options,connected,onSelection)
             }
             val loading=state.loading||state.busy.isNotBlank()
-            CompositionLocalProvider(LocalStatisticsFeedback provides state.copy(data=data)){
+            if(selection.tab=="health"){
+                NativeGatewayHealth(vm,connected)
+            }else CompositionLocalProvider(LocalStatisticsFeedback provides state.copy(data=data)){
             if(data!=null){
                 when(selection.tab){
-                    "tokens"->StatisticsTokenDetails(data,selection)
+                    "tokens"->StatisticsTokenDetails(data,selection,tpsIndex)
                     "speed"->StatisticsSpeedDetails(data)
-                    "quota"->StatisticsQuotaDetails(data,connected&&state.busy.isBlank(),{onAction("quota/auto",JSONObject().put("enabled",it))},{onAction("quota/refresh",JSONObject())})
+                    "quota"->if(selection.quotaSource=="codex")StatisticsQuotaDetails(data,connected&&state.busy.isBlank(),{onAction("quota/auto",JSONObject().put("enabled",it))},{onAction("quota/refresh",JSONObject())}) else StatisticsUnifiedQuotaDetails(selection.quotaSource,selection.days.toIntOrNull()?:7,data,connected&&state.busy.isBlank(),{onAction("quotas/refresh",JSONObject().put("source",selection.quotaSource))})
                     else->StatisticsActivityDetails(data,selection.tab)
                 }
-                if(selection.tab!="speed"&&selection.tab!="quota"){
+                if(selection.tab!="speed"&&selection.tab!="quota"&&selection.tab!="health"){
                     val progress=data.optJSONObject("progress")?:data.optJSONObject("index")?:JSONObject()
                     StatisticsIndexDetails(progress,connected&&state.busy.isBlank(),{onAction("index",JSONObject().put("action",it))})
                 }
@@ -279,7 +331,7 @@ private fun statisticsOptions(data:JSONObject?,key:String,extra:List<Pair<String
 
 @Composable internal fun StatisticsPicker(label:String,value:String,options:List<Pair<String,String>>,onSelect:(String)->Unit,modifier:Modifier=Modifier,enabled:Boolean=true){
     var expanded by remember{mutableStateOf(false)}
-    val entries=if(options.any{it.first==value})options else options+(value to when(value){"all"->"全部";"missing"->"未记录";"pending"->"待回填";else->value.removePrefix("v:")})
+    val entries=if(options.any{it.first==value})options else options+(value to when(value){"all"->"全部";"missing"->"无等级";"pending"->"待回填";else->value.removePrefix("v:")})
     Box(modifier){
         OutlinedButton(onClick={expanded=true},enabled=enabled,modifier=Modifier.fillMaxWidth(),shape=Radius.Control,contentPadding=PaddingValues(horizontal=12.dp,vertical=4.dp)){
             Text(label,fontSize=12.sp,color=detailMuted,maxLines=1)
@@ -288,6 +340,34 @@ private fun statisticsOptions(data:JSONObject?,key:String,extra:List<Pair<String
         }
         NativeDropdownMenu(expanded,onDismissRequest={expanded=false},modifier=Modifier.heightIn(max=340.dp)){
             entries.forEach{(id,title)->DropdownMenuItem(onClick={expanded=false;onSelect(id)}){Text(title,fontSize=13.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}}
+        }
+    }
+}
+
+@Composable private fun StatisticsTokenFilters(
+    selection:StatisticsSelection,options:JSONObject?,enabled:Boolean,onSelection:(StatisticsSelection)->Unit,
+){
+    var expanded by rememberSaveable(selection.tab){mutableStateOf(false)}
+    val model=statisticsOptions(options,"model").find{it.first==selection.model}?.second.orEmpty()
+    val tier=statisticsOptions(options,"tier",listOf("v:fast" to "Fast","v:standard" to "标准")).find{it.first==selection.tier}?.second.orEmpty()
+    val effort=statisticsOptions(options,"effort").find{it.first==selection.effort}?.second.orEmpty()
+    val active=listOfNotNull(model.takeIf{selection.model!="all"},tier.takeIf{selection.tier!="all"},effort.takeIf{selection.effort!="all"})
+    DashboardCard(Modifier.fillMaxWidth()){
+        Row(Modifier.fillMaxWidth().clickable{expanded=!expanded}.heightIn(min=28.dp),verticalAlignment=Alignment.CenterVertically){
+            Text("筛选",fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+            Text(if(active.isEmpty())"全部模型 · ${if(selection.pricing=="api") "API 参考价" else "Codex 计价"}" else active.joinToString(" · "),Modifier.weight(1f).padding(horizontal=12.dp),fontSize=12.sp,color=detailMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+            ModernIcon(if(expanded)R.drawable.ic_lucide_chevron_up else R.drawable.ic_lucide_chevron_down,if(expanded)"收起筛选" else "展开筛选",Modifier.size(16.dp),detailMuted)
+        }
+        if(expanded){
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                StatisticsPicker("模型",selection.model,statisticsOptions(options,"model"),{onSelection(selection.copy(model=it))},Modifier.weight(1f),enabled)
+                StatisticsPicker("服务等级",selection.tier,statisticsOptions(options,"tier",listOf("v:fast" to "Fast","v:standard" to "标准")),{onSelection(selection.copy(tier=it))},Modifier.weight(1f),enabled)
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                StatisticsPicker("推理强度",selection.effort,statisticsOptions(options,"effort"),{onSelection(selection.copy(effort=it))},Modifier.weight(1f),enabled)
+                TextButton(onClick={onSelection(selection.copy(model="all",tier="all",effort="all"))},enabled=enabled,modifier=Modifier.align(Alignment.CenterVertically).weight(.55f)){Text("重置",fontSize=12.sp)}
+            }
+            DashboardTabs(listOf("codex" to "Codex 计价","api" to "API 参考价"),selection.pricing,{onSelection(selection.copy(pricing=it))},enabled=enabled)
         }
     }
 }
@@ -317,7 +397,18 @@ private fun statisticsOptions(data:JSONObject?,key:String,extra:List<Pair<String
     }
 }
 
-@Composable private fun StatisticsTokenDetails(raw:JSONObject,selection:StatisticsSelection){
+@Composable internal fun StatisticsCompactStat(label:String,value:String,modifier:Modifier=Modifier,color:Color=MaterialTheme.colors.onSurface){
+    Column(modifier,verticalArrangement=Arrangement.spacedBy(3.dp)){
+        Text(label,fontSize=10.sp,color=detailMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+        Text(value,fontSize=15.sp,fontWeight=FontWeight.Medium,color=color,maxLines=1,overflow=TextOverflow.Ellipsis)
+    }
+}
+
+private fun statisticsModelName(value:String):String=value.split(" · ").joinToString(" · "){it.substringAfter("::").trim()}
+
+private fun statisticsModelName(row:JSONObject,key:String="model"):String=statisticsModelName(row.detailText(key)).ifBlank{"—"}
+
+@Composable private fun StatisticsTokenDetails(raw:JSONObject,selection:StatisticsSelection,tpsIndex:Map<String,Double>){
     val data=remember(raw){parseConsoleStatistics(raw)}
     if(!data.available){StatisticsResultCard("Token 总量"){Text("本机尚未发现此来源的用量数据库",fontSize=13.sp,color=detailMuted)};return}
     val tokens=data.tokens
@@ -326,14 +417,21 @@ private fun statisticsOptions(data:JSONObject?,key:String,extra:List<Pair<String
     StatisticsResultCard("Token 总量"){
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Bottom,horizontalArrangement=Arrangement.spacedBy(12.dp)){
             Column(Modifier.weight(1f)){
-                Text(consoleCount(tokens.total),fontSize=27.sp,lineHeight=33.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-.5).sp,maxLines=1)
-                Text("${consoleCount(tokens.records)} 条记录",fontSize=11.sp,color=detailMuted,maxLines=1)
+                Text(consoleCount(tokens.total),fontSize=30.sp,lineHeight=36.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-.5).sp,maxLines=1)
+                Text("${consoleCount(tokens.records)} 条记录 · 输出 ${consoleCount(tokens.output)}",fontSize=11.sp,color=detailMuted,maxLines=1)
             }
             Column(horizontalAlignment=Alignment.End){
-                Text(hitRate,fontSize=20.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
+                Text(hitRate,fontSize=24.sp,fontWeight=FontWeight.SemiBold,color=AppColor.ChartPurple,maxLines=1)
                 Text("缓存命中率",fontSize=11.sp,color=detailMuted,maxLines=1)
             }
         }
+        Divider(color=detailDivider)
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            StatisticsCompactStat("输入",consoleCount(tokens.input),Modifier.weight(1f))
+            StatisticsCompactStat("输出",consoleCount(tokens.output),Modifier.weight(1f))
+            StatisticsCompactStat("缓存读取",consoleCount(tokens.cached),Modifier.weight(1f),AppColor.ChartPurple)
+        }
+        Text("非缓存输入 ${if(cached<=input)nativeTokenCount(input-cached) else "—"} · 缓存写入 ${consoleCount(tokens.cacheWrite)} · 推理输出 ${consoleCount(tokens.reasoning)}",fontSize=11.sp,color=detailMuted)
         if(cached>input)Text("日志缓存计数大于输入，当前无法计算命中率",fontSize=12.sp,color=MaterialTheme.colors.error)
     }
     val coverage=raw.optJSONObject("tokenCoverage")
@@ -343,70 +441,163 @@ private fun statisticsOptions(data:JSONObject?,key:String,extra:List<Pair<String
         val hourly=selection.range=="today"||selection.range=="yesterday"||selection.range=="custom"&&selection.from.take(10)==selection.to.take(10)
         StatisticsZoomableTokenTrend(if(hourly)data.copy(range="today") else data,selection.source+selection.range+selection.from+selection.to)
     }
-    DashboardCard{
-        Text("Token 明细",fontSize=14.sp,fontWeight=FontWeight.SemiBold)
-        val metrics=listOf("非缓存输入" to if(cached<=input)nativeTokenCount(input-cached) else "—","缓存输入" to consoleCount(tokens.cached),"输出（含推理）" to consoleCount(tokens.output),"推理输出" to consoleCount(tokens.reasoning),"缓存写入" to consoleCount(tokens.cacheWrite))
-        Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-            metrics.chunked(2).forEach{row->Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(16.dp)){
-                row.forEach{(label,value)->Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
-                    Text(label,Modifier.weight(1f),fontSize=11.sp,color=detailMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
-                    Text(value,fontSize=14.sp,fontWeight=FontWeight.Medium,maxLines=1)
-                }}
-                if(row.size==1)Spacer(Modifier.weight(1f))
-            }}
+    val modelDetails=data.modelDetails.ifEmpty{data.models}
+    if(modelDetails.isNotEmpty()){
+        val total=(data.tokens.total?:0).coerceAtLeast(1)
+        DashboardCard{
+            Text("模型明细",fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+            modelDetails.forEachIndexed{index,model->
+                if(index>0)Divider(color=detailDivider)
+                val fullName=statisticsModelName(model.id)
+                val hasSource=fullName.contains(" · ")
+                val sourceLabel=if(hasSource)fullName.substringBefore(" · ") else ""
+                val modelName=if(hasSource)fullName.substringAfter(" · ") else fullName
+                val sources=model.sources.ifEmpty{listOf(data.source.ifBlank{selection.source})}
+                val harnesses=sources.mapNotNull{id->detailSources.firstOrNull{it.first==id&&id!="all"}?.second}
+                    .ifEmpty{listOf(sourceLabel).filter(String::isNotBlank)}.distinct()
+                val providers=model.provider.split("、").map{statisticsProviderDisplay(it,"")}
+                    .filter{provider->provider.isNotBlank()&&harnesses.none{it.equals(provider,ignoreCase=true)}}.distinct()
+                val modelInput=model.tokens.input
+                val modelCached=model.tokens.cached
+                val modelOutput=model.tokens.output
+                val modelTotal=model.tokens.total
+                val rate=if(modelInput!=null&&modelInput>0&&modelCached!=null&&modelCached<=modelInput)nativeCacheHitRate(modelInput.toDouble(),modelCached.toDouble()) else null
+                val tps=if(sources.singleOrNull()=="codex")tpsIndex[statisticsModelKey(model.id)] else null
+                Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){
+                        Column(Modifier.weight(1f).padding(end=10.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){
+                            Text(modelName,fontSize=13.sp,fontWeight=FontWeight.Medium,maxLines=2,overflow=TextOverflow.Ellipsis)
+                            if(harnesses.isNotEmpty())Text(harnesses.joinToString(" · "),fontSize=11.sp,color=detailMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
+                            if(providers.isNotEmpty())Text(providers.joinToString(" · "),fontSize=10.sp,color=detailMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        }
+                        Column(horizontalAlignment=Alignment.End){
+                            Text(consoleCount(modelTotal),fontSize=19.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
+                            Text("Token",fontSize=10.sp,color=detailMuted)
+                        }
+                    }
+                    val usage=listOfNotNull(
+                        modelInput?.let{"输入 ${nativeTokenCount(it)}"},
+                        modelOutput?.let{"输出 ${nativeTokenCount(it)}"},
+                        modelCached?.let{"缓存 ${nativeTokenCount(it)}"},
+                    )
+                    if(usage.isNotEmpty())Text(usage.joinToString(" · "),fontSize=11.sp,color=detailMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                        rate?.let{Text("命中 $it",fontSize=11.sp,fontWeight=FontWeight.Medium,color=AppColor.ChartPurple,maxLines=1)}
+                        val meta=listOfNotNull(
+                            tps?.let{"TPS "+String.format(Locale.ROOT,"%.1f",it)},
+                            model.tokens.records?.let{"${consoleCount(it)} 条"},
+                            modelTotal?.let{"占比 ${detailPercent(it.toDouble()/total*100)}"},
+                        )
+                        if(meta.isNotEmpty())Text(meta.joinToString(" · "),Modifier.weight(1f),fontSize=11.sp,color=detailMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            Text("命中率 = 缓存读取 ÷ 输入 Token；TPS 来自速度统计，缺失时不显示。",fontSize=11.sp,color=detailMuted)
+        }
+    }
+    val dimensions=raw.detailRows("dimensions")
+    if(dimensions.isNotEmpty()){
+        val providerByModel=data.models.associate{model->
+            val fullName=statisticsModelName(model.id)
+            val source=if(fullName.contains(" · "))fullName.substringBefore(" · ") else detailSources.find{it.first==selection.source}?.second.orEmpty()
+            statisticsModelKey(model.id) to statisticsProviderDisplay(model.provider,source)
+        }
+        DashboardCard{
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text("分组明细",Modifier.weight(1f),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+                Text("按模型合并",fontSize=11.sp,color=detailMuted)
+            }
+            dimensions.forEachIndexed{index,row->
+                if(index>0)Divider(color=detailDivider)
+                Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        Text(if(row.optBoolean("pending"))"待回填" else statisticsModelName(row),Modifier.weight(1f).padding(end=10.dp),fontSize=13.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(detailCount(row.detailNumber("total"))+" Token",fontSize=15.sp,fontWeight=FontWeight.Medium,maxLines=1)
+                    }
+                    if(row.optBoolean("pending"))Text("模型与服务等级待回填",fontSize=11.sp,color=detailMuted)
+                    else{
+                        val provider=providerByModel[statisticsModelKey(row.detailText("model"))].orEmpty()
+                        val meta=listOf(
+                            when(row.detailText("tier")){"fast"->"Fast";"standard"->"标准";else->row.detailText("tier")},
+                            provider,
+                        ).filter{it.isNotBlank()}.joinToString(" · ")
+                        if(meta.isNotBlank())Text(meta,fontSize=11.sp,color=detailMuted)
+                        val usage=listOfNotNull(
+                            row.detailNumber("input")?.let{"输入 ${nativeTokenCount(it.toLong())}"},
+                            row.detailNumber("output")?.let{"输出 ${nativeTokenCount(it.toLong())}"},
+                            row.detailNumber("cached")?.let{"缓存 ${nativeTokenCount(it.toLong())}"},
+                        )
+                        if(usage.isNotEmpty())Text(usage.joinToString(" · "),fontSize=11.sp,color=detailMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        val rate=row.detailNumber("cacheHitRate")?.times(100)
+                        Text(listOfNotNull(rate?.let{"命中 ${detailPercent(it)}"},"${detailCount(row.detailNumber("samples"))} 条").joinToString(" · "),fontSize=11.sp,color=detailMuted)
+                    }
+                }
+            }
+            if(raw.optBoolean("dimensionsTruncated"))Text("显示用量最高的 100 组，可继续筛选。",fontSize=11.sp,color=detailMuted)
         }
     }
     val sources=raw.detailRows("sourceTotals")
     if(sources.isNotEmpty())DashboardCard{
         Text("来源用量",fontSize=14.sp,fontWeight=FontWeight.SemiBold)
-        sources.forEach{source->val total=source.optJSONObject("totals")?:JSONObject();val cost=source.optJSONObject("cost")?:JSONObject()
-            Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
-                Row(Modifier.fillMaxWidth()){Text(source.detailText("label"),Modifier.weight(1f),fontSize=13.sp);Text(detailCount(total.detailNumber("total")),fontSize=13.sp,fontWeight=FontWeight.Medium)}
-                Text("${detailCount(total.detailNumber("records"))} 条记录 · ${statisticsCostLabel(cost)}",fontSize=11.sp,color=detailMuted)
-            }
-        }
-        Text("各来源独立计量；同一调用被多个来源记录时分别计入。",fontSize=11.sp,color=detailMuted)
+        StatisticsSourceDonut(sources)
     }else DashboardCard{
         Text(if(selection.source in listOf("hermes","deepseek","opencode"))"费用与计费状态" else if(selection.source=="codex")"参考金额 · ${if(data.cost.basis=="api")"API 计价" else "Codex 计价"}" else "参考金额",fontSize=14.sp,fontWeight=FontWeight.SemiBold)
         Text(statisticsCostLabel(raw.optJSONObject("cost")?:JSONObject()),fontSize=26.sp,fontWeight=FontWeight.SemiBold)
         val cost=data.cost
-        val notes=listOfNotNull(cost.actualUsd?.let{"原生报告 ${consoleMoney(it)}"},cost.estimatedUsd?.let{"参考估算 ${consoleMoney(it)}"},cost.unpricedRecords?.takeIf{it>0}?.let{"${consoleCount(it)} 条未计价"},cost.partialRecords?.takeIf{it>0}?.let{"${consoleCount(it)} 条费用不完整"})
+        val peak=raw.optJSONObject("cost")?.detailNumber("peakCredits")
+        val offPeak=raw.optJSONObject("cost")?.detailNumber("offPeakCredits")
+        val notes=listOfNotNull(cost.actualUsd?.let{"原生报告 ${consoleMoney(it)}"},cost.estimatedUsd?.let{"参考估算 ${consoleMoney(it)}"},
+            peak?.takeIf{it>0}?.let{"峰时 ${String.format(Locale.ROOT,"%,.0f",it)} credits"},offPeak?.takeIf{it>0}?.let{"谷时 ${String.format(Locale.ROOT,"%,.0f",it)} credits"},
+            cost.unpricedRecords?.takeIf{it>0}?.let{"${consoleCount(it)} 条未计价"},cost.partialRecords?.takeIf{it>0}?.let{"${consoleCount(it)} 条费用不完整"})
         if(notes.isNotEmpty())Text(notes.joinToString(" · "),fontSize=12.sp,color=detailMuted)
         if(cost.priceDate.isNotBlank())Text("价格核验 ${cost.priceDate}",fontSize=11.sp,color=detailMuted)
         if(selection.source=="opencode")Text("OpenCode 本地记录金额",fontSize=11.sp,color=detailMuted)
         StatisticsCostDetails(raw.optJSONObject("costDetail"),selection.route())
     }
-    val dimensions=raw.detailRows("dimensions")
-    if(dimensions.isNotEmpty())DashboardCard{
-        Text("模型 × 服务等级 × 推理强度",fontSize=14.sp,fontWeight=FontWeight.SemiBold)
-        dimensions.forEachIndexed{index,row->
-            if(index>0)Divider(color=detailDivider)
-            Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
-                Text(if(row.optBoolean("pending"))"待回填" else row.detailText("model").ifBlank{"未记录模型"},fontSize=13.sp,fontWeight=FontWeight.Medium)
-                Text(if(row.optBoolean("pending"))"服务等级与推理强度待回填" else "${when(row.detailText("tier")){"fast"->"Fast";"standard"->"标准";else->row.detailText("tier").ifBlank{"等级未记录"}}} · ${row.detailText("effort").ifBlank{"推理强度未记录"}}",fontSize=11.sp,color=detailMuted)
-                Text("${detailCount(row.detailNumber("total"))} Token · 输出 ${detailCount(row.detailNumber("output"))} · ${consoleMoney(row.optJSONObject("cost")?.detailNumber("usd"))}",fontSize=12.sp)
-                Text("缓存命中 ${detailPercent(row.detailNumber("cacheHitRate")?.times(100))} · ${detailCount(row.detailNumber("samples"))} 条记录",fontSize=11.sp,color=detailMuted)
-            }
-        }
-        if(raw.optBoolean("dimensionsTruncated"))Text("显示用量最高的 100 组，可继续筛选。",fontSize=11.sp,color=detailMuted)
-    }
-    if(data.models.isNotEmpty())DashboardCard{
-        Text("模型用量占比",fontSize=14.sp,fontWeight=FontWeight.SemiBold)
-        val modelRows=raw.detailRows("models")
-        data.models.forEachIndexed{index,model->
-            if(index>0)Divider(color=detailDivider)
-            Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
-                Row(Modifier.fillMaxWidth()){Text(model.id,Modifier.weight(1f).padding(end=10.dp),fontSize=13.sp,maxLines=2,overflow=TextOverflow.Ellipsis);Text(consoleCount(model.tokens.total),fontSize=13.sp,fontWeight=FontWeight.Medium)}
-                val total=(data.tokens.total?:0).coerceAtLeast(1)
-                LinearProgressIndicator(((model.tokens.total?:0).toDouble()/total).coerceIn(0.0,1.0).toFloat(),Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),color=AppColor.ChartPurple,backgroundColor=detailDivider)
-                Text("占比 ${detailPercent((model.tokens.total?:0).toDouble()/total*100)} · 输入 ${consoleCount(model.tokens.input)} · 输出 ${consoleCount(model.tokens.output)} · ${consoleCount(model.tokens.records)} 条记录",fontSize=11.sp,color=detailMuted)
-                Text(listOfNotNull(model.provider.takeIf{it.isNotBlank()},if((model.includedRecords?:0)>0)"订阅已包含" else null,model.usd?.let{consoleMoney(it)},modelRows.getOrNull(index)?.detailNumber("cny")?.let{"¥${String.format(Locale.ROOT,"%.2f",it)}"},model.unpricedRecords?.takeIf{it>0}?.let{"${consoleCount(it)} 条未计价"}).joinToString(" · "),fontSize=11.sp,color=detailMuted)
-            }
-        }
-    }
     if(selection.source=="hermes")Text("Hermes 会话累计量按最近计量日期归档，时间段不拆分会话内部调用。",fontSize=11.sp,color=detailMuted)
     if((data.activityOnlySessions?:0)>0)Text("${consoleCount(data.activityOnlySessions)} 个会话只有活动记录，未计入 Token。",fontSize=11.sp,color=detailMuted)
     if((data.skippedFiles?:0)>0)Text("${consoleCount(data.skippedFiles)} 个文件或不完整记录未完全读取。",fontSize=11.sp,color=detailMuted)
+}
+
+@Composable private fun StatisticsSourceDonut(sources:List<JSONObject>){
+    val values=remember(sources){sources.map{row->
+        row to (row.optJSONObject("totals")?.detailNumber("total")?:0.0).coerceAtLeast(0.0)
+    }.sortedByDescending{it.second}}
+    val total=values.sumOf{it.second}
+    val palette=listOf(MaterialTheme.colors.primary,AppColor.ChartPurple,Color(0xff259fb8),Color(0xffd08b36),Color(0xff3d9c6c),Color(0xffcf6784),Color(0xff70819e),Color(0xff947143),Color(0xff687dd5),Color(0xff9e718e))
+    val track=MaterialTheme.colors.onSurface.copy(alpha=.065f)
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)){
+        Box(Modifier.size(112.dp).semantics{contentDescription="来源 Token 总量 ${detailCount(total)}"},contentAlignment=Alignment.Center){
+            Canvas(Modifier.fillMaxSize()){
+                val stroke=14.dp.toPx()
+                val inset=stroke/2
+                val diameter=size.minDimension-stroke
+                drawArc(track,0f,360f,false,topLeft=Offset(inset,inset),size=androidx.compose.ui.geometry.Size(diameter,diameter),style=Stroke(stroke))
+                if(total>0){
+                    var start=-90f
+                    values.forEachIndexed{index,(_,value)->
+                        val sweep=(value/total*360).toFloat()
+                        if(sweep>0)drawArc(palette[index%palette.size],start,sweep,false,topLeft=Offset(inset,inset),size=androidx.compose.ui.geometry.Size(diameter,diameter),style=Stroke(stroke))
+                        start+=sweep
+                    }
+                }
+            }
+            Column(horizontalAlignment=Alignment.CenterHorizontally){
+                Text(detailCount(total),fontSize=17.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
+                Text("Token",fontSize=10.sp,color=detailMuted)
+            }
+        }
+        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){
+            values.forEachIndexed{index,(source,value)->
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(palette[index%palette.size]))
+                    Text(source.detailText("label"),Modifier.weight(1f),fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    Text(if(total>0)String.format(Locale.ROOT,"%.1f%%",value/total*100) else "—",fontSize=10.sp,color=detailMuted)
+                    Text(detailCount(value),fontSize=11.sp,fontWeight=FontWeight.Medium,maxLines=1)
+                }
+            }
+        }
+    }
 }
 
 @Composable private fun StatisticsZoomableTokenTrend(data:ConsoleStatistics,chartKey:String){
@@ -435,7 +626,9 @@ private fun statisticsOptions(data:JSONObject?,key:String,extra:List<Pair<String
 
 private fun statisticsCostLabel(cost:JSONObject):String{
     val amounts=listOfNotNull(cost.detailNumber("usd")?.let{consoleMoney(it)},cost.detailNumber("cny")?.let{"¥${String.format(Locale.ROOT,"%.2f",it)}"})
-    return listOfNotNull(amounts.takeIf{it.isNotEmpty()}?.joinToString(" + "),if((cost.detailNumber("includedRecords")?:0.0)>0)"订阅已包含" else null).joinToString(" + ").ifBlank{"—"}
+    // ECNU 额度以 credits 计，和平行计价出的美元不能相加。
+    val credits=cost.detailNumber("credits")?.let{String.format(Locale.ROOT,"%,.0f",it)+" credits"}
+    return listOfNotNull(amounts.takeIf{it.isNotEmpty()}?.joinToString(" + "),credits,if((cost.detailNumber("includedRecords")?:0.0)>0)"订阅已包含" else null).joinToString(" + ").ifBlank{"—"}
 }
 
 @Composable private fun StatisticsCostDetails(data:JSONObject?,selectionKey:String){
@@ -447,7 +640,7 @@ private fun statisticsCostLabel(cost:JSONObject):String{
     if(expanded){
         Text("${detailCount(data.detailNumber("pricedSamples"))} 条已计价 · ${detailCount(data.detailNumber("longContextSamples"))} 条长上下文费率 · ${detailCount(data.detailNumber("unpricedTokens"))} Token 未计价",fontSize=11.sp,color=detailMuted)
         Text(if(data.detailText("basis")=="codex")"按 Codex 公布费率折算；Fast、缓存及长上下文按对应规则计算。" else "按 API 参考价估算；未计入工具费和地域加价。",fontSize=11.sp,color=detailMuted)
-        Text("${detailCount(data.detailNumber("assumedStandardSamples"))} 条未记录等级的记录按 Standard 估算；参考金额与订阅实际扣费口径不同。",fontSize=11.sp,color=detailMuted)
+        Text("${detailCount(data.detailNumber("assumedStandardSamples"))} 条缺等级的记录按 Standard 估算；参考金额与订阅实际扣费口径不同。",fontSize=11.sp,color=detailMuted)
         data.detailRows("rates").forEach{rate->Text("${rate.detailText("model")}  输入 ${consoleMoney(rate.detailNumber("input"))} / 缓存 ${consoleMoney(rate.detailNumber("cached"))} / 输出 ${consoleMoney(rate.detailNumber("output"))}（每百万）",fontSize=11.sp,color=detailMuted)}
     }
 }
@@ -461,49 +654,125 @@ private fun statisticsSpeedIndexStatus(progress:JSONObject):String?{
 
 private fun statisticsSpeedModel(row:JSONObject):String{
     val tier=row.detailText("tier")
-    val mode=when(tier){"fast"->"Fast";"standard"->"标准";""->"模式未记录";else->tier}
-    val effort=row.detailText("effort").let{if(it.isBlank())"强度未记录" else effortName(it)}
+    val mode=when(tier){"fast"->"Fast";"standard"->"标准";else->tier}
+    val effort=row.detailText("effort").let{if(it.isBlank())"" else effortName(it)}
     val phase=when(row.detailText("phase")){"commentary"->"进度说明";"final_answer"->"最终回复";else->""}
-    return listOf(row.detailText("model").ifBlank{"未记录模型"},mode,effort,phase).filter{it.isNotBlank()}.joinToString(" · ")
+    return listOf(statisticsModelName(row),mode,effort,phase).filter{it.isNotBlank()}.joinToString(" · ")
+}
+
+private data class StatisticsSpeedModelSummary(
+    val model:String,val provider:String,val providerName:String,val samples:Long,val sessions:Int,
+    val outputTokens:Long,val durationMs:Double,val averageTPS:Double?,
+)
+
+private fun statisticsSpeedModelSummaries(groups:List<JSONObject>):List<StatisticsSpeedModelSummary>{
+    val summaries=linkedMapOf<String,StatisticsSpeedModelSummary>()
+    val sessionIds=linkedMapOf<String,MutableSet<String>>()
+    groups.forEach{row->
+        val provider=row.detailText("provider")
+        val key=row.detailText("model")+"\u0000"+provider
+        val previous=summaries[key]
+        val ids=sessionIds.getOrPut(key){mutableSetOf()}
+        row.detailRows("sessions").forEach{ids+=it.detailText("id")}
+        val samples=(previous?.samples?:0)+((row.detailNumber("samples")?:0.0).toLong())
+        val outputTokens=(previous?.outputTokens?:0)+((row.detailNumber("outputTokens")?:0.0).toLong())
+        val durationMs=(previous?.durationMs?:0.0)+(row.detailNumber("durationMs")?:0.0)
+        summaries[key]=StatisticsSpeedModelSummary(
+            statisticsModelName(row),provider,row.detailText("providerName"),samples,
+            if(ids.isNotEmpty())ids.size else (previous?.sessions?:0)+((row.detailNumber("sessionCount")?:0.0).toInt()),
+            outputTokens,durationMs,if(durationMs>0)outputTokens/durationMs*1000 else null,
+        )
+    }
+    return summaries.values.sortedByDescending{it.averageTPS?:-1.0}
 }
 
 @Composable internal fun StatisticsSpeedDetails(data:JSONObject){
     val native=data.detailText("source")=="native"
     val totals=data.optJSONObject("totals")?:JSONObject();val coverage=data.optJSONObject("coverage")?:JSONObject();val progress=data.optJSONObject("progress")?:JSONObject()
+    val groups=data.detailRows("groups")
+    val modelSummaries=remember(groups,native){statisticsSpeedModelSummaries(groups)}
+    val sessionCount=groups.flatMap{it.detailRows("sessions")}.map{it.detailText("id")}.filter{it.isNotBlank()}.distinct().size
     StatisticsResultCard(if(native)"可见回复速度" else "请求输出速度",backgroundStatus=if(native)statisticsSpeedIndexStatus(progress) else null){
-        StatisticsMetrics(listOf((if(native)"回复平均速度（估算）" else "请求平均速率") to detailRate(totals.detailNumber("averageTPS")),"速度 P50" to detailRate(totals.detailNumber("p50TPS")),"有效计量" to detailCount(totals.detailNumber("samples")),if(native)"会话数" to data.detailRows("groups").flatMap{it.detailRows("sessions")}.map{it.detailText("id")}.distinct().size.toString() else "首字等待 P50" to detailDuration(totals.detailNumber("p50FirstTextMs")),"耗时 P50" to detailDuration(totals.detailNumber("p50DurationMs")),"耗时 P95" to detailDuration(totals.detailNumber("p95DurationMs"))))
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Bottom,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            Column(Modifier.weight(1f)){
+                Text(detailRate(totals.detailNumber("averageTPS")),fontSize=28.sp,lineHeight=34.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-.4).sp,maxLines=1)
+                Text(if(native)"可见回复平均速度" else "请求平均速率",fontSize=11.sp,color=detailMuted,maxLines=1)
+            }
+            Column(horizontalAlignment=Alignment.End){
+                Text(detailRate(totals.detailNumber("p50TPS")),fontSize=18.sp,fontWeight=FontWeight.Medium,maxLines=1)
+                Text("速度 P50",fontSize=11.sp,color=detailMuted,maxLines=1)
+            }
+        }
+        Divider(color=detailDivider)
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            StatisticsCompactStat("有效计量",detailCount(totals.detailNumber("samples")),Modifier.weight(1f))
+            if(native)StatisticsCompactStat("会话",if(sessionCount>0)sessionCount.toString() else "—",Modifier.weight(1f))
+            else StatisticsCompactStat("首字等待 P50",detailDuration(totals.detailNumber("p50FirstTextMs")),Modifier.weight(1f))
+            StatisticsCompactStat("耗时 P50",detailDuration(totals.detailNumber("p50DurationMs")),Modifier.weight(1f))
+        }
         Text(if(native)"按模型、思考强度和回复类型分组。可见文本 Token 估算 ÷ 整段回复耗时；Fast 来自会话记录。" else "输出 Token（含推理）÷ 请求总耗时，包含等待与思考。首字等待以正文首个增量为准；Fast 按上游返回等级记录。",fontSize=11.sp,color=detailMuted)
         Text("${detailCount(coverage.detailNumber("failed"))} 次失败 · ${detailCount(coverage.detailNumber("unmeasured"))} 条缺少有效用量或时间",fontSize=11.sp,color=detailMuted)
         if(!native)Text("${detailCount(coverage.detailNumber("excludedTests"))} 次模型测试、${detailCount(coverage.detailNumber("excludedCompact"))} 次压缩请求未计入",fontSize=11.sp,color=detailMuted)
     }
     if(progress.detailText("error").isNotBlank())Text(progress.detailText("error"),fontSize=12.sp,color=MaterialTheme.colors.error)
-    val groups=data.detailRows("groups")
     if(groups.isEmpty())DashboardCard{Text(if(coverage.has("available")&&!coverage.isNull("available")&&!coverage.optBoolean("available"))"本机尚未发现完整流式回复历史" else "当前范围暂无完整速度计量",fontSize=13.sp,color=detailMuted)}
-    groups.forEach{group->key(native,group.opt("model"),group.opt("provider"),group.detailText("tier").ifBlank{null},group.opt("effort"),group.opt("phase")){
-        var expanded by remember{mutableStateOf(false)}
-        var visible by remember{mutableIntStateOf(30)}
-        DashboardCard{
-            Column(Modifier.fillMaxWidth().then(if(native)Modifier.clickable{expanded=!expanded} else Modifier),verticalArrangement=Arrangement.spacedBy(6.dp)){
-                Text(statisticsSpeedModel(group),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
-                Text(detailRate(group.detailNumber("averageTPS")),fontSize=23.sp,fontWeight=FontWeight.SemiBold)
-                Text("${detailCount(group.detailNumber("samples"))} 条计量"+(if(native)" · ${detailCount(group.detailNumber("sessionCount"))} 个会话 · ${if(expanded)"收起" else "展开"}" else " · "+group.detailText("providerName").ifBlank{group.detailText("provider").ifBlank{"未记录提供商"}}),fontSize=12.sp,color=detailMuted)
-            }
-            if(!native)Text("速度 P50 ${detailRate(group.detailNumber("p50TPS"))} · 首字等待 P50 ${detailDuration(group.detailNumber("p50FirstTextMs"))} · 耗时 P95 ${detailDuration(group.detailNumber("p95DurationMs"))}",fontSize=11.sp,color=detailMuted)
-            if(native&&expanded){
-                val sessions=group.detailRows("sessions")
-                sessions.take(visible).forEach{session->Divider(color=detailDivider);Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
-                    Text(session.detailText("title").ifBlank{"会话 "+session.detailText("id").take(8)},fontSize=13.sp,maxLines=3,overflow=TextOverflow.Ellipsis)
-                    Text("平均 ${detailRate(session.detailNumber("averageTPS"))} · P50 ${detailRate(session.detailNumber("p50TPS"))}",fontSize=12.sp)
-                    Text("${detailCount(session.detailNumber("samples"))} 段 · ${detailCount(session.detailNumber("outputTokens"))} 可见 Token · ${detailDate(session.detailNumber("lastAt"),true)}",fontSize=11.sp,color=detailMuted)
-                }}
-                if(visible<sessions.size)TextButton(onClick={visible+=30}){Text("显示更多会话（${sessions.size-visible}）")}
+    if(modelSummaries.isNotEmpty())DashboardCard{
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Text("各模型 TPS",Modifier.weight(1f),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+            Text("输出 Token ÷ 耗时",fontSize=11.sp,color=detailMuted)
+        }
+        modelSummaries.forEachIndexed{index,model->
+            if(index>0)Divider(color=detailDivider)
+            Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                    Column(Modifier.weight(1f).padding(end=12.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){
+                        Text(model.model,fontSize=13.sp,fontWeight=FontWeight.Medium,maxLines=2,overflow=TextOverflow.Ellipsis)
+                        val provider=model.providerName.ifBlank{model.provider}
+                        if(provider.isNotBlank())Text(provider,fontSize=11.sp,color=detailMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    }
+                    Text(detailRate(model.averageTPS),fontSize=21.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
+                }
+                Text("${detailCount(model.samples.toDouble())} 条计量"+(if(native&&model.sessions>0)" · ${model.sessions} 个会话" else "")+" · 输出 ${consoleCount(model.outputTokens)} Token",fontSize=11.sp,color=detailMuted)
             }
         }
-    }}
+    }
+    if(groups.isNotEmpty())DashboardCard{
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Text("分组明细",Modifier.weight(1f),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+            Text("${groups.size} 组",fontSize=11.sp,color=detailMuted)
+        }
+        groups.forEachIndexed{index,group->
+            if(index>0)Divider(color=detailDivider)
+            key(native,group.opt("model"),group.opt("provider"),group.detailText("tier").ifBlank{null},group.opt("effort"),group.opt("phase")){
+                var expanded by remember{mutableStateOf(false)}
+                var visible by remember{mutableIntStateOf(30)}
+                Column(Modifier.fillMaxWidth().then(if(native)Modifier.clickable{expanded=!expanded} else Modifier),verticalArrangement=Arrangement.spacedBy(5.dp)){
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        Text(statisticsSpeedModel(group),Modifier.weight(1f).padding(end=10.dp),fontSize=13.sp,fontWeight=FontWeight.Medium,maxLines=2,overflow=TextOverflow.Ellipsis)
+                        Text(detailRate(group.detailNumber("averageTPS")),fontSize=17.sp,fontWeight=FontWeight.Medium,maxLines=1)
+                    }
+                    val provider=group.detailText("providerName").ifBlank{group.detailText("provider")}
+                    Text("${detailCount(group.detailNumber("samples"))} 条计量"+(if(native)" · ${detailCount(group.detailNumber("sessionCount"))} 个会话 · ${if(expanded)"收起" else "展开"}" else provider.takeIf{it.isNotBlank()}?.let{" · "+it}.orEmpty()),fontSize=11.sp,color=detailMuted)
+                    if(!native)Text("P50 ${detailRate(group.detailNumber("p50TPS"))} · 首字等待 ${detailDuration(group.detailNumber("p50FirstTextMs"))} · 耗时 P95 ${detailDuration(group.detailNumber("p95DurationMs"))}",fontSize=11.sp,color=detailMuted)
+                }
+                if(native&&expanded){
+                    val sessions=group.detailRows("sessions")
+                    sessions.take(visible).forEach{session->Divider(color=detailDivider);Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
+                        Text(session.detailText("title").ifBlank{"会话 "+session.detailText("id").take(8)},fontSize=13.sp,maxLines=3,overflow=TextOverflow.Ellipsis)
+                        Text("平均 ${detailRate(session.detailNumber("averageTPS"))} · P50 ${detailRate(session.detailNumber("p50TPS"))}",fontSize=12.sp)
+                        Text("${detailCount(session.detailNumber("samples"))} 段 · ${detailCount(session.detailNumber("outputTokens"))} 可见 Token · ${detailDate(session.detailNumber("lastAt"),true)}",fontSize=11.sp,color=detailMuted)
+                    }}
+                    if(visible<sessions.size)TextButton(onClick={visible+=30}){Text("显示更多会话（${sessions.size-visible}）")}
+                }
+            }
+        }
+    }
     val recent=data.detailRows("recent")
     if(!native&&recent.isNotEmpty())DashboardCard{
         Text("最近完成请求",fontSize=14.sp,fontWeight=FontWeight.SemiBold)
-        recent.forEach{row->Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
+        recent.forEachIndexed{index,row->
+            if(index>0)Divider(color=detailDivider)
+            Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
             Text(statisticsSpeedModel(row),fontSize=13.sp,fontWeight=FontWeight.Medium)
             Text("${detailDate(row.detailNumber("timestamp"),true)} · ${detailCount(row.detailNumber("outputTokens"))} 输出 Token",fontSize=11.sp,color=detailMuted)
             Text("${detailRate(row.detailNumber("endToEndTPS"))} · 耗时 ${detailDuration(row.detailNumber("durationMs"))} · 首字等待 ${detailDuration(row.detailNumber("firstTextMs"))}",fontSize=11.sp,color=detailMuted)
@@ -583,6 +852,17 @@ private fun statisticsSpeedModel(row:JSONObject):String{
     }
 }
 
+@Composable private fun StatisticsUnifiedQuotaDetails(sourceId:String,days:Int,data:JSONObject,enabled:Boolean,onRefresh:()->Unit){
+    val payload=remember(data){parseQuotaHistoryPayload(data)}
+    var selectedSeries by rememberSaveable(sourceId){mutableStateOf("all")}
+    val title=quotaSupportedSources.find{it.first==sourceId}?.second?:sourceId
+    StatisticsResultCard("$title · 额度变化表"){
+        StatisticsMetrics(listOf("指标数" to payload.series.size.toString(),"采样点" to payload.points.size.toString(),"时间范围" to "近 $days 天","最新采集" to (payload.rows.firstOrNull()?.let{detailDate(it.at.toDouble())}?: "—")))
+        QuotaHistoryBody(payload,days,selectedSeries){selectedSeries=it}
+        TextButton(onClick=onRefresh,enabled=enabled){Text("刷新 $title 额度")}
+    }
+}
+
 @Composable private fun StatisticsQuotaDetails(data:JSONObject,enabled:Boolean,onAuto:(Boolean)->Unit,onRefresh:()->Unit){
     val points=data.detailRows("points");val latest=data.optJSONObject("latest")?:JSONObject();val last=points.lastOrNull();val routing=data.optJSONObject("routing")?:JSONObject()
     val primary=latest.optJSONObject("primary")?:JSONObject();val secondary=latest.optJSONObject("secondary")?:JSONObject()
@@ -611,7 +891,7 @@ private fun statisticsSpeedModel(row:JSONObject):String{
             var expanded by remember(row){mutableStateOf(false)}
             val error=row.optJSONObject("error")?:JSONObject()
             Column(Modifier.fillMaxWidth().clickable{expanded=!expanded},verticalArrangement=Arrangement.spacedBy(5.dp)){
-                Text(row.detailText("model").ifBlank{"未记录模型"}+" · HTTP ${row.optInt("status")}",fontSize=13.sp,fontWeight=FontWeight.Medium)
+                Text(row.detailText("model").ifBlank{"—"}+" · HTTP ${row.optInt("status")}",fontSize=13.sp,fontWeight=FontWeight.Medium)
                 Text("${detailDate(row.detailNumber("timestamp"),true)} · ${error.detailText("label").ifBlank{row.detailText("errorCode").ifBlank{"请求失败"}}}",fontSize=11.sp,color=detailMuted)
                 if(expanded){Text(error.detailText("message").ifBlank{"旧记录未保存错误详情"},fontSize=12.sp);if(error.detailText("hint").isNotBlank())Text(error.detailText("hint"),fontSize=12.sp,color=detailMuted);if(error.detailText("requestId").isNotBlank())Text("请求 ID：${error.detailText("requestId")}",fontSize=11.sp,color=detailMuted)}
             }

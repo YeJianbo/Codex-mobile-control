@@ -1,5 +1,5 @@
 import fs from 'node:fs';import path from 'node:path';import {DatabaseSync} from 'node:sqlite';import {parentPort,workerData} from 'node:worker_threads';
-import {nativeSpeedDb,nativeSpeedRow,nativeDimensionsAt,nativeSessionTitle} from './native-speed.mjs';
+import {nativeSpeedDb,nativeSpeedRow,nativeDimensionsAt,nativeSessionTitle,nativeSessionGroups} from './native-speed.mjs';
 let cancelled=false;parentPort.on('message',m=>{if(m==='cancel')cancelled=true;});
 const cache=nativeSpeedDb(workerData.file);let history,state,analytics,encoder;
 function newest(prefix){return fs.readdirSync(workerData.home).filter(n=>new RegExp('^'+prefix+'_[0-9]+[.]sqlite$').test(n)).sort((a,b)=>Number(b.match(/_(\d+)[.]sqlite$/)[1])-Number(a.match(/_(\d+)[.]sqlite$/)[1]))[0];}
@@ -12,7 +12,18 @@ try{
     if(fs.existsSync(workerData.analyticsFile))analytics=new DatabaseSync(workerData.analyticsFile,{readOnly:true});
     const columns=new Set(state.prepare('PRAGMA table_info(threads)').all().map(c=>c.name));
     const optional=['name','preview','first_user_message','agent_nickname','agent_role','agent_path'].map(c=>columns.has(c)?c:'NULL AS '+c).join(',');
-    const threads=state.prepare('SELECT id,title,cwd,model_provider,'+optional+' FROM threads ORDER BY updated_at DESC').all();
+    const groups=nativeSessionGroups(workerData.home),wanted=workerData.sessionId?groups.get(workerData.sessionId)||new Set([workerData.sessionId]):null;
+    const allThreads=state.prepare('SELECT id,title,cwd,model_provider,'+optional+' FROM threads ORDER BY updated_at DESC').all();
+    const owners=new Map();for(const thread of allThreads)for(const id of groups.get(thread.id)||[thread.id])if(!owners.has(id))owners.set(id,thread);
+    const threads=wanted?allThreads.filter(thread=>wanted.has(thread.id)):allThreads;
+    // A resumed Codex thread appends a second uuid to its rollout file and keeps
+    // writing items under that id, which never appears in state.threads. Enumerate
+    // every thread that has items in the history db so those segments are indexed.
+    const known=new Set(threads.map(thread=>thread.id));
+    for(const id of wanted||history.prepare('SELECT DISTINCT thread_id FROM thread_items').all().map(row=>row.thread_id)){
+      if(!id||known.has(id))continue;
+      threads.push({...owners.get(id),id});known.add(id);
+    }
     const query=history.prepare("SELECT thread_id,turn_id,item_id,item_json,started_at_ms,completed_at_ms,updated_at_ordinal FROM thread_items WHERE thread_id=? AND item_type='agentMessage' AND updated_at_ordinal>? ORDER BY updated_at_ordinal,item_id LIMIT 250");
     const reasoningQuery=history.prepare("SELECT thread_id,turn_id,item_id,item_type,started_at_ms,completed_at_ms,updated_at_ordinal FROM thread_items WHERE thread_id=? AND item_type='reasoning' AND updated_at_ordinal>? ORDER BY updated_at_ordinal,item_id LIMIT 250");
     const reasoningCursor=cache.prepare('INSERT OR REPLACE INTO reasoning_cursors VALUES(?,?)');
@@ -26,7 +37,8 @@ try{
       const missing=cache.prepare('SELECT item,turn_id,end_ms FROM items WHERE session=? AND (model IS NULL OR tier IS NULL OR effort IS NULL)').all(thread.id);
       if((max==null||max===offset)&&(!analytics||!missing.length)&&(max==null||reasoningOffset===max)){completedThreads++;continue;}
       // 只按主键前缀找需要的 turn；+kind/+time 避免 SQLite 为排序选择日志时间索引而全表扫描。
-      const events=new Map(),dimensionsAt=(turn,end)=>{if(analytics&&!events.has(turn)){const prefix='token:'+turn+':';try{events.set(turn,analytics.prepare("SELECT time,model,tier,effort FROM events WHERE key>=? AND key<? AND session=? AND +kind='token' AND (model IS NOT NULL OR tier IS NOT NULL) ORDER BY +time").all(prefix,prefix+'\uffff',thread.id));}catch{events.set(turn,[]);}}return nativeDimensionsAt(events,turn,end);};
+      const ids=[...(groups.get(thread.id)||[thread.id])],marks=ids.map(()=>'?').join(',');
+      const events=new Map(),dimensionsAt=(turn,end)=>{if(analytics&&!events.has(turn)){const prefix='token:'+turn+':';try{events.set(turn,analytics.prepare(`SELECT time,model,tier,effort FROM events WHERE key>=? AND key<? AND session IN (${marks}) AND +kind='token' AND (model IS NOT NULL OR tier IS NOT NULL) ORDER BY +time`).all(prefix,prefix+'\uffff',...ids));}catch{events.set(turn,[]);}}return nativeDimensionsAt(events,turn,end);};
       while(!cancelled){const batch=query.all(thread.id,offset);if(!batch.length){if(max!=null&&max!==offset)cursor.run(thread.id,max);break;}if(!encoder)encoder=(await import('tiktoken')).get_encoding('o200k_base');cache.exec('BEGIN');try{for(const row of batch){const dimensions=dimensionsAt(row.turn_id,row.completed_at_ms);const r=nativeSpeedRow(row,dimensions.model,text=>encoder.encode(text,[],[]).length,dimensions.tier,dimensions.effort);save.run(r.session,r.item,r.turn,r.model,r.start??null,r.end??null,r.tokens,r.characters,r.reason,r.tier,r.effort,r.phase);offset=row.updated_at_ordinal;items++;}cursor.run(thread.id,offset);cache.exec('COMMIT');}catch(e){cache.exec('ROLLBACK');throw e;}await new Promise(resolve=>setTimeout(resolve,5));}
       // Reasoning timestamps fill per-request speed gaps without reading or
       // retaining hidden reasoning text, and without re-tokenizing older answers.

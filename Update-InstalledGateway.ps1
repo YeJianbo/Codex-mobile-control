@@ -1,16 +1,460 @@
-﻿param([string[]]$Modules = @(), [switch]$SkipBuild)
+﻿param(
+    [string[]]$Modules = @(),
+    [switch]$SkipBuild,
+    [string]$InstalledDirectory = '',
+    [string]$DataDirectory = '',
+    [string]$SourceDirectory = '',
+    [string]$ArtifactsDirectory = '',
+    [string]$DesktopBridgeDirectory = '',
+    [string]$LogPath = '',
+    [string]$RecoverFrom = '',
+    [switch]$SkipDesktopBridge,
+    [switch]$KeepRollbackSnapshot,
+    [int]$LockRetryCount = 8,
+    [int]$LockRetryDelayMs = 200,
+    [int]$HealthTimeoutMs = 15000
+)
+
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
-$source = Join-Path $PSScriptRoot 'server'
-$installed = Join-Path $env:USERPROFILE '.codex\tools\local-console\gateway'
+
+$defaultInstalled = Join-Path $env:USERPROFILE '.codex\tools\local-console\gateway'
+$defaultDataDir = Join-Path $env:USERPROFILE '.codex-mobile-control'
+$defaultSource = Join-Path $PSScriptRoot 'server'
+$defaultArtifacts = Join-Path $PSScriptRoot 'artifacts'
+$defaultBridgeDir = Join-Path $defaultDataDir 'desktop-bridge'
+
+$installed = if ($InstalledDirectory) { [IO.Path]::GetFullPath($InstalledDirectory) } else { [IO.Path]::GetFullPath($defaultInstalled) }
+$dataDir = if ($DataDirectory) { [IO.Path]::GetFullPath($DataDirectory) } else { [IO.Path]::GetFullPath($defaultDataDir) }
+$source = if ($SourceDirectory) { [IO.Path]::GetFullPath($SourceDirectory) } else { [IO.Path]::GetFullPath($defaultSource) }
+$artifactsDir = if ($ArtifactsDirectory) { [IO.Path]::GetFullPath($ArtifactsDirectory) } else { [IO.Path]::GetFullPath($defaultArtifacts) }
+$bridgeDir = if ($DesktopBridgeDirectory) { [IO.Path]::GetFullPath($DesktopBridgeDirectory) } else { if ($DataDirectory) { Join-Path $dataDir 'desktop-bridge' } else { [IO.Path]::GetFullPath($defaultBridgeDir) } }
+$isolatedInstall = ($installed -ne [IO.Path]::GetFullPath($defaultInstalled)) -or ($dataDir -ne [IO.Path]::GetFullPath($defaultDataDir))
+
+$installParent = Split-Path $installed -Parent
+$runStamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+$stagingRoot = Join-Path $installParent ".gateway-update-staging-$runStamp"
+$stagingGateway = Join-Path $stagingRoot 'gateway'
+$rollbackRoot = Join-Path $installParent ".gateway-update-rollback-$runStamp"
+New-Item -ItemType Directory -Path $artifactsDir -Force | Out-Null
+$effectiveLogPath = if ($LogPath) { [IO.Path]::GetFullPath($LogPath) } else { Join-Path $artifactsDir "gateway-update-$runStamp.json" }
+
+$transactionLog = [ordered]@{
+    runId = $runStamp
+    startedAt = (Get-Date).ToString('o')
+    mode = if ($RecoverFrom) { 'recover' } elseif ($Modules.Count -gt 0) { 'modules' } else { 'full' }
+    modules = @($Modules)
+    installedDirectory = $installed
+    dataDirectory = $dataDir
+    sourceDirectory = $source
+    desktopBridgeDirectory = $bridgeDir
+    stagingDirectory = $stagingRoot
+    rollbackDirectory = $rollbackRoot
+    rollbackManifest = $null
+    status = 'initializing'
+    steps = [System.Collections.Generic.List[object]]::new()
+    rollbackActions = [System.Collections.Generic.List[object]]::new()
+    error = $null
+    completedAt = $null
+}
+
+function Write-TransactionLog {
+    $parent = Split-Path $effectiveLogPath -Parent
+    if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    $json = $transactionLog | ConvertTo-Json -Depth 10
+    [IO.File]::WriteAllText($effectiveLogPath, $json, [Text.UTF8Encoding]::new($false))
+}
+
+function Add-TransactionStep([string]$name, [string]$state, [string]$detail = '') {
+    $transactionLog.steps.Add([ordered]@{
+        at = (Get-Date).ToString('o')
+        step = $name
+        state = $state
+        detail = $detail
+    })
+    Write-TransactionLog
+}
+
+function Invoke-WithLockRetry([scriptblock]$Action, [string]$Description) {
+    $attempt = 0
+    while ($true) {
+        try {
+            return & $Action
+        } catch {
+            $attempt++
+            if ($attempt -gt $LockRetryCount) {
+                throw "$Description 在重试 $LockRetryCount 次后仍被占用或失败：$($_.Exception.Message)"
+            }
+            Start-Sleep -Milliseconds $LockRetryDelayMs
+        }
+    }
+}
+
+function Copy-FileTransactional([string]$SourceFile, [string]$DestinationFile) {
+    $destParent = Split-Path $DestinationFile -Parent
+    if ($destParent) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
+    Invoke-WithLockRetry -Description "写入文件 $DestinationFile" -Action {
+        $in = [IO.File]::Open($SourceFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $out = [IO.File]::Open($DestinationFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $in.CopyTo($out) } finally { $out.Dispose() }
+        } finally { $in.Dispose() }
+    }
+}
+
+function Get-FileHashHex([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try { return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '') }
+        finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
+function Sync-TreeTransactional([string]$SourceDir, [string]$TargetDir) {
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    $expectedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in (Get-ChildItem -LiteralPath $SourceDir -Force)) {
+        [void]$expectedNames.Add($entry.Name)
+        $dest = Join-Path $TargetDir $entry.Name
+        if ($entry.PSIsContainer) {
+            Sync-TreeTransactional $entry.FullName $dest
+        } else {
+            Copy-FileTransactional $entry.FullName $dest
+        }
+    }
+    foreach ($existing in (Get-ChildItem -LiteralPath $TargetDir -Force)) {
+        if (-not $expectedNames.Contains($existing.Name)) {
+            if ($existing.PSIsContainer) {
+                Remove-TreeTransactional $existing.FullName
+                Invoke-WithLockRetry -Description "删除多余目录 $($existing.FullName)" -Action { Remove-Item -LiteralPath $existing.FullName -Force -ErrorAction Stop }
+            } else {
+                Invoke-WithLockRetry -Description "删除多余文件 $($existing.FullName)" -Action {
+                    $fs = [IO.File]::Open($existing.FullName, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                    $fs.Dispose()
+                    Remove-Item -LiteralPath $existing.FullName -Force -ErrorAction Stop
+                }
+            }
+        }
+    }
+}
+
+function Restore-TreeTransactional([string]$BackupDir, [string]$TargetDir) {
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    $expectedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in (Get-ChildItem -LiteralPath $BackupDir -Force)) {
+        [void]$expectedNames.Add($entry.Name)
+        $dest = Join-Path $TargetDir $entry.Name
+        if ($entry.PSIsContainer) {
+            Restore-TreeTransactional $entry.FullName $dest
+        } else {
+            $needsRestore = -not (Test-Path -LiteralPath $dest)
+            if (-not $needsRestore) {
+                $srcLen = (Get-Item -LiteralPath $entry.FullName).Length
+                $dstLen = (Get-Item -LiteralPath $dest).Length
+                if ($srcLen -ne $dstLen -or (Get-FileHashHex $entry.FullName) -ne (Get-FileHashHex $dest)) {
+                    $needsRestore = $true
+                }
+            }
+            if ($needsRestore) {
+                Copy-FileTransactional $entry.FullName $dest
+            }
+        }
+    }
+    foreach ($existing in (Get-ChildItem -LiteralPath $TargetDir -Force)) {
+        if (-not $expectedNames.Contains($existing.Name)) {
+            if ($existing.PSIsContainer) {
+                Remove-TreeTransactional $existing.FullName
+                Invoke-WithLockRetry -Description "清理新增目录 $($existing.FullName)" -Action { Remove-Item -LiteralPath $existing.FullName -Force -ErrorAction Stop }
+            } else {
+                Invoke-WithLockRetry -Description "清理新增文件 $($existing.FullName)" -Action {
+                    Remove-Item -LiteralPath $existing.FullName -Force -ErrorAction Stop
+                }
+            }
+        }
+    }
+}
+
+function Copy-TreeTransactional([string]$FromDir, [string]$ToDir) {
+    New-Item -ItemType Directory -Path $ToDir -Force | Out-Null
+    foreach ($entry in (Get-ChildItem -LiteralPath $FromDir -Force)) {
+        $dest = Join-Path $ToDir $entry.Name
+        if ($entry.PSIsContainer) {
+            Copy-TreeTransactional $entry.FullName $dest
+        } else {
+            Copy-FileTransactional $entry.FullName $dest
+        }
+    }
+}
+
+function Remove-TreeTransactional([string]$TargetDir) {
+    if (-not (Test-Path -LiteralPath $TargetDir)) { return }
+    Invoke-WithLockRetry -Description "清理目录 $TargetDir" -Action {
+        Get-ChildItem -LiteralPath $TargetDir -Force | ForEach-Object {
+            if ($_.PSIsContainer) {
+                Remove-TreeTransactional $_.FullName
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+            } else {
+                # Probe write-exclusive open before unlink so active locks trip bounded retry cleanly.
+                $fs = [IO.File]::Open($_.FullName, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                $fs.Dispose()
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+            }
+        }
+    }
+}
+
+function Get-GatewayOwnerProcess([int]$Port, [string]$GatewayRoot) {
+    $normalizedRoot = $GatewayRoot.Replace('/', '\').TrimEnd('\')
+    $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    if ($listeners.Count -eq 0) {
+        throw "端口 $Port 当前没有监听中的网关进程，未修改程序。"
+    }
+    foreach ($listener in $listeners) {
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener.OwningProcess)" -ErrorAction SilentlyContinue
+        if ($proc -and $proc.CommandLine) {
+            $cmdNorm = $proc.CommandLine.Replace('/', '\')
+            if ($cmdNorm -like "*$normalizedRoot\dist\index.js*") {
+                return [pscustomobject]@{
+                    Pid = [int]$listener.OwningProcess
+                    CommandLine = $proc.CommandLine
+                }
+            }
+        }
+    }
+    $first = Get-CimInstance Win32_Process -Filter "ProcessId = $($listeners[0].OwningProcess)" -ErrorAction SilentlyContinue
+    throw "端口 $Port 上的服务不属于目标安装目录（PID=$($listeners[0].OwningProcess), CMD=$($first.CommandLine)），未做修改。"
+}
+
+function Assert-GatewayNoBlockingWork([string]$ProbeScript, [string]$HostInfoFile) {
+    $statusJson = & node.exe $ProbeScript state
+    if ($LASTEXITCODE -ne 0) { throw '网关状态读取失败，未更新。' }
+    $status = $statusJson | ConvertFrom-Json
+    $threads = @($status.threads)
+    $runtime = $status.runtime
+    # Shared desktop Codex owns its process and turns; reconnecting the gateway does
+    # not stop them. Managed CLI turns and other harnesses depend on this gateway.
+    $blockingThreads = @($threads | Where-Object {
+        $_.status -eq 'running' -and ($runtime.transport -ne 'desktop' -or $_.id -match '^(claude|antigravity|grok|deepseek|hermes)-')
+    })
+    $hostedAgents = $false
+    if (Test-Path -LiteralPath $HostInfoFile) {
+        try {
+            $hostInfo = Get-Content -LiteralPath $HostInfoFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $hostedAgents = [bool]($hostInfo.pid -and (Get-Process -Id $hostInfo.pid -ErrorAction SilentlyContinue))
+        } catch { }
+    }
+    if (-not $hostedAgents -and $blockingThreads.Count -gt 0) {
+        throw ('网关承载的任务仍在执行：' + (($blockingThreads | ForEach-Object title) -join '、'))
+    }
+    if ($runtime.pendingRequests -gt 0) {
+        throw '网关有尚未完成的请求，请稍后再更新。'
+    }
+}
+
+function Stop-VerifiedGatewayProcess([int]$PidToStop, [int]$Port) {
+    $proc = Get-Process -Id $PidToStop -ErrorAction SilentlyContinue
+    if ($proc) {
+        Stop-Process -Id $PidToStop -ErrorAction SilentlyContinue
+        $deadline = [DateTime]::UtcNow.AddMilliseconds(5000)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            if (-not (Get-Process -Id $PidToStop -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if (Get-Process -Id $PidToStop -ErrorAction SilentlyContinue) {
+            Stop-Process -Id $PidToStop -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    $waitPortDeadline = [DateTime]::UtcNow.AddMilliseconds(3000)
+    while ([DateTime]::UtcNow -lt $waitPortDeadline) {
+        $stillListening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        if (-not $stillListening) { break }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
+function Start-AndVerifyGateway([string]$GatewayRoot, [string]$ProbeScript, [string]$ExpectedVersion, [string]$StdoutLog, [string]$StderrLog, [int]$TimeoutMs) {
+    $nodeExe = (Get-Command node.exe).Source
+    $entry = Join-Path $GatewayRoot 'dist\index.js'
+    $proc = Start-Process -FilePath $nodeExe -ArgumentList $entry -WorkingDirectory $GatewayRoot -WindowStyle Hidden -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -PassThru
+    $pollStepMs = 250
+    $maxAttempts = [Math]::Max(4, [int][Math]::Ceiling($TimeoutMs / $pollStepMs))
+    $lastError = ''
+    for ($i = 0; $i -lt $maxAttempts; $i++) {
+        Start-Sleep -Milliseconds $pollStepMs
+        if ($proc.HasExited) {
+            $errText = if (Test-Path -LiteralPath $StderrLog) { (Get-Content -LiteralPath $StderrLog -Raw -ErrorAction SilentlyContinue) } else { '' }
+            throw "网关进程启动后提前退出（退出码 $($proc.ExitCode)）：$errText"
+        }
+        try {
+            $healthRaw = & $nodeExe $ProbeScript health 2>$null
+            if ($LASTEXITCODE -eq 0 -and $healthRaw) {
+                $health = $healthRaw | ConvertFrom-Json
+                if ($health.ok) {
+                    if ($ExpectedVersion -and $health.version -and ($health.version -ne $ExpectedVersion)) {
+                        throw "健康检查版本不匹配：期望 $ExpectedVersion，实际 $($health.version)"
+                    }
+                    return [pscustomobject]@{
+                        Pid = $proc.Id
+                        Health = $health
+                    }
+                }
+            }
+        } catch {
+            $lastError = $_.Exception.Message
+        }
+    }
+    try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+    throw "健康检查超时（${TimeoutMs}ms）：$lastError"
+}
+
+function Restore-FromOperations($Operations, [System.Collections.Generic.List[object]]$Actions) {
+    $list = @($Operations)
+    for ($idx = $list.Count - 1; $idx -ge 0; $idx--) {
+        $op = $list[$idx]
+        if ($op.kind -eq 'file') {
+            if ($op.existedBefore -and (Test-Path -LiteralPath $op.backup)) {
+                $needsFileRestore = -not (Test-Path -LiteralPath $op.target)
+                if (-not $needsFileRestore) {
+                    $bakLen = (Get-Item -LiteralPath $op.backup).Length
+                    $tgtLen = (Get-Item -LiteralPath $op.target).Length
+                    if ($bakLen -ne $tgtLen -or (Get-FileHashHex $op.backup) -ne (Get-FileHashHex $op.target)) {
+                        $needsFileRestore = $true
+                    }
+                }
+                if ($needsFileRestore) {
+                    Copy-FileTransactional $op.backup $op.target
+                    $Actions.Add("restored file $($op.rel)")
+                }
+            } elseif (-not $op.existedBefore -and (Test-Path -LiteralPath $op.target)) {
+                Invoke-WithLockRetry -Description "删除新增文件 $($op.target)" -Action { Remove-Item -LiteralPath $op.target -Force -ErrorAction Stop }
+                $Actions.Add("removed added file $($op.rel)")
+            }
+        } else {
+            if ($op.existedBefore -and (Test-Path -LiteralPath $op.backup)) {
+                Restore-TreeTransactional $op.backup $op.target
+                $Actions.Add("restored tree $($op.rel)")
+            } elseif (-not $op.existedBefore -and (Test-Path -LiteralPath $op.target)) {
+                Remove-TreeTransactional $op.target
+                Remove-Item -LiteralPath $op.target -Recurse -Force -ErrorAction SilentlyContinue
+                $Actions.Add("removed added tree $($op.rel)")
+            }
+        }
+    }
+}
+
+function Resolve-RecoveryManifestPath([string]$Target) {
+    $resolved = [IO.Path]::GetFullPath($Target)
+    if (Test-Path -LiteralPath $resolved -PathType Container) {
+        $candidate = Join-Path $resolved 'manifest.json'
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+        throw "恢复目录缺少 manifest.json：$resolved"
+    }
+    if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+        throw "未找到恢复清单或事务日志：$resolved"
+    }
+    $raw = Get-Content -LiteralPath $resolved -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($raw.PSObject.Properties['operations'] -and $raw.PSObject.Properties['installed']) {
+        return $resolved
+    }
+    if ($raw.PSObject.Properties['rollbackManifest'] -and $raw.rollbackManifest -and (Test-Path -LiteralPath $raw.rollbackManifest)) {
+        return $raw.rollbackManifest
+    }
+    if ($raw.PSObject.Properties['rollbackDirectory'] -and $raw.rollbackDirectory) {
+        $candidate = Join-Path $raw.rollbackDirectory 'manifest.json'
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    throw "事务日志尚未进入可回滚切换或未关联恢复清单：$resolved"
+}
+
+if ($RecoverFrom) {
+    $manifestPath = Resolve-RecoveryManifestPath -Target $RecoverFrom
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $recInstalled = [string]$manifest.installed
+    $recDataDir = [string]$manifest.dataDir
+    $recProbe = if ($manifest.probe -and (Test-Path -LiteralPath $manifest.probe)) { [string]$manifest.probe } else { Join-Path $source 'scripts\local-gateway-check.mjs' }
+    $recOldVersion = [string]$manifest.oldGatewayVersion
+    $recServerConfigPath = Join-Path $recDataDir 'server.json'
+    if (-not (Test-Path -LiteralPath $recServerConfigPath)) { throw "恢复失败：缺少配置文件 $recServerConfigPath" }
+    $recConfig = Get-Content -LiteralPath $recServerConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+
+    $transactionLog.installedDirectory = $recInstalled
+    $transactionLog.dataDirectory = $recDataDir
+    $transactionLog.desktopBridgeDirectory = [string]$manifest.bridgeDir
+    $transactionLog.rollbackManifest = $manifestPath
+    $transactionLog.status = 'recovering-interrupted'
+    Add-TransactionStep 'recover-start' 'started' "manifest=$manifestPath"
+
+    $prevRecHome = $env:CODEX_MOBILE_CONTROL_HOME
+    $prevRecHost = $env:CODEX_MOBILE_CONTROL_AGENT_HOST
+    $env:CODEX_MOBILE_CONTROL_HOME = $recDataDir
+    try {
+        # Ensure no stray partially-upgraded process is still holding the port or installed files.
+        $listener = Get-NetTCPConnection -LocalPort ([int]$recConfig.port) -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($listener) {
+            Stop-VerifiedGatewayProcess -PidToStop ([int]$listener.OwningProcess) -Port ([int]$recConfig.port)
+            $transactionLog.rollbackActions.Add("stopped residual pid $($listener.OwningProcess)")
+        }
+        Restore-FromOperations -Operations $manifest.operations -Actions $transactionLog.rollbackActions
+        Add-TransactionStep 'recover-files' 'done' "actions=$($transactionLog.rollbackActions.Count)"
+
+        $env:CODEX_MOBILE_CONTROL_AGENT_HOST = '1'
+        $restored = Start-AndVerifyGateway -GatewayRoot $recInstalled -ProbeScript $recProbe -ExpectedVersion $recOldVersion -StdoutLog (Join-Path $artifactsDir 'installed-gateway.log') -StderrLog (Join-Path $artifactsDir 'installed-gateway.err.log') -TimeoutMs $HealthTimeoutMs
+        $transactionLog.rollbackActions.Add("restarted old gateway pid=$($restored.Pid) version=$($restored.Health.version)")
+        $transactionLog.status = 'recovered'
+        $transactionLog.completedAt = (Get-Date).ToString('o')
+        Add-TransactionStep 'recover-verify' 'done' "pid=$($restored.Pid), version=$($restored.Health.version)"
+        Write-Host "中断恢复完成：已恢复旧版本 v$($restored.Health.version) (PID=$($restored.Pid))。"
+        exit 0
+    } catch {
+        $transactionLog.error = $_.Exception.Message
+        $transactionLog.status = 'recover-failed'
+        $transactionLog.completedAt = (Get-Date).ToString('o')
+        Add-TransactionStep 'recover-failure' 'error' $transactionLog.error
+        throw
+    } finally {
+        if ($null -eq $prevRecHome) { Remove-Item Env:CODEX_MOBILE_CONTROL_HOME -ErrorAction SilentlyContinue }
+        else { $env:CODEX_MOBILE_CONTROL_HOME = $prevRecHome }
+        if ($null -eq $prevRecHost) { Remove-Item Env:CODEX_MOBILE_CONTROL_AGENT_HOST -ErrorAction SilentlyContinue }
+        else { $env:CODEX_MOBILE_CONTROL_AGENT_HOST = $prevRecHost }
+    }
+}
+
 $moduleFiles = @{}
+$Modules = @($Modules | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($module in $Modules) {
     if ($module -notmatch '^[A-Za-z][A-Za-z0-9_-]*$') { throw "无效的网关模块：$module" }
     $relativeModulePath = switch ($module) {
         'index' { 'dist\index.js' }
         'agentHost' { 'dist\agentHost.js' }
         'protocol' { 'dist\protocol.js' }
+        'appServerClient' { 'dist\codex\appServerClient.js' }
+        'console' { 'public\console.js' }
+        'consoleHtml' { 'public\console.html' }
+        'consoleCore' { 'public\console-core.js' }
+        'consoleStyle' { 'public\console.css' }
+        'threadFamily' { 'public\thread-family.js' }
+        'customControls' { 'public\custom-controls.js' }
+        'modelConfigUi' { 'public\model-config\render.js' }
+        'modelConfigState' { 'public\model-config\state.js' }
+        'modelConfigAdapters' { 'public\model-config\adapters.js' }
+        'modelConfigValidate' { 'public\model-config\validate.js' }
+        'modelConfigStyle' { 'public\model-config.css' }
+        'automationScheduleUi' { 'public\automation-schedule.js' }
+        'publicRoutes' { 'scripts\public-routes.mjs' }
+        'opencodePolicySource' { 'scripts\opencode-mobile-policy.mjs' }
+        'opencodePolicyShared' { 'scripts\opencode-mobile-policy-shared.mjs' }
+        'opencodePolicyV2' { 'scripts\opencode-mobile-policy-v2\index.mjs' }
+        'zcodeSharedBackend' { 'scripts\zcode-shared-backend.mjs' }
+        'crossHarnessMcp' { 'scripts\cross-harness-mcp.mjs' }
+        'crossHarnessPanel' { 'scripts\cross-harness-panel.mjs' }
+        'modelDirectory' { 'dist\routes\modelDirectory.js' }
+        'auth' { 'dist\routes\auth.js' }
+        'network' { 'dist\routes\network.js' }
+        'gatewaySettings' { 'dist\routes\gatewaySettings.js' }
+        'publicEntry' { 'scripts\public-entry.mjs' }
         'desktopControlBinary' { 'dist\services\vncfree-server.exe' }
         'desktopControlLicense' { 'dist\services\vncfree-LICENSE.txt' }
         'package' { 'package.json' }
@@ -20,123 +464,421 @@ foreach ($module in $Modules) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $relativeModulePath))) { throw "网关模块尚未构建：$module" }
     $moduleFiles[$module] = $relativeModulePath
 }
-if (-not (Test-Path -LiteralPath "$installed\dist\index.js")) { throw '未找到电脑控制台安装目录。' }
-$config = Get-Content -LiteralPath (Join-Path $env:USERPROFILE '.codex-mobile-control\server.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+
+if (-not (Test-Path -LiteralPath (Join-Path $installed 'dist\index.js'))) { throw "未找到电脑控制台安装目录：$installed" }
+$serverConfigPath = Join-Path $dataDir 'server.json'
+if (-not (Test-Path -LiteralPath $serverConfigPath)) { throw "未找到网关配置文件：$serverConfigPath" }
+$config = Get-Content -LiteralPath $serverConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $probe = Join-Path $source 'scripts\local-gateway-check.mjs'
-$publicRoutesChanged = $Modules.Count -eq 0 -and [Convert]::ToBase64String([IO.File]::ReadAllBytes("$source\scripts\public-routes.mjs")) -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes("$installed\scripts\public-routes.mjs"))
-$status = & node.exe $probe state | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0) { throw '网关状态读取失败，未更新。' }
-$threads = $status.threads
-$runtime = $status.runtime
-# Shared desktop Codex owns its process and turns; reconnecting the gateway does
-# not stop them. Managed CLI turns and other harnesses depend on this gateway.
-$blockingThreads = @($threads | Where-Object {
-    $_.status -eq 'running' -and ($runtime.transport -ne 'desktop' -or $_.id -match '^(claude|antigravity|grok|deepseek|hermes)-')
-})
-# Tasks owned by the standalone agent host survive a gateway restart. Only the
-# gateway's own in-process turns must block this update.
-$hostInfoFile = Join-Path $env:USERPROFILE '.codex-mobile-control\agent-host.json'
-$hostedAgents = $false
-if (Test-Path -LiteralPath $hostInfoFile) {
-    try {
-        $hostInfo = Get-Content -LiteralPath $hostInfoFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        $hostedAgents = [bool]($hostInfo.pid -and (Get-Process -Id $hostInfo.pid -ErrorAction SilentlyContinue))
-    } catch { }
-}
-if (-not $hostedAgents -and $blockingThreads.Count -gt 0) { throw ('网关承载的任务仍在执行：' + (($blockingThreads | ForEach-Object title) -join '、')) }
-if ($runtime.pendingRequests -gt 0) { throw '网关有尚未完成的请求，请稍后再更新。' }
-$listener = Get-NetTCPConnection -LocalPort $config.port -State Listen | Select-Object -First 1
-$target = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener.OwningProcess)"
-if ($target.CommandLine.Replace('/', '\') -notlike "*$installed\dist\index.js*") { throw '端口上的服务不是此安装目录，未做修改。' }
-Push-Location $source
-try { if (-not $SkipBuild) { & npm.cmd run build; if ($LASTEXITCODE -ne 0) { throw '构建失败，未更新。' } } } finally { Pop-Location }
-$latest = & node.exe $probe state | ConvertFrom-Json
-$latestHosted = $false
-if (Test-Path -LiteralPath $hostInfoFile) {
-    try {
-        $latestHost = Get-Content -LiteralPath $hostInfoFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        $latestHosted = [bool]($latestHost.pid -and (Get-Process -Id $latestHost.pid -ErrorAction SilentlyContinue))
-    } catch { }
-}
-if ($LASTEXITCODE -ne 0 -or $latest.runtime.pendingRequests -gt 0 -or (-not $latestHosted -and @($latest.threads | Where-Object { $_.status -eq 'running' -and ($latest.runtime.transport -ne 'desktop' -or $_.id -match '^(claude|antigravity|grok|deepseek|hermes)-') }).Count -gt 0)) { throw '更新前出现活动请求或网关任务，未替换程序。' }
-$releaseVersion=(Get-Content -LiteralPath "$source\package.json" -Raw | ConvertFrom-Json).version
-if ($Modules.Count -gt 0) {
-    $backup = Join-Path $PSScriptRoot ('artifacts\installed-gateway-modules-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.zip')
-    $previousModules = @($Modules | ForEach-Object { Join-Path $installed $moduleFiles[$_] } | Where-Object { Test-Path -LiteralPath $_ })
-    if ($previousModules.Count -gt 0) { Compress-Archive -LiteralPath $previousModules -DestinationPath $backup }
-    foreach ($module in $Modules) {
-        $relativeModulePath = $moduleFiles[$module]
-        Copy-Item -LiteralPath (Join-Path $source $relativeModulePath) -Destination (Join-Path $installed $relativeModulePath) -Force
+$hostInfoFile = Join-Path $dataDir 'agent-host.json'
+$prevEnvHome = $env:CODEX_MOBILE_CONTROL_HOME
+$prevEnvAgentHost = $env:CODEX_MOBILE_CONTROL_AGENT_HOST
+$env:CODEX_MOBILE_CONTROL_HOME = $dataDir
+
+$appliedOperations = [System.Collections.Generic.List[object]]::new()
+$gatewayStopped = $false
+$oldGatewayVersion = (Get-Content -LiteralPath (Join-Path $installed 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+$startedNewPid = $null
+
+try {
+    Add-TransactionStep 'preflight' 'started' "installed=$installed, dataDir=$dataDir"
+    $initialOwner = Get-GatewayOwnerProcess -Port $config.port -GatewayRoot $installed
+    Assert-GatewayNoBlockingWork -ProbeScript $probe -HostInfoFile $hostInfoFile
+    Add-TransactionStep 'preflight' 'done' "ownerPid=$($initialOwner.Pid), oldVersion=$oldGatewayVersion"
+
+    $publicRoutesSource = Join-Path $source 'scripts\public-routes.mjs'
+    $publicRoutesInstalled = Join-Path $installed 'scripts\public-routes.mjs'
+    $publicRoutesChanged = ($Modules.Count -eq 0 -or 'publicRoutes' -in $Modules) -and (Test-Path -LiteralPath $publicRoutesInstalled) -and ([Convert]::ToBase64String([IO.File]::ReadAllBytes($publicRoutesSource)) -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($publicRoutesInstalled)))
+
+    if (-not $SkipBuild) {
+        Push-Location $source
+        try {
+            & npm.cmd run build
+            if ($LASTEXITCODE -ne 0) { throw '构建失败，未更新。' }
+        } finally { Pop-Location }
+        Add-TransactionStep 'build' 'done'
     }
-} else {
-$backup = Join-Path $PSScriptRoot "artifacts\installed-gateway-before-$releaseVersion.zip"
-if (-not (Test-Path -LiteralPath $backup)) { Compress-Archive -Path "$installed\dist","$installed\public","$installed\scripts","$installed\package.json","$installed\package-lock.json" -DestinationPath $backup }
-$dependencyCode = @'
+
+    # --- Stage and verify in same-volume staging before touching installed gateway ---
+    Add-TransactionStep 'staging' 'started' $stagingRoot
+    New-Item -ItemType Directory -Path $stagingGateway -Force | Out-Null
+
+    $dependencyCode = @'
 const fs=require('node:fs');const lock=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
-console.log(JSON.stringify(Object.entries(lock.packages).filter(([name,p])=>name.startsWith('node_modules/')&&!p.dev&&!p.link).map(([name,p])=>({name,version:p.version,optional:!!p.optional}))));
+console.log(JSON.stringify(Object.entries(lock.packages||{}).filter(([name,p])=>name.startsWith('node_modules/')&&!p.dev&&!p.link).map(([name,p])=>({name,version:p.version,optional:!!p.optional}))));
 '@
-$dependencyJson = $dependencyCode | & node.exe - "$source\package-lock.json"
-if ($LASTEXITCODE -ne 0) { throw '读取运行依赖失败，未替换程序。' }
-foreach ($entry in ($dependencyJson | ConvertFrom-Json)) {
-    $original = Join-Path $source $entry.name
-    $destination = Join-Path $installed $entry.name
-    if (-not (Test-Path -LiteralPath "$original\package.json")) { if ($entry.optional) { continue }; throw "缺少运行依赖：$($entry.name)" }
-    if (Test-Path -LiteralPath "$destination\package.json") {
-        $existing = Get-Content -LiteralPath "$destination\package.json" -Raw | ConvertFrom-Json
-        if ($existing.version -eq $entry.version) { continue }
-    }
-    New-Item -ItemType Directory -Path $destination -Force | Out-Null
-    Copy-Item -Path "$original\*" -Destination $destination -Recurse -Force
-}
-Copy-Item -Path "$source\dist\*" -Destination "$installed\dist" -Recurse -Force
-Copy-Item -Path "$source\public\*" -Destination "$installed\public" -Recurse -Force
-Copy-Item -LiteralPath "$source\package.json","$source\package-lock.json" -Destination $installed -Force
-New-Item -ItemType Directory -Path "$installed\scripts" -Force | Out-Null
-Copy-Item -LiteralPath "$source\scripts\public-entry.mjs","$source\scripts\public-routes.mjs" -Destination "$installed\scripts" -Force
-Copy-Item -LiteralPath "$source\scripts\background-service.vbs" -Destination "$installed\scripts" -Force
-Copy-Item -LiteralPath "$source\scripts\start-shared-desktop.ps1" -Destination "$installed\scripts" -Force
-Copy-Item -LiteralPath "$source\scripts\deepseek-mobile-policy.mjs" -Destination "$installed\scripts" -Force
-Copy-Item -LiteralPath "$source\scripts\zcode-shared-backend.mjs","$source\scripts\zcode-shared-proxy.mjs","$source\scripts\zcode-shared-install.mjs","$source\scripts\zcode-desktop-entry.cjs" -Destination "$installed\scripts" -Force
-Copy-Item -LiteralPath "$source\scripts\hermes-mobile-acp" -Destination "$installed\scripts" -Recurse -Force
-$instance = Join-Path (Split-Path $installed -Parent) 'installer\instance.mjs'
-if (Test-Path -LiteralPath $instance) {
-    $instanceBackup = Join-Path $PSScriptRoot "artifacts\installed-instance-before-$releaseVersion.mjs"
-    if (-not (Test-Path -LiteralPath $instanceBackup)) { Copy-Item -LiteralPath $instance -Destination $instanceBackup }
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'installer\instance.mjs') -Destination $instance -Force
-}
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Install-DesktopBridge.ps1')
-if ($LASTEXITCODE -ne 0) { throw '默认共享组件安装失败，未重启网关。' }
-}
-Stop-Process -Id $listener.OwningProcess
-$env:CODEX_MOBILE_CONTROL_AGENT_HOST = '1'
-$node = (Get-Command node.exe).Source
-Start-Process -FilePath $node -ArgumentList "$installed\dist\index.js" -WorkingDirectory $installed -WindowStyle Hidden -RedirectStandardOutput (Join-Path $PSScriptRoot 'artifacts\installed-gateway.log') -RedirectStandardError (Join-Path $PSScriptRoot 'artifacts\installed-gateway.err.log')
-for ($i=0; $i -lt 30; $i++) {
-    Start-Sleep -Milliseconds 500
-    try {
-        $health = & node.exe $probe health | ConvertFrom-Json
-        if ($LASTEXITCODE -eq 0 -and $health.ok) {
-            if ($publicRoutesChanged) {
-                $publicConfigFile=Join-Path $env:USERPROFILE '.codex-mobile-control\public-access.json'
-                if(Test-Path -LiteralPath $publicConfigFile){
-                    $publicConfig=Get-Content -LiteralPath $publicConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
-                    $entryListener=Get-NetTCPConnection -LocalPort $publicConfig.port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-                    if($entryListener){
-                        $entryProcess=Get-CimInstance Win32_Process -Filter "ProcessId = $($entryListener.OwningProcess)"
-                        if($entryProcess.CommandLine -notlike "*$installed\scripts\public-entry.mjs*"){throw '公网入口端口由其他程序使用，未重启。'}
-                        Stop-Process -Id $entryListener.OwningProcess
-                    }
-                    'const {PublicServices}=await import(process.argv[2]); await new PublicServices({root:process.argv[3]}).ensureEntry();' | & node.exe --input-type=module - ([System.Uri]::new("$installed\scripts\public-services.mjs").AbsoluteUri) $installed
-                    if($LASTEXITCODE -ne 0){throw '现有公网入口恢复失败。'}
-                }
-                $publicRoutesChanged=$false
+    $nodeModulesUpdates = @()
+    $instanceUpdateNeeded = $false
+    $stagedInstancePath = Join-Path $stagingRoot 'installer\instance.mjs'
+    $installedInstancePath = Join-Path (Split-Path $installed -Parent) 'installer\instance.mjs'
+
+    if ($Modules.Count -gt 0) {
+        foreach ($baseDir in @('dist', 'public', 'scripts')) {
+            $srcBase = Join-Path $installed $baseDir
+            if (Test-Path -LiteralPath $srcBase) {
+                Copy-TreeTransactional $srcBase (Join-Path $stagingGateway $baseDir)
             }
-            $desktop = $null
-            try { $desktop = & node.exe $probe start | ConvertFrom-Json } catch { }
-            if ($LASTEXITCODE -eq 0 -and $desktop.codex.running) { Write-Host '更新完成，共享后端已连接；请刷新手机。' }
-            else { Write-Host '网关更新完成；共享后端尚未就绪，请查看 shared-backend.log。' }
-            exit 0
         }
-    } catch { }
+        foreach ($baseFile in @('package.json', 'package-lock.json')) {
+            $srcFile = Join-Path $installed $baseFile
+            if (Test-Path -LiteralPath $srcFile) {
+                Copy-FileTransactional $srcFile (Join-Path $stagingGateway $baseFile)
+            }
+        }
+        foreach ($module in $Modules) {
+            $rel = $moduleFiles[$module]
+            Copy-FileTransactional (Join-Path $source $rel) (Join-Path $stagingGateway $rel)
+        }
+        $lockToCheck = Join-Path $stagingGateway 'package-lock.json'
+        if (Test-Path -LiteralPath $lockToCheck) {
+            $depRaw = $dependencyCode | & node.exe - $lockToCheck
+            if ($LASTEXITCODE -ne 0) { throw '读取 staging 运行依赖失败，未替换程序。' }
+            foreach ($dep in ($depRaw | ConvertFrom-Json)) {
+                $instDepPkg = Join-Path $installed ($dep.name + '\package.json')
+                if (-not (Test-Path -LiteralPath $instDepPkg)) {
+                    if ($dep.optional) { continue }
+                    $srcDepDir = Join-Path $source $dep.name
+                    if (-not (Test-Path -LiteralPath (Join-Path $srcDepDir 'package.json'))) {
+                        throw "缺少运行依赖：$($dep.name)"
+                    }
+                    Copy-TreeTransactional $srcDepDir (Join-Path $stagingGateway $dep.name)
+                    $nodeModulesUpdates += $dep.name
+                }
+            }
+        }
+    } else {
+        Copy-TreeTransactional (Join-Path $source 'dist') (Join-Path $stagingGateway 'dist')
+        Copy-TreeTransactional (Join-Path $source 'public') (Join-Path $stagingGateway 'public')
+        Copy-FileTransactional (Join-Path $source 'package.json') (Join-Path $stagingGateway 'package.json')
+        Copy-FileTransactional (Join-Path $source 'package-lock.json') (Join-Path $stagingGateway 'package-lock.json')
+
+        $stagingScripts = Join-Path $stagingGateway 'scripts'
+        New-Item -ItemType Directory -Path $stagingScripts -Force | Out-Null
+        foreach ($scriptFile in @(
+            'public-entry.mjs', 'public-routes.mjs', 'public-services.mjs',
+            'tunnel-relay.mjs',
+            'background-service.vbs', 'start-shared-desktop.ps1', 'deepseek-mobile-policy.mjs',
+            'opencode-mobile-policy.mjs', 'opencode-mobile-policy-shared.mjs',
+            'zcode-shared-backend.mjs', 'zcode-shared-proxy.mjs', 'zcode-shared-install.mjs', 'zcode-desktop-entry.cjs',
+            'cross-harness-mcp.mjs', 'cross-harness-panel.mjs', 'cross-harness-panel-launcher.mjs'
+        )) {
+            $srcScript = Join-Path $source ("scripts\$scriptFile")
+            if (-not (Test-Path -LiteralPath $srcScript)) { throw "缺少必需运行脚本：scripts\$scriptFile" }
+            Copy-FileTransactional $srcScript (Join-Path $stagingScripts $scriptFile)
+        }
+        foreach ($scriptDir in @('opencode-mobile-policy-v2', 'hermes-mobile-acp')) {
+            $srcScriptDir = Join-Path $source ("scripts\$scriptDir")
+            if (-not (Test-Path -LiteralPath $srcScriptDir)) { throw "缺少必需脚本目录：scripts\$scriptDir" }
+            Copy-TreeTransactional $srcScriptDir (Join-Path $stagingScripts $scriptDir)
+        }
+
+        $depRaw = $dependencyCode | & node.exe - (Join-Path $source 'package-lock.json')
+        if ($LASTEXITCODE -ne 0) { throw '读取运行依赖失败，未替换程序。' }
+        foreach ($dep in ($depRaw | ConvertFrom-Json)) {
+            $originalDep = Join-Path $source $dep.name
+            if (-not (Test-Path -LiteralPath (Join-Path $originalDep 'package.json'))) {
+                if ($dep.optional) { continue }
+                throw "缺少运行依赖：$($dep.name)"
+            }
+            $installedDepPkg = Join-Path $installed ($dep.name + '\package.json')
+            $needCopyDep = $true
+            if (Test-Path -LiteralPath $installedDepPkg) {
+                $existingDep = Get-Content -LiteralPath $installedDepPkg -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($existingDep.version -eq $dep.version) { $needCopyDep = $false }
+            }
+            if ($needCopyDep) {
+                Copy-TreeTransactional $originalDep (Join-Path $stagingGateway $dep.name)
+                $nodeModulesUpdates += $dep.name
+            }
+        }
+
+        if (Test-Path -LiteralPath $installedInstancePath) {
+            Copy-FileTransactional (Join-Path $PSScriptRoot 'installer\instance.mjs') $stagedInstancePath
+            $instanceUpdateNeeded = $true
+        }
+    }
+
+    # --- Staging verification checks ---
+    Add-TransactionStep 'staging-verify' 'started'
+    $expectedReleaseVersion = (Get-Content -LiteralPath (Join-Path $stagingGateway 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    foreach ($requiredEntry in @('dist\index.js', 'package.json', 'public\console.html', 'public\console.js')) {
+        $reqPath = Join-Path $stagingGateway $requiredEntry
+        if (-not (Test-Path -LiteralPath $reqPath)) { throw "Staging 缺少核心入口或静态资源：$requiredEntry" }
+        if ((Get-Item -LiteralPath $reqPath).Length -le 0) { throw "Staging 核心文件为空：$requiredEntry" }
+    }
+    # Check syntax of staged main entrypoint without executing it
+    & node.exe --check (Join-Path $stagingGateway 'dist\index.js')
+    if ($LASTEXITCODE -ne 0) { throw 'Staging 主入口语法校验失败，未替换程序。' }
+
+    $closureTargets = @((Join-Path $stagingGateway 'dist'))
+    foreach ($scriptName in @('public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs','cross-harness-mcp.mjs','cross-harness-panel.mjs','cross-harness-panel-launcher.mjs','deepseek-mobile-policy.mjs','opencode-mobile-policy.mjs','opencode-mobile-policy-shared.mjs','zcode-shared-backend.mjs','zcode-shared-proxy.mjs','zcode-shared-install.mjs','zcode-desktop-entry.cjs')) {
+        $scriptPath = Join-Path $stagingGateway ("scripts\$scriptName")
+        if (Test-Path -LiteralPath $scriptPath) { $closureTargets += $scriptPath }
+    }
+    foreach ($scriptDir in @('opencode-mobile-policy-v2', 'hermes-mobile-acp')) {
+        $dirPath = Join-Path $stagingGateway ("scripts\$scriptDir")
+        if (Test-Path -LiteralPath $dirPath) { $closureTargets += $dirPath }
+    }
+    & node.exe (Join-Path $source 'scripts\verify-module-closure.mjs') @closureTargets
+    if ($LASTEXITCODE -ne 0) { throw 'Staging 模块引用不闭合，未替换程序。' }
+
+    # Verify external package imports referenced by the deployed files exist in
+    # staging or target node_modules. Only files this script actually installs are
+    # checked: scripts/*.mjs also holds dev-only review tools whose playwright and
+    # esbuild imports never run in production and would abort every update.
+    $pkgCheckCode = @'
+const fs = require('node:fs');
+const path = require('node:path');
+const staging = process.argv[2];
+const installed = process.argv[3];
+const deployedScripts = ['public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs','deepseek-mobile-policy.mjs',
+  'opencode-mobile-policy.mjs','opencode-mobile-policy-shared.mjs','zcode-shared-backend.mjs',
+  'zcode-shared-proxy.mjs','zcode-shared-install.mjs','zcode-desktop-entry.cjs','cross-harness-mcp.mjs',
+  'cross-harness-panel.mjs','cross-harness-panel-launcher.mjs'];
+const roots = [path.join(staging, 'dist'),
+  ...deployedScripts.map(name => path.join(staging, 'scripts', name)),
+  path.join(staging, 'scripts', 'opencode-mobile-policy-v2'),
+  path.join(staging, 'scripts', 'hermes-mobile-acp')].filter(p => fs.existsSync(p));
+const builtins = new Set(require('node:module').builtinModules.flatMap(m => [m, 'node:' + m]));
+// Anchored at a line start so a bare word inside a string or template literal
+// ("clear", "cancelled") can never be mistaken for a package specifier.
+const patterns = [
+  /^[ \t]*import\s+(?:type\s+)?[\w${}*,\s]+?\s+from\s+['"]([^'"]+)['"]/gm,
+  /^[ \t]*import\s+['"]([^'"]+)['"]/gm,
+  /^[ \t]*export\s+[\w${}*,\s]+?\s+from\s+['"]([^'"]+)['"]/gm,
+  /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+  /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+];
+const missing = [];
+function pkgName(spec) {
+  if (spec.startsWith('@')) return spec.split('/').slice(0, 2).join('/');
+  return spec.split('/')[0];
 }
-throw '更新后启动超时，请查看 artifacts\installed-gateway.err.log。'
+function check(full) {
+  const src = fs.readFileSync(full, 'utf8');
+  for (const pattern of patterns) {
+    for (const m of src.matchAll(pattern)) {
+      const spec = m[1];
+      if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('#')) continue;
+      if (builtins.has(spec) || builtins.has(spec.split('/')[0])) continue;
+      if (!/^[a-z@][\w.@/-]*$/.test(spec)) continue;
+      const pkg = pkgName(spec);
+      const inStaging = fs.existsSync(path.join(staging, 'node_modules', pkg, 'package.json'));
+      const inInstalled = fs.existsSync(path.join(installed, 'node_modules', pkg, 'package.json'));
+      if (!inStaging && !inInstalled) missing.push(`${path.relative(staging, full)} -> ${pkg}`);
+    }
+  }
+}
+function walk(target) {
+  if (fs.statSync(target).isFile()) return check(target);
+  for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
+    const full = path.join(target, entry.name);
+    if (entry.isDirectory()) { walk(full); continue; }
+    if (!/\.(?:m?js|cjs)$/.test(entry.name) || /(?:^|[.-])test\.m?js$/.test(entry.name)) continue;
+    check(full);
+  }
+}
+for (const root of roots) walk(root);
+if (missing.length) {
+  console.error('缺少运行依赖包:\n' + [...new Set(missing)].join('\n'));
+  process.exit(1);
+}
+'@
+    $pkgCheckCode | & node.exe - $stagingGateway $installed
+    if ($LASTEXITCODE -ne 0) { throw 'Staging 运行依赖校验失败，未替换程序。' }
+    Add-TransactionStep 'staging-verify' 'done' "expectedVersion=$expectedReleaseVersion"
+
+    # --- Re-check live gateway PID, port ownership, and active tasks immediately before cutover ---
+    Add-TransactionStep 'pre-cutover-gate' 'started'
+    $latestOwner = Get-GatewayOwnerProcess -Port $config.port -GatewayRoot $installed
+    Assert-GatewayNoBlockingWork -ProbeScript $probe -HostInfoFile $hostInfoFile
+    Add-TransactionStep 'pre-cutover-gate' 'done' "verifiedPid=$($latestOwner.Pid)"
+
+    # --- Build rollback snapshot of every object to be touched ---
+    Add-TransactionStep 'backup' 'started' $rollbackRoot
+    New-Item -ItemType Directory -Path $rollbackRoot -Force | Out-Null
+    $rollbackGateway = Join-Path $rollbackRoot 'gateway'
+    New-Item -ItemType Directory -Path $rollbackGateway -Force | Out-Null
+
+    if ($Modules.Count -gt 0) {
+        foreach ($module in $Modules) {
+            $rel = $moduleFiles[$module]
+            $livePath = Join-Path $installed $rel
+            $existedBefore = Test-Path -LiteralPath $livePath
+            if ($existedBefore) {
+                Copy-FileTransactional $livePath (Join-Path $rollbackGateway $rel)
+            }
+            $appliedOperations.Add([pscustomobject]@{ kind = 'file'; rel = $rel; target = $livePath; backup = (Join-Path $rollbackGateway $rel); existedBefore = $existedBefore })
+        }
+        $backupZip = Join-Path $artifactsDir ("installed-gateway-modules-$runStamp.zip")
+        if ((Get-ChildItem -LiteralPath $rollbackGateway -Force -ErrorAction SilentlyContinue).Count -gt 0) {
+            Compress-Archive -Path "$rollbackGateway\*" -DestinationPath $backupZip
+        }
+    } else {
+        foreach ($dirName in @('dist', 'public', 'scripts')) {
+            $liveDir = Join-Path $installed $dirName
+            $existed = Test-Path -LiteralPath $liveDir
+            if ($existed) { Copy-TreeTransactional $liveDir (Join-Path $rollbackGateway $dirName) }
+            $appliedOperations.Add([pscustomobject]@{ kind = 'dir'; rel = $dirName; target = $liveDir; backup = (Join-Path $rollbackGateway $dirName); existedBefore = $existed })
+        }
+        foreach ($fileName in @('package.json', 'package-lock.json')) {
+            $liveFile = Join-Path $installed $fileName
+            $existed = Test-Path -LiteralPath $liveFile
+            if ($existed) { Copy-FileTransactional $liveFile (Join-Path $rollbackGateway $fileName) }
+            $appliedOperations.Add([pscustomobject]@{ kind = 'file'; rel = $fileName; target = $liveFile; backup = (Join-Path $rollbackGateway $fileName); existedBefore = $existed })
+        }
+        $backupZip = Join-Path $artifactsDir "installed-gateway-before-$expectedReleaseVersion.zip"
+        if (-not (Test-Path -LiteralPath $backupZip) -and (Get-ChildItem -LiteralPath $rollbackGateway -Force -ErrorAction SilentlyContinue).Count -gt 0) {
+            Compress-Archive -Path "$rollbackGateway\*" -DestinationPath $backupZip
+        }
+    }
+    foreach ($depRel in $nodeModulesUpdates) {
+        $liveDep = Join-Path $installed $depRel
+        $existed = Test-Path -LiteralPath $liveDep
+        if ($existed) { Copy-TreeTransactional $liveDep (Join-Path $rollbackGateway $depRel) }
+        $appliedOperations.Add([pscustomobject]@{ kind = 'dep'; rel = $depRel; target = $liveDep; backup = (Join-Path $rollbackGateway $depRel); existedBefore = $existed })
+    }
+    if ($instanceUpdateNeeded) {
+        $instanceBak = Join-Path $rollbackRoot 'installer\instance.mjs'
+        Copy-FileTransactional $installedInstancePath $instanceBak
+        $appliedOperations.Add([pscustomobject]@{ kind = 'file'; rel = '..\installer\instance.mjs'; target = $installedInstancePath; backup = $instanceBak; existedBefore = $true })
+    }
+    $bridgeOp = $null
+    if ($Modules.Count -eq 0 -and -not $SkipDesktopBridge) {
+        $bridgeBackup = Join-Path $rollbackRoot 'desktop-bridge'
+        $bridgeExisted = Test-Path -LiteralPath $bridgeDir
+        if ($bridgeExisted) { Copy-TreeTransactional $bridgeDir $bridgeBackup }
+        $bridgeOp = [pscustomobject]@{ kind = 'bridge'; rel = 'desktop-bridge'; target = $bridgeDir; backup = $bridgeBackup; existedBefore = $bridgeExisted }
+    }
+    $allManifestOps = @($appliedOperations)
+    if ($bridgeOp) { $allManifestOps += $bridgeOp }
+    $rollbackManifestPath = Join-Path $rollbackRoot 'manifest.json'
+    $manifestPayload = [ordered]@{
+        runId = $runStamp
+        createdAt = (Get-Date).ToString('o')
+        installed = $installed
+        dataDir = $dataDir
+        bridgeDir = $bridgeDir
+        probe = $probe
+        oldGatewayVersion = $oldGatewayVersion
+        expectedReleaseVersion = $expectedReleaseVersion
+        operations = $allManifestOps
+    }
+    [IO.File]::WriteAllText($rollbackManifestPath, ($manifestPayload | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+    $transactionLog.rollbackManifest = $rollbackManifestPath
+    $transactionLog.status = 'ready-for-cutover'
+    Add-TransactionStep 'backup' 'done' "items=$($allManifestOps.Count)"
+
+    # --- Stop old gateway, apply staged targets with bounded lock retry, verify DesktopBridge & health ---
+    Add-TransactionStep 'stop-old-gateway' 'started' "pid=$($latestOwner.Pid)"
+    Stop-VerifiedGatewayProcess -PidToStop $latestOwner.Pid -Port $config.port
+    $gatewayStopped = $true
+    Add-TransactionStep 'stop-old-gateway' 'done'
+
+    $transactionLog.status = 'cutting-over'
+    Add-TransactionStep 'cutover' 'started'
+    $committedOps = [System.Collections.Generic.List[object]]::new()
+    foreach ($op in $appliedOperations) {
+        $committedOps.Add($op)
+        if ($op.kind -eq 'file') {
+            $stagedSrc = if ($op.rel -eq '..\installer\instance.mjs') { $stagedInstancePath } else { Join-Path $stagingGateway $op.rel }
+            Copy-FileTransactional $stagedSrc $op.target
+        } else {
+            $stagedDir = Join-Path $stagingGateway $op.rel
+            Sync-TreeTransactional $stagedDir $op.target
+        }
+    }
+    Add-TransactionStep 'cutover' 'done' "applied=$($committedOps.Count)"
+
+    if ($bridgeOp) {
+        Add-TransactionStep 'desktop-bridge' 'started'
+        $committedOps.Add($bridgeOp)
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Install-DesktopBridge.ps1') -Directory $bridgeDir -GatewayDirectory $installed
+        if ($LASTEXITCODE -ne 0) { throw '默认共享组件安装失败。' }
+        Add-TransactionStep 'desktop-bridge' 'done'
+    }
+
+    Add-TransactionStep 'start-new-gateway' 'started'
+    $env:CODEX_MOBILE_CONTROL_AGENT_HOST = '1'
+    $stdoutLog = Join-Path $artifactsDir 'installed-gateway.log'
+    $stderrLog = Join-Path $artifactsDir 'installed-gateway.err.log'
+    $started = Start-AndVerifyGateway -GatewayRoot $installed -ProbeScript $probe -ExpectedVersion $expectedReleaseVersion -StdoutLog $stdoutLog -StderrLog $stderrLog -TimeoutMs $HealthTimeoutMs
+    $startedNewPid = $started.Pid
+    Add-TransactionStep 'start-new-gateway' 'done' "pid=$($started.Pid), version=$($started.Health.version)"
+
+    if ($publicRoutesChanged) {
+        Add-TransactionStep 'public-routes-restart' 'started'
+        $publicConfigFile = Join-Path $dataDir 'public-access.json'
+        if (Test-Path -LiteralPath $publicConfigFile) {
+            $publicConfig = Get-Content -LiteralPath $publicConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $entryListener = Get-NetTCPConnection -LocalPort $publicConfig.port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($entryListener) {
+                $entryProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($entryListener.OwningProcess)"
+                if ($entryProcess.CommandLine -notlike "*$installed\scripts\public-entry.mjs*") {
+                    throw '公网入口端口由其他程序使用，未重启。'
+                }
+                Stop-Process -Id $entryListener.OwningProcess
+            }
+            'const {PublicServices}=await import(process.argv[2]); await new PublicServices({root:process.argv[3]}).ensureEntry();' | & node.exe --input-type=module - ([System.Uri]::new((Join-Path $installed 'scripts\public-services.mjs')).AbsoluteUri) $installed
+            if ($LASTEXITCODE -ne 0) { throw '现有公网入口恢复失败。' }
+        }
+        Add-TransactionStep 'public-routes-restart' 'done'
+    }
+
+    $desktop = $null
+    try { $desktop = & node.exe $probe start | ConvertFrom-Json } catch { }
+    $transactionLog.status = 'succeeded'
+    $transactionLog.completedAt = (Get-Date).ToString('o')
+    Write-TransactionLog
+
+    if ($LASTEXITCODE -eq 0 -and $desktop.codex.running) { Write-Host '更新完成，共享后端已连接；请刷新手机。' }
+    else { Write-Host '网关更新完成；共享后端尚未就绪，请查看 shared-backend.log。' }
+    if (-not $KeepRollbackSnapshot -and (Test-Path -LiteralPath $rollbackRoot)) {
+        Remove-Item -LiteralPath $rollbackRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $stagingRoot) {
+        Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    exit 0
+} catch {
+    $failureMessage = $_.Exception.Message
+    $transactionLog.error = $failureMessage
+    Add-TransactionStep 'failure-detected' 'error' $failureMessage
+
+    if ($gatewayStopped) {
+        $transactionLog.status = 'rolling-back'
+        Write-TransactionLog
+        try {
+            if ($startedNewPid) {
+                Stop-VerifiedGatewayProcess -PidToStop $startedNewPid -Port $config.port
+                $transactionLog.rollbackActions.Add("stopped new pid $startedNewPid")
+            }
+            Restore-FromOperations -Operations $committedOps -Actions $transactionLog.rollbackActions
+            $env:CODEX_MOBILE_CONTROL_AGENT_HOST = '1'
+            $restored = Start-AndVerifyGateway -GatewayRoot $installed -ProbeScript $probe -ExpectedVersion $oldGatewayVersion -StdoutLog (Join-Path $artifactsDir 'installed-gateway.log') -StderrLog (Join-Path $artifactsDir 'installed-gateway.err.log') -TimeoutMs $HealthTimeoutMs
+            $transactionLog.rollbackActions.Add("restarted old gateway pid=$($restored.Pid) version=$($restored.Health.version)")
+            $transactionLog.status = 'rolled-back'
+            $transactionLog.completedAt = (Get-Date).ToString('o')
+            Write-TransactionLog
+            throw "更新失败并已回滚恢复旧版本（v$($restored.Health.version), PID=$($restored.Pid)）：$failureMessage。staging=$stagingRoot log=$effectiveLogPath"
+        } catch {
+            if ($transactionLog.status -ne 'rolled-back') {
+                $transactionLog.status = 'rollback-failed'
+                $transactionLog.completedAt = (Get-Date).ToString('o')
+                Write-TransactionLog
+                throw "更新失败：$failureMessage；自动回滚也失败：$($_.Exception.Message)。staging=$stagingRoot rollback=$rollbackRoot log=$effectiveLogPath"
+            }
+            throw
+        }
+    } else {
+        $transactionLog.status = 'aborted-before-cutover'
+        $transactionLog.completedAt = (Get-Date).ToString('o')
+        Write-TransactionLog
+        throw "更新前校验未通过，旧网关未受影响：$failureMessage。staging=$stagingRoot log=$effectiveLogPath"
+    }
+} finally {
+    if ($null -eq $prevEnvHome) { Remove-Item Env:CODEX_MOBILE_CONTROL_HOME -ErrorAction SilentlyContinue }
+    else { $env:CODEX_MOBILE_CONTROL_HOME = $prevEnvHome }
+    if ($null -eq $prevEnvAgentHost) { Remove-Item Env:CODEX_MOBILE_CONTROL_AGENT_HOST -ErrorAction SilentlyContinue }
+    else { $env:CODEX_MOBILE_CONTROL_AGENT_HOST = $prevEnvAgentHost }
+}

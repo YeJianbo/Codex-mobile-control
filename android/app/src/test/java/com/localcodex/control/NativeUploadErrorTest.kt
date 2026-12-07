@@ -4,6 +4,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeUploadErrorTest {
+    @Test fun retryResumesAfterTheLastUploadedAttachment(){
+        assertEquals(NativeUploadResume(3,3),nativeUploadProgress(8,0,3))
+        assertEquals(NativeUploadResume(6,2),nativeUploadProgress(8,4,2))
+        assertEquals(NativeUploadResume(8,1),nativeUploadProgress(8,7,5))
+    }
     @Test fun htmlFailurePreservesStatusAndCompleteServerResponse(){
         val raw="<html>\nupstream unavailable\n</html>"
         val error=NativeUploadResponseException(502,nativeUploadHttpSummary(502),raw)

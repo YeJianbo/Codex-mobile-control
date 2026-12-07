@@ -1,8 +1,19 @@
 package com.localcodex.control
 
-fun subagentLabel(thread:ThreadRecord):String = thread.subagent?.let { "子代理 · ${it.nickname.ifBlank{it.role.ifBlank{it.task.ifBlank{"未命名"}}}}" } ?: nativeDisplayThreadTitle(thread.title,"")
+fun subagentLabel(thread:ThreadRecord):String = thread.subagent?.let { "子代理 · ${it.preset.ifBlank{it.nickname.ifBlank{it.task.ifBlank{it.role.ifBlank{"未命名"}}}}}" } ?: nativeDisplayThreadTitle(thread.title,"")
 
 fun subagentRunning(thread:ThreadRecord):Boolean = thread.status in setOf("running","starting") || thread.goal?.status=="active"
+
+/** Same (updatedAt, id) order as the server cursor, so merged pages never
+ * reorder and a resumed cursor continues exactly where the last page ended. */
+fun compareSubagentHistory(left:ThreadRecord,right:ThreadRecord):Int =
+    right.updatedAt.compareTo(left.updatedAt).takeIf{it!=0}?:right.id.compareTo(left.id)
+fun mergeSubagentHistoryRows(existing:List<ThreadRecord>,incoming:List<ThreadRecord>):List<ThreadRecord>{
+    val rows=LinkedHashMap<String,ThreadRecord>()
+    for(row in existing)rows[row.id]=row
+    for(row in incoming)rows.putIfAbsent(row.id,row)
+    return rows.values.sortedWith(::compareSubagentHistory)
+}
 
 private fun conversationDescendantAgents(threads:List<ThreadRecord>,threadId:String):List<ThreadRecord> {
     val children=threads.filter{it.subagent!=null}.groupBy{it.subagent!!.parentThreadId}
@@ -49,7 +60,7 @@ fun threadFamilyMatchesFilter(thread:ThreadRecord,children:Map<String,List<Threa
     while(pending.isNotEmpty()){
         val row=pending.removeLast()
         if(!seen.add(row.id))continue
-        if(row.status=="running")return true
+        if(row.status in setOf("running","starting"))return true
         children[row.id].orEmpty().forEach{pending.add(it)}
     }
     return false

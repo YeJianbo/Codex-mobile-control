@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
-import {restoreActivityDetails} from '../public/console-core.js';
+import {restoreActivityDetails,dshActivityModel} from '../public/console-core.js';
+import {renderProcessBody} from '../public/console-process.js';
 
 async function fileSummaryCode(){
   const source=await fs.readFile(new URL('../public/console.js',import.meta.url),'utf8');
@@ -39,7 +40,7 @@ test('legacy file cards defer counts until opening and recognize Windows and CR 
 
 test('selecting a file does not search patch bodies with known file metadata',async()=>{
   const source=await fs.readFile(new URL('../public/console.js',import.meta.url),'utf8');
-  const start=source.indexOf('            const related=event.activities.filter('),end=source.indexOf(';\n',start);
+  const start=source.indexOf('            const related=event.activities.filter('),end=source.indexOf(';',start);
   assert(start>=0&&end>start);let reads=0;
   const context=vm.createContext({file:{path:'b.ts'},event:{activities:[
     {id:'unrelated',fileChanges:[{path:'a.ts'}],get diff(){reads++;return '+++ b/a.ts\n@@\n+import b.ts';}},
@@ -88,7 +89,7 @@ async function activitySelectionFixture({ignoreAbort=false}={}){
   const headers=[{type:'tool.output',threadId:'t',eventId:'entry',detailsDeferred:true}];
   const state={generation:1,selection:0,threadId:'t',events:new Map([['t',headers]])},requests=[];
   const context=vm.createContext({state,restoreActivityDetails,AbortController,DOMException,
-    cancelHistoryReads(){},focusEventStream:()=>null,onlineRequired:()=>true,storeDraft(){},fillModelChoices(){},restoreDraft(){},showPage(){},renderThreads(){},renderConversation(){},closeDrawer(){},$:()=>({focus(){}}),
+    cancelHistoryReads(){},syncConversationAddress(){},focusEventStream:()=>null,renderExtUi(){},onlineRequired:()=>true,storeDraft(){},fillModelChoices(){},restoreDraft(){},showPage(){},renderThreads(){},renderConversation(){},closeDrawer(){},$:()=>({focus(){}}),
     api:(url,{signal})=>{
       const ids=JSON.parse(new URL(url,'http://localhost').searchParams.get('eventIds'));
       const request={signal};requests.push(request);
@@ -143,7 +144,8 @@ async function pendingOperation(){
   }
   const outer=detail(),group=detail(outer),node=detail(group);
   const content=()=>({textContent:'',append(){},replaceChildren(){}});
-  const context=vm.createContext({state:{generation:1},el:content,
+  const context=vm.createContext({state:{generation:1},el:content,dshActivityModel,renderProcessBody,
+    operationRowUpdaters:new WeakMap(),operationRowRefreshes:new WeakMap(),
     lazyActivityDetails:(node,_expanded,render)=>{render(content());return node;},
     readActivityEvents:()=>{requests++;return response;},
     activityEntries:()=>[{text:'+++ b/file.ts\n@@\n+new',diff:'+++ b/file.ts\n@@\n+new',title:'编辑文件'}],

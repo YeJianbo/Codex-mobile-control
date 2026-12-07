@@ -46,6 +46,27 @@ class ModelServiceNoticeTest {
         assertNull(tracker.quota("codex",listOf(NativeQuotaWindow("Codex",300,0.0,900)),false,1000))
         assertNull(tracker.quota("codex",listOf(NativeQuotaWindow("Codex",300,Double.NaN,null)),false,1000))
     }
+    @Test fun dismissedQuotaSurvivesPollingMissingWindowsAndTrackerRecreation(){
+        var saved=emptySet<String>()
+        var tracker=ModelServiceNoticeTracker(saveDismissedQuota={saved=it})
+        val week=NativeQuotaWindow("Codex",10080,0.0,3000)
+        val short=NativeQuotaWindow("Codex",300,90.0,2000)
+        tracker.dismiss(tracker.quota("computer/account/codex",listOf(week,short),false,1000))
+        assertTrue(saved.isNotEmpty())
+        assertNull(tracker.quota("computer/account/codex",listOf(short),false,1000))
+        assertNull(tracker.quota("computer/account/codex",listOf(week,short),false,1000))
+        tracker=ModelServiceNoticeTracker(saved)
+        assertNull(tracker.quota("computer/account/codex",listOf(week),false,1000))
+        assertNotNull(tracker.quota("computer/another-account/codex",listOf(week),false,1000))
+        assertNotNull(tracker.quota("computer/account/codex",listOf(week.copy(resetsAt=4000)),false,1000))
+    }
+    @Test fun dismissingLowQuotaStillAllowsExhaustionWarning(){
+        val tracker=ModelServiceNoticeTracker()
+        val window=NativeQuotaWindow("Codex",300,5.0,2000)
+        tracker.dismiss(tracker.quota("codex",listOf(window),false,1000))
+        assertNull(tracker.quota("codex",listOf(window.copy(remainingPercent=4.0)),false,1000))
+        assertEquals("quota",tracker.quota("codex",listOf(window.copy(remainingPercent=0.0)),false,1000)?.kind)
+    }
     @Test fun tenPercentWarnsBeforeExhaustionAndZeroUpgradesTheNotice(){
         val tracker=ModelServiceNoticeTracker()
         val window=NativeQuotaWindow("Codex",300,10.1,2000)

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import net from 'node:net';
 import {spawn} from 'node:child_process';
 
 function probe(url,timeout=1500) {
@@ -15,6 +16,15 @@ function probe(url,timeout=1500) {
     });
     request.setTimeout(timeout,()=>request.destroy());
     request.on('error',()=>resolve(null));
+  });
+}
+
+function portListening(port) {
+  return new Promise((resolve,reject)=>{
+    const socket=net.createConnection({host:'127.0.0.1',port});
+    socket.once('connect',()=>{socket.destroy();resolve(true);});
+    socket.once('error',error=>{socket.destroy();if(error.code==='ECONNREFUSED')resolve(false);else reject(error);});
+    socket.setTimeout(1500,()=>{socket.destroy();reject(new Error('公网入口端口探测超时，暂不启动新实例'));});
   });
 }
 
@@ -83,6 +93,7 @@ export class PublicServices {
   }
   async ensureEntry() {
     if(await this.entryHealthy())return {reused:true};
+    if(await portListening(this.settings().port))throw new Error('公网入口端口仍有服务监听，但健康检查未通过，暂不启动新实例');
     return this.launch('public-entry',process.execPath,[path.join(this.root,'scripts','public-entry.mjs')],()=>this.entryHealthy());
   }
   async ensureTunnel() {

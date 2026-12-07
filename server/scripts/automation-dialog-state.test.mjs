@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
+import {webcrypto} from 'node:crypto';
 import {errorMessage,displayThreadTitle,displayPath} from '../public/console-core.js';
 import {automationScheduleEditor,automationRuleLabel} from '../public/automation-schedule.js';
 
@@ -35,22 +36,36 @@ class Node{
   focus(){}
 }
 function fixture(){
-  const nodes=[],buttons=new Map(),requests=[],state={threadId:'A',generation:1,threads:[{id:'A',title:'Session A'},{id:'B',title:'Session B'}]};
+  const nodes=[],buttons=new Map(),requests=[],state={harness:'codex',models:[],threadId:'A',generation:1,threads:[{id:'A',title:'Session A'},{id:'B',title:'Session B'}]};
   const el=(tag,className,text)=>{const node=new Node(tag,className||'',text);nodes.push(node);return node;};
   const button=(label,action,className)=>{const node=el('button',className,label);node.type='button';node.onclick=action;const rows=buttons.get(label)||[];rows.push(node);buttons.set(label,rows);return node;};
   const body=new Node('body');body.connect(true);
-  const context=vm.createContext({state,el,button,errorMessage,displayThreadTitle,displayPath,setTimeout,clearTimeout,document:{body,activeElement:null},onlineRequired:()=>true,run:action=>action(),toast(){},api:(path,options)=>{const response=deferred();requests.push({path,options,...response});return response.promise;}});
+  const context=vm.createContext({crypto:webcrypto,state,el,button,errorMessage,displayThreadTitle,displayPath,setTimeout,clearTimeout,document:{body,activeElement:null},onlineRequired:()=>true,run:action=>action(),toast(){},api:(path,options)=>{const response=deferred();requests.push({path,options,...response});return response.promise;}});
   const call=(name,...args)=>{context.__args=args;return vm.runInContext(`${name}(...__args)`,context);};
   const settle=(request,value,reject=false)=>{assert(request,'Expected an API request');request[reject?'reject':'resolve'](value);};
   return{nodes,buttons,requests,state,context,call,settle,dialog:()=>nodes.findLast(node=>node.tag==='dialog')};
 }
 
 function automationFixture(){
-  const f=fixture();Object.assign(f.context,{automationScheduleEditor,automationRuleLabel});vm.runInContext(section('function sameConversationData(', 'let conversationThread = null;')+section('async function showAutomations(', 'function runEndLabel('),f.context);
+  const f=fixture();Object.assign(f.context,{automationScheduleEditor,automationRuleLabel,harnessNames:{codex:'Codex'},harnessForThread:()=> 'codex',modelHarness:()=> 'codex'});vm.runInContext(section('function sameConversationData(', 'let conversationThread = null;')+section('async function showAutomations(', 'function runEndLabel('),f.context);
   f.liveButton=label=>f.buttons.get(label)?.findLast(node=>node.isConnected);
   f.submit=()=>f.nodes.findLast(node=>node.tag==='form').onsubmit({preventDefault(){}});
   return f;
 }
+
+test('run now submits the saved task revision once and refreshes its real execution state',async()=>{
+  const f=automationFixture(),task={id:'manual',name:'检查',prompt:'检查',threadId:'A',status:'ACTIVE',updatedAt:17,rrule:'FREQ=MINUTELY;INTERVAL=5',harness:'codex'};
+  const opening=f.call('showAutomations');f.settle(f.requests[0],{automations:[task]});await opening;
+  const execute=f.liveButton('立即执行'),running=execute.onclick();
+  assert.equal(execute.disabled,true);
+  assert.equal(f.requests[1].path,'/api/automations/manual/run');
+  assert.equal(f.requests[1].options.body.expectedUpdatedAt,17);
+  assert.match(f.requests[1].options.body.requestId,/^[\w-]{36}$/);
+  await execute.onclick();assert.equal(f.requests.length,2);
+  f.settle(f.requests[1],{status:'dispatched',message:'已发送到执行会话'});
+  await new Promise(resolve=>setImmediate(resolve));
+  f.settle(f.requests[2],{automations:[task]});await running;
+});
 test('automation save retains failure drafts and commits creation without another list request',async()=>{
   const f=automationFixture(),open=f.call('showAutomations');f.settle(f.requests[0],{automations:[]});await open;
   f.state.threadId='B';f.liveButton('新建任务').onclick();
@@ -119,5 +134,18 @@ test('automation editor saves a chosen thread and ignores picker responses after
  const late=f.liveButton('更换执行会话').onclick();f.liveButton('返回列表').onclick();
  f.settle(f.requests[3],{threads:[{id:'C',title:'late'}],hasMore:false});await late;
  assert(!f.nodes.some(node=>node.isConnected&&node.textContent==='late'));
+});
+
+test('one-off editor submits a fixed instant and completed tasks have no resume action',async()=>{
+ const f=automationFixture(),open=f.call('showAutomations');f.settle(f.requests[0],{automations:[]});await open;
+ f.liveButton('新建任务').onclick();f.liveButton('仅一次').onclick();
+ f.nodes.findLast(node=>node.attributes['aria-label']==='名称').value='仅一次';
+ f.nodes.findLast(node=>node.tag==='textarea').value='检查进度';
+ const date=f.nodes.findLast(node=>node.type==='datetime-local');date.value='2090-11-04T23:00';
+ const saving=f.submit();const body=f.requests[1].options.body;
+ assert.equal(body.schedule.frequency,'ONCE');assert.equal(body.schedule.at,new Date(date.value).getTime());
+ f.settle(f.requests[1],{automation:{id:'done',name:'仅一次',prompt:'检查进度',threadId:'A',status:'COMPLETED',ended:true,rrule:'ONCE='+new Date(body.schedule.at).toISOString()}});await saving;
+ assert.equal(f.liveButton('恢复'),undefined);assert.equal(f.liveButton('编辑'),undefined);
+ assert(f.nodes.some(node=>node.isConnected&&node.textContent.includes('已结束 · 仅一次')));
 });
 

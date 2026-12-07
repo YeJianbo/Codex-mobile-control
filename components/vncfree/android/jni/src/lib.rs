@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use jni::objects::{JIntArray, JObject, JString};
 use jni::sys::{jboolean, jint, jintArray, jlong, jstring};
@@ -27,6 +28,7 @@ struct Session {
     /// A copy of the session's encodings, for asking for another monitor without
     /// waiting on `vnc`.
     encodings: Vec<i32>,
+    dimensions: AtomicU32,
 }
 
 /// Handles Kotlin holds, looked up rather than cast from a pointer, so a key press that
@@ -81,6 +83,7 @@ pub extern "system" fn Java_net_sp00nz_vncfree_Rfb_connect(
         all.insert(
             h,
             Arc::new(Session {
+                dimensions: AtomicU32::new(((vnc.screen.w as u32) << 16) | vnc.screen.h as u32),
                 encodings: vnc.encodings.clone(),
                 vnc: Mutex::new(vnc),
                 w,
@@ -101,7 +104,22 @@ pub extern "system" fn Java_net_sp00nz_vncfree_Rfb_waitFrame(
         let s = get(h)?;
         let mut vnc = s.vnc.lock().unwrap();
         while !vnc.pump()? {}
-        Ok((vnc.screen.w as jint) << 16 | vnc.screen.h as jint)
+        let size = (vnc.screen.w as u32) << 16 | vnc.screen.h as u32;
+        s.dimensions.store(size, Ordering::Relaxed);
+        Ok(size as jint)
+    })
+}
+
+/// Request a full frame through the independent writer, even while waitFrame is blocked.
+#[no_mangle]
+pub extern "system" fn Java_net_sp00nz_vncfree_Rfb_refresh(mut env: JNIEnv, _: JObject, h: jlong) {
+    throwing(&mut env, |_| {
+        let s = get(h)?;
+        let size = s.dimensions.load(Ordering::Relaxed);
+        let mut request = vec![3, 0, 0, 0, 0, 0];
+        request.extend_from_slice(&((size >> 16) as u16).to_be_bytes());
+        request.extend_from_slice(&(size as u16).to_be_bytes());
+        send(&s.w, &request)
     })
 }
 

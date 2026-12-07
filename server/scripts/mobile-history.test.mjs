@@ -250,3 +250,19 @@ test('DeepSeek distinct texts only inspect their corresponding receipt candidate
  assert.deepEqual(result.map(row=>row.requestId),Array.from({length:count},(_,index)=>'request-'+index));
  assert(nativeTextReads+storedTextReads<=count*12,`Unrelated DeepSeek texts must not be compared: ${nativeTextReads}+${storedTextReads}`);
 });
+test('DeepSeek steer receipts strip appended image prompts and preserve native event order',()=>{
+ const native=[
+  {type:'user.message',threadId:'dsh-t',eventId:'native-1',turnId:'t1',text:'请看截图\n\n用户附加图片（已保存为本机文件，需要时用 read_file 打开查看）：\n- "a.png": C:\\uploads\\a.png (image/png, 100 bytes)',createdAt:'2026-12-01T00:00:05.000Z'},
+  {type:'message.delta',threadId:'dsh-t',eventId:'native-2',turnId:'t1',text:'先执行工具',phase:'commentary',createdAt:'2026-12-01T00:00:04.000Z'},
+  {type:'tool.completed',threadId:'dsh-t',eventId:'native-3',turnId:'t1',itemId:'c1',createdAt:'2026-12-01T00:00:06.000Z'},
+ ];
+ const receipt={type:'user.message',threadId:'dsh-t',eventId:'receipt-1',requestId:'req-steer-1',text:'请看截图',images:[{id:'a.png',name:'a.png'}],steer:true,createdAt:'2026-12-01T00:00:05.100Z'};
+ const result=mergeDeepSeekThreadEvents(native,[receipt],false,true);
+ const users=result.filter(row=>row.type==='user.message');
+ assert.equal(users.length,1);
+ assert.equal(users[0].eventId,'native-1');
+ assert.equal(users[0].steer,true);
+ assert.equal(users[0].requestId,'req-steer-1');
+ assert.deepEqual(users[0].images,receipt.images);
+ assert.deepEqual(result.map(row=>row.eventId),['native-1','native-2','native-3'],'preserveNativeOrder keeps transcript order despite clock overlap');
+});

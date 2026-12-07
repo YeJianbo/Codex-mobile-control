@@ -25,7 +25,14 @@ const mockCodex = await setupMockCodex();
 const desktopStopId='55555555-5555-5555-5555-555555555555';
 const desktopStopDirectory=path.join(appHome,'codex','sessions');
 await fs.mkdir(desktopStopDirectory,{recursive:true});
-await fs.writeFile(path.join(desktopStopDirectory,`rollout-${desktopStopId}.jsonl`),JSON.stringify({timestamp:new Date().toISOString(),type:'event_msg',payload:{type:'task_started',turn_id:'desktop-stop-turn'}})+'\n');
+// session_meta carries the desktop cwd and one response item gives the rollout
+// real content, so the history scan indexes the thread; goal writes then resolve
+// its original directory even though it is not a registered project.
+await fs.writeFile(path.join(desktopStopDirectory,`rollout-${desktopStopId}.jsonl`),[
+ JSON.stringify({timestamp:new Date().toISOString(),type:'session_meta',payload:{id:desktopStopId,cwd:appHome}}),
+ JSON.stringify({timestamp:new Date().toISOString(),type:'event_msg',payload:{type:'task_started',turn_id:'desktop-stop-turn'}}),
+ JSON.stringify({timestamp:new Date().toISOString(),type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'desktop stop fixture'}]}}),
+].join('\n')+'\n');
 const staleDesktopId='66666666-6666-6666-6666-666666666666';
 await fs.writeFile(path.join(desktopStopDirectory,`rollout-${staleDesktopId}.jsonl`),[
  {type:'session_meta',payload:{id:staleDesktopId,cwd:appHome}},
@@ -39,6 +46,13 @@ await fs.writeFile(path.join(desktopStopDirectory,`rollout-${outputThreadId}.jso
   {type:'session_meta',payload:{id:outputThreadId,cwd:appHome}},
   {type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:`![九宫格预览](<${outputFile}>)`}]}}
 ].map(row=>JSON.stringify({...row,timestamp:new Date().toISOString()})).join('\n')+'\n');
+// The real codex CLI maintains this index; the mock must seed it too or desktop
+// thread listings and assertProjectAccess cannot resolve the seeded rollouts.
+await fs.writeFile(path.join(appHome,'codex','session_index.jsonl'),[
+  {id:desktopStopId,thread_name:'桌面停止夹具',updated_at:new Date().toISOString()},
+  {id:staleDesktopId,thread_name:'桌面崩溃恢复夹具',updated_at:'2026-10-02T05:00:00Z'},
+  {id:outputThreadId,thread_name:'桌面输出夹具',updated_at:new Date().toISOString()},
+].map(row=>JSON.stringify(row)).join('\n')+'\n');
 let child = startServer();
 
 try {
@@ -656,7 +670,11 @@ try {
     const id='55555555-5555-5555-5555-555555555555';
     const directory=path.join(appHome,'codex','sessions');
     await fs.mkdir(directory,{recursive:true});
-    await fs.writeFile(path.join(directory,`rollout-${id}.jsonl`),JSON.stringify({timestamp:new Date().toISOString(),type:'event_msg',payload:{type:'task_started',turn_id:'desktop-stop-turn'}})+'\n');
+    await fs.writeFile(path.join(directory,`rollout-${id}.jsonl`),[
+      JSON.stringify({timestamp:new Date().toISOString(),type:'session_meta',payload:{id,cwd:appHome}}),
+      JSON.stringify({timestamp:new Date().toISOString(),type:'event_msg',payload:{type:'task_started',turn_id:'desktop-stop-turn'}}),
+      JSON.stringify({timestamp:new Date().toISOString(),type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'desktop stop fixture'}]}}),
+    ].join('\n')+'\n');
     const socket=await openSocket(adminToken);
     try{
       await socket.next(event=>event.type==='connected');
@@ -1238,6 +1256,22 @@ rl.on("line", (line) => {
       process.stdout.write(JSON.stringify({id:message.id,error:{code:-32600,message:'wrong desktop turn'}})+'\n');return;
     }
     respond(message.id, { ok: true });
+    return;
+  }
+  if (message.method === "thread/turns/list") {
+    // Real app-servers answer this metadata probe; the gateway needs it after a
+    // restart to decide whether a stale desktop turn is still live. Derive the
+    // inProgress turns from the seeded rollout files like the real backend.
+    const data = [];
+    try {
+      const directory = path.join(process.env.CODEX_HOME, "sessions");
+      const lines = fs.readFileSync(path.join(directory, "rollout-" + params.threadId + ".jsonl"), "utf8").split("\n").filter(Boolean);
+      for (const line of lines) {
+        const row = JSON.parse(line);
+        if (row.type === "event_msg" && row.payload?.type === "task_started") data.push({ id: row.payload.turn_id, status: "inProgress" });
+      }
+    } catch {}
+    respond(message.id, { data, nextCursor: null });
     return;
   }
   if (message.id !== undefined) {

@@ -5,11 +5,34 @@ import {DatabaseSync} from 'node:sqlite';
 const count=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:0;
 const measured=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
 const timestamp=value=>typeof value==='number'?value:typeof value==='string'?Date.parse(value):NaN;
+// Rows completed after their initial insert (status, tokens, duration) keep
+// their rowid, so the incremental path re-reads this window on every refresh.
+const RECENT_WINDOW_MS=24*60*60*1000;
 
-/** Native model_usage is one row per attempt, including failed and cancelled requests. */
-export function readZcodeUsage(home,{environment=process.env}={}){
+// Bump when the row mapping below changes: the stamp carries the version, so
+// every persisted cursor invalidates and a full read re-derives history that
+// was parsed under the old rules.
+const ROW_BUILDER_VERSION=2;
+
+function fileStamp(file){
+ // Identity only: ino + birth time stay stable across ordinary writes (append,
+ // status update, checkpoint) but change when the database file is replaced.
+ // Size/mtime would invalidate the cursor on every refresh; on filesystems
+ // without a real birth time the cursor simply degrades to full reads.
+ try{const stat=fs.statSync(file,{bigint:true});return JSON.stringify([String(stat.ino),String(stat.birthtimeNs),ROW_BUILDER_VERSION]);}
+ catch{return null;}
+}
+
+/**
+ * Native model_usage is one row per attempt, including failed and cancelled
+ * requests. Pass a previously returned `cursor` to read only rows appended
+ * since (plus the recent window above): a 46k-row table drops from a full
+ * ~660ms scan to a few ms when nothing changed. `full` reports which path ran;
+ * a replaced or truncated table (count/max-rowid regress) forces the full one.
+ */
+export function readZcodeUsage(home,{environment=process.env,cursor,recentWindowMs=RECENT_WINDOW_MS}={}){
  const file=path.join(environment.ZCODE_STORAGE_DIR||path.join(environment.ZCODE_DATA_BASE_DIR||home,'.zcode','cli'),'db','db.sqlite');
- if(!fs.existsSync(file))return {rows:[],coverage:{kind:'tokens',available:false,reasoningIncludedInOutput:true}};
+ if(!fs.existsSync(file))return {rows:[],coverage:{kind:'tokens',available:false,reasoningIncludedInOutput:true},cursor:undefined,full:true};
  const db=new DatabaseSync(file,{readOnly:true});
  try{
   db.exec('PRAGMA busy_timeout=250');
@@ -17,9 +40,22 @@ export function readZcodeUsage(home,{environment=process.env}={}){
   if(!columns.has('started_at')||!columns.has('model_id'))throw Error('ZCode model_usage 表缺少必要字段');
   const fields=['id','logical_request_id','attempt_index','provider_id','variant','turn_id','status','completed_at','duration_ms','time_to_first_token_ms','first_token_at','finish_reason','error_code','error_type','cancelled_by_user','query_source','input_tokens','output_tokens','reasoning_tokens','cache_creation_input_tokens','cache_read_input_tokens','session_id','started_at','model_id'];
   const selected=fields.map(field=>columns.has(field)?field:`NULL AS ${field}`);
-  const rows=[];
-  for(const item of db.prepare(`SELECT rowid AS usage_id,${selected.join(',')} FROM model_usage`).iterate()){
+  const head=db.prepare('SELECT COUNT(*) AS c,MAX(rowid) AS m FROM model_usage').get();
+  const stamp=fileStamp(file);
+  // Append-only tables: count must grow together with max rowid, or stay put
+  // together. Any other combination means rows were deleted and/or their ids
+  // reused under an identical head — only a full read can reconcile that.
+  // A cursor older than the recent window (long downtime) must also go full so
+  // rows completed while the console was off are still picked up.
+  const incremental=!!(cursor&&stamp===cursor.stamp&&cursor.lastRowid>0&&cursor.scannedAt!==undefined
+    &&Date.now()-cursor.scannedAt<=recentWindowMs
+    &&((head.c>cursor.count&&head.m>cursor.lastRowid)||(head.c===cursor.count&&head.m===cursor.lastRowid)));
+  const rows=[],seen=new Set();
+  const where=incremental?'rowid>? OR started_at>=? OR completed_at>=?':'1';
+  const args=incremental?[cursor.lastRowid,Date.now()-recentWindowMs,Date.now()-recentWindowMs]:[];
+  for(const item of db.prepare(`SELECT rowid AS usage_id,${selected.join(',')} FROM model_usage WHERE ${where}`).iterate(...args)){
    const time=timestamp(item.started_at);if(!Number.isFinite(time))continue;
+   if(incremental&&!seen.add(item.usage_id))continue;
    const end=timestamp(item.completed_at),first=timestamp(item.first_token_at);
    const nativeStatus=String(item.status||'').toLowerCase(),cancelled=!!item.cancelled_by_user||nativeStatus==='cancelled';
    const complete=['success','completed','succeeded','ok'].includes(nativeStatus);
@@ -41,6 +77,7 @@ export function readZcodeUsage(home,{environment=process.env}={}){
     nativeStatus:item.status||null,finishReason:item.finish_reason||null,
    });
   }
-  return {rows,coverage:{kind:'tokens',available:true,reasoningIncludedInOutput:true}};
+  const next=stamp?{stamp,lastRowid:Math.max(Number(head.m)||0,cursor?.lastRowid||0),count:Number(head.c)||0,scannedAt:Date.now()}:undefined;
+  return {rows,coverage:{kind:'tokens',available:true,reasoningIncludedInOutput:true},cursor:next,full:!incremental};
  }finally{db.close();}
 }

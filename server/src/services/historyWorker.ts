@@ -1,13 +1,29 @@
 import {parentPort} from 'node:worker_threads';
 import * as history from './codexSessions.js';
-import {readZcodeNativeEvents,readZcodeNativeIndex} from './zcodeNativeSessions.js';
+import {readZcodeNativeEvents,readZcodeNativeIndex,readZcodeNativeMetadata,readZcodeEventsByIds} from './zcodeNativeSessions.js';
+import {readDeepSeekNativeSession} from './deepseekNativeSessions.js';
+import {readClaudeDesktopEvents} from './claudeDesktopSessions.js';
 import {readStoredThreadEvents} from './storedThreadHistory.js';
+import {readTokenSnapshot} from './codexTokenUsage.js';
+import {readDesktopSidebar} from './desktopSidebar.js';
+import {readCodexGoalSnapshot} from './codexGoals.js';
 
 const methods={
+  ping:async()=>true,
+  readTokenSnapshot,
+  readDesktopSidebar,
+  readCodexGoalSnapshot,
+  readCodexThreadUsage:history.readCodexThreadUsage,
+  readCodexThreadCompletion:history.readCodexThreadCompletion,
+  readCodexThreadCompletions:history.readCodexThreadCompletions,
   readStoredThreadEvents,
   readCodexConversationPreview:history.readCodexConversationPreview,
   readZcodeNativeEvents,
   readZcodeNativeIndex,
+  readZcodeNativeMetadata,
+  readZcodeEventsByIds,
+  readDeepSeekNativeSession,
+  readClaudeDesktopEvents,
   invalidateCodexHistory:history.invalidateCodexHistory,
   readRecentSearchEvents:history.readRecentSearchEvents,
   readCodexThreadEvents:history.readCodexThreadEvents,

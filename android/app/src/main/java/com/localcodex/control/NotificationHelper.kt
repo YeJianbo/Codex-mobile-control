@@ -101,7 +101,10 @@ object NotificationHelper {
             .addExtras(android.os.Bundle().apply{if(channel==CHANNEL_TASK)putString("taskThreadId",threadId)})
             .setContentIntent(contentIntent(context, threadId))
             .build()
-        runCatching { manager.notify(tag, id, notification) }
+        if (android.os.Build.VERSION.SDK_INT < 33 ||
+            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            runCatching { manager.notify(tag, id, notification) }
+        }
     }
 
     internal fun contentIntent(context: Context, threadId: String = ""): PendingIntent {
