@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const isolatedMobileHome = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-switches-home-'));
 process.env.CODEX_MOBILE_CONTROL_HOME = isolatedMobileHome;
-const {enumerateHarnesses,harnessEnabled,harnessEnabledMap,protectedHarnesses,setHarnessEnabled,writeHarnessSwitchMirror}=await import('../src/services/harnessSwitches.ts');
+const {enumerateHarnesses,harnessEnabled,harnessEnabledMap,protectedHarnesses,setHarnessEnabled,writeHarnessSwitchMirror}=await import('../src/harnesses/switches.ts');
 const {createHarnessSwitchReader,disabledQuotaSources}=await import('../../components/local-console/src/harness-switches.mjs');
 
 const config=()=>({host:'0.0.0.0',port:38457,token:'t',projectRoots:[]});

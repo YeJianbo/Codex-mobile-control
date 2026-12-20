@@ -9,7 +9,7 @@ class TerminalFiltersTest {
     private val completed = TerminalCommandRecord(
         commandId = "cmd-1",
         threadId = "terminal:cmd-1",
-        cwd = "C:\\TestWorkspaces\\Codex-mobile-control",
+        cwd = "F:\\Code\\Codex-mobile-control",
         command = "npm run smoke",
         status = "completed",
         output = "\u001B[32mSmoke test passed\u001B[0m",
@@ -52,7 +52,7 @@ class TerminalFiltersTest {
         val progress = TerminalCommandRecord(
             commandId = "cmd-3",
             threadId = "terminal:cmd-3",
-            cwd = "C:\\TestWorkspaces\\Codex-mobile-control",
+            cwd = "F:\\Code\\Codex-mobile-control",
             command = "npm install",
             status = "running",
             output = "downloading 10%\rdownloading 100%\n",

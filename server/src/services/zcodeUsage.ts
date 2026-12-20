@@ -1,16 +1,16 @@
-import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import {zcodeHome} from './zcodeAccount.js';
+import {rustRead} from './rustRead.js';
 
 const metric=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
 type ZcodeTokens=Record<'input'|'cached'|'output'|'reasoning'|'total'|'last'|'context'|'contextWindow',number|null>;
+export type ZcodeDiskTokens=ZcodeTokens&{contextState:string};
 const modelWindows=new Map<string,number>();
 export function registerZcodeModelWindows(models:any[]){
   for(const model of models){const window=metric(model.contextWindow);if(window&&model.ref)modelWindows.set(JSON.stringify([model.ref.providerId,model.ref.modelId]),window);}
 }
-export function zcodeSessionTokens(usage:any,previous:Record<string,number|null>={},sessionId?:string):ZcodeTokens{
-  const disk=sessionId?readZcodeSessionTokens(sessionId,previous):null;
+function mergeZcodeSessionTokens(usage:any,previous:Record<string,number|null>,disk:ZcodeDiskTokens|null):ZcodeTokens{
   if(disk)return {...disk,context:metric(usage.context_used)??disk.context,
     contextWindow:metric(usage.context_window)??disk.contextWindow};
   const total=metric(usage.total_tokens);
@@ -18,20 +18,55 @@ export function zcodeSessionTokens(usage:any,previous:Record<string,number|null>
     last:previous.last??null,
     context:metric(usage.context_used)??previous.context??null,contextWindow:metric(usage.context_window)??previous.contextWindow??null};
 }
-export function readZcodeSessionTokens(sessionId:string,previous:Record<string,number|null>={}):(ZcodeTokens&{contextState:string})|null{
-  const file=path.join(process.env.ZCODE_STORAGE_DIR||path.join(zcodeHome(),'cli'),'db','db.sqlite');
-  if(!fs.existsSync(file))return null;
-  const db=new DatabaseSync(file,{readOnly:true});
-  try{
-    db.exec('PRAGMA busy_timeout=250');
-    const row=db.prepare('SELECT COUNT(*) requests,SUM(input_tokens) input_tokens,SUM(output_tokens) output_tokens,SUM(reasoning_tokens) thinking_tokens,SUM(cache_read_input_tokens) cache_read_input_tokens FROM model_usage WHERE session_id=?').get(sessionId) as any;
-    if(!row?.requests)return null;
-    const latest=db.prepare('SELECT input_tokens,output_tokens,provider_id,model_id,started_at,completed_at FROM model_usage WHERE session_id=? AND completed_at IS NOT NULL AND input_tokens>0 ORDER BY started_at DESC,id DESC LIMIT 1').get(sessionId) as any;
-    const compact=db.prepare("SELECT MAX(time_updated) at FROM message WHERE session_id=? AND json_extract(data,'$.semantics.kind')='compact_summary'").get(sessionId) as any;
-    const pending=compact?.at>Math.max(latest?.completed_at||0,latest?.started_at||0);
-    const context=!pending&&latest&&metric(latest.input_tokens)!==null&&metric(latest.output_tokens)!==null?latest.input_tokens+latest.output_tokens:null;
-    return {...zcodeSessionTokens({...row,total_tokens:row.input_tokens+row.output_tokens},previous),last:latest?latest.input_tokens+latest.output_tokens:null,context,
-      contextWindow:latest?modelWindows.get(JSON.stringify([latest.provider_id,latest.model_id]))??previous.contextWindow??null:previous.contextWindow??null,
-      contextState:pending?'awaiting_usage':context===null?'unavailable':'estimated'};
-  }finally{db.close();}
+export function zcodeSessionTokens(usage:any,previous:Record<string,number|null>={}):ZcodeTokens{
+  return mergeZcodeSessionTokens(usage,previous,null);
+}
+export async function zcodeSessionTokensAsync(usage:any,previous:Record<string,number|null>={},sessionId?:string):Promise<ZcodeTokens>{
+  const previousTokens={...previous};
+  const disk=sessionId?await readZcodeSessionTokensAsync(sessionId,previousTokens):null;
+  return mergeZcodeSessionTokens(usage,previousTokens,disk);
+}
+type UsageCounts=Record<'input_tokens'|'output_tokens'|'thinking_tokens'|'cache_read_input_tokens',number|null>;
+type LastMetered={input_tokens:number;output_tokens:number|null;provider_id:string|null;model_id:string|null};
+function usageSnapshot(row:ZcodeUsageReading):ZcodeDiskTokens{
+  const {latest,pending}=row;
+  const last=latest?latest.input_tokens+(latest.output_tokens??0):null;
+  const context=!pending&&latest&&metric(latest.input_tokens)!==null&&metric(latest.output_tokens)!==null?last:null;
+  return {...zcodeSessionTokens({...row,total_tokens:(row.input_tokens??0)+(row.output_tokens??0)}),last,context,
+    contextWindow:latest?modelWindows.get(JSON.stringify([latest.provider_id,latest.model_id]))??null:null,
+    contextState:pending?'awaiting_usage':context===null?'unavailable':'estimated'};
+}
+const zcodeUsageFile=()=>path.join(process.env.ZCODE_STORAGE_DIR||path.join(zcodeHome(),'cli'),'db','db.sqlite');
+type ZcodeUsageReading=UsageCounts&{latest:LastMetered|null;pending:boolean};
+async function readNativeZcodeTokenBatch(file:string,ids:string[]):Promise<Record<string,ZcodeDiskTokens|null>|undefined>{
+  const rows=await rustRead<(ZcodeUsageReading|null)[]>('zcode_tokens',{file,ids});
+  if(!Array.isArray(rows)||rows.length!==ids.length)return;
+  return Object.fromEntries(ids.map((id,index):[string,ZcodeDiskTokens|null]=>{const row=rows[index];return [id,row?usageSnapshot(row):null];}));
+}
+export async function nativeZcodeTokenBatch(ids:string[]){
+  const file=zcodeUsageFile();
+  if(!ids.length&&!fs.existsSync(file))return;
+  return await readNativeZcodeTokenBatch(file,ids);
+}
+type ZcodeUsageBatch={ids:string[];read:Promise<Record<string,ZcodeDiskTokens|null>|null>};
+const pendingZcodeUsageBatches=new Map<string,ZcodeUsageBatch>();
+export async function readZcodeSessionTokensAsync(sessionId:string,previous:Record<string,number|null>={}):Promise<ZcodeDiskTokens|null>{
+  if(!sessionId)return null;
+  const file=zcodeUsageFile();
+  let batch=pendingZcodeUsageBatches.get(file);
+  if(!batch){
+    const ids:string[]=[];
+    const read=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
+      if(pendingZcodeUsageBatches.get(file)?.ids===ids)pendingZcodeUsageBatches.delete(file);
+      await fs.promises.access(file);
+      return (await readNativeZcodeTokenBatch(file,ids))??null;
+    }).catch(():null=>null);
+    batch={ids,read};
+    pendingZcodeUsageBatches.set(file,batch);
+  }
+  if(!batch.ids.includes(sessionId))batch.ids.push(sessionId);
+  if(batch.ids.length===32)pendingZcodeUsageBatches.delete(file);
+  const contextWindow=previous.contextWindow;
+  const disk=(await batch.read)?.[sessionId];
+  return disk?{...disk,contextWindow:disk.contextWindow??contextWindow??null}:null;
 }

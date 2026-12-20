@@ -3,6 +3,7 @@ type DeltaEvent={
   text?:string;textComplete?:boolean;textSnapshot?:boolean;detailsDeferred?:boolean;
   eventId?:string;createdAt?:string;updatedAt?:string;
 };
+type FieldBag=Record<string,unknown>;
 
 const isStreamEvent=(event:DeltaEvent|undefined)=>event?.type==='message.delta'||event?.type==='reasoning.summary';
 const transientControlTypes=new Set([
@@ -12,6 +13,50 @@ const transientControlTypes=new Set([
 const streamKey=(event:DeltaEvent)=>JSON.stringify([event.type,event.threadId??'',event.turnId??'',event.itemId??'',event.phase??'']);
 const sameStream=(a:DeltaEvent,b:DeltaEvent)=>a.type===b.type&&(a.threadId??'')===(b.threadId??'')&&
   Boolean(a.itemId)&&a.itemId===b.itemId&&(a.turnId??'')===(b.turnId??'')&&(a.phase??'')===(b.phase??'');
+const hasOwn=Object.prototype.hasOwnProperty;
+
+/** Latest of the four timestamps. Same result as `[...].sort().at(-1)`, without the array. */
+const latest=(a?:string,b?:string,c?:string,d?:string):string|undefined=>{
+  let max:string|undefined;
+  if(a)max=a;
+  if(b&&(max===undefined||b>max))max=b;
+  if(c&&(max===undefined||c>max))max=c;
+  if(d&&(max===undefined||d>max))max=d;
+  return max;
+};
+
+/**
+ * Fold `next` into `target`, which is owned by the caller.
+ *
+ * `target` starts as a copy of the run head and is rewritten in place for every
+ * later fragment. Property order is the object-literal order this replaced:
+ * `target`'s keys first (a new key keeps the position `next` gave it), then
+ * `text`, `eventId`, `createdAt` and `updatedAt` with the stream merge rules
+ * applied on top.
+ */
+function absorb(target:DeltaEvent,next:DeltaEvent,premerged=false):void{
+  const bag=target as unknown as FieldBag;
+  const prevText=target.text??'',prevEventId=target.eventId;
+  const prevCreatedAt=target.createdAt,prevUpdatedAt=target.updatedAt;
+  // A native run's end time participates in max(), but is not an original
+  // event field. A preceding fragment can already have the latest timestamp.
+  for(const key in next)if(hasOwn.call(next,key)&&!(premerged&&key==='updatedAt'))bag[key]=(next as unknown as FieldBag)[key];
+  const nextText=next.text??'';
+  target.text=next.textComplete||next.textSnapshot?nextText:prevText+nextText;
+  target.eventId=prevEventId||next.eventId;
+  const startAt=prevCreatedAt||next.createdAt;
+  if(startAt)target.createdAt=startAt;
+  const endAt=latest(prevUpdatedAt,prevCreatedAt,next.updatedAt,next.createdAt);
+  if(endAt&&endAt!==startAt)target.updatedAt=endAt;
+}
+
+/** True when `next` continues the unfinished stream run `previous` opened. */
+function continuesStream<T>(previous:T|undefined,next:T):boolean{
+  if(previous===undefined)return false;
+  const a=previous as DeltaEvent,b=next as DeltaEvent;
+  return isStreamEvent(b)&&a.type===b.type&&Boolean(b.itemId)&&b.itemId===a.itemId&&
+    b.threadId===a.threadId&&b.turnId===a.turnId&&b.phase===a.phase;
+}
 
 /**
  * Streaming harnesses persist every token fragment as its own message.delta
@@ -24,31 +69,26 @@ const sameStream=(a:DeltaEvent,b:DeltaEvent)=>a.type===b.type&&(a.threadId??'')=
  * Only a run with no other event in between is merged, so the timeline order is
  * untouched. A complete/snapshot row keeps its replace semantics: it supplies
  * the text instead of appending to the fragments before it.
+ *
+ * Each run is copied once and then extended in place. Allocating a merged
+ * object per fragment meant 1-3万 object spreads for a single Pi turn, plus one
+ * more copy for every already-merged element each time the run grew.
  */
-export function coalesceMessageDeltas<T>(events:T[]):T[]{
+export function coalesceMessageDeltas<T>(events:T[],premerged?:ReadonlySet<T>):T[]{
   const result:T[]=[];
+  // The only element this call may rewrite is the run it opened itself.
+  let owned:T|undefined;
   for(const raw of events){
-    const event=raw as DeltaEvent;
-    const previous=result[result.length-1] as DeltaEvent|undefined;
-    if(isStreamEvent(event)&&previous?.type===event.type&&
-      Boolean(event.itemId)&&event.itemId===previous.itemId&&
-      event.threadId===previous.threadId&&event.turnId===previous.turnId&&
-      event.phase===previous.phase){
-      const prevText=previous.text??'',nextText=event.text??'';
-      const text=event.textComplete||event.textSnapshot?nextText:prevText+nextText;
-      const startAt=previous.createdAt||event.createdAt;
-      const endAt=[previous.updatedAt,previous.createdAt,event.updatedAt,event.createdAt]
-        .filter((value):value is string=>Boolean(value)).sort().at(-1);
-      result[result.length-1]={
-        ...previous,
-        ...event,
-        text,
-        eventId:previous.eventId||event.eventId,
-        ...(startAt?{createdAt:startAt}:{}),
-        ...(endAt&&endAt!==startAt?{updatedAt:endAt}:{}),
-      } as T;
+    const previous=result.length?result[result.length-1]:undefined;
+    if(previous!==undefined&&continuesStream(previous,raw)){
+      if(owned===undefined||previous!==owned){
+        owned={...(previous as DeltaEvent)} as T;
+        result[result.length-1]=owned;
+      }
+      absorb(owned as DeltaEvent,raw as DeltaEvent,premerged?.has(raw));
       continue;
     }
+    owned=undefined;
     result.push(raw);
   }
   return result;

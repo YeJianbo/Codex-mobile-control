@@ -1,3 +1,4 @@
+import {verifiedPublicProxy} from '../src/routes/auth.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {normalizePublicAccessUrl,publicAccessRequestTarget} from '../src/services/publicAccessUrl.ts';
@@ -17,7 +18,8 @@ test('a secret prefix preserves the exact signed query and requires a segment bo
 
 test('only the authenticated proxy can supply the external signed target',()=>{
   const raw='/'+secret+'/ws?token=x',route='/ws?token=x';
-  assert.equal(deviceProofTarget(route,{'x-public-request-target':raw},'proxy'),route);
-  assert.equal(deviceProofTarget(route,{'x-public-request-target':raw,'x-public-proxy-secret':'wrong'},'proxy'),route);
-  assert.equal(deviceProofTarget(route,{'x-public-request-target':raw,'x-public-proxy-secret':'proxy'},'proxy'),raw);
+  for(const spoof of [{},{'x-cmc-core-public':'1'},{'x-public-proxy-secret':secret},{'x-public-proxy-secret':[secret,secret]}])
+    assert.equal(deviceProofTarget(route,{'x-public-request-target':raw,...spoof}),route);
+  assert.equal(deviceProofTarget(route,{'x-public-request-target':[raw],[verifiedPublicProxy]:true}),route);
+  assert.equal(deviceProofTarget(route,{'x-public-request-target':raw,[verifiedPublicProxy]:true}),raw);
 });

@@ -4,7 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import TOML from '@iarna/toml';
 import {codexHome} from './paths.js';
 import {randomUUID} from 'node:crypto';
-import {visibleThreadTitle,latestIndexEntries} from './codexSessions.js';
+import {visibleThreadTitle,readRustIndexEntries} from './codexSessions.js';
 import {subagentMetadata} from './subagentThreads.js';
 import {automationRule,type AutomationSchedule} from './automationSchedule.js';
 
@@ -29,12 +29,13 @@ function timings(home:string){
   }
   return new Map<string,Record<string,any>>();
 }
-async function indexedNames(home:string){
-  let text:string;try{text=await fs.readFile(path.join(home,'session_index.jsonl'),'utf8')}catch{return new Map<string,string>();}
-  return new Map(latestIndexEntries(text).filter(row=>row.id&&row.thread_name?.trim()).map(row=>[row.id!,row.thread_name!.trim()]));
+async function indexedNames(home:string,ids?:string[]){
+  let rows:Awaited<ReturnType<typeof readRustIndexEntries>>;
+  try{rows=await readRustIndexEntries(path.join(home,'session_index.jsonl'),ids);}catch{return new Map<string,string>();}
+  return new Map(rows.filter(row=>row.id&&row.thread_name?.trim()).map(row=>[row.id!,row.thread_name!.trim()]));
 }
 async function threadTargets(ids:string[],home:string){
-  const names=await indexedNames(home);
+  const names=await indexedNames(home,[...new Set(ids.filter(Boolean))]);
   const targets=new Map<string,{threadTitle:string;threadPath:string}>();
   for(const id of ids)if(names.has(id))targets.set(id,{threadTitle:visibleThreadTitle(names.get(id)!),threadPath:''});
   let db:DatabaseSync|undefined;

@@ -181,6 +181,12 @@ internal data class NativeImageState(
         catch(error:kotlinx.coroutines.CancellationException){throw error}
         catch(_:Exception){fullFailure=true}
     }
+    val share=rememberNativeShareAction{output->
+        val bytes=vm.originalImageBytes(currentEndpoint)
+        val mime=nativeEncodedImageMime(bytes)
+        output.write(bytes)
+        nativeImageName(currentEndpoint,mime) to mime
+    }
     val save=rememberNativeSaveAction{
         val bytes=vm.originalImageBytes(currentEndpoint)
         val mime=nativeEncodedImageMime(bytes)
@@ -192,7 +198,7 @@ internal data class NativeImageState(
             endpoints.getOrNull(currentIndex-1)?.let{fullImages[it]?.first?:thumbnails[it]?.first},
             endpoints.getOrNull(currentIndex+1)?.let{fullImages[it]?.first?:thumbnails[it]?.first},
             fullFailure,save.saving),
-        onSelect={currentIndex=it},onRetry={fullAttempt++},onSave=save.save,close=close,overlay=overlay,
+        onSelect={currentIndex=it},onRetry={fullAttempt++},onSave=save.save,close=close,overlay=overlay,share=share,
     )
 }
 
@@ -203,7 +209,7 @@ internal data class NativeImagePreviewState(
 )
 
 @Composable internal fun NativeImagePreviewContent(
-    state:NativeImagePreviewState,onSelect:(Int)->Unit,onRetry:()->Unit,onSave:()->Unit,close:()->Unit,overlay:(@Composable ()->Unit)?=null,
+    state:NativeImagePreviewState,onSelect:(Int)->Unit,onRetry:()->Unit,onSave:()->Unit,close:()->Unit,overlay:(@Composable ()->Unit)?=null,share:NativeFileActions?=null,
 ){
     val scope=rememberCoroutineScope()
     val currentIndex by rememberUpdatedState(state.currentIndex)
@@ -361,6 +367,8 @@ internal data class NativeImagePreviewState(
             AnimatedVisibility(toolbarVisible&&showToolbar,Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.displayCutout).padding(8.dp)){
                 NativeLiquidSurface(shape=Radius.Panel,color=AppColor.PreviewToolbarScrim,kind=NativeGlassKind.MENU){
                 Row{
+                if(share!=null)IconButton(enabled=!share.saving&&bitmap!=null,onClick=share.openWith){ModernIcon(R.drawable.ic_lucide_external_link,"用其他应用打开",Modifier.size(22.dp),Color.White)}
+                if(share!=null)IconButton(enabled=!share.saving&&bitmap!=null,onClick=share.share){ModernIcon(R.drawable.ic_lucide_share_2,"分享图片",Modifier.size(22.dp),Color.White)}
                 IconButton(enabled=!state.saving&&bitmap!=null,onClick=onSave){ModernIcon(R.drawable.ic_lucide_arrow_down_to_line,if(state.saving)"正在保存图片" else "保存图片",Modifier.size(22.dp),Color.White)}
                 IconButton(onClick={animateZoom((scale+1f).coerceAtMost(5f))}){ModernIcon(R.drawable.ic_lucide_zoom_in,"放大图片",Modifier.size(22.dp),Color.White)}
                 IconButton(onClick={animateZoom(1f)}){ModernIcon(R.drawable.ic_lucide_scan,"复位图片",Modifier.size(22.dp),Color.White)}

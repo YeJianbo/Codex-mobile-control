@@ -29,8 +29,8 @@ test('worker reads preserve messages, defer operation bodies and invalidate prun
    assert.equal(preview.find(e=>e.eventId==='operation').detailsDeferred,true);
    assert.equal(preview.find(e=>e.eventId==='operation').detail,undefined);
    assert.deepEqual(preview.find(e=>e.eventId==='new-diff').fileChanges,[{path:'test.ts',added:1,removed:1}]);
-   assert.equal(store.eventsForIds('t',['old-diff'])[0].diff,'old patch');
-   assert.equal(store.eventsForIds('t',['operation'])[0].detail,'large output '.repeat(2000));
+   assert.equal((await store.eventsForIds('t',['old-diff']))[0].diff,'old patch');
+   assert.equal((await store.eventsForIds('t',['operation']))[0].detail,'large output '.repeat(2000));
    const live=await store.readThreadEvents('t','live');
    assert.equal(live.find(e=>e.eventId==='reason').text,'full reasoning');
    await put({type:'message.delta',eventId:'appended',text:'new text'});
@@ -42,6 +42,34 @@ test('worker reads preserve messages, defer operation bodies and invalidate prun
    assert.deepEqual((await store.readThreadEvents('t')).map(e=>e.eventId),['appended']);
    await store.appendEvent({threadId:'antigravity-test',type:'message.delta',eventId:'external',text:'external complete answer'});
    assert.equal((await store.readThreadEvents('antigravity-test'))[0].text,'external complete answer');
+   // Output-event lookup: every persistent host answers from one Rust
+   // snapshot and must equal the legacy full-read merge result.
+   const {storedOutputMessage}=await import('../dist/services/threadOutputFiles.js');
+   const expectedOutput=async(threadId,eventId)=>{
+     const stored=await store.readThreadEvents(threadId);
+     return storedOutputMessage(stored,eventId)||stored.find(item=>item.eventId===eventId);
+   };
+   await store.appendEvent({threadId:'out-codex',type:'message.delta',eventId:'d0',itemId:'reply-1',text:'Hello '});
+   await store.appendEvent({threadId:'out-codex',type:'message.delta',eventId:'d1',itemId:'reply-1',text:'world'});
+   await store.appendEvent({threadId:'out-codex',type:'tool.completed',eventId:'op-1',title:'Run',detail:'package.json link'});
+   assert.deepEqual(await store.readThreadOutputEvent('out-codex','d0'),await expectedOutput('out-codex','d0'));
+   assert.equal((await store.readThreadOutputEvent('out-codex','d0')).text,'Hello world');
+   assert.deepEqual(await store.readThreadOutputEvent('out-codex','op-1'),await expectedOutput('out-codex','op-1'));
+   assert.equal(await store.readThreadOutputEvent('out-codex','missing'),undefined);
+   // A non-canonical timestamp makes the projection unprovable: the same
+   // snapshot's folded window must still answer through the ordinary merge.
+   await store.appendEvent({threadId:'out-ambig',type:'message.delta',eventId:'a0',itemId:'reply-2',text:'Ambig ',createdAt:'2026/01/01 00:00:00'});
+   await store.appendEvent({threadId:'out-ambig',type:'message.delta',eventId:'a1',itemId:'reply-2',text:'text',createdAt:'2026-01-01T00:00:01.000Z'});
+   assert.deepEqual(await store.readThreadOutputEvent('out-ambig','a0'),await expectedOutput('out-ambig','a0'));
+   await store.appendEvent({threadId:'antigravity-out',type:'message.delta',eventId:'g0',itemId:'reply-3',text:'Agent ',createdAt:'2026-01-01T00:00:00.000Z'});
+   await store.appendEvent({threadId:'antigravity-out',type:'message.delta',eventId:'g1',itemId:'reply-3',text:'answer',createdAt:'2026-01-01T00:00:01.000Z'});
+   assert.deepEqual(await store.readThreadOutputEvent('antigravity-out','g0'),await expectedOutput('antigravity-out','g0'));
+   assert.equal((await store.readThreadOutputEvent('antigravity-out','g0')).text,'Agent answer');
+   await store.bindSideChat('out-codex','out-side');
+   await store.appendEvent({threadId:'out-side',type:'message.delta',eventId:'s0',itemId:'reply-4',text:'Side ',createdAt:'2026-01-01T00:00:00.000Z'});
+   await store.appendEvent({threadId:'out-side',type:'message.delta',eventId:'s1',itemId:'reply-4',text:'answer',createdAt:'2026-01-01T00:00:01.000Z'});
+   assert.deepEqual(await store.readThreadOutputEvent('out-side','s0'),await expectedOutput('out-side','s0'));
+   assert.equal((await store.readThreadOutputEvent('out-side','s0')).text,'Side answer');
    await verifyHistoryPages(store);
  }finally{
    db?.close();store.close();await closeHistoryWorkers();await rm(home,{recursive:true,force:true});

@@ -9,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -102,6 +103,28 @@ class NotificationFlowTest {
     }
     private fun send(event:JSONObject){Assert.assertTrue(sockets.last().send(event.toString()))}
     private fun notices()=manager.activeNotifications.filter{it.tag?.startsWith("task:")==true}
+
+    /**
+     * targetSdk 35 起系统不再代弹通知权限，开关必须自己请求。这里验证权限判定反映
+     * 真实授予状态，且启动的前台服务以 specialUse 类型运行：Android 14+ 缺少前台类型
+     * 会抛 MissingForegroundServiceTypeException，startForeground 直接失败。
+     */
+    @Test fun reminderServiceRunsAsSpecialUseWithGrantedNotificationPermission(){
+        // UiAutomation grants without a system dialog; an unattended run cannot
+        // dismiss the permission prompt the toggle would raise.
+        if(android.os.Build.VERSION.SDK_INT>=33&&!NotificationHelper.notificationsAllowed(context)){
+            InstrumentationRegistry.getInstrumentation().uiAutomation
+                .executeShellCommand("pm grant ${context.packageName} ${android.Manifest.permission.POST_NOTIFICATIONS}").close()
+            ui.waitUntil(10000){NotificationHelper.notificationsAllowed(context)}
+        }
+        Assert.assertTrue("通知权限应已授予",NotificationHelper.notificationsAllowed(context))
+        ui.runOnUiThread{context.startForegroundService(Intent(context,NotificationMonitorService::class.java))}
+        ui.waitUntil(10000){manager.activeNotifications.any{it.id==NotificationMonitorService.MONITOR_NOTIFICATION_ID}}
+        Assert.assertTrue("保持连接通知应常驻",manager.activeNotifications.any{it.id==NotificationMonitorService.MONITOR_NOTIFICATION_ID})
+        // 类型为 specialUse 才能长期保持；能收到事件就说明服务没有被类型校验拦下。
+        ui.waitUntil(10000){sockets.isNotEmpty()}
+        Assert.assertTrue("specialUse 服务应保持到网关的长连接",sockets.isNotEmpty())
+    }
 
     @Test fun foregroundClearsAndSuppressesSystemReminders(){
         fun reminders()=manager.activeNotifications.filter{it.notification.channelId==NotificationHelper.CHANNEL_TASK||it.notification.channelId==NotificationHelper.CHANNEL_APPROVAL}

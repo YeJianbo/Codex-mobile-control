@@ -29,8 +29,8 @@ test('桌面轨迹变化会发布模型和档位并写入会话状态',async()=>
   const metadata=new Map();
   const events=[];
   let revision='one',model='gemini-4-hydrogen-medium';
-  const store={threads:[thread],isThreadHidden:()=>false,upsertThread:async input=>Object.assign(thread,input),readAgentMeta:threadId=>metadata.get(threadId),writeAgentMeta:(threadId,value)=>metadata.set(threadId,structuredClone(value)),hasAgentHistory:()=>false,forgetNativeMirror:async()=>{}};
-  const sessions={list:()=>[{sessionId:'12345678-1234-1234-1234-123456789abc',revision,events:[],thread}],summary:()=>({sessionId:'12345678-1234-1234-1234-123456789abc',status:'idle',model,revision}),isConfirmedDeleted:()=>false};
+  const store={threads:[thread],isThreadHidden:()=>false,upsertThread:async input=>Object.assign(thread,input),sidebarAgentMeta:async ids=>new Map(ids.filter(id=>metadata.has(id)).map(id=>[id,metadata.get(id)])),mergeAgentMetaBatch:async updates=>{for(const {id,model,effort} of updates)metadata.set(id,{...(metadata.get(id)||{}),model,effort});},hasAgentHistoryBatch:async()=>new Set(),forgetNativeMirror:async()=>{},forgetNativeMirrorsIfUnused:async ids=>new Set(ids)};
+  const sessions={listAsync:async()=>[{sessionId:'12345678-1234-1234-1234-123456789abc',revision,events:[],thread}],summaryAsync:async()=>({sessionId:'12345678-1234-1234-1234-123456789abc',status:'idle',model,revision}),isConfirmedDeleted:()=>false};
   let close=watchAgyDesktopSessions(store,{publish:(event,persist)=>events.push({event,persist})},()=>false,sessions);
   try{
     for(let attempt=0;attempt<40&&!events.some(row=>row.event.type==='model.changed');attempt++)await new Promise(resolve=>setTimeout(resolve,10));
@@ -53,6 +53,8 @@ test('桌面轨迹变化会发布模型和档位并写入会话状态',async()=>
 async function withNativeHome(){
   const home=await fs.mkdtemp(path.join(os.tmpdir(),'agy-channel-guard-'));
   const previous=process.env.USERPROFILE,previousHome=process.env.CODEX_MOBILE_CONTROL_HOME;
+  const roots=['LOCALAPPDATA','ProgramFiles','ProgramFiles(x86)'].map(key=>[key,process.env[key]]);
+  for(const [key] of roots)process.env[key]=home;
   process.env.USERPROFILE=home;
   process.env.CODEX_MOBILE_CONTROL_HOME=path.join(home,'app-data');
   const summaries=path.join(home,'.gemini','antigravity','conversation_summaries.db');
@@ -71,6 +73,7 @@ async function withNativeHome(){
     await fs.mkdir(dir,{recursive:true});
     await fs.writeFile(path.join(dir,session+'.db'),'');
   },async cleanup(){
+    for(const [key,value] of roots){if(value===undefined)delete process.env[key];else process.env[key]=value;}
     if(previous===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=previous;
     if(previousHome===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previousHome;
     await fs.rm(home,{recursive:true,force:true});
@@ -79,7 +82,7 @@ async function withNativeHome(){
 
 function fixture(metadata,threads){
   const events=[],runs=[];
-  const store={threads,readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,v)=>metadata.set(id,structuredClone(v)),
+  const store={threads,readAgentMeta:id=>metadata.get(id),readAgentMetaBatch:async ids=>new Map(ids.filter(id=>metadata.has(id)).map(id=>[id,metadata.get(id)])),writeAgentMeta:(id,v)=>metadata.set(id,structuredClone(v)),
     async upsertThread(value){let t=threads.find(t=>t.id===value.id);if(t)Object.assign(t,value);else threads.push(t={...value});return t;}};
   const launch=(_command,args)=>{
     let resolve;const done=new Promise(r=>resolve=r);
@@ -112,7 +115,7 @@ test('历史 CLI 会话发送桌面模型在启动前拦截，并按 CLI 上报�
     const meta=metadata.get(cliId);
     assert.equal(meta.model,'antigravity::gemini-3-pro');
     assert.equal(meta.effort,'high');
-    const settings=manager.settings(cliId);
+    const settings=await manager.settings(cliId);
     assert.equal(settings.model,'antigravity::gemini-3-pro');
     assert.equal(settings.effort,'high');
   }finally{await manager.close();await home.cleanup();}
@@ -143,7 +146,7 @@ test('桌面原生会话续发仍走桌面路由，不落 CLI',async()=>{
   const {manager,runs}=fixture(metadata,[]);
   try{
     await home.markDesktop(desktopId.slice('antigravity-'.length));
-    await assert.rejects(manager.handle({type:'turn.start',threadId:desktopId,text:'hi',permission:'auto'}),/语言服务未运行/);
+    await assert.rejects(manager.handle({type:'turn.start',threadId:desktopId,text:'hi',permission:'auto'}),/未安装 Antigravity/);
     assert.equal(runs.length,0);
   }finally{await manager.close();await home.cleanup();}
 });
@@ -155,17 +158,17 @@ test('网关新建桌面会话的续发在原生目录未就绪时仍保持桌�
   try{
     // No summaries row yet (native store lagging behind creation): the desktop
     // selection without a CLI session id still routes to the desktop turn.
-    await assert.rejects(manager.handle({type:'turn.start',threadId:desktopId,text:'hi',permission:'full'}),/语言服务未运行/);
+    await assert.rejects(manager.handle({type:'turn.start',threadId:desktopId,text:'hi',permission:'full'}),/未安装 Antigravity/);
     assert.equal(runs.length,0);
   }finally{await manager.close();await home.cleanup();}
 });
 
-test('新建 AGY 桌面会话在桌面端未连接时直接失败，不回退 CLI',async()=>{
+test('新建 AGY 桌面会话在未安装时直接失败，不回退 CLI',async()=>{
   const home=await withNativeHome();
   const threads=[];
   const {manager,runs}=fixture(new Map(),threads);
   try{
-    await assert.rejects(manager.handle({type:'thread.start',model:'antigravity::desktop/gemini-3.8-flash',effort:'high',initialText:'hi',permission:'auto',projectPath:''}),/桌面端未连接/);
+    await assert.rejects(manager.handle({type:'thread.start',model:'antigravity::desktop/gemini-3.8-flash',effort:'high',initialText:'hi',permission:'auto',projectPath:''}),/未安装 Antigravity/);
     assert.equal(runs.length,0);
     assert.equal(threads.length,0);
   }finally{await manager.close();await home.cleanup();}
@@ -214,6 +217,9 @@ test('桌面无思考强度模型可正常通过档位校验进入发送链路',
   await fs.writeFile(path.join(daemon,`hub_${port}.json`),JSON.stringify({pid:process.pid,httpPort:port,csrfToken:'tok'}));
   const metadata=new Map([[desktopId,{model:'antigravity::desktop/gemini-pro-orchestrator',effort:'',permission:'full'}]]);
   const {manager}=fixture(metadata,[]);
+  // A directory cannot execute. Exercise the not-started path without launching an installed LS.
+  const oldLs=process.env.CODEX_MOBILE_CONTROL_AGY_DESKTOP_LS;
+  process.env.CODEX_MOBILE_CONTROL_AGY_DESKTOP_LS=daemon;
   try{
     await home.markDesktop(desktopId.slice('antigravity-'.length));
     await manager.validate('antigravity::desktop/gemini-pro-orchestrator',desktopId);
@@ -221,6 +227,8 @@ test('桌面无思考强度模型可正常通过档位校验进入发送链路',
     // proving the effort check did not reject an effort-less desktop model.
     await assert.rejects(manager.handle({type:'turn.start',threadId:desktopId,model:'antigravity::desktop/gemini-pro-orchestrator',text:'hi',permission:'full'}),/AGY 桌面端暂不可达/);
   }finally{
+    if(oldLs===undefined)delete process.env.CODEX_MOBILE_CONTROL_AGY_DESKTOP_LS;
+    else process.env.CODEX_MOBILE_CONTROL_AGY_DESKTOP_LS=oldLs;
     await new Promise(resolve=>server.close(resolve));
     await manager.close();await home.cleanup();
   }
@@ -230,9 +238,9 @@ test('桌面回合结束时 watcher 发布 turn.completed 并清掉卡住的运�
   const id='antigravity-bbbb2222-3333-4444-5555-666666666666';
   const thread={id,title:'desktop turn',status:'running',projectPath:'',updatedAt:'2026-11-17T00:00:00.000Z'};
   const events=[];let status='running';
-  const store={threads:[thread],isThreadHidden:()=>false,upsertThread:async input=>Object.assign(thread,input),readAgentMeta:()=>undefined,writeAgentMeta:()=>{},hasAgentHistory:()=>false,forgetNativeMirror:async()=>{}};
-  const sessions={list:()=>[{sessionId:id.slice('antigravity-'.length),revision:'same',events:[],thread:{...thread,status,updatedAt:'2026-11-17T00:01:00.000Z'}}],
-    summary:()=>({sessionId:id.slice('antigravity-'.length),status,revision:'same'}),isConfirmedDeleted:()=>false};
+  const store={threads:[thread],isThreadHidden:()=>false,upsertThread:async input=>Object.assign(thread,input),sidebarAgentMeta:async()=>new Map(),mergeAgentMetaBatch:async()=>{},hasAgentHistoryBatch:async()=>new Set(),forgetNativeMirror:async()=>{},forgetNativeMirrorsIfUnused:async ids=>new Set(ids)};
+  const sessions={listAsync:async()=>[{sessionId:id.slice('antigravity-'.length),revision:'same',events:[],thread:{...thread,status,updatedAt:'2026-11-17T00:01:00.000Z'}}],
+    summaryAsync:async()=>({sessionId:id.slice('antigravity-'.length),status,revision:'same'}),isConfirmedDeleted:()=>false};
   const close=watchAgyDesktopSessions(store,{publish:(event,persist)=>events.push({event,persist})},()=>false,sessions);
   try{
     await new Promise(resolve=>setTimeout(resolve,60));
@@ -327,11 +335,11 @@ test('原生轨迹的模型 id 与展示名分别读入摘要（真实字段 19/
     db.prepare('INSERT INTO gen_metadata(idx,data) VALUES (1,?)').run(blob);
   }finally{db.close();}
   try{
-    const summary=agyDesktopSessions.summary('antigravity-'+session);
+    const summary=await agyDesktopSessions.summaryAsync('antigravity-'+session);
     assert.equal(summary.model,'gemini-4-hydrogen');
     assert.equal(summary.modelLabel,'Gemini 4 Hydrogen (High)');
     assert.equal(summary.effort,'high');
-    const read=agyDesktopSessions.read('antigravity-'+session);
+    const read=(await agyDesktopSessions.readAsync('antigravity-'+session));
     assert.equal(read.modelLabel,'Gemini 4 Hydrogen (High)');
     assert.equal(read.effort,'high');
   }finally{await home.cleanup();}
@@ -403,7 +411,7 @@ test('桌面端多轮轨迹独立保留 turn.completed 完成时间与 step 132 
     ins.run(8,15,3,Buffer.concat([pbStr(5,Buffer.concat(hdr(t2Start+1,t2End,null))),pbStr(20,pbStr(1,'第二轮答复。'))]));
   }finally{db.close();}
   try{
-    const {events}=agyDesktopSessions.read('antigravity-'+session);
+    const {events}=(await agyDesktopSessions.readAsync('antigravity-'+session));
     const turnEnds=events.filter(e=>e.type==='turn.completed');
     assert.equal(turnEnds.length,2);
     assert.notEqual(turnEnds[0].turnId,turnEnds[1].turnId,'every turn must keep its own unique turnId');
@@ -478,7 +486,7 @@ test('desktopMediaInputs 编码上传图片并随桌面步骤 Media 还原缩略
   convDb.close();
 
   try{
-    const {events}=agyDesktopSessions.read('antigravity-'+session);
+    const {events}=(await agyDesktopSessions.readAsync('antigravity-'+session));
     const nativeUser=events.find(e=>e.type==='user.message');
     assert.ok(nativeUser,'纯图 user_input 必须保留原生 user.message');
     assert.equal(nativeUser.text,'');

@@ -1,0 +1,32 @@
+{
+  "name": "@cmc/huddle",
+  "version": "0.1.0",
+  "description": "Huddle collaboration console as a native DSH sidebar plugin: workflow/manual groups and solo agents from the shared huddle snapshot, per-group interop stream, approvals back to the owning host, split watch panels (max 4), /huddle + /delegate commands over the existing gateway chains, plus a native right-dock collaboration tab (kind cmcHuddle through sidebarRightTabs, body/title in the sidebar.right.pane.tab seats) scoped to the mounted session",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-input-trigger",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "external": [
+        "@deepseek-ai/dsh-client-ui-sidebar/client",
+        "@deepseek-ai/dsh-client-ui-sidebar-right/client"
+      ]
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

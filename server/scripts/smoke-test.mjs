@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import {stopFixtureHosts} from './backend-cli-fixtures.mjs';
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +19,6 @@ await fs.writeFile(
   "utf8",
 );
 
-const tsxBin = path.join(root, "node_modules", "tsx", "dist", "cli.mjs");
 let stdout = "";
 let stderr = "";
 const mockCodex = await setupMockCodex();
@@ -62,6 +62,20 @@ try {
   const admin = { Authorization: `Bearer ${adminToken}` };
   let replayProbe = "";
 
+  await check("first websocket after health (transport registered before listen)", async () => {
+    // Deterministic ordering guard: the upgrade handler must be installed
+    // before the listener opens, otherwise /health can answer while the
+    // first /ws upgrade still races watcher startup and gets a 404.
+    const source = await fs.readFile(path.join(root, "src", "index.ts"), "utf8");
+    const registerAt = source.indexOf("registerGatewayTransport({");
+    const listenAt = source.indexOf("await app.listen(");
+    assert(registerAt >= 0 && listenAt >= 0, "gateway startup ordering markers missing");
+    assert(registerAt < listenAt, "registerGatewayTransport must run before app.listen");
+    const socket = await openSocket(adminToken);
+    await socket.next((event) => event.type === "connected");
+    socket.close();
+  });
+
   await check("health", async () => {
     const health = await json("/health");
     assert(health.ok === true, "health ok should be true");
@@ -77,7 +91,7 @@ try {
     const denied=await fetch(`${baseUrl}/api/diagnostics/performance`);
     assert(denied.status===401,"diagnostics must retain authentication");
     const report=await json('/api/diagnostics/performance',{headers:admin});
-    assert(Array.isArray(report.history.lanes)&&report.history.lanes.length===2,"history lane counters missing");
+    assert(Array.isArray(report.history.lanes)&&report.history.lanes.length===(os.cpus().length>2?3:2)&&report.history.lanes.every(lane=>typeof lane.running==='boolean'&&Number.isInteger(lane.queued)),"history lane counters missing");
     assert(typeof report.events.bufferedBytes==='number',"event pressure missing");
     const raw=JSON.stringify(report);
     assert(!raw.includes('threadId')&&!raw.includes('token')&&!raw.includes(appHome),"diagnostics must not expose content identities");
@@ -634,7 +648,7 @@ try {
 
   await check("paused goal resumes without a user message and keeps a durable request receipt",async()=>{
     const id='goal-continue-smoke';
-    const db=new DatabaseSync(path.join(appHome,'codex','goals_1.sqlite'));
+    const db=new DatabaseSync(path.join(appHome,'codex','goals_1.sqlite'),{timeout:5000});
     db.exec('CREATE TABLE IF NOT EXISTS thread_goals(thread_id TEXT PRIMARY KEY,objective TEXT,status TEXT,token_budget INTEGER,tokens_used INTEGER)');
     db.prepare('INSERT OR REPLACE INTO thread_goals VALUES(?,?,?,?,?)').run(id,'继续烟测目标','paused',null,42);db.close();
     const options={method:'POST',headers:{...admin,'Content-Type':'application/json'},body:JSON.stringify({requestId:'goal-continue-smoke-once',projectPath:project.path,model:'gpt-6-sol',effort:'high',permission:'full',mode:'default'})};
@@ -654,12 +668,12 @@ try {
     socket.send({type:'turn.start',threadId:thread.threadId,projectPath:project.path,text:'WRITER_QUEUE',requestId:'writer-queue-smoke'});
     const queued=await socket.next(event=>event.type==='message.queued'&&event.requestId==='writer-queue-smoke').catch(error=>{throw new Error(`queue acknowledgement missing: ${JSON.stringify(socket.snapshot())}: ${error.message}`)});
     assert(queued.threadId===thread.threadId,'queued message should retain its task');
-    const goalsDb=new DatabaseSync(path.join(appHome,'codex','goals_1.sqlite'));
+    const pending=await json(`/api/threads/${thread.threadId}/queue`,{headers:admin});
+    assert(pending.messages.some(item=>item.id==='writer-queue-smoke'&&item.text==='WRITER_QUEUE'),'message should persist in the queue');
+    const goalsDb=new DatabaseSync(path.join(appHome,'codex','goals_1.sqlite'),{timeout:5000});
     goalsDb.exec('CREATE TABLE IF NOT EXISTS thread_goals(thread_id TEXT PRIMARY KEY,objective TEXT,status TEXT,token_budget INTEGER,tokens_used INTEGER)');
     goalsDb.prepare('INSERT OR REPLACE INTO thread_goals(thread_id,objective,status,token_budget,tokens_used) VALUES(?,?,?,?,?)').run(thread.threadId,'paused goal','paused',null,0);
     goalsDb.close();
-    const pending=await json(`/api/threads/${thread.threadId}/queue`,{headers:admin});
-    assert(pending.messages.some(item=>item.id==='writer-queue-smoke'&&item.text==='WRITER_QUEUE'),'message should persist in the queue');
     await socket.next(event=>event.type==='message.delta'&&event.threadId===thread.threadId&&event.text==='mock:WRITER_QUEUE',20000).catch(async error=>{const q=await json(`/api/threads/${thread.threadId}/queue`,{headers:admin});const t=await json(`/api/threads/${thread.threadId}/events`,{headers:admin});throw new Error(`queue did not resume: ${JSON.stringify(q.messages)} status=${t.status} events=${JSON.stringify(t.events.slice(-4))}: ${error.message}`)});
     const history=await json(`/api/threads/${thread.threadId}/events`,{headers:admin});
     assert(history.events.filter(event=>event.type==='user.message'&&event.text==='WRITER_QUEUE').length===1,'retry must not duplicate the user message');
@@ -941,13 +955,18 @@ try {
   console.error("server stderr:", stderr.slice(-4000));
   process.exitCode = 1;
 } finally {
-  child?.kill();
+  if (child?.pid && child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    child.kill();
+    await exited;
+  }
+  await stopFixtureHosts(appHome);
 }
 
 function startServer() {
   stdout = "";
   stderr = "";
-  const nextChild = spawn(process.execPath, [tsxBin, "src/index.ts"], {
+  const nextChild = spawn(process.execPath, [path.join(root, "dist", "index.js")], {
     cwd: root,
     env: {
       ...process.env,
@@ -956,8 +975,10 @@ function startServer() {
       CODEX_MOBILE_CONTROL_CODEX_ARG_PREFIX: JSON.stringify([mockCodex.scriptPath]),
       CODEX_MOBILE_CONTROL_CODEX_LATEST_VERSION: "9.9.9",
       CODEX_MOBILE_CONTROL_WS_HEARTBEAT_MS: "250",
+      HOME: appHome,
       CODEX_MOBILE_CONTROL_HOME: appHome,
       CODEX_HOME: path.join(appHome, "codex"),
+      USERPROFILE: appHome,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -1189,7 +1210,6 @@ if (args[0] !== "app-server") {
 }
 
 let nextThread = 1;
-const writerAttempts = new Set();
 
 const threadPrefix = "mock-thread-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8) + "-";
 const rl = readline.createInterface({ input: process.stdin });
@@ -1234,10 +1254,17 @@ rl.on("line", (line) => {
       return;
     }
     const text = params.input.map((item) => item.text ?? "").join("");
-    if(text==='WRITER_QUEUE'&&!writerAttempts.has(params.threadId)){
-      writerAttempts.add(params.threadId);
-      process.stdout.write(JSON.stringify({id:message.id,error:{code:-32600,message:'thread already has an active writer'}})+'\n');
-      return;
+    if(text==='WRITER_QUEUE'){
+      // The desktop writer holds the thread until its goal is paused; the
+      // scenario below pauses the goal to release it. Until then every
+      // turn/start keeps failing writer-occupied, so the queued message
+      // neither delivers early nor disappears before the queue assertion.
+      let released=false;
+      try{const file=path.join(process.env.CODEX_HOME,'goals_1.sqlite');if(fs.existsSync(file)){const db=new DatabaseSync(file,{readOnly:true});try{released=db.prepare('SELECT status FROM thread_goals WHERE thread_id=?').get(params.threadId)?.status==='paused';}finally{db.close();}}}catch{}
+      if(!released){
+        process.stdout.write(JSON.stringify({id:message.id,error:{code:-32600,message:'thread already has an active writer'}})+'\n');
+        return;
+      }
     }
 
     if (text.includes("CRASH_APP_SERVER")) {

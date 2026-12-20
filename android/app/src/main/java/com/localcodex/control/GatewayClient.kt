@@ -1,5 +1,6 @@
 package com.localcodex.control
 
+import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CompletableDeferred
@@ -32,6 +33,26 @@ import javax.net.ssl.X509TrustManager
 internal class NativeFileReadException(val status:Int,val kind:String,message:String):IllegalStateException(message)
 internal class NativeRequestException(val status:Int,message:String):IllegalStateException(message)
 
+/**
+ * Server-side replay cursor for one event socket. The gateway rejects
+ * cursors longer than 512 characters, so longer ids are never stored and
+ * valid ids are kept exactly as received. Each socket's client owns its
+ * own holder: the main stream and a focused side stream never advance
+ * each other's cursor.
+ */
+class NativeEventCursor {
+    @Volatile var lastEventId:String=""
+        private set
+    fun record(eventId:String){
+        nativeValidLastEventId(eventId)?.let{lastEventId=it}
+    }
+    fun clear(){lastEventId=""}
+    companion object{const val MAX_LAST_EVENT_ID_LENGTH=512}
+}
+
+internal fun nativeValidLastEventId(eventId:String?):String? =
+    eventId?.takeIf{it.isNotBlank()&&it.length<=NativeEventCursor.MAX_LAST_EVENT_ID_LENGTH}
+
 internal fun nativeCheckFileResponse(response:Response){
     if(response.isSuccessful)return
     val data=runCatching{JSONObject(response.peekBody(16L*1024).string())}.getOrNull()
@@ -48,11 +69,13 @@ class GatewayClient(
     private val remotePassword: String = "",
     private val certificateSha256: String = "",
     private val useDeviceCertificate: Boolean = false,
+    private val eventCursor: NativeEventCursor = NativeEventCursor(),
 ) {
+    internal val huddleTimelineCache=NativeConversationCache(maxBytes=4L*1024*1024)
     @Volatile var cloudListError:String="";private set
     @Volatile internal var uploadOwner:String=""
     @Volatile internal var supportsBearerWs:Boolean=true
-    private val http = (if(certificateSha256.isNotBlank())pinnedOkHttpClient(certificateSha256) else if (trustSelfSigned) unsafeOkHttpClient() else defaultOkHttpClient())
+    private val http = (if(certificateSha256.isNotBlank())pinnedOkHttpClient(certificateSha256) else if (nativeUsesUnsafeTls(trustSelfSigned,baseUrl,certificateSha256)) unsafeOkHttpClient() else defaultOkHttpClient())
         .newBuilder().eventListenerFactory{nativePerformanceListener(it.request(),remotePassword.isNotBlank())}.addInterceptor { chain ->
             val request=if(remotePassword.isNotBlank())chain.request().newBuilder().header("X-Remote-Password",remotePassword).build() else chain.request()
             chain.proceed(if(useDeviceCertificate)DeviceCertificate.sign(request) else request)
@@ -62,7 +85,14 @@ class GatewayClient(
         val address=baseUrl.replace("http://","ws://").replace("https://","wss://")+"/ws/desktop?session="+session.urlEncode()
         return connectionHttp.newWebSocket(Request.Builder().url(address).header("Authorization","Bearer $token").build(),listener)
     }
+    // Forks are separate focused sockets (e.g. a side chat): they get an
+    // independent replay cursor so frames delivered to the side stream
+    // never skip unread frames on this stream, and vice versa.
     internal fun forkEventClient()=GatewayClient(baseUrl,token,trustSelfSigned,remotePassword,certificateSha256,useDeviceCertificate)
+    internal fun currentLastEventId():String=eventCursor.lastEventId
+    internal fun recordLastEventId(eventId:String){eventCursor.record(eventId)}
+    internal fun clearLastEventId(){eventCursor.clear();eventDeliveryOwner=null}
+    @Volatile private var eventDeliveryOwner:Any?=null
     private val jsonType = "application/json".toMediaType()
     @Volatile private var socket: WebSocket? = null
     @Volatile private var socketTrace:Pair<WebSocket,NativeSocketTrace>?=null
@@ -250,6 +280,9 @@ class GatewayClient(
         return item.toCodexStatus()
     }
 
+    /** Starts the desktop Antigravity language service; the server waits up to 45s. */
+    fun startAgyDesktop(): Boolean = JSONObject(request("POST", "/api/harnesses/agy-desktop/start",timeoutSeconds=65)).optBoolean("ready")
+
     fun restartCodex(): CodexStatus {
         val item = JSONObject(request("POST", "/api/codex/restart")).getJSONObject("codex")
         return item.toCodexStatus()
@@ -258,6 +291,40 @@ class GatewayClient(
         if(planId==null)"/api/local-console/backend/restart-preview" else "/api/local-console/backend/restart",
         if(planId==null)JSONObject() else JSONObject().put("planId",planId),timeoutSeconds=if(planId==null)75 else 150))
     fun agentHealth(force:Boolean=false):JSONObject=JSONObject(request("GET","/api/agents/health"+if(force)"?refresh=1" else "",timeoutSeconds=75))
+    /** Live Huddle snapshot members (solo + groups), paired with the snapshot revision for change dedup. */
+    suspend fun huddleState():Pair<Long,List<NativeHuddleMember>> =withContext(Dispatchers.Default){
+        val raw=nativeJsonAsync("GET","/api/console-management/huddle/state?view=members",timeoutSeconds=20)
+        fun text(row:JSONObject,key:String)=row.optString(key).takeUnless{it=="null"}.orEmpty()
+        fun member(row:JSONObject):NativeHuddleMember{
+            val filesRow=row.optJSONArray("files")?:row.optJSONArray("changedFiles")
+            val initiator=row.optJSONObject("initiator")
+            return NativeHuddleMember(text(row,"agentId"),text(row,"sessionId"),text(row,"taskId"),text(row,"name"),text(row,"charter"),text(row,"doing"),text(row,"doingSource"),text(row,"status"),text(row,"terminalState"),text(row.optJSONObject("activity")?:JSONObject(),"label"),text(row,"currentTask"),(0 until (filesRow?.length()?:0)).map{filesRow!!.getString(it)}.filter{it.isNotBlank()},text(initiator?:JSONObject(),"label"),text(initiator?:JSONObject(),"kind"),row.optJSONArray("externalMail")?.let { mail -> List(mail.length()){mail.optString(it)} } ?: emptyList())
+        }
+        val members=mutableListOf<NativeHuddleMember>()
+        raw.optJSONArray("soloAgents")?.let{rows->for(i in 0 until rows.length())members.add(member(rows.getJSONObject(i)))}
+        raw.optJSONArray("groups")?.let{groups->for(g in 0 until groups.length())groups.getJSONObject(g).optJSONArray("members")?.let{rows->for(i in 0 until rows.length())members.add(member(rows.getJSONObject(i)))}}
+        raw.optLong("revision",-1L) to members
+    }
+    /** Read-only Huddle peers for one thread, latest first; nextCursor walks to older peers. */
+    suspend fun huddleConversationPeers(threadId:String,limit:Int=50,cursor:String?=null):NativeHuddlePeerPage = withContext(Dispatchers.Default){
+        val path=buildString{append("/api/threads/${Uri.encode(threadId)}/huddle/conversations?limit=$limit");if(!cursor.isNullOrBlank())append("&cursor="+cursor.urlEncode())}
+        val raw=nativeJsonAsync("GET",path,timeoutSeconds=20)
+        fun text(row:JSONObject,key:String)=if(row.isNull(key)) "" else row.getString(key)
+        val rows=raw.getJSONArray("peers")
+        NativeHuddlePeerPage((0 until rows.length()).map{row->
+            val item=rows.getJSONObject(row)
+            NativeHuddleConversationPeer(text(item,"peerId"),text(item,"name"),text(item,"preview"),text(item,"createdAt"),
+                item.optInt("count"),text(item,"threadId"),text(item,"threadTitle"))
+        },raw.optString("nextCursor").takeIf{it.isNotBlank()&&it!="null"})
+    }
+    /** Read-only messages with one Huddle peer, page-internal ascending; nextCursor walks to older pages. */
+    suspend fun huddleConversationMessages(threadId:String,peerId:String,limit:Int=50,cursor:String?=null):NativeHuddleMessagePage = withContext(Dispatchers.Default){
+        val path=buildString{append("/api/threads/${Uri.encode(threadId)}/huddle/conversations?limit=$limit&peerId="+peerId.urlEncode());if(!cursor.isNullOrBlank())append("&cursor="+cursor.urlEncode())}
+        val raw=nativeJsonAsync("GET",path,timeoutSeconds=20)
+        fun text(row:JSONObject,key:String)=if(row.isNull(key)) "" else row.getString(key)
+        val rows=raw.getJSONArray("messages")
+        NativeHuddleMessagePage((0 until rows.length()).map{index->val item=rows.getJSONObject(index);NativeHuddleConversationMessage(text(item,"id"),text(item,"direction"),text(item,"text"),text(item,"createdAt"),text(item,"kind"),text(item,"state"),text(item,"replyTo"),text(item,"deliveryState"),text(item,"processedAt"),text(item,"repliedAt"),text(item,"readAt"),text(item,"injectedAt"))},raw.optString("nextCursor").takeIf{it.isNotBlank()&&it!="null"})
+    }
     fun checkAgentUpdates():JSONObject=JSONObject(request("GET","/api/agents/updates?refresh=1",timeoutSeconds=45))
 
     fun claimPairing(code: String, name: String = "Android"): PairingResult {
@@ -297,7 +364,7 @@ class GatewayClient(
 
     fun listThreads(): List<ThreadRecord> = parseThreads(JSONObject(request("GET", "/api/threads")))
     suspend fun listThreadsAsync():List<ThreadRecord> = withContext(Dispatchers.Default){parseThreads(JSONObject(requestAsync("GET","/api/threads")))}
-    fun markThreadRead(threadId:String,completedAt:Long):Long = JSONObject(request("POST","/api/threads/${threadId.urlEncode()}/read",JSONObject().put("completedAt",completedAt))).optLong("readThrough")
+    fun markThreadRead(threadId:String,completedAt:Long):Long = JSONObject(request("POST","/api/threads/${Uri.encode(threadId)}/read",JSONObject().put("completedAt",completedAt))).optLong("readThrough")
 
     suspend fun sidebarPins():List<String>{
         val pins=JSONObject(requestAsync("GET","/api/sidebar/pins")).getJSONArray("pinned")
@@ -382,7 +449,7 @@ class GatewayClient(
     }
 
     fun eventsForThread(threadId: String): List<ChatEvent> {
-        val events = JSONObject(request("GET", "/api/threads/$threadId/events")).getJSONArray("events")
+        val events = JSONObject(request("GET", "/api/threads/${Uri.encode(threadId)}/events")).getJSONArray("events")
         return (0 until events.length()).map { index ->
             events.getJSONObject(index).toChatEvent()
         }
@@ -390,21 +457,21 @@ class GatewayClient(
 
     fun renameThread(threadId: String, title: String): ThreadRecord {
         val item = JSONObject(
-            request("PATCH", "/api/threads/${threadId.urlEncode()}", JSONObject().put("title", title))
+            request("PATCH", "/api/threads/${Uri.encode(threadId)}", JSONObject().put("title", title))
         ).getJSONObject("thread")
         return item.toThreadRecord()
     }
 
     fun deleteThread(threadId: String) {
-        request("DELETE", "/api/threads/${threadId.urlEncode()}")
+        request("DELETE", "/api/threads/${Uri.encode(threadId)}")
     }
-    fun archiveThread(threadId:String):JSONObject=JSONObject(request("POST","/api/threads/${threadId.urlEncode()}/archive",JSONObject()))
-    fun subagentClosePreview(threadId:String):JSONObject=nativeJson("GET","/api/threads/${threadId.urlEncode()}/close-preview")
-    fun closeSubagent(threadId:String,parentThreadId:String,stopRunning:Boolean):JSONObject=nativeJson("POST","/api/threads/${threadId.urlEncode()}/close",JSONObject().put("parentThreadId",parentThreadId).put("stopRunning",stopRunning))
+    fun archiveThread(threadId:String):JSONObject=JSONObject(request("POST","/api/threads/${Uri.encode(threadId)}/archive",JSONObject()))
+    fun subagentClosePreview(threadId:String):JSONObject=nativeJson("GET","/api/threads/${Uri.encode(threadId)}/close-preview")
+    fun closeSubagent(threadId:String,parentThreadId:String,stopRunning:Boolean):JSONObject=nativeJson("POST","/api/threads/${Uri.encode(threadId)}/close",JSONObject().put("parentThreadId",parentThreadId).put("stopRunning",stopRunning))
     suspend fun archivedThreads(agent:String):List<ThreadRecord> = parseThreads(nativeJsonAsync("GET","/api/threads/archived?agent=${agent.urlEncode()}"))
-    fun restoreArchivedThread(threadId:String){request("POST","/api/threads/${threadId.urlEncode()}/unarchive",JSONObject())}
-    fun markThreadUnread(threadId:String):Long = nativeJson("POST","/api/threads/${threadId.urlEncode()}/unread",JSONObject()).optLong("completedAt")
-    fun moveThread(threadId:String,body:JSONObject){request("POST","/api/threads/${threadId.urlEncode()}/move",body)}
+    fun restoreArchivedThread(threadId:String){request("POST","/api/threads/${Uri.encode(threadId)}/unarchive",JSONObject())}
+    fun markThreadUnread(threadId:String):Long = nativeJson("POST","/api/threads/${Uri.encode(threadId)}/unread",JSONObject()).optLong("completedAt")
+    fun moveThread(threadId:String,body:JSONObject){request("POST","/api/threads/${Uri.encode(threadId)}/move",body)}
 
     fun terminalHistory(limit: Int = 500): List<ChatEvent> {
         val events = JSONObject(request("GET", "/api/terminal/history?limit=$limit")).getJSONArray("events")
@@ -433,7 +500,7 @@ class GatewayClient(
     fun resumeThread(thread: ThreadRecord) {
         val body = JSONObject()
             .put("projectPath", thread.projectPath)
-        request("POST", "/api/threads/${thread.id.urlEncode()}/resume", body)
+        request("POST", "/api/threads/${Uri.encode(thread.id)}/resume", body)
     }
 
     fun listFiles(projectId: String, path: String = ""): List<FileEntry> {
@@ -460,7 +527,7 @@ class GatewayClient(
     }
 
     fun resolveApproval(approvalId: String, decision: String) {
-        request("POST", "/api/approvals/${approvalId.urlEncode()}/resolve", JSONObject().put("decision", decision))
+        request("POST", "/api/approvals/${Uri.encode(approvalId)}/resolve", JSONObject().put("decision", decision))
     }
 
     fun readDiff(projectId: String): ProjectDiff {
@@ -589,11 +656,11 @@ class GatewayClient(
     }
 
     fun rawFileUrl(projectId: String, path: String): String {
-        return "${baseUrl.trimEnd('/')}/raw/projects/$projectId/file?path=${path.urlEncode()}&token=$token"
+        return "${baseUrl.trimEnd('/')}/raw/projects/${Uri.encode(projectId)}/file?path=${path.urlEncode()}&token=${token.urlEncode()}"
     }
 
     fun proxyPreviewUrl(url: String): String {
-        return "${baseUrl.trimEnd('/')}/preview/proxy?url=${url.urlEncode()}&token=$token"
+        return "${baseUrl.trimEnd('/')}/preview/proxy?url=${url.urlEncode()}&token=${token.urlEncode()}"
     }
 
     fun saveSettings(settings: ControlSettings): ControlSettings {
@@ -641,6 +708,11 @@ class GatewayClient(
         // runs from cancelled Main jobs, so finish it on IO despite cancellation.
         withContext(NonCancellable+Dispatchers.IO){connectionHttp.connectionPool.evictAll()}
     }
+    internal fun close(){
+        socket?.let{active->cancelEventSocket(active,"client_closed")}
+        socket=null;socketTrace=null
+        runCatching{connectionHttp.connectionPool.evictAll()}
+    }
 
     internal fun focusEvents(threadId:String){
         if(!focusedEvents)return
@@ -681,13 +753,15 @@ class GatewayClient(
         return alive||socket?.let{it!==active}==true
     }
 
-    internal fun buildEventWebSocketRequest(deferActivities:Boolean=false,streamThreadId:String?=null):Request {
+    internal fun buildEventWebSocketRequest(deferActivities:Boolean=false,streamThreadId:String?=null,lastEventId:String?=null):Request {
+        val resumeId=nativeValidLastEventId(lastEventId)
         val wsUrl=buildString {
             append(baseUrl.replace("http://", "ws://").replace("https://", "wss://"))
             append("/ws?device=Android")
             if(!supportsBearerWs)append("&token=").append(token.urlEncode())
             if(deferActivities)append("&activityDetails=deferred")
             if(streamThreadId!=null)append("&streamThread=").append(streamThreadId.urlEncode())
+            if(resumeId!=null)append("&lastEventId=").append(resumeId.urlEncode())
         }
         val builder=Request.Builder().url(wsUrl)
         if(supportsBearerWs)builder.header("Authorization","Bearer $token")
@@ -697,11 +771,15 @@ class GatewayClient(
     fun events(deferActivities:Boolean=false,streamThreadId:String?=null,discardPendingOnClose:Boolean=false,traceLabel:String?=null): Flow<ChatEvent> = flow {
       val trace=NativeSocketTrace(traceLabel?:if(discardPendingOnClose||streamThreadId!="")"chat" else "notifications",BuildConfig.VERSION_NAME,
           {android.os.SystemClock.elapsedRealtime()},socketDiagnostics::record)
+      val owner=Any()
+      val resumeLastEventId=nativeValidLastEventId(eventCursor.lastEventId)
       emitAll(socketEvents(discardPendingOnClose=discardPendingOnClose,onBufferOverflow={trace.finish("event_queue_overflow")},
-          onConsumerFailure={trace.finish("consumer_error",errorType=it.javaClass.simpleName)}) { emit,finish ->
+          onConsumerFailure={trace.finish("consumer_error",errorType=it.javaClass.simpleName)},
+          onDelivered={event->if(eventDeliveryOwner===owner)eventCursor.record(event.eventId)},
+          bufferCapacity=if(resumeLastEventId!=null)RESUME_SOCKET_EVENT_BUFFER_CAPACITY else SOCKET_EVENT_BUFFER_CAPACITY) { emit,finish ->
         focusedEvents=streamThreadId!=null
-        val request = buildEventWebSocketRequest(deferActivities, streamThreadId)
-        val owner=Any()
+        eventDeliveryOwner=owner
+        val request = buildEventWebSocketRequest(deferActivities, streamThreadId, resumeLastEventId)
         eventActivity.begin(owner)
         val activeSocket = connectionHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -851,7 +929,7 @@ class GatewayClient(
         val catalog = JSONObject(raw)
         val rows = catalog.getJSONArray("models")
         val backends = catalog.optJSONArray("backends")?:JSONArray()
-        val statuses=(0 until backends.length()).map{backends.getJSONObject(it).let{row->NativeBackend(row.getString("agent"),row.optBoolean("available"),row.optString("reason"),row.optBoolean("installed"),if(row.has("supportsImages")&&!row.isNull("supportsImages"))row.getBoolean("supportsImages") else null,if(row.has("supportsPlanMode")&&!row.isNull("supportsPlanMode"))row.getBoolean("supportsPlanMode") else null,row.optBoolean("supportsGoal"),row.optBoolean("supportsCompact"))}}
+        val statuses=(0 until backends.length()).map{backends.getJSONObject(it).let{row->NativeBackend(row.getString("agent"),row.optBoolean("available"),row.optString("reason"),row.optBoolean("installed"),if(row.has("supportsImages")&&!row.isNull("supportsImages"))row.getBoolean("supportsImages") else null,if(row.has("supportsPlanMode")&&!row.isNull("supportsPlanMode"))row.getBoolean("supportsPlanMode") else null,row.optBoolean("supportsGoal"),row.optBoolean("supportsCompact"),row.optBoolean("canStart"))}}
         val models=(0 until rows.length()).map { index ->
             val row = rows.getJSONObject(index)
             val levels = row.optJSONArray("supportedReasoningEfforts") ?: JSONArray()
@@ -860,7 +938,8 @@ class GatewayClient(
                 (0 until levels.length()).map { levels.getJSONObject(it).getString("reasoningEffort") }, row.optString("defaultReasoningEffort"),row.optBoolean("available",true),row.optString("unavailableReason"),
                 if(row.isNull("providerId"))"" else row.optString("providerId"),if(row.isNull("providerName"))"" else row.optString("providerName"),if(row.isNull("shortName"))"" else row.optString("shortName"),
                 row.optString("harness").takeIf{it in nativeHarnesses}?:nativeAgent(row.getString("model")),
-                dispatch?.optBoolean("available",true)?:true,dispatch?.optString("reason")?:"")
+                dispatch?.optBoolean("available",true)?:true,dispatch?.optString("reason")?:"",
+                contextWindow=row.optLong("contextWindow").takeIf{it>0})
         }
         return ModelCatalog(models,statuses,catalog.optStringArray("pending").toSet())
     }
@@ -993,7 +1072,7 @@ class GatewayClient(
 
     fun nativeApproval(id: String, decision: String) { resolveApproval(id, decision) }
     fun nativeJson(method:String, endpoint:String, body:JSONObject?=null):JSONObject = JSONObject(request(method,endpoint,body))
-    suspend fun nativeJsonAsync(method:String,endpoint:String,body:JSONObject?=null):JSONObject = JSONObject(requestAsync(method,endpoint,body))
+    suspend fun nativeJsonAsync(method:String,endpoint:String,body:JSONObject?=null,timeoutSeconds:Long?=null):JSONObject = JSONObject(requestAsync(method,endpoint,body,timeoutSeconds))
     suspend fun managementRequest(route:String,body:JSONObject?=null):JSONObject = withContext(Dispatchers.Default) {
         val parsed=android.net.Uri.parse(route)
         require(route.startsWith("/api/mobile-management/")&&parsed.scheme==null&&parsed.host==null&&parsed.fragment==null&&
@@ -1013,21 +1092,21 @@ class GatewayClient(
     }
     data class NativeHistory(val first:List<ChatEvent>,val second:String,val third:Boolean,val model:String,val effort:String,val actualModel:String="",val extUi:NativeExtUi?=null,val runningTasks:Int?=null)
     fun nativeHistory(threadId:String,count:Int=60):NativeHistory {
-        return parseConversationHistory(nativeJson("GET","/api/threads/$threadId/events?count=$count"))
+        return parseConversationHistory(nativeJson("GET","/api/threads/${Uri.encode(threadId)}/events?count=$count"))
     }
     suspend fun nativeHistoryAsync(threadId:String,count:Int=60):NativeHistory = withContext(Dispatchers.Default){
-        parseConversationHistory(JSONObject(requestAsync("GET","/api/threads/${threadId.urlEncode()}/events?count=$count")))
+        parseConversationHistory(JSONObject(requestAsync("GET","/api/threads/${Uri.encode(threadId)}/events?count=$count")))
     }
     fun nativeConversationHistory(threadId:String,turns:Int=10):NativeHistory {
-        return parseConversationHistory(nativeJson("GET","/api/threads/${threadId.urlEncode()}/events?turns=$turns"))
+        return parseConversationHistory(nativeJson("GET","/api/threads/${Uri.encode(threadId)}/events?turns=$turns"))
     }
     suspend fun nativeConversationHistoryAsync(threadId:String,turns:Int=10):NativeHistory {
         awaitEventFocus(threadId)
-        return parseConversationHistory(JSONObject(requestAsync("GET","/api/threads/${threadId.urlEncode()}/events?turns=$turns",timeoutSeconds=65)))
+        return parseConversationHistory(JSONObject(requestAsync("GET","/api/threads/${Uri.encode(threadId)}/events?turns=$turns",timeoutSeconds=65)))
     }
     // Notifications read another conversation without changing the live stream focus.
     suspend fun nativeTaskHistoryAsync(threadId:String):List<ChatEvent> = withContext(Dispatchers.Default){
-        parseConversationHistory(JSONObject(requestAsync("GET","/api/threads/${threadId.urlEncode()}/events?turns=2&activityDetails=deferred"))).first
+        parseConversationHistory(JSONObject(requestAsync("GET","/api/threads/${Uri.encode(threadId)}/events?turns=2&activityDetails=deferred"))).first
     }
     private fun parseConversationHistory(result:JSONObject):NativeHistory {
         val rows=result.getJSONArray("events")
@@ -1036,7 +1115,7 @@ class GatewayClient(
     }
     suspend fun nativeActivity(threadId:String,groupId:String="",eventIds:List<String> = emptyList()):List<ChatEvent> {
         val query=if(groupId.isNotBlank())"groupId="+groupId.urlEncode() else "eventIds="+JSONArray(eventIds).toString().urlEncode()
-        val rows=nativeJsonAsync("GET","/api/threads/${threadId.urlEncode()}/activity?$query").getJSONArray("events")
+        val rows=nativeJsonAsync("GET","/api/threads/${Uri.encode(threadId)}/activity?$query").getJSONArray("events")
         return (0 until rows.length()).map{rows.getJSONObject(it).toChatEvent().withNativeFileChanges()}
     }
 
@@ -1110,8 +1189,14 @@ class GatewayClient(
 
 private fun String.urlEncode(): String = java.net.URLEncoder.encode(this, "UTF-8")
 
-private fun defaultOkHttpClient(): OkHttpClient {
-    return OkHttpClient.Builder()
+// Reuse one base client per TLS configuration: .newBuilder() derivations keep
+// its Dispatcher and ConnectionPool, so short-lived clients (side chat, probes,
+// reconnect attempts) do not allocate fresh thread and connection pools.
+private val sharedBaseClients=java.util.concurrent.ConcurrentHashMap<String,OkHttpClient>()
+private fun sharedBaseClient(key:String,build:()->OkHttpClient):OkHttpClient=sharedBaseClients.computeIfAbsent(key){build()}
+
+private fun defaultOkHttpClient(): OkHttpClient = sharedBaseClient("default"){
+    OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 }
@@ -1119,24 +1204,58 @@ private fun defaultOkHttpClient(): OkHttpClient {
 private fun pinnedOkHttpClient(fingerprint:String):OkHttpClient {
     val expected=fingerprint.replace(":","").lowercase()
     require(expected.matches(Regex("[0-9a-f]{64}"))) { "本地证书指纹无效" }
-    val trustManager=object:X509TrustManager {
-        override fun checkClientTrusted(chain:Array<out X509Certificate>?,authType:String?)=Unit
-        override fun checkServerTrusted(chain:Array<out X509Certificate>?,authType:String?) {
-            val certificate=chain?.firstOrNull()?:throw java.security.cert.CertificateException("缺少服务端证书")
-            certificate.checkValidity()
-            val actual=java.security.MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
-            val expectedBytes=expected.chunked(2).map{it.toInt(16).toByte()}.toByteArray()
-            if(!java.security.MessageDigest.isEqual(actual,expectedBytes))throw java.security.cert.CertificateException("本地证书指纹不匹配")
+    return sharedBaseClient("pinned:$expected"){
+        val trustManager=object:X509TrustManager {
+            override fun checkClientTrusted(chain:Array<out X509Certificate>?,authType:String?)=Unit
+            override fun checkServerTrusted(chain:Array<out X509Certificate>?,authType:String?) {
+                val certificate=chain?.firstOrNull()?:throw java.security.cert.CertificateException("缺少服务端证书")
+                certificate.checkValidity()
+                val actual=java.security.MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+                val expectedBytes=expected.chunked(2).map{it.toInt(16).toByte()}.toByteArray()
+                if(!java.security.MessageDigest.isEqual(actual,expectedBytes))throw java.security.cert.CertificateException("本地证书指纹不匹配")
+            }
+            override fun getAcceptedIssuers():Array<X509Certificate> = emptyArray()
         }
-        override fun getAcceptedIssuers():Array<X509Certificate> = emptyArray()
+        val context=SSLContext.getInstance("TLS")
+        context.init(null,arrayOf<TrustManager>(trustManager),SecureRandom())
+        OkHttpClient.Builder().sslSocketFactory(context.socketFactory,trustManager)
+            .hostnameVerifier{_,_->true}.pingInterval(20,TimeUnit.SECONDS).build()
     }
-    val context=SSLContext.getInstance("TLS")
-    context.init(null,arrayOf<TrustManager>(trustManager),SecureRandom())
-    return OkHttpClient.Builder().sslSocketFactory(context.socketFactory,trustManager)
-        .hostnameVerifier{_,_->true}.pingInterval(20,TimeUnit.SECONDS).build()
 }
 
-private fun unsafeOkHttpClient(): OkHttpClient {
+internal fun nativeUsesUnsafeTls(trustSelfSigned:Boolean,baseUrl:String,certificateSha256:String=""):Boolean =
+    certificateSha256.isBlank()&&trustSelfSigned&&nativeUnsafeTlsHostAllowed(baseUrl)
+
+// The trust-all client is only for a gateway reached over a name or address
+// that cannot leave the local network: loopback, RFC1918 IPv4, or an mDNS
+// .local name. Anything else keeps full TLS verification.
+internal fun nativeUnsafeTlsHostAllowed(url:String):Boolean {
+    val host=nativeUrlHost(url)?.lowercase()?.trimEnd('.')?.removePrefix("[")?.removeSuffix("]")?.substringBefore('%')?:return false
+    if(host=="localhost"||host=="::1"||host=="0:0:0:0:0:0:0:1")return true
+    if(host.endsWith(".local"))return host.dropLast(".local".length).isNotBlank()
+    val parts=host.split('.')
+    if(parts.size!=4)return false
+    val octets=IntArray(4)
+    for((index,part) in parts.withIndex()){
+        if(part.isEmpty()||part.length>3||part.any{!it.isDigit()}||(part.length>1&&part[0]=='0'))return false
+        val value=part.toInt()
+        if(value>255)return false
+        octets[index]=value
+    }
+    return octets[0]==10||octets[0]==127||(octets[0]==172&&octets[1] in 16..31)||(octets[0]==192&&octets[1]==168)
+}
+
+private fun nativeUrlHost(url:String):String? {
+    val value=url.trim()
+    if(value.isEmpty())return null
+    runCatching{java.net.URI(value).host}.getOrNull()?.let{return it}
+    // Fall back for bare authorities (host[:port]) that URI parses without a host.
+    val authority=value.substringAfter("://",value).substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@')
+    if(authority.startsWith("["))return authority.substringBefore(']').trimStart('[').takeIf{it.isNotBlank()}
+    return authority.substringBefore(':').takeIf{it.isNotBlank()}
+}
+
+private fun unsafeOkHttpClient(): OkHttpClient = sharedBaseClient("unsafe"){
     val trustManager = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
@@ -1144,9 +1263,13 @@ private fun unsafeOkHttpClient(): OkHttpClient {
     }
     val sslContext = SSLContext.getInstance("TLS")
     sslContext.init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
-    return OkHttpClient.Builder()
+    OkHttpClient.Builder()
         .sslSocketFactory(sslContext.socketFactory, trustManager)
         .hostnameVerifier { _, _ -> true }
+        // This trust-all fallback must never follow a redirect onto a public
+        // host, where the unverified TLS above would silently apply.
+        .followRedirects(false)
+        .followSslRedirects(false)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 }
@@ -1193,7 +1316,7 @@ fun JSONObject.parseExtUi():NativeExtUi?{
 
 // Branchable messages of a Pi native session, in append order.
 suspend fun GatewayClient.nativeBranchEntries(threadId:String):List<NativeBranchEntry> = withContext(Dispatchers.Default){
-    val result=nativeJsonAsync("GET","/api/threads/${threadId.urlEncode()}/branch-entries")
+    val result=nativeJsonAsync("GET","/api/threads/${Uri.encode(threadId)}/branch-entries")
     val rows=result.optJSONArray("entries")?:return@withContext emptyList()
     (0 until rows.length()).mapNotNull{index->
         val row=rows.optJSONObject(index)?:return@mapNotNull null
@@ -1234,6 +1357,25 @@ internal fun JSONObject.toChatEvent(): ChatEvent {
         requestId = optString("requestId"),
         replayed = optBoolean("replayed"),
         subagent = optBoolean("subagent"),
+        subagentReceipt = optJSONObject("subagentReceipt")?.let{
+            fun usage(row:JSONObject):NativeRoundTokens?{
+                val input=row.optLong("inputTokens",-1L)
+                val cached=row.optLong("cachedInputTokens",-1L)
+                val roundId=row.optString("roundId")
+                if(roundId.isBlank()||input<=0L||cached !in 0L..input)return null
+                return NativeRoundTokens(roundId,row.optString("name"),input,cached)
+            }
+            val members=it.optJSONArray("members")
+            NativeSubagentReceipt(
+            tokens=if(members==null)listOfNotNull(usage(it)) else
+                (0 until members.length()).mapNotNull{index->members.optJSONObject(index)?.let(::usage)}.distinctBy{row->row.roundId},
+            taskId=it.optString("taskId"),
+            childId=it.optString("childId"),
+            roundId=it.optString("roundId"),
+            roundOrdinal=if(it.has("roundOrdinal")&&!it.isNull("roundOrdinal"))it.optInt("roundOrdinal") else null,
+            state=it.optString("state"),
+            version=it.optString("version"),
+        )},
         messageSource = optJSONObject("messageSource")?.let{NativeMessageSource(it.optString("kind"),it.optString("name"),it.optString("threadId"),it.optString("avatar"),it.optString("automationId"),it.optBoolean("resumed"))},
         timeUsedSeconds = if(isNull("timeUsedSeconds"))null else optLong("timeUsedSeconds"),
         detailsDeferred = optBoolean("detailsDeferred"),
@@ -1272,7 +1414,7 @@ internal fun JSONObject.toChatEvent(): ChatEvent {
         exitCode = if(isNull("exitCode"))null else optInt("exitCode"),
         durationMs = if(isNull("durationMs"))null else optLong("durationMs"),
         phase = optString("phase"),
-    )
+    ).normalizeBatchReceipt()
 }
 
 internal fun JSONObject.toThreadRecord(): ThreadRecord {

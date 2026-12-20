@@ -11,10 +11,17 @@ class NativeDisplayFormatTest {
         assertEquals("审查统计",nativeSubagentPrimaryTitle(thread.copy(subagent=thread.subagent!!.copy(preset="审查统计"))))
         assertEquals("",nativeCleanReceiptAgentName(internal))
     }
+    @Test fun subagentTitlesNeverUseAProjectPathAsAName(){
+        assertEquals("",nativeCleanReceiptAgentName("项目目录：F:\\Code\\project"))
+        assertEquals("",nativeCleanReceiptAgentName("F:\\Code\\project"))
+        assertEquals("",nativeCleanReceiptAgentName("\\\\server\\share\\project"))
+        val thread=ThreadRecord(id="zcode-child",title="项目目录：F:\\Code\\project",subagent=NativeSubagent(harness="zcode",task="项目目录：F:\\Code\\project"))
+        assertEquals("ZCode 子代理",nativeSubagentPrimaryTitle(thread))
+    }
     @Test fun showsWindowsDriveAndShareWithoutExtendedPrefix() {
-        assertEquals("C:\\TestWorkspaces\\sample-project", nativeDisplayPath("\\\\?\\C:\\TestWorkspaces\\sample-project"))
+        assertEquals("F:\\Code\\v2board", nativeDisplayPath("\\\\?\\F:\\Code\\v2board"))
         assertEquals("\\\\server\\share", nativeDisplayPath("\\\\?\\UNC\\server\\share"))
-        assertEquals("C:\\TestWorkspaces\\sample-project", nativeDisplayPath("C:\\TestWorkspaces\\sample-project"))
+        assertEquals("F:\\Code\\v2board", nativeDisplayPath("F:\\Code\\v2board"))
     }
 
     @Test fun keepsTokenCountsReadableAtUsageScale() {

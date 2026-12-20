@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalLayoutApi::class)
+
 package com.localcodex.control
 
 import androidx.compose.foundation.layout.*
@@ -6,7 +8,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -15,23 +20,38 @@ import androidx.compose.ui.unit.sp
     var limit by remember(state.limitMb){mutableStateOf(state.limitMb.toString())}
     val value=limit.toIntOrNull()
     val valid=value!=null&&value in 128..8192
-    Column(modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(14.dp)){
-        NativeUploadedStorage(uploads,onRefresh,onDelete)
-        Divider()
-        Text("手机预览缓存",fontSize=17.sp)
-        Text("已使用 ${android.text.format.Formatter.formatFileSize(androidx.compose.ui.platform.LocalContext.current,state.bytes)} · ${state.files} 个文件",fontSize=16.sp)
-        OutlinedTextField(limit,{limit=it.filter(Char::isDigit).take(5)},label={Text("缓存上限（MB）")},singleLine=true,enabled=!state.busy,
-            keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),modifier=Modifier.fillMaxWidth(),isError=!valid)
-        Text("可设为 128–8192 MB。超过上限时清理最久未使用的预览缓存，不按时间自动过期。",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-        Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){
-            Button(enabled=!state.busy&&valid&&value!=state.limitMb,onClick={value?.let(onLimit)}){Text("保存上限")}
-            OutlinedButton(enabled=!state.busy&&state.files>0,onClick=onClear){Text("清理缓存")}
+    val context = LocalContext.current
+    Column(modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(20.dp)){
+        NativeSettingsSection("手机预览缓存") {
+            NativeSettingsGroup {
+                Column(Modifier.fillMaxWidth().padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                    Text(android.text.format.Formatter.formatFileSize(context,state.bytes),fontSize=23.sp,lineHeight=29.sp,fontWeight=FontWeight.SemiBold)
+                    Text("${state.files} 个文件",fontSize=13.sp,color=NativeMuted)
+                    OutlinedTextField(limit,{limit=it.filter(Char::isDigit).take(5)},label={Text("缓存上限（MB）")},
+                        singleLine=true,enabled=!state.busy,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),
+                        modifier=Modifier.fillMaxWidth(),isError=!valid,shape=Radius.Button)
+                    if(!valid)Text("请输入 128–8192 MB",fontSize=12.sp,color=MaterialTheme.colors.error)
+                    FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        DashboardAction("保存上限",{value?.let(onLimit)},enabled=!state.busy&&valid&&value!=state.limitMb,primary=true)
+                        DashboardAction("清理缓存",onClear,enabled=!state.busy&&state.files>0)
+                    }
+                    if(state.busy)LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if(state.error.isNotBlank())Text(state.error,fontSize=13.sp,color=MaterialTheme.colors.error)
+                    else if(state.message.isNotBlank())Text(state.message,fontSize=13.sp,color=NativeMuted)
+                }
+            }
         }
-        if(state.busy)LinearProgressIndicator(Modifier.fillMaxWidth())
-        if(state.message.isNotBlank())Text(state.message,fontSize=13.sp)
-        if(state.error.isNotBlank())Text(state.error,fontSize=13.sp,color=MaterialTheme.colors.error)
-        Divider()
-        Text("图片保存到 Codex 相簿，文件保存到“下载/Codex”。",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
+        NativeSettingsSection("电脑上传附件") {
+            NativeSettingsGroup { NativeUploadedStorage(uploads,onRefresh,onDelete) }
+        }
+        NativeSettingsSection("下载位置") {
+            NativeSettingsGroup {
+                Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                    Text("图片 · Codex 相簿",fontSize=14.sp)
+                    Text("文件 · 下载/Codex",fontSize=14.sp)
+                }
+            }
+        }
     }
 }
 
@@ -46,11 +66,13 @@ import androidx.compose.ui.unit.sp
     val context=androidx.compose.ui.platform.LocalContext.current
     fun size(bytes:Long)=android.text.format.Formatter.formatFileSize(context,bytes)
     LaunchedEffect(state.items){selected=selected.intersect(state.items.filter{it.protectedReason.isBlank()}.map{it.key}.toSet())}
-    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp)){
-        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text("电脑上传附件",fontSize=17.sp);ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",onRefresh,enabled=!state.busy)}
-        Text("${size(state.totalBytes)} · ${state.items.size} 个附件",fontSize=14.sp)
-        OutlinedTextField(search,{search=it},label={Text("搜索文件名")},singleLine=true,modifier=Modifier.fillMaxWidth())
-        Row{listOf(0 to "全部",30 to "30 天前",90 to "90 天前").forEach{(value,label)->TextButton(onClick={days=value;selected=emptySet()}){Text(if(days==value)"✓ $label" else label)}}}
+    Column(Modifier.fillMaxWidth().padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Text("${size(state.totalBytes)} · ${state.items.size} 个附件",Modifier.weight(1f),fontSize=14.sp,fontWeight=FontWeight.Medium)
+            ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新附件",onRefresh,enabled=!state.busy)
+        }
+        OutlinedTextField(search,{search=it},label={Text("搜索文件名")},singleLine=true,modifier=Modifier.fillMaxWidth(),shape=Radius.Button)
+        FlowRow { listOf(0 to "全部",30 to "30 天前",90 to "90 天前").forEach{(value,label)->TextButton(onClick={days=value;selected=emptySet()}){Text(if(days==value)"✓ $label" else label)}} }
         if(state.busy)LinearProgressIndicator(Modifier.fillMaxWidth())
         if(state.blockedReason.isNotBlank())Text(state.blockedReason,fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
         if(state.error.isNotBlank())Text(state.error,color=MaterialTheme.colors.error,fontSize=13.sp)
@@ -68,7 +90,7 @@ import androidx.compose.ui.unit.sp
                 }
             }
         }
-        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+        FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){
             OutlinedButton(enabled=enabled&&rows.any{it.protectedReason.isBlank()},onClick={val keys=rows.filter{it.protectedReason.isBlank()}.map{it.key}.toSet();selected=if(selected.containsAll(keys))selected-keys else selected+keys}){Text("选择当前列表")}
             Button(enabled=enabled&&chosen.isNotEmpty(),onClick={confirming=chosen}){Text("清理 ${chosen.size} 个")}
         }

@@ -2,7 +2,10 @@ package com.localcodex.control
 
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
+import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +51,15 @@ class NotificationMonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(MONITOR_NOTIFICATION_ID, NotificationHelper.monitorNotification(this))
+        // Android 14 起必须声明类型；specialUse 与“保持到用户自己电脑的长连接”
+        // 一致，没有 dataSync 的 6 小时/24 小时上限。ServiceCompat 在旧系统上
+        // 退化为两参数调用。
+        ServiceCompat.startForeground(
+            this,
+            MONITOR_NOTIFICATION_ID,
+            NotificationHelper.monitorNotification(this),
+            if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
+        )
         if (!getSharedPreferences("native", MODE_PRIVATE).getBoolean("notify.background", false)) {
             stopSelf()
             return START_NOT_STICKY
@@ -227,6 +238,7 @@ class NotificationMonitorService : Service() {
                 if(!ProcessGatewayCoordinator.wasForegroundNotified("goal:${notice.key}")&&rememberKey("goal:${notice.key}"))NotificationHelper.notifyTask(this,notice.key,notice.title,notice.body,notice.threadId)
             }
             "approval.requested" -> {
+                if(nativeParentQuestion(event))return
                 val key=event.approvalId
                 if(key.isBlank()||event.threadId.isBlank()||"approval:$key" in notifiedKeys||ProcessGatewayCoordinator.wasForegroundNotified("approval:$key")||work.running("approval:$key")||!NotificationHelper.canNotify(this))return
                 work.launch("approval:$key"){
@@ -239,6 +251,11 @@ class NotificationMonitorService : Service() {
                     val rows=client.nativeJsonAsync("GET","/api/approvals?threadId=${java.net.URLEncoder.encode(event.threadId,"UTF-8")}").getJSONArray("approvals")
                     val pending=(0 until rows.length()).any{index->val row=rows.getJSONObject(index);row.optString("id")==key&&row.optString("threadId")==event.threadId&&row.optString("status")=="pending"}
                     if(!pending||!NotificationHelper.canNotify(this)||!rememberKey("approval:$key"))return@launch
+                    if(event.approvalType=="question"){
+                        val store=ConnectionStore(this@NotificationMonitorService)
+                        val id=nativeQuestionKey(store.baseUrl(),store.certificateSha256(),event.threadId,key)
+                        if(getSharedPreferences("native",0).contains("ignoredQuestion:$id"))return@launch
+                    }
                     val title=if(event.approvalType=="question")"有问题待回答" else "需要你的确认"
                     NotificationHelper.notifyApproval(this@NotificationMonitorService,key,title,approvalBody(event),event.threadId)
                 }

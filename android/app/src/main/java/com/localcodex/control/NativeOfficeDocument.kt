@@ -9,7 +9,7 @@ import java.io.File
 import java.net.URI
 import java.util.zip.ZipFile
 
-data class NativeDocumentPage(val name:String,val html:String)
+data class NativeDocumentPage(val name:String,val html:String,val wordFile:File?=null)
 internal fun nativeIsOfficeFile(name:String)=name.substringAfterLast('.').lowercase() in setOf("docx","xlsx","pptx")
 internal fun nativeIsTabularFile(name:String)=name.substringAfterLast('.').lowercase() in setOf("csv","tsv")
 internal fun nativeIsHtmlFile(name:String)=name.substringAfterLast('.').lowercase() in setOf("html","htm")
@@ -57,9 +57,10 @@ private class OfficeArchive(val zip:ZipFile){
         return root.children.single()
     }
     fun relations(part:String):Map<String,String>{
-        val path=part.substringBeforeLast('/')+"/_rels/"+part.substringAfterLast('/')+".rels"
+        val dir=part.substringBeforeLast('/',"")
+        val path=(if(dir.isEmpty())"" else "$dir/")+"_rels/"+part.substringAfterLast('/')+".rels"
         if(zip.getEntry(path)==null)return emptyMap()
-        return xml(path).children.filter{it.name=="Relationship"}.associate{it["Id"] to if(it["TargetMode"]=="External")it["Target"] else URI(part).resolve(it["Target"]).normalize().path.removePrefix("/")}
+        return xml(path).children.filter{it.name=="Relationship"}.associate{it["Id"] to if(it["TargetMode"]=="External")it["Target"] else officeResolveRelation(part,it["Target"])}
     }
     fun image(path:String):String{
         if(zip.getEntry(path)==null)return ""
@@ -78,6 +79,26 @@ private class OfficeArchive(val zip:ZipFile){
         }
         return "<img loading=\"lazy\" src=\"data:$mime;base64,${Base64.encodeToString(encoded,Base64.NO_WRAP)}\" alt=\"图片\">"
     }
+}
+
+private fun officeNormalizePath(path:String):String{
+    val stack=ArrayDeque<String>()
+    for(segment in path.split('/')){
+        when(segment){
+            "", "."->Unit
+            ".."->if(stack.isNotEmpty())stack.removeLast()
+            else->stack.addLast(segment)
+        }
+    }
+    return stack.joinToString("/")
+}
+
+private fun officeResolveRelation(part:String,target:String):String{
+    val slashed=target.replace('\\','/')
+    val decoded=runCatching{java.net.URLDecoder.decode(slashed.replace("+","%2B"),"UTF-8")}.getOrDefault(slashed).replace('\\','/')
+    if(decoded.startsWith("/"))return officeNormalizePath(decoded.trimStart('/'))
+    val dir=part.substringBeforeLast('/',"")
+    return officeNormalizePath(if(dir.isEmpty())decoded else "$dir/$decoded")
 }
 
 private fun java.io.InputStream.readBytesLimited(limit:Int):ByteArray{
@@ -192,13 +213,19 @@ private fun workbookDocument(archive:OfficeArchive):List<NativeDocumentPage>{
 
 private fun presentationDocument(archive:OfficeArchive):List<NativeDocumentPage>{
     val part="ppt/presentation.xml";val presentation=archive.xml(part);val relations=archive.relations(part)
-    val size=presentation.child("sldSz");val width=size?.get("cx")?.toDoubleOrNull()?:9144000.0;val height=size?.get("cy")?.toDoubleOrNull()?:6858000.0
+    val size=presentation.child("sldSz")
+    val width=size?.get("cx")?.toDoubleOrNull()?.takeIf{it>0&&it.isFinite()}?:9144000.0
+    val height=size?.get("cy")?.toDoubleOrNull()?.takeIf{it>0&&it.isFinite()}?:6858000.0
     return presentation.all("sldId").mapIndexed{index,slide->
         val path=checkNotNull(relations[slide["r:id"]]);val links=archive.relations(path);val xml=archive.xml(path)
         val shapes=xml.all("spTree").firstOrNull()?.children.orEmpty().joinToString(""){shape->
             val transform=shape.child("spPr")?.child("xfrm")
             val offset=transform?.child("off");val extent=transform?.child("ext")
-            val style=if(offset!=null&&extent!=null)"position:absolute;left:${100*(offset["x"].toDoubleOrNull()?:0.0)/width}%;top:${100*(offset["y"].toDoubleOrNull()?:0.0)/height}%;width:${100*(extent["cx"].toDoubleOrNull()?:width)/width}%;height:${100*(extent["cy"].toDoubleOrNull()?:height)/height}%;" else ""
+            val x=offset?.get("x")?.toDoubleOrNull()?.takeIf{it.isFinite()}?:0.0
+            val y=offset?.get("y")?.toDoubleOrNull()?.takeIf{it.isFinite()}?:0.0
+            val cx=extent?.get("cx")?.toDoubleOrNull()?.takeIf{it>0&&it.isFinite()}?:width
+            val cy=extent?.get("cy")?.toDoubleOrNull()?.takeIf{it>0&&it.isFinite()}?:height
+            val style=if(offset!=null&&extent!=null)"position:absolute;left:${100*x/width}%;top:${100*y/height}%;width:${100*cx/width}%;height:${100*cy/height}%;" else ""
             val content=when(shape.name){
                 "sp"->shape.child("txBody")?.children?.filter{it.name=="p"}?.joinToString(""){officeParagraph(it,archive,links)}.orEmpty()
                 "pic"->shape.all("blip").firstOrNull()?.let{links[it["r:embed"]]?.let(archive::image)}.orEmpty()
@@ -213,7 +240,22 @@ private fun presentationDocument(archive:OfficeArchive):List<NativeDocumentPage>
 
 internal fun nativeReadOfficeDocument(file:File,name:String):List<NativeDocumentPage> = ZipFile(file).use{zip->
     val archive=OfficeArchive(zip)
-    when(name.substringAfterLast('.').lowercase()){"docx"->wordDocument(archive);"xlsx"->workbookDocument(archive);"pptx"->presentationDocument(archive);else->error("不支持的文档格式")}
+    when(name.substringAfterLast('.').lowercase()){
+        "docx"->{
+            // A bare document.xml fragment has no package relationships for the page renderer.
+            if(zip.getEntry("_rels/.rels")==null)return@use wordDocument(archive)
+            var remaining=64L*1024*1024
+            check(zip.size()<=4096){"文档包含过多文件"}
+            for(entry in zip.entries()){
+                check(entry.size in 0..minOf(remaining,if(entry.name.endsWith(".xml"))8L*1024*1024 else remaining)){"文档过大，请用其他应用打开"}
+                remaining-=entry.size
+            }
+            listOf(NativeDocumentPage("正文","",file))
+        }
+        "xlsx"->workbookDocument(archive)
+        "pptx"->presentationDocument(archive)
+        else->error("不支持的文档格式")
+    }
 }
 
 internal fun nativeDelimitedDocument(text:String,delimiter:Char):List<NativeDocumentPage>{

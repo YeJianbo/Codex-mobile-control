@@ -15,6 +15,7 @@ internal class NativeLocalStorage(context:Context){
     private val images=File(root,"images")
     private val documents=File(root,"documents")
     private val staging=File(root,"staging")
+    private val sharedOutputs=File(File(app.cacheDir,"outputs"),"shares")
     private val roots=listOf(images,documents,File(app.cacheDir,"outputs"),File(app.cacheDir,"pdf-previews"),File(app.cacheDir,"markdown-previews"))
     val revision:Long get()=synchronized(lock){cacheRevision}
     fun limitMb()=prefs.getInt("cache.limitMb",1024).coerceIn(128,8192)
@@ -24,10 +25,14 @@ internal class NativeLocalStorage(context:Context){
         directory.listFiles().orEmpty().filter{it.isFile&&it.canonicalFile.parentFile==parent}
     }
     private fun initialize(){
-        images.mkdirs();documents.mkdirs();staging.mkdirs()
+        images.mkdirs();documents.mkdirs();staging.mkdirs();sharedOutputs.mkdirs()
         if(initialized.add(root.absolutePath)){
             // Only unfinished writes from the previous process; completed files have no time expiry.
             staging.listFiles().orEmpty().filter{it.isFile&&it.canonicalFile.parentFile==staging.canonicalFile}.forEach{it.delete()}
+            // Share staging lives under outputs/shares (outside trimLocked roots);
+            // remove stale files from previous sessions on process start.
+            val cutoff=System.currentTimeMillis()-24L*60*60*1000
+            sharedOutputs.listFiles().orEmpty().filter{it.isFile&&it.lastModified()<cutoff}.forEach{it.delete()}
         }
     }
     fun temporaryFile(suffix:String):File=synchronized(lock){initialize();File.createTempFile("download-",suffix,staging)}

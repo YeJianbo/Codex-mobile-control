@@ -2,12 +2,12 @@
 /**
  * gateway-stress.mjs — 网关断流压力测试驱动（DSH 侧）。
  *
- * 用法（仓库根，Node 必须 ≥22.5 以支持 node:sqlite）：
+ * 用法（仓库根，Node 必须 ≥22.5 以支持 node:sqlite；本机 D:/Program Files/nodejs/node.exe v24）：
  *   node server/scripts/gateway-stress.mjs --mode=mixed --duration=120 --out=artifacts/gateway-stress-20261109/dsh/runs/mixed-normal
  *
  * 模式：bench | mixed | reconnect | soak | negative
  *   bench     小档吞吐基线（WS 扇出 + SQLite 写入）。
- *   mixed     流式写入 + 并发读取（列表/事件/审批/用量/详细统计夹具路由）+ 慢客户端 + 无 pong 客户端。
+ *   mixed     流式写入 + 并发读取；--stats=services 使用实际统计与父子用量聚合，默认 scan 保留全表扫描对照。
  *   reconnect 随机断开重连、聚焦切换、>1000 环长回复、live+history 合并校验。
  *   soak      长时间混合负载（默认 600s，--duration 秒可覆盖；本次验收用 600）。
  *   negative  负对照：注入缺片/错序/正文损坏/服务端异常断开，判定必须全部抓住并以非零码退出。
@@ -25,10 +25,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import {execFileSync, spawn} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import {
   makeTempHome, seedHistory, startFixtureGateway, buildEventPlan, createThreadPublisherRng,
-  randomText, IntegrityLedger, StressClient, HttpLoadRunner, ResourceSampler, summarize,
+  randomText, IntegrityLedger, StressClient, HttpLoadRunner, ResourceSampler, evaluateEventLoopStalls, summarize,
   backfillHistory, sleep, mulberry32, loadRealServices,
 } from './gateway-stress-fixture.mjs';
 
@@ -72,6 +73,7 @@ const cfg = {
   clients: num(args.clients, preset.clients),
   seedPairs: num(args.seedPairs, preset.seedPairs),
   seedEventsPerThread: num(args.seedEventsPerThread, 8),
+  stats: args.stats ?? 'scan',
   httpOn: args.http === undefined ? preset.http > 0 : args.http !== '0',
   httpEveryMs: num(args.httpEveryMs, 1000),
   heartbeatMs: num(args.heartbeatMs, preset.heartbeatMs),
@@ -83,6 +85,10 @@ const cfg = {
   longTurnDeltas: num(args['long-turn-deltas'], 1300), // reconnect 模式：单 turn > 1000 环
   strict: args.strict !== '0',
 };
+if (!['scan', 'services'].includes(cfg.stats)) throw Error('--stats must be scan or services');
+if (cfg.stats === 'services' && ![cfg.seedPairs, cfg.seedEventsPerThread].every(n => Number.isSafeInteger(n) && n > 0)) {
+  throw Error('--stats=services requires positive integer seedPairs and seedEventsPerThread');
+}
 const runDir = path.resolve(String(args.out ?? path.join('artifacts', 'gateway-stress-20261109', 'dsh', 'runs', `${mode}-${Date.now()}`)));
 fs.mkdirSync(runDir, {recursive: true});
 try { fs.rmSync(path.join(runDir, 'fatal.txt'), {force: true}); } catch { /* ignore */ } // 清理目录复用时的旧 fatal 现场
@@ -101,7 +107,9 @@ const params = {
   thresholds: {httpP95Ms: {health: 200, threads: 1000, approvals: 1000, usage: 1000, events: 1000, 'stats-hot': 2000}, e2eP95Ms: 500, generatorMaxLagMs: 2000, stallFailMs: 1500},
   boundaryNotes: [
     '薄 HTTP 测试宿主 + 真实 StateStore/EventHub/WS/SQLite/historyWorkers：非完整生产网关 E2E（无 SessionManager/CLI/云合并）。',
-    '/api/usage-fixture 与 /api/stats-detailed-fixture 是等价形状夹具；真实 /api/usage 与 local-console 详细统计路由需主线程实测。',
+    cfg.stats === 'services'
+      ? '合成 Pi 索引与父子账本；调用 HarnessAnalytics.activity（固定和变化日期范围）与 SessionTokenLedger.combineAsync，逐次核对总量。未覆盖原生会话同步与生产 HTTP 控制器。'
+      : '独立 worker 对历史 JSON 全表扫描、聚合；非生产统计服务。',
     'appendEvent 仅计时 wrapper，不改变行为。',
     preset.scaleHeartbeat ? `心跳被缩放为 ${cfg.heartbeatMs}ms（生产默认 25000ms），另有 mixed 模式使用真实默认周期。` : '心跳使用生产默认 25000ms。',
   ],
@@ -225,17 +233,67 @@ function httpThresholdFor(kind, table) {
 }
 
 /**
+ * agent 原始行核实：从隔离 tempHome 的 state.sqlite 只读读取 agent_history
+ * （coalesceMessageDeltas 合并前每片一行），按 DB seq 写入行序核对计划内原始
+ * eventId 全量/重复/顺序。只读打开，失败按缺失计（不放宽）；返回原始 ID 集合
+ * 供与 API 合并视图做子集核对，读取失败返回 null。
+ */
+function verifyAgentRowsInSqlite({homeDir, thread, problems}) {
+  const expectedId = seq => `${thread.eventIdPrefix}-e${seq}`;
+  if (!homeDir) { problems.agentMissingIds.push(`${thread.threadId}: isolated state.sqlite path unavailable`); return null; }
+  let rows;
+  try {
+    const db = new DatabaseSync(path.join(homeDir, 'state.sqlite'), {readOnly: true});
+    try { rows = db.prepare('SELECT seq,event_key,payload FROM agent_history WHERE thread_id=? ORDER BY seq').all(thread.threadId); }
+    finally { db.close(); }
+  } catch (error) {
+    problems.agentMissingIds.push(`${thread.threadId}: sqlite read failed: ${String(error?.message || error)}`);
+    return null;
+  }
+  const rawIds = new Set();
+  let outOfOrder = 0, previousEventSeq = -1;
+  for (const row of rows) {
+    let payloadEventId;
+    try { payloadEventId = JSON.parse(row.payload)?.eventId; }
+    catch { problems.agentMissingIds.push(`${thread.threadId}: sqlite payload parse failed at row ${row.seq}`); continue; }
+    const id = typeof payloadEventId === 'string' ? payloadEventId : row.event_key;
+    if (typeof id !== 'string' || !id.startsWith(`${thread.eventIdPrefix}-e`)) continue;
+    const match = id.match(/-e(\d+)$/);
+    if (!match) continue;
+    const eventSeq = Number(match[1]);
+    if (rawIds.has(id)) problems.agentDuplicateIds.push(id);
+    if (eventSeq <= previousEventSeq) outOfOrder++;
+    previousEventSeq = eventSeq;
+    rawIds.add(id);
+  }
+  if (outOfOrder) problems.agentOrderErrors.push({threadId: thread.threadId, count: outOfOrder, source: 'sqlite-agent_history'});
+  for (let seq = 0; seq < thread.seqCount; seq++) if (!rawIds.has(expectedId(seq))) problems.agentMissingIds.push(expectedId(seq));
+  return rawIds;
+}
+
+/**
  * SQLite 层完整性：走真实历史读取路由（worker + ParsedEventHistory + merge），
  * agent（deepseek-*）线程校验全量事件集/顺序/每 turn 正文哈希；
  * codex 线程按生产窗口语义只校验最后一个 turn 的窗口（更早 turn 由 CLI rollout 承担，夹具未覆盖）。
+ * API 视图经 coalesceMessageDeltas 只留每串 delta 的首片 eventId：非 delta 事件
+ * 的 ID 完整性继续查 API 视图，delta 原始 ID 全量改查隔离 SQLite 的 agent_history
+ * 原始行（verifyAgentRowsInSqlite），正文哈希仍由 API 合并视图重建。
  */
-async function verifyPersistence({base, plan, ledger}) {
+async function verifyPersistence({base, plan, ledger, homeDir}) {
   const problems = {agentMissingIds: [], agentDuplicateIds: [], agentOrderErrors: [], textMismatches: [], codexWindowProblems: []};
   const perThreadPlan = new Map(plan.perThread.map(t => [t.threadId, t]));
   const turnsByThread = new Map();
   for (const turn of plan.perTurn) {
     if (!turnsByThread.has(turn.threadId)) turnsByThread.set(turn.threadId, []);
     turnsByThread.get(turn.threadId).push(turn);
+  }
+  const nonDeltaSeqsByThread = new Map();
+  for (const item of plan.schedule ?? []) {
+    if (item.kind === 'delta') continue; // delta 原始 ID 由 SQLite 原始行核实，不查 API 合并视图
+    const plannedThreadId = plan.perThread[item.threadIdx]?.threadId;
+    if (!plannedThreadId) continue;
+    if (!nonDeltaSeqsByThread.has(plannedThreadId)) nonDeltaSeqsByThread.set(plannedThreadId, []);
+    nonDeltaSeqsByThread.get(plannedThreadId).push(item.seq);
   }
   for (const thread of plan.perThread) {
     const response = await fetch(`${base}/api/threads/${encodeURIComponent(thread.threadId)}/events`);
@@ -255,9 +313,12 @@ async function verifyPersistence({base, plan, ledger}) {
     if (outOfOrder) problems.agentOrderErrors.push({threadId: thread.threadId, count: outOfOrder});
     const isAgent = thread.threadId.startsWith('deepseek-');
     if (isAgent) {
-      for (let seq = 0; seq < thread.seqCount; seq++) {
+      // 非 delta 事件不会被合并，仍须在 API 视图全量出现；delta 原始 ID 全量由隔离 SQLite 核实。
+      for (const seq of nonDeltaSeqsByThread.get(thread.threadId) ?? []) {
         if (!byId.has(`${thread.eventIdPrefix}-e${seq}`)) problems.agentMissingIds.push(`${thread.eventIdPrefix}-e${seq}`);
       }
+      const rawIds = verifyAgentRowsInSqlite({homeDir, thread, problems});
+      if (rawIds) for (const id of byId.keys()) if (!rawIds.has(id)) problems.agentMissingIds.push(id);
     }
     // 每 turn 正文滚动哈希（从磁盘历史重建，非 live 台账）
     const hashes = new Map();
@@ -287,6 +348,7 @@ async function verifyPersistence({base, plan, ledger}) {
       }
     }
   }
+  problems.agentMissingIds = [...new Set(problems.agentMissingIds)];
   return problems;
 }
 
@@ -334,8 +396,13 @@ async function runStreamed({withReconnect = false, faults = null}) {
       ? seedHistory(tempHome.dir, {threadPairs: cfg.seedPairs, eventsPerThread: cfg.seedEventsPerThread, chunkBytes: Math.min(cfg.chunk, 256), seed: cfg.seed})
       : {threadPairs: 0, rows: 0, ms: 0};
     console.log(`[stress] seeded ${seeded.rows} rows / ${seeded.threadPairs * 2} threads in ${seeded.ms}ms`);
-    gateway = await startFixtureGateway({home: tempHome.dir, token, heartbeatMs: cfg.heartbeatMs});
-    console.log(`[stress] fixture gateway on ${gateway.base}`);
+    const {resolveRustGatewayBinary} = await import('../dist/transport/rustGateway.js');
+    const rustBinaryPath = resolveRustGatewayBinary();
+    const transport = rustBinaryPath ? 'rust' : 'node';
+    const activity = cfg.stats === 'services'
+      ? {home:tempHome.dir, children:seeded.threadPairs, rows:seeded.rows / 2} : undefined;
+    gateway = await startFixtureGateway({home: tempHome.dir, token, heartbeatMs: cfg.heartbeatMs, rustBinaryPath, activity});
+    console.log(`[stress] fixture gateway on ${gateway.base} via ${transport}`);
 
     // 2) 流式线程：真实 upsertThread + thread.started
     const streamThreads = [];
@@ -363,12 +430,18 @@ async function runStreamed({withReconnect = false, faults = null}) {
       await client.connect();
       return client;
     };
-    const fanout = Math.max(0, cfg.clients - (cfg.slowClient ? 1 : 0) - (cfg.noPong ? 1 : 0) - 2);
-    await addClient({name: 'tracker', ledger: trackerLedger, appPingMs: 1000});
-    for (let i = 0; i < fanout; i++) await addClient({name: `fanout-${i}`, appPingMs: i < 2 ? 1000 : 0});
-    if (fanout < 2) for (let i = 0; i < 2 - fanout; i++) await addClient({name: `fanout-extra-${i}`, appPingMs: 1000});
+    const fanout = Math.max(2, cfg.clients - (cfg.slowClient ? 1 : 0) - (cfg.noPong ? 1 : 0) - 1);
+    // Launch together: serial connects hide admission failures on gateway restart.
+    const connected = await Promise.allSettled([
+      addClient({name: 'tracker', ledger: trackerLedger, appPingMs: 1000}),
+      ...Array.from({length:fanout}, (_,i) => addClient({name: `fanout-${i}`, appPingMs: i < 2 ? 1000 : 0})),
+    ]);
+    const failed = connected.filter(result => result.status === 'rejected');
+    if (failed.length) throw new Error(`${failed.length}/${connected.length} simultaneous connections failed: ${failed[0].reason}`);
     if (cfg.slowClient) {
-      const slow = await addClient({name: 'slow-client', focus: streamThreads.find(t => t.startsWith('deepseek-'))});
+      // One focused 20 KiB/s stream times out on heartbeat long before the
+      // 8 MiB writer bound. Pause a full subscriber so backpressure wins.
+      const slow = await addClient({name: 'slow-client'});
       slow.expectedClose = 'backpressure';
     }
     if (cfg.noPong) {
@@ -396,7 +469,7 @@ async function runStreamed({withReconnect = false, faults = null}) {
           // --noStatsRoutes=1：配对对照实验用（同参重跑仅去掉 stats 路由），判定夹具全表扫描是否主导延迟。
           ...(args.noStatsRoutes ? [] : [
           {kind: 'stats-hot', everyMs: 2 * every, build: b => `${b}/api/stats-detailed-fixture?model=gpt-5&day=2026-11-03`},
-          {kind: 'stats-cold', everyMs: 2 * every, build: b => `${b}/api/stats-detailed-fixture?offset=${(coldOffset += 37)}&limit=50`},
+          {kind: 'stats-cold', everyMs: 2 * every, build: b => `${b}/api/stats-detailed-fixture?offset=${(coldOffset += activity ? 1 : 37)}&limit=50`},
           ]),
         ],
       });
@@ -465,6 +538,8 @@ async function runStreamed({withReconnect = false, faults = null}) {
     http?.stop();
     generator.stop();
     await reconnectScript;
+    // A paused TCP reader cannot observe the close frame until it drains.
+    clientsByName['slow-client']?.resumeReads();
     // 尾部批次落盘宽限
     await sleep(3000);
     clearTimeout(watchdog);
@@ -474,19 +549,21 @@ async function runStreamed({withReconnect = false, faults = null}) {
     if (withReconnect) {
       // 仅对全量流重连客户端（reconnect-1）判定合并覆盖率；agent 线程历史表全量保留，
       // codex 线程按生产语义只有最后 turn 窗口，不参与 missing 判定。
-      const agentIds = plan.perThread.filter(t => t.threadId.startsWith('deepseek-')).map(t => t.threadId);
+      const agentThreads = plan.perThread.filter(t => t.threadId.startsWith('deepseek-'));
       for (const [name, client] of Object.entries(clientsByName)) {
         if (!name.startsWith('reconnect-') || !client.finalLedger) continue;
-        for (const threadId of agentIds) await backfillHistory({base: gateway.base, threadId, ledger: client.finalLedger});
+        for (const {threadId} of agentThreads) await backfillHistory({base: gateway.base, threadId, ledger: client.finalLedger, plan});
         const report = client.finalLedger.perClient();
-        const scoped = agentIds.map(id => report[id]).filter(Boolean);
+        // A completely absent thread has no ledger row, so every event is missing.
+        const scoped = agentThreads.map(({threadId, seqCount}) =>
+          report[threadId] ??= {expected: seqCount, received: 0, missing: seqCount, duplicates: 0});
         const missing = scoped.reduce((sum, r) => sum + r.missing, 0);
         const duplicates = scoped.reduce((sum, r) => sum + r.duplicates, 0);
         mergedReports.push({client: name, scope: 'agent threads (full-history tables)', missingAfterBackfill: missing, duplicatesAfterBackfill: duplicates, perThread: report});
       }
     }
     const closeAudit = classifyCloses({clientsByName, diagnostics: gateway.diagnostics});
-    const persistence = await verifyPersistence({base: gateway.base, plan, ledger: trackerLedger});
+    const persistence = await verifyPersistence({base: gateway.base, plan, ledger: trackerLedger, homeDir: tempHome.dir});
     const liveHashMismatches = verifyLedgerHashes({plan, ledger: trackerLedger});
     const ledgerReport = trackerLedger.perClient();
     const totals = Object.values(ledgerReport);
@@ -504,8 +581,12 @@ async function runStreamed({withReconnect = false, faults = null}) {
     // 新判定：仅对仍有计划输出未收到（pending>0）的线程，以生成结束时刻（counters.doneAt）为参照；
     // 正常完成线程一律不计。已保存 generationEndAtMs 与每线程 expected/received（perThread 行内）。
     const noProgress = [];
+    // Freeze the same samples for aggregate.json and samples.jsonl before
+    // later asynchronous recovery checks can append another tick.
+    sampler.stop();
     const endPerf = performance.now();
     const generationEndPerf = counters.doneAt ?? endPerf;
+    const loadSamples = sampler.samples.filter(s => s.t >= startAt && s.t <= generationEndPerf);
     for (const [threadId, row] of Object.entries(ledgerReport)) {
       const pending = row.expected - row.received;
       if (pending <= 0) continue;
@@ -514,14 +595,30 @@ async function runStreamed({withReconnect = false, faults = null}) {
     }
 
     const httpAgg = httpSummary(httpRecords);
-    const sampleStats = summarize(sampler.samples.map(s => s.loopDelayP99Ms));
-    const heartbeatSamples = sampler.samples.map(s => s.hub?.heartbeatDelayMs ?? 0);
+    // 长停顿统一判定：ResourceSampler 事件循环延迟与 heartbeat stall 合并为 incidents；
+    // 无观测采样（loopDelayCount=0，旧样本为空直方图哨兵）不参与最大值、更不判卡顿，
+    // 全体无观测时最大值保持 null 而不是实测 0。采样间隔为 ResourceSampler 默认 1000ms。
+    const stallEval = evaluateEventLoopStalls({
+      samples: sampler.samples, stalls: gateway.stalls,
+      stallFailMs: params.thresholds.stallFailMs, sampleIntervalMs: 1000,
+      timeOriginMs: performance.timeOrigin,
+    });
     const resource = {
+      sampleCount: sampler.samples.length, loadSampleCount: loadSamples.length,
+      loadRssMaxMb: loadSamples.length ? Math.max(...loadSamples.map(s => s.rssMb)) : null,
       rssStartMb: sampler.samples[0]?.rssMb, rssEndMb: sampler.samples.at(-1)?.rssMb, rssMaxMb: Math.max(...sampler.samples.map(s => s.rssMb)),
       heapEndMb: sampler.samples.at(-1)?.heapMb, heapMaxMb: Math.max(...sampler.samples.map(s => s.heapMb)),
       activeResourcesEnd: sampler.samples.at(-1)?.activeResources, activeResourcesMax: Math.max(...sampler.samples.map(s => s.activeResources ?? 0)),
-      loopDelayP99MaxMs: sampleStats.max,
-      maxHeartbeatDelayMs: Math.max(...heartbeatSamples, 0),
+      loopDelayP99MaxMs: stallEval.loopDelayP99MaxMs,
+      loopDelayMaxMs: stallEval.loopDelayMaxMs,
+      loopDelayMaxAt: stallEval.loopDelayMaxAt,
+      loopDelayMaxSampleTms: stallEval.loopDelayMaxTms,
+      loopDelayObservedSamples: stallEval.loopDelayObservedSamples,
+      loopDelayUnobservedSamples: stallEval.loopDelayUnobservedSamples,
+      heartbeatObservedSamples: stallEval.heartbeatObservedSamples,
+      heartbeatUnobservedSamples: stallEval.heartbeatUnobservedSamples,
+      stallEvents: stallEval.incidents,
+      maxHeartbeatDelayMs: stallEval.maxHeartbeatDelayMs,
       stalls: gateway.stalls,
       historyWorker: gateway.status().history,
       persistence: gateway.status().persistence,
@@ -541,7 +638,7 @@ async function runStreamed({withReconnect = false, faults = null}) {
       } catch { distStamps[f] = 'missing'; }
     }
     const aggregate = {
-      mode, tag, seed: cfg.seed, durationMs: cfg.durationMs, actualRuntimeMs: Math.round(endPerf - startAt),
+      mode, tag, transport, simultaneousConnections:connected.length, seed: cfg.seed, durationMs: cfg.durationMs, actualRuntimeMs: Math.round(endPerf - startAt),
       plan: {planned: plan.plannedCount, threads: plan.perThread.length, turns: plan.perTurn.length, chunkBytes: cfg.chunk, ratePerThread: cfg.rate, heartbeatMs: cfg.heartbeatMs},
       generation: {
         offered: counters.offered, sent: counters.sent, droppedInjected: counters.dropped, backlog: counters.offered - counters.sent - counters.dropped,
@@ -566,6 +663,14 @@ async function runStreamed({withReconnect = false, faults = null}) {
     if (aggregate.generation.backlog !== 0) add('generator-backlog', `offered=${counters.offered} sent=${counters.sent} dropped=${counters.dropped}`);
     if (counters.lagMax > params.thresholds.generatorMaxLagMs) add('generator-lag', `lagMax=${Math.round(counters.lagMax)}ms > ${params.thresholds.generatorMaxLagMs}ms`);
     if (!faults?.expectsFailure) {
+      // reconnect 合并校验（live + history 重叠按稳定 eventId/coverage 去重）：回填后仍缺片必须失败。
+      // duplicatesAfterBackfill 是台账计到的重叠观测次数（live 已见、history 再回填），属预期重叠，
+      // 不是合并视图的重复交付（旧 product-reconnect-120 为 missing=0、dup=4763），故不作失败条件；
+      // 缺失按去重后的 coverage 判定。无报告（断言未执行）同样失败，不允许静默放行。
+      if (withReconnect && !mergedReports.length) add('reconnect-merged-missing', 'reconnect mode produced no reconnectMerged report');
+      for (const report of mergedReports) {
+        if (report.missingAfterBackfill > 0) add('reconnect-merged-missing', `${report.client}: missing=${report.missingAfterBackfill} ${JSON.stringify(Object.entries(report.perThread).filter(([, r]) => r.missing > 0).slice(0, 5))}`);
+      }
       if (ledgerTotals.missing > 0) add('event-loss', JSON.stringify(Object.entries(ledgerReport).filter(([, r]) => r.missing > 0)));
       if (ledgerTotals.duplicates > 0) add('event-duplicates', `dups=${ledgerTotals.duplicates}`);
       if (ledgerTotals.orderErrors > 0) add('event-order', JSON.stringify(Object.entries(ledgerReport).filter(([, r]) => r.orderErrors > 0)));
@@ -584,7 +689,8 @@ async function runStreamed({withReconnect = false, faults = null}) {
       }
       if (dbProbe.errors.length) add('db-probe-error', dbProbe.errors[0]);
       if (resource.persistence && !resource.persistence.ok) add('persistence-write-failure', String(resource.persistence.error));
-      if (gateway.stalls.some(s => s.delayMs >= params.thresholds.stallFailMs)) add('event-loop-stall', JSON.stringify(gateway.stalls.slice(0, 3)));
+      // 两路来源已在 stallEval 合并为 incidents：只产出一条违规（带时间/来源/原始延迟值），避免 heartbeat 与循环延迟双报。
+      if (stallEval.incidents.length) add('event-loop-stall', JSON.stringify({thresholdMs: params.thresholds.stallFailMs, incidentCount: stallEval.incidents.length, incidents: stallEval.incidents.slice(0, 5)}));
       if (noProgress.length) add('alive-no-progress', JSON.stringify(noProgress.slice(0, 5)));
       if (io.rssExceeded) add('rss-limit', `rss > ${cfg.rssLimitMb}MB`);
       if (watchdogFired) add('watchdog-timeout', 'max runtime exceeded');
@@ -598,10 +704,9 @@ async function runStreamed({withReconnect = false, faults = null}) {
         const closed = (slow?.stats.closes.length ?? 0) > 0;
         if (!closed) add('slow-client-not-closed', 'paused client was never closed');
         if (!(closeAudit.causes.backpressure >= 1)) add('slow-client-no-1013', 'no backpressure(1013) close recorded by server');
-        if (slow) {
-          const threadId = slow.focus;
+        for (const threadId of streamThreads.filter(t => t.startsWith('deepseek-'))) {
           const recovered = new IntegrityLedger(tag, plan.perThread);
-          await backfillHistory({base: gateway.base, threadId, ledger: recovered});
+          await backfillHistory({base: gateway.base, threadId, ledger: recovered, plan});
           const row = recovered.perClient()[threadId];
           if (!row || row.missing > 0) add('slow-client-history-incomplete', `missing=${row?.missing}`);
         }
@@ -755,10 +860,13 @@ function writeSummaryMd(file, {aggregate, params, violations}) {
   lines.push('');
   lines.push('## 心跳/关闭');
   lines.push(`- 服务端诊断 cause=${JSON.stringify(aggregate.closes.causes)}；unexpected=${JSON.stringify(aggregate.closes.unexpected)}`);
-  lines.push(`- 最大心跳调度延迟 ${aggregate.resource.maxHeartbeatDelayMs}ms；stall 记录 ${aggregate.resource.stalls.length} 条`);
+  const loopMaxText = aggregate.resource.loopDelayMaxMs == null ? '无观测' : `${aggregate.resource.loopDelayMaxMs}ms (source=event-loop-delay, at=${aggregate.resource.loopDelayMaxAt ?? '-'}, sampleT=${aggregate.resource.loopDelayMaxSampleTms ?? '-'}ms)`;
+  lines.push(`- 事件循环延迟：max=${loopMaxText}；p99Max=${aggregate.resource.loopDelayP99MaxMs == null ? '无观测' : `${aggregate.resource.loopDelayP99MaxMs}ms`}；observed=${aggregate.resource.loopDelayObservedSamples ?? '-'} unobserved=${aggregate.resource.loopDelayUnobservedSamples ?? '-'}；合并长停顿事件=${aggregate.resource.stallEvents?.length ?? 0} 条（门槛 stallFailMs=${params.thresholds.stallFailMs}ms）`);
+  lines.push(`- 最大心跳调度延迟 ${aggregate.resource.maxHeartbeatDelayMs == null ? '无观测' : `${aggregate.resource.maxHeartbeatDelayMs}ms`}；stall 记录 ${aggregate.resource.stalls.length} 条`);
+  for (const ev of (aggregate.resource.stallEvents ?? []).slice(0, 5)) lines.push(`  - 长停顿 source=${ev.sources.join('+')} delayMs=${ev.delayMs} at=${ev.at ?? '-'} sampleT=${ev.sampleTms ?? '-'}ms`);
   lines.push('');
   lines.push('## 资源与写入');
-  lines.push(`- RSS ${aggregate.resource.rssStartMb}→${aggregate.resource.rssEndMb}MB (max ${aggregate.resource.rssMaxMb})；heap max ${aggregate.resource.heapMaxMb}MB；activeResources max ${aggregate.resource.activeResourcesMax}`);
+  lines.push(`- Node 夹具进程 RSS（含客户端与 Worker，不含 Rust 子进程）${aggregate.resource.rssStartMb}→${aggregate.resource.rssEndMb} MiB，发流期峰值 ${aggregate.resource.loadRssMaxMb ?? '无样本'} MiB，全程峰值 ${aggregate.resource.rssMaxMb} MiB；主线程 heap max ${aggregate.resource.heapMaxMb} MiB；activeResources max ${aggregate.resource.activeResourcesMax}`);
   lines.push(`- appendEvent 完成延迟 ack p50/p95/p99=${aggregate.resource.appendAck.p50}/${aggregate.resource.appendAck.p95}/${aggregate.resource.appendAck.p99}ms；DB 同步提交探针 p50/p95/p99/max=${aggregate.resource.dbProbeCommit.p50}/${aggregate.resource.dbProbeCommit.p95}/${aggregate.resource.dbProbeCommit.p99}/${aggregate.resource.dbProbeCommit.max}ms`);
   lines.push(`- history worker=${JSON.stringify(aggregate.resource.historyWorker)}`);
   lines.push(`- persistence.ok=${aggregate.resource.persistence?.ok}${aggregate.resource.persistence?.error ? ` error=${aggregate.resource.persistence.error}` : ''}`);

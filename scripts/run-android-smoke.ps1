@@ -40,7 +40,7 @@ if (-not (Test-Path $systemImage)) {
     throw "缺少 system image：$systemImage"
 }
 
-if (-not $env:JAVA_HOME) { throw "Set JAVA_HOME to a JDK 17 installation." }
+$env:JAVA_HOME = "C:\Program Files\Java\jdk-17"
 $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 $env:SKIP_JDK_VERSION_CHECK = "1"
 

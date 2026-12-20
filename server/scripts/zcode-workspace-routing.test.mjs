@@ -15,25 +15,25 @@ import path from 'node:path';
 import {WebSocketServer} from 'ws';
 import {pickOwnedZcodeWorkspace,resolveZcodeWorkspaceCwd} from '../src/services/zcodeRuntime.ts';
 
-const repoRoot='C:\\TestWorkspaces\\Codex-mobile-control';
+const repoRoot='F:\\Code\\Codex-mobile-control';
 
 test('exact registration wins and returns the registered string form',()=>{
-  const runtimes=[{cwd:'C:/testworkspaces/CODEX-MOBILE-CONTROL'},{cwd:'D:\\other'}];
+  const runtimes=[{cwd:'F:/code/CODEX-MOBILE-CONTROL'},{cwd:'D:\\other'}];
   // Same directory with different slashes/case still routes, but the runtime's
   // registered string is what the CLI host compares, so it must come back.
-  assert.equal(pickOwnedZcodeWorkspace('C:\\TestWorkspaces\\Codex-mobile-control',runtimes),'C:/testworkspaces/CODEX-MOBILE-CONTROL');
+  assert.equal(pickOwnedZcodeWorkspace('F:\\Code\\Codex-mobile-control',runtimes),'F:/code/CODEX-MOBILE-CONTROL');
 });
 
 test('a nested launch subdirectory resolves to its owning runtime',()=>{
-  const runtimes=[{cwd:'C:\\TestWorkspaces\\Codex-mobile-control'},{cwd:'D:\\TestWorkspaces\\OtherProject'}];
-  assert.equal(pickOwnedZcodeWorkspace('C:\\TestWorkspaces\\Codex-mobile-control\\codex',runtimes),'C:\\TestWorkspaces\\Codex-mobile-control');
+  const runtimes=[{cwd:'F:\\Code\\Codex-mobile-control'},{cwd:'D:\\codex\\project\\2026-10-19\\nx300m-mod'}];
+  assert.equal(pickOwnedZcodeWorkspace('F:\\Code\\Codex-mobile-control\\codex',runtimes),'F:\\Code\\Codex-mobile-control');
   // Unrelated workspaces never claim a path they do not contain.
   assert.equal(pickOwnedZcodeWorkspace('E:\\elsewhere\\project',runtimes),undefined);
 });
 
 test('the longest containing runtime wins for nested registrations',()=>{
-  const runtimes=[{cwd:'F:\\Code'},{cwd:'C:\\TestWorkspaces\\Codex-mobile-control'}];
-  assert.equal(pickOwnedZcodeWorkspace('C:\\TestWorkspaces\\Codex-mobile-control\\codex',runtimes),'C:\\TestWorkspaces\\Codex-mobile-control');
+  const runtimes=[{cwd:'F:\\Code'},{cwd:'F:\\Code\\Codex-mobile-control'}];
+  assert.equal(pickOwnedZcodeWorkspace('F:\\Code\\Codex-mobile-control\\codex',runtimes),'F:\\Code\\Codex-mobile-control');
   assert.equal(pickOwnedZcodeWorkspace('F:\\Code',runtimes),'F:\\Code');
 });
 

@@ -4,6 +4,7 @@ import {fileURLToPath} from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import {locations, readJson, seed, sync, officialModels} from './catalog.mjs';
+import {appendLogSync} from './log-rotation.mjs';
 import {applyDesktop,restoreDesktop,desktopStatus} from './claude-desktop.mjs';
 const args = process.argv.slice(2);
 const command = args.shift() || 'status';
@@ -29,9 +30,8 @@ function watch() {
   fs.writeFileSync(lock, JSON.stringify({pid: process.pid, startedAt: new Date().toISOString()}), {flag: 'wx'});
   let timer, watcher, watchedIdentity, lastError;
   const log = (entry) => {
-    const file = path.join(l.local, 'events.jsonl');
-    if (fs.existsSync(file) && fs.statSync(file).size > 262144) fs.renameSync(file, file + '.previous');
-    fs.appendFileSync(file, JSON.stringify({at: new Date().toISOString(), ...entry}) + '\n');
+    // The watcher must survive an unwritable event log (locked file, disk).
+    try { appendLogSync(path.join(l.local, 'events.jsonl'), JSON.stringify({at: new Date().toISOString(), ...entry}) + '\n', 262144); } catch {}
   };
   const run = () => {
     try { const result = sync(home); if (result.status === 'restored') log(result); lastError = null; }

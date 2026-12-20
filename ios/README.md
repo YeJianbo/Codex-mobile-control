@@ -12,6 +12,8 @@
 
 需要 Xcode 26 或更新版本；部署目标为 iOS 17。Windows 环境不能执行 iOS SDK 编译或签名，当前没有 IPA，也未做 iPhone / iPad 真机检查。
 
+GitHub Actions 的 `ios` 作业使用 macOS 构建未签名的模拟器应用，检查 Swift 与 iOS SDK 的编译兼容性。真机交互按下方步骤验证。
+
 打开 `CodexControl.xcodeproj`，选择 `CodexControl` scheme。先运行模拟器构建：
 
 ```sh

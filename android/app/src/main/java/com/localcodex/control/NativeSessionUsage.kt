@@ -24,11 +24,15 @@ internal fun usageHarnessLabel(harness:String):String=when(harness){
     else->nativeAgentName(harness)
 }
 
+internal fun NativeState.contextCapacity():Long? =
+    usage?.optJSONObject("tokens")?.optLong("contextWindow")?.takeIf{it>0 && threadId.isNotBlank()}
+        ?: models.find{it.id==model && it.harness==harness}?.contextWindow
+
 @Composable internal fun NativeSessionOverview(state:NativeState,canCompact:Boolean,onCompact:()->Unit){
     val muted=MaterialTheme.colors.onSurface.copy(alpha=.65f)
     val tokens=state.usage?.optJSONObject("tokens")
     val used=tokens?.takeUnless{it.isNull("context")}?.optLong("context")?:tokens?.takeUnless{it.isNull("last")}?.optLong("last")
-    val capacity=tokens?.takeUnless{it.isNull("contextWindow")}?.optLong("contextWindow")?.takeIf{it>0}
+    val capacity=state.contextCapacity()
     val thread=state.threads.find{it.id==state.threadId}
     val compacting=remember(state.events,state.threadId){nativeCompactionRunning(state.events,state.threadId)}
     var details by rememberSaveable(state.threadId){mutableStateOf(false)}
@@ -39,14 +43,27 @@ internal fun usageHarnessLabel(harness:String):String=when(harness){
                 Row(verticalAlignment=Alignment.Bottom){
                     Text(if(used!=null&&capacity!=null)"${nativeContextCount(used)} / ${nativeContextCount(capacity)}"
                         else if(used!=null)"${nativeContextCount(used)}"
+                        else if(capacity!=null)"— / ${nativeContextCount(capacity)}"
                         else if(state.usageLoading)"正在读取…" else "暂无记录",fontSize=22.sp,fontWeight=FontWeight.SemiBold)
-                    if(used!=null)Text(" Token",Modifier.padding(start=4.dp,bottom=3.dp),fontSize=11.sp,color=muted)
+                    if(used!=null||capacity!=null)Text(" Token",Modifier.padding(start=4.dp,bottom=3.dp),fontSize=11.sp,color=muted)
                 }
             }
             if(nativeCompactAvailable(state.harness,state.backends))IconButton(onClick=onCompact,enabled=canCompact&&!compacting){Icon(painterResource(R.drawable.ic_lucide_minimize_2),"压缩上下文",Modifier.size(19.dp),tint=muted)}
         }
         if(compacting)StatusPulseText("正在压缩上下文",true,Modifier.testTag("sessionCompactionRunning"))
         if(used!=null&&capacity!=null)LinearProgressIndicator((used.toDouble()/capacity).toFloat().coerceIn(0f,1f),Modifier.fillMaxWidth().height(5.dp),color=MaterialTheme.colors.primary,backgroundColor=muted.copy(alpha=.1f))
+        // AGY 桌面上下文拆分；缺失项不显示，0 照常显示。
+        val contextBreakdown=tokens?.optJSONObject("contextBreakdown")
+        val split=contextBreakdown?.let{breakdown->
+            listOf("instructionsAndTools" to "指令和工具","conversation" to "对话","free" to "剩余")
+                .mapNotNull{(key,label)->if(breakdown.has(key)&&!breakdown.isNull(key))Triple(key,label,breakdown.optLong(key)) else null}
+        }.orEmpty()
+        if(split.isNotEmpty())FlowRow(Modifier.fillMaxWidth().testTag("sessionContextBreakdown"),horizontalArrangement=Arrangement.spacedBy(16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+            split.forEach{(key,label,value)->Column(verticalArrangement=Arrangement.spacedBy(2.dp)){
+                Text(nativeContextCount(value),Modifier.testTag("contextBreakdown:$key"),fontSize=14.sp,fontWeight=FontWeight.Medium)
+                Text(label,fontSize=10.sp,color=muted,maxLines=1)
+            }}
+        }
         if(tokens?.optString("contextState")=="awaiting_usage")Text("压缩后统计待更新",fontSize=12.sp,color=muted)
         if(state.usageError.isNotBlank())Text(state.usageError,fontSize=12.sp,color=MaterialTheme.colors.error)
         Divider(color=muted.copy(alpha=.12f))
@@ -99,7 +116,10 @@ internal fun nativeSessionCacheHit(tokens:JSONObject?):String{
                 }
             }
             if((subagents?.optInt("count")?:0)>0){
-                listOf("主会话" to tokens.optJSONObject("self"),"子代理（${subagents?.optInt("count")}）" to subagents).forEach{(label,usage)->
+                val deleted = subagents?.optJSONObject("deleted")
+                listOfNotNull("主会话" to tokens.optJSONObject("self"),"子代理（${subagents?.optInt("count")}）" to subagents,
+                    deleted?.let { "其中已删除子代理（${it.optInt("count")}）" to it }
+                ).forEach{(label,usage)->
                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
                         Text(label,Modifier.weight(1f),fontSize=11.sp,color=muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                         Text(if(usage==null||usage.isNull("total"))"—" else nativeTokenCount(usage.optLong("total")),fontSize=12.sp,fontWeight=FontWeight.Medium)

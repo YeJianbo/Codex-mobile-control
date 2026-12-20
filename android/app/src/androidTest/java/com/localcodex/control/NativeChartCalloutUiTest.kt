@@ -40,11 +40,16 @@ class NativeChartCalloutUiTest {
             modelSeries=listOf(100L,20L,100L).mapIndexed{day,total->
                 ConsoleModelPoint("2025-01-0${day+1}","","模型 A",total,1)
             })
-        ui.setContent{MaterialTheme{Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())){
-            Spacer(Modifier.height(180.dp))
-            ConsoleModelTrend(data)
-            Spacer(Modifier.height(1000.dp))
-        }}}
+        ui.setContent{MaterialTheme{
+            val backdrop=rememberNativeGlassBackdrop(NativeGlassMode.LIQUID)
+            CompositionLocalProvider(LocalNativeGlassMode provides NativeGlassMode.LIQUID,LocalNativeGlassBackdrop provides backdrop){
+                Column(Modifier.width(320.dp).nativeGlassSource(backdrop).verticalScroll(rememberScrollState())){
+                    Spacer(Modifier.height(180.dp))
+                    ConsoleModelTrend(data)
+                    Spacer(Modifier.height(1000.dp))
+                }
+            }
+        }}
         val chart=ui.onNodeWithTag("consoleDailyChart")
         val initial=chart.fetchSemanticsNode().boundsInWindow
         val density=ui.activity.resources.displayMetrics.density
@@ -173,16 +178,19 @@ class NativeChartCalloutUiTest {
         ui.runOnIdle{assertEquals("Release must clear selection once",1,releases.get())}
     }
 
-    @Test fun quotaDragUsesHorizontalTimeAndKeepsTheInitiallySelectedCurve(){
+    @Test fun quotaDragShowsBothWindowValuesAtTheSelectedTime(){
         val points=listOf(QuotaPoint(2000,300,90f),QuotaPoint(4000,300,10f),QuotaPoint(6000,300,95f),
             QuotaPoint(2000,10080,30f),QuotaPoint(4000,10080,30f),QuotaPoint(6000,10080,30f))
         ui.setContent{MaterialTheme{Column(Modifier.fillMaxWidth().padding(top=160.dp)){QuotaTrendChart(points,0,10000,1)}}}
         val chart=ui.onNodeWithTag("quota-trend")
         chart.performTouchInput{down(Offset(width*.2f,height*.05f));advanceEventTime(200)}
         ui.waitUntil(2000){ui.onAllNodesWithTag("quotaSelection").fetchSemanticsNodes().isNotEmpty()}
-        ui.onNodeWithText("5h 额度 · 剩余 90%").assertIsDisplayed()
+        val inCallout=hasAnyAncestor(hasTestTag("quotaSelection"))
+        ui.onNode(inCallout and hasText("90%")).assertIsDisplayed()
+        ui.onNode(inCallout and hasText("30%")).assertIsDisplayed()
         chart.performTouchInput{moveTo(Offset(width*.6f,height*.95f))}
-        ui.onNodeWithText("5h 额度 · 剩余 95%").assertIsDisplayed()
+        ui.onNode(inCallout and hasText("95%")).assertIsDisplayed()
+        ui.onNode(inCallout and hasText("30%")).assertIsDisplayed()
         chart.performTouchInput{up()}
         ui.onNodeWithTag("quotaSelection").assertDoesNotExist()
     }

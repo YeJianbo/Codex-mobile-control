@@ -15,11 +15,11 @@ const fixture=new URL('data:text/javascript,'+encodeURIComponent(`
 test('colliding conversation IDs use separate workers; each conversation keeps FIFO and deduplication',async()=>{
   const pool=new HistoryWorkerPool(fixture);
   try{
-    const a=pool.call('read',['018f0000-0001-7001-8000-000000000001',50]);
-    assert.equal(pool.call('read',['018f0000-0001-7001-8000-000000000001',50]),a);
+    const a=pool.call('read',['01a07e7c-8f28-7a53-9825-0152b461a685',50]);
+    assert.equal(pool.call('read',['01a07e7c-8f28-7a53-9825-0152b461a685',50]),a);
     const b=pool.call('read',['01a12105-00df-7010-9297-94ba8763cf31',0]);
-    const invalidate=pool.call('invalidate',['018f0000-0001-7001-8000-000000000001']);
-    const after=pool.call('read',['018f0000-0001-7001-8000-000000000001',0]);
+    const invalidate=pool.call('invalidate',['01a07e7c-8f28-7a53-9825-0152b461a685']);
+    const after=pool.call('read',['01a07e7c-8f28-7a53-9825-0152b461a685',0]);
     const [first,other,cleared,last]=await Promise.all([a,b,invalidate,after]);
     assert.notEqual(first.threadId,other.threadId);
     assert.equal(first.threadId,cleared.threadId);assert.equal(first.threadId,last.threadId);
@@ -233,4 +233,40 @@ test('closing the pool cancels a pending idle reclaim timer',async()=>{
   await delay(80);
   assert.equal(pool.status().reclaimed,0);
   assert.equal(pool.status().residentWorkers,0);
+});
+
+test('a read that waited out the queue budget is rejected instead of running stale work',async()=>{
+  const pool=new HistoryWorkerPool(fixture,1,{maxQueueWaitMs:60});
+  try{
+    const first=pool.call('read',['a',140]);
+    const stale=pool.call('read',['b',0]);
+    const expired=assert.rejects(stale,/历史读取超时/);
+    await first;await expired;
+    const fresh=await pool.call('read',['c',0]);
+    assert.equal(fresh.order,2,'the expired read never reached the worker');
+    assert.equal(pool.status().timeouts,1);
+    assert.equal(pool.status().lanes[0].queued,0);
+  }finally{await pool.close();}
+});
+
+test('an invalidation queued past the queue budget still runs',async()=>{
+  const pool=new HistoryWorkerPool(fixture,1,{maxQueueWaitMs:60});
+  try{
+    const first=pool.call('read',['a',140]);
+    const cleared=pool.call('invalidateCodexHistory',['a',0]);
+    const [start,end]=await Promise.all([first,cleared]);
+    assert.equal(start.order,1);assert.equal(end.order,2);
+    assert.equal(end.threadId,start.threadId);
+    assert.equal(pool.status().timeouts,0);
+  }finally{await pool.close();}
+});
+
+test('a saturated lane still rejects new work instead of dropping queued reads',async()=>{
+  const pool=new HistoryWorkerPool(fixture,1);
+  try{
+    const first=pool.call('read',['run',50]);
+    const fillers=Array.from({length:64},(_,index)=>pool.call('read',[`f${index}`,5],'background'));
+    await assert.rejects(pool.call('read',['mine',5]),/历史读取请求较多/);
+    await Promise.all([first,...fillers]);
+  }finally{await pool.close();}
 });

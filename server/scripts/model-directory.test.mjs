@@ -39,7 +39,7 @@ test('a slow Harness cannot block the Codex picker; later polls include the comp
   };
   const agents=new AgentSessions({}, {publish(){}},undefined,discover,undefined,async()=>({command:'fixture-agy',source:'fixture'}));
   const codex={request:async()=>({data:[{model:'gpt-6.1-sol',displayName:'Sol',supportedReasoningEfforts:[]}]})};
-  const app=Fastify();registerModelDirectory(app,codex,agents,undefined);
+  const app=Fastify();registerModelDirectory(app,codex,agents);
   try{
     const started=performance.now();
     const first=(await app.inject('/api/models?agents=all&partial=1')).json();
@@ -65,7 +65,7 @@ test('AGY desktop directory stays selectable with CLI offline and keeps both mod
  const desktop={model:'antigravity::desktop/gemini-4-argon',displayName:'Argon',supportedReasoningEfforts:[]};
  const backends=[{agent:'antigravity',installed:true,available:false,reason:'CLI login expired'}];
  const agents={models:async()=>[cli],backends:async()=>backends,pickerCatalog:async()=>({models:[cli,desktop],backends,pending:[]})};
- const codex={request:async()=>({data:[]})},app=Fastify();registerModelDirectory(app,codex,agents,undefined);
+ const codex={request:async()=>({data:[]})},app=Fastify();registerModelDirectory(app,codex,agents);
  try{
   for(const suffix of ['', '&partial=1']){
    const response=await app.inject('/api/models?agents=all'+suffix);assert.equal(response.statusCode,200);

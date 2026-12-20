@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import type {FastifyInstance} from 'fastify';
 import {appHome} from './paths.js';
 import type {UploadStorage} from './uploadStorage.js';
+import { replyDirectReadPermit } from "../routes/auth.js";
 export type ImageAttachment={id:string;name:string};
 export type DesktopMediaInput={mimeType:string;inlineData:string;uri?:string;displayName?:string};
 const types:Record<string,string>={png:'image/png',jpg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
@@ -71,6 +72,18 @@ export async function codexImageInputs(images:ImageAttachment[]=[]) {
     return {type:'localImage' as const,path:file};
   }));
 }
+async function rejectUploadLink(target:string,directory:boolean,message:string){
+  const stat=await fs.lstat(target).catch(()=>null);
+  if(!stat)return;
+  if(stat.isSymbolicLink()||(directory?!stat.isDirectory():!stat.isFile()))throw new Error(message);
+}
+async function assertReadableImageUpload(id:string){
+  const message="无效的图片附件";
+  if(!/^[a-f\d-]{36}\.(png|jpg|gif|webp)$/.test(id))throw new Error(message);
+  const uploads=path.join(appHome(),"uploads");
+  await rejectUploadLink(uploads,true,message);
+  await rejectUploadLink(imagePath(id),false,message);
+}
 export function registerImageUploads(app:FastifyInstance,storage?:UploadStorage) {
   app.post('/api/uploads/images',{bodyLimit:8*1024*1024},async request=>{
     const body=request.body as {dataUrl?:string;name?:string};
@@ -88,11 +101,13 @@ export function registerImageUploads(app:FastifyInstance,storage?:UploadStorage)
     await fs.mkdir(path.dirname(imagePath(id)),{recursive:true});await fs.writeFile(imagePath(id),data);
     const result={id,name:String(body.name||'图片').slice(0,160)};
     await fs.writeFile(imagePath(id)+'.json',JSON.stringify(result));
-    storage?.pin(request.headers['x-upload-owner'],{kind:'image',id});
+    await storage?.pin(request.headers['x-upload-owner'],{kind:'image',id});
     return result;
   });
   app.get('/api/uploads/images/:id',async(request,reply)=>{
+    if(replyDirectReadPermit(request,reply))return;
     const id=(request.params as {id:string}).id;
+    await assertReadableImageUpload(id);
     const bytes=await fs.readFile(imagePath(id));
     return reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff').type(types[id.split('.').pop()!]).send(bytes);
   });

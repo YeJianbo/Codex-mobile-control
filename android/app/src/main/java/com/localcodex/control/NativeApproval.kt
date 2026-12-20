@@ -2,6 +2,17 @@ package com.localcodex.control
 
 import org.json.JSONObject
 
+internal fun nativeParentQuestion(event:ChatEvent):Boolean {
+    if(event.approvalType!="question"||!event.detail.contains("[ask_parent] "))return false
+    return runCatching {
+        val detail=JSONObject(event.detail)
+        if(detail.optString("audience")!="parent"&&event.title!="子代理任务 · 需要你的回答")return false
+        val rows=detail.getJSONArray("questions")
+        val q=rows.getJSONObject(0)
+        rows.length()==1&&!q.optBoolean("isSecret")&&!q.optBoolean("is_secret")&&q.optString("question").startsWith("[ask_parent] ")
+    }.getOrDefault(false)
+}
+
 internal fun nativeApprovalDetail(detail:String):String {
     val data=runCatching{JSONObject(detail)}.getOrNull()?:return detail
     if(!data.has("mcpElicitation"))return detail
@@ -30,6 +41,9 @@ internal fun nativeResolvedMcpMirrors(rows:List<JSONObject>,threadId:String):Map
 }
 
 internal fun nativeApprovalKey(threadId:String,id:String)=threadId+"\u0000"+id
+
+internal fun nativeQuestionKey(address:String,certificate:String,threadId:String,id:String)=
+    org.json.JSONArray(listOf(address.trimEnd('/'),certificate.lowercase(),threadId,id)).toString()
 internal fun nativeAnsweredApproval(event:ChatEvent):String? = event.questionReplyId.takeIf{event.type=="user.message"&&it.isNotBlank()}?.let{if(it.startsWith("desktop-question:")||it.startsWith("question-")||it.startsWith("agent-question-"))it else "desktop-question:$it"}
 internal fun nativeApprovalResult(value:String)=when(value){
     "accept","accepted"->"accepted"

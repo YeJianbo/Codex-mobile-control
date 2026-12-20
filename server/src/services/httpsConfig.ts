@@ -52,18 +52,6 @@ export async function updateHttpsConfig(
   };
 }
 
-export async function httpsListenOptions(config: ServerConfig): Promise<{ key: string; cert: string } | undefined> {
-  if (!config.https?.enabled) {
-    return undefined;
-  }
-  const certPath = config.https.certPath ?? defaultCertPath();
-  const keyPath = config.https.keyPath ?? defaultKeyPath();
-  return {
-    key: await fs.readFile(keyPath, "utf8"),
-    cert: await fs.readFile(certPath, "utf8"),
-  };
-}
-
 function defaultCertPath(): string {
   return path.join(appHome(), "certs", "gateway-cert.pem");
 }

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {ZcodeSubagents} from '../src/services/zcodeSubagents.ts';
 import {zcodeNativeSessions} from '../src/services/zcodeNativeSessions.ts';
-import {readZcodeSessionTokens,registerZcodeModelWindows,zcodeSessionTokens} from '../src/services/zcodeUsage.ts';
+import {readZcodeSessionTokensAsync,registerZcodeModelWindows,zcodeSessionTokensAsync} from '../src/services/zcodeUsage.ts';
 import {AgentSessions} from '../src/services/agentSessions.ts';
 
 test('stop cancels only the selected native subagent; legacy runtimes are never resumed',async t=>{
@@ -41,16 +41,17 @@ test('context is the last request rather than summed tokens, and compaction clea
   const insert=db.prepare('INSERT INTO model_usage VALUES(?,?,?,?,?,?,?,?,?,?)');
   insert.run('a','s','account','GLM-5.3',100,10,5,80,10,15);insert.run('b','s','account','GLM-5.3',200,20,10,160,20,25);
   registerZcodeModelWindows([{ref:{providerId:'account',modelId:'GLM-5.3'},contextWindow:1000000}]);
-  const tokens=readZcodeSessionTokens('s',{context:999,last:330});
+  const tokens=await readZcodeSessionTokensAsync('s',{context:999,last:330});
   assert.equal(tokens.total,330);assert.equal(tokens.input,300);assert.equal(tokens.cached,240);assert.equal(tokens.output,30);assert.equal(tokens.reasoning,15);
   assert.equal(tokens.context,220);assert.equal(tokens.contextWindow,1000000);assert.equal(tokens.last,220);
-  const live=zcodeSessionTokens({input_tokens:200,output_tokens:30,cache_read_input_tokens:0,total_tokens:230,context_used:225},tokens,'s');
+  const live=await zcodeSessionTokensAsync({input_tokens:200,output_tokens:30,cache_read_input_tokens:0,total_tokens:230,context_used:225},tokens,'s');
   assert.equal(live.input,300);assert.equal(live.cached,240);assert.equal(live.total,330);assert.equal(live.last,220);assert.equal(live.context,225);
-  const detail=await AgentSessions.prototype.usage.call({store:{threads:[],readAgentMeta:()=>({session:'s',tokens:{input:200,cached:0,output:30,total:230,last:230}})}},'zcode-s','zcode');
+  const meta={session:'s',tokens:{input:200,cached:0,output:30,total:230,last:230}};
+  const detail=await AgentSessions.prototype.usage.call({store:{threads:[],readAgentMeta:()=>meta,readUsageMeta:async()=>meta}},'zcode-s','zcode');
   assert.equal(detail.tokens.input,300);assert.equal(detail.tokens.cached,240);assert.equal(detail.tokens.total,330);assert.equal(detail.tokens.last,220);
   insert.run('failed','s','account','GLM-5.3',0,0,0,0,26,27);
-  assert.equal(readZcodeSessionTokens('s').last,220,'an unmetered failure must not replace the latest measured request');
+  assert.equal((await readZcodeSessionTokensAsync('s')).last,220,'an unmetered failure must not replace the latest measured request');
   db.prepare('INSERT INTO message VALUES(?,?,?)').run('s',30,JSON.stringify({semantics:{kind:'compact_summary'}}));
-  const compacted=readZcodeSessionTokens('s',{context:220,last:330});
+  const compacted=await readZcodeSessionTokensAsync('s',{context:220,last:330});
   assert.equal(compacted.context,null);assert.equal(compacted.last,220);assert.equal(compacted.contextState,'awaiting_usage');assert.equal(compacted.total,330);
 });

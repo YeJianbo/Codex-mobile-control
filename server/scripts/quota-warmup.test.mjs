@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {QuotaWarmup,sendQuotaWarmup} from '../../components/local-console/src/quota-warmup.mjs';
+import {SourceWarmup} from '../../components/local-console/src/quota-warmup-sources.mjs';
 import {UsageService} from '../../components/local-console/src/usage.mjs';
 
 function fixture(t){
@@ -149,6 +150,203 @@ test('invalid plan/model never partially saves; older clients retain the new fie
   assert.throws(()=>f.service.configure({enabled:true,fiveHourSchedule:{...plan,times:['25:00']}}),/有效/);
   assert.throws(()=>f.service.configure({enabled:true,model:'relay::gpt-6-astra'}),/官方/);assert.equal(f.service.state().enabled,false);
   f.service.configure({enabled:false,windows:['weekly']});assert.deepEqual(f.service.state().fiveHourSchedule,plan);assert.equal(f.service.state().model,'gpt-6-astra');
+});
+
+function agyFixture(t,{account='acct-a',at='2026-10-22T07:00:00Z'}={}){
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'quota-warmup-agy-'));
+  t.after(()=>{if(path.dirname(path.resolve(dir))!==path.resolve(os.tmpdir()))throw Error('Unexpected fixture directory');fs.rmSync(dir,{recursive:true,force:true});});
+  let points=[],sends=0,idle=true,time=Date.parse(at),currentAccount=account,accountHook=null;
+  const history={history:async({accountId})=>({points:points.filter(point=>!accountId||point.accountId===accountId)})};
+  const make=()=>new SourceWarmup({sourceId:'agy',directory:dir,history,idle:async()=>idle,send:async()=>{sends++;},defaultModel:'Gemini Helium (Low)',now:()=>time,timedWindows:true,accountId:async()=>{if(accountHook)await accountHook();return currentAccount;}});
+  const warmup=make();t.after(()=>warmup.stop());
+  // Real quotaOverview.history AGY shape: only key/poolId/label/remainingPercent/resetsAt.
+  const win=(poolId,window,remainingPercent,resetsAt)=>({key:`${poolId}:${window}`,label:'Gemini Models',poolId,remainingPercent,resetsAt});
+  const pt=(when,accountId,windows)=>({sourceId:'agy',accountId,at:new Date(when).toISOString(),windows});
+  return {warmup,win,pt,restart:()=>{const next=make();t.after(()=>next.stop());return next;},set points(v){points=v;},set idle(v){idle=v;},set account(v){currentAccount=v;},set accountHook(v){accountHook=v;},at(ms){time=ms;},get sends(){return sends;}};
+}
+
+test('AGY legacy config keeps dual-window reset logic and does not replay after restart',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true});
+  assert.deepEqual(f.warmup.state().windows,['fiveHour','weekly']);
+  const base=[f.win('gemini-5h','5h',10,'2026-10-22T09:00:00Z'),f.win('gemini-weekly','weekly',20,'2026-10-28T09:00:00Z')];
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',base)];await f.warmup.tick();assert.equal(f.sends,0);
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[f.win('gemini-5h','5h',100,'2026-10-22T14:00:00Z'),base[1]])];
+  await f.warmup.tick();assert.equal(f.sends,1);
+  await f.warmup.tick();assert.equal(f.sends,1);
+  const restarted=f.restart();await restarted.tick();assert.equal(f.sends,1,'restart does not replay the same reset');
+});
+
+test('AGY closed windows cannot trigger; open window reset still works',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['weekly']});
+  const base=[f.win('gemini-5h','5h',10,'2026-10-22T09:00:00Z'),f.win('gemini-weekly','weekly',20,'2026-10-28T09:00:00Z')];
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',base)];await f.warmup.tick();
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[f.win('gemini-5h','5h',100,'2026-10-22T14:00:00Z'),base[1]])];
+  await f.warmup.tick();assert.equal(f.sends,0,'closed fiveHour reset is ignored');
+  f.points=[f.pt('2026-10-22T07:10:00Z','acct-a',[f.win('gemini-5h','5h',100,'2026-10-22T14:00:00Z'),f.win('gemini-weekly','weekly',100,'2026-11-04T09:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,1,'selected weekly reset triggers');
+});
+
+test('AGY untimed fiveHour uses reset detection and ignores closed weekly',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['fiveHour']});
+  assert.equal(f.warmup.state().fiveHourSchedule.enabled,false);
+  const base=[f.win('gemini-5h','5h',10,'2026-10-22T09:00:00Z'),f.win('gemini-weekly','weekly',20,'2026-10-28T09:00:00Z')];
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',base)];await f.warmup.tick();
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[base[0],f.win('gemini-weekly','weekly',100,'2026-11-04T09:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,0,'closed weekly reset is ignored');
+  f.points=[f.pt('2026-10-22T07:10:00Z','acct-a',[f.win('gemini-5h','5h',100,'2026-10-22T14:00:00Z'),f.win('gemini-weekly','weekly',100,'2026-11-04T09:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,1);
+});
+
+test('AGY timed fiveHour sends once per slot, covers naturally-opened windows, survives restart',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['fiveHour','weekly'],fiveHourSchedule:{enabled:true,times:['08:00'],timeZone:'UTC'}});
+  const five=(remaining,resetsAt)=>f.win('gemini-5h','5h',remaining,resetsAt);
+  const weekly=f.win('gemini-weekly','weekly',50,'2026-10-28T09:00:00Z');
+  f.at(Date.parse('2026-10-22T07:59:00Z'));f.points=[f.pt('2026-10-22T07:59:00Z','acct-a',[five(100,'2026-10-22T09:00:00Z'),weekly])];
+  await f.warmup.tick();assert.equal(f.sends,0,'no slot due yet');
+  f.at(Date.parse('2026-10-22T08:00:00Z'));await f.warmup.tick();assert.equal(f.sends,1);
+  await f.warmup.tick();assert.equal(f.sends,1,'same slot is not resent');
+  const restarted=f.restart();await restarted.tick();assert.equal(f.sends,1,'restart does not replay the slot');
+  f.at(Date.parse('2026-10-23T08:05:00Z'));f.points=[f.pt('2026-10-23T08:05:00Z','acct-a',[five(90,'2026-10-23T13:00:00Z'),weekly])];
+  await restarted.tick();assert.equal(f.sends,1,'naturally opened window covers the slot');
+  assert.equal(restarted.state().lastAttempt.state,'covered');
+  f.at(Date.parse('2026-10-24T08:00:00Z'));f.points=[f.pt('2026-10-24T08:00:00Z','acct-a',[five(100,'2026-10-24T10:00:00Z'),weekly])];
+  await restarted.tick();assert.equal(f.sends,2,'next day slot sends again');
+});
+
+test('AGY timed slot and weekly reset in the same tick share one send',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['fiveHour','weekly'],fiveHourSchedule:{enabled:true,times:['08:00'],timeZone:'UTC'}});
+  const five=(remaining,resetsAt)=>f.win('gemini-5h','5h',remaining,resetsAt);
+  f.at(Date.parse('2026-10-22T07:00:00Z'));
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',[five(100,'2026-10-22T09:00:00Z'),f.win('gemini-weekly','weekly',20,'2026-10-28T09:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,0);
+  f.at(Date.parse('2026-10-22T08:00:00Z'));
+  f.points=[f.pt('2026-10-22T08:00:00Z','acct-a',[five(100,'2026-10-22T09:00:00Z'),f.win('gemini-weekly','weekly',100,'2026-11-04T09:00:00Z')])];
+  await Promise.all([f.warmup.tick(),f.warmup.tick(),f.warmup.tick()]);
+  assert.equal(f.sends,1);
+  assert.deepEqual(new Set(f.warmup.state().lastAttempt.windows),new Set(['fiveHour','weekly']));
+});
+
+test('AGY account ownership isolates resets and account switch during admission aborts',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['weekly']});
+  const weekly=(remaining,resetsAt)=>f.win('gemini-weekly','weekly',remaining,resetsAt);
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z')]),f.pt('2026-10-22T07:00:00Z','acct-b',[weekly(20,'2026-10-28T09:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,0);
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z')]),f.pt('2026-10-22T07:05:00Z','acct-b',[weekly(100,'2026-11-04T09:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,0,'another account reset must not trigger');
+  f.points=[f.pt('2026-10-22T07:10:00Z','acct-a',[weekly(100,'2026-11-04T09:00:00Z')]),f.pt('2026-10-22T07:10:00Z','acct-b',[weekly(100,'2026-11-04T09:00:00Z')])];
+  const originalIdle=f.warmup.idle;f.warmup.idle=async()=>{f.account='acct-b';return true;};
+  await f.warmup.tick();assert.equal(f.sends,0,'account change during admission aborts');
+  f.warmup.idle=originalIdle;f.account='acct-a';await f.warmup.tick();assert.equal(f.sends,1);
+});
+
+test('AGY configure validates windows and schedule without partial saves',async t=>{
+  const f=agyFixture(t);const plan={enabled:true,times:['08:00'],timeZone:'UTC'};
+  f.warmup.configure({enabled:true,windows:['fiveHour'],fiveHourSchedule:plan});
+  assert.throws(()=>f.warmup.configure({enabled:false,windows:['daily']}),/窗口/);
+  assert.throws(()=>f.warmup.configure({enabled:false,windows:[]}),/窗口/);
+  assert.throws(()=>f.warmup.configure({enabled:false,fiveHourSchedule:{...plan,times:['25:00']}}),/有效/);
+  assert.equal(f.warmup.state().enabled,true);
+  assert.deepEqual(f.warmup.state().windows,['fiveHour']);
+  assert.deepEqual(f.warmup.state().fiveHourSchedule,plan);
+  f.warmup.configure({enabled:false});
+  assert.deepEqual(f.warmup.state().windows,['fiveHour'],'older clients retain window selection');
+  assert.deepEqual(f.warmup.state().fiveHourSchedule,plan,'older clients retain the plan');
+});
+
+test('OpenCode warmup keeps legacy reset-only behavior',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'quota-warmup-oc-'));
+  t.after(()=>{if(path.dirname(path.resolve(dir))!==path.resolve(os.tmpdir()))throw Error('Unexpected fixture directory');fs.rmSync(dir,{recursive:true,force:true});});
+  let points=[],sends=0;
+  const warmup=new SourceWarmup({sourceId:'opencode',directory:dir,history:{history:async()=>({points})},idle:async()=>true,send:async()=>{sends++;},defaultModel:'deepseek-v4.1-flash'});
+  t.after(()=>warmup.stop());
+  warmup.configure({enabled:true});
+  assert.equal(warmup.state().windows,undefined);
+  const pt=(remainingPercent)=>({sourceId:'opencode',at:new Date(Date.now()).toISOString(),windows:[{key:'go',label:'Go',remainingPercent,resetsAt:null}]});
+  points=[pt(10)];await warmup.tick();assert.equal(sends,0);
+  points=[pt(100)];await warmup.tick();assert.equal(sends,1);
+  await warmup.tick();assert.equal(sends,1);
+});
+
+test('AGY unknown account skips the round entirely until identity appears',async t=>{
+  const f=agyFixture(t,{account:null});f.warmup.configure({enabled:true,windows:['weekly']});
+  const weekly=(remaining,resetsAt)=>f.win('gemini-weekly','weekly',remaining,resetsAt);
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,0,'unidentified account never triggers');
+  f.account='acct-a';await f.warmup.tick();assert.equal(f.sends,0,'first identified read only baselines');
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[weekly(100,'2026-11-04T09:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,1);
+});
+
+test('AGY settings changed while waiting for idle abort this round',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['weekly']});
+  const weekly=(remaining,resetsAt)=>f.win('gemini-weekly','weekly',remaining,resetsAt);
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z')])];
+  await f.warmup.tick();
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[weekly(100,'2026-11-04T09:00:00Z')])];
+  const originalIdle=f.warmup.idle;f.warmup.idle=async()=>{f.warmup.configure({windows:['fiveHour']});return true;};
+  await f.warmup.tick();assert.equal(f.sends,0,'window selection changed during admission');
+  f.warmup.idle=originalIdle;await f.warmup.tick();assert.equal(f.sends,0,'weekly stays closed under the new selection');
+});
+
+test('AGY failed readings and non-Gemini pools never trigger in configured mode',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['weekly']});
+  const weekly=(remaining,resetsAt)=>f.win('gemini-weekly','weekly',remaining,resetsAt);
+  const stale={...f.pt('2026-10-22T07:00:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z')]),status:'stale'};
+  f.points=[stale];await f.warmup.tick();assert.equal(f.sends,0,'stale failed readings are excluded');
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z')])];await f.warmup.tick();assert.equal(f.sends,0);
+  const other={key:'3p-5h:5h',label:'Claude and GPT models',poolId:'3p-5h',remainingPercent:100,resetsAt:'2026-10-22T14:00:00Z'};
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z'),other])];
+  await f.warmup.tick();assert.equal(f.sends,0,'non-Gemini pool reset is excluded');
+  f.points=[f.pt('2026-10-22T07:10:00Z','acct-a',[weekly(100,'2026-11-04T09:00:00Z'),other])];
+  await f.warmup.tick();assert.equal(f.sends,1,'Gemini weekly reset still triggers');
+});
+
+test('AGY schedule-only config defaults to Gemini dual windows and excludes other pools',async t=>{
+  const f=agyFixture(t);
+  f.warmup.configure({enabled:true,fiveHourSchedule:{enabled:false,times:['08:00'],timeZone:'UTC'}});
+  assert.deepEqual(f.warmup.state().windows,['fiveHour','weekly'],'absent windows defaults to both');
+  const weekly=(remaining,resetsAt)=>f.win('gemini-weekly','weekly',remaining,resetsAt);
+  const other=(remaining,resetsAt)=>({key:'3p-5h:5h',label:'Claude and GPT models',poolId:'3p-5h',remainingPercent:remaining,resetsAt});
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z'),other(10,'2026-10-22T09:00:00Z')])];
+  await f.warmup.tick();
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z'),other(100,'2026-10-22T14:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,0,'non-Gemini pool reset does not trigger under default windows');
+  f.points=[f.pt('2026-10-22T07:10:00Z','acct-a',[weekly(100,'2026-11-04T09:00:00Z'),other(100,'2026-10-22T14:00:00Z')])];
+  await f.warmup.tick();assert.equal(f.sends,1,'Gemini weekly reset still triggers under defaults');
+});
+
+test('AGY fiveHour backlog from before timed mode is cleared, not sent off-slot',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['fiveHour','weekly']});
+  const five=(remaining,resetsAt)=>f.win('gemini-5h','5h',remaining,resetsAt);
+  const weekly=f.win('gemini-weekly','weekly',50,'2026-10-28T09:00:00Z');
+  f.at(Date.parse('2026-10-22T07:00:00Z'));
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',[five(10,'2026-10-22T09:00:00Z'),weekly])];await f.warmup.tick();
+  f.idle=false;f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[five(100,'2026-10-22T14:00:00Z'),weekly])];
+  await f.warmup.tick();assert.equal(f.sends,0,'busy postpones the reset');
+  f.warmup.configure({fiveHourSchedule:{enabled:true,times:['08:00'],timeZone:'UTC'}});f.idle=true;
+  f.at(Date.parse('2026-10-22T07:30:00Z'));await f.warmup.tick();assert.equal(f.sends,0,'backlog cleared instead of sending off-slot');
+  f.at(Date.parse('2026-10-22T08:00:00Z'));await f.warmup.tick();assert.equal(f.sends,1,'timed slot sends');
+});
+
+test('AGY nextFiveHourAt only appears when enabled, fiveHour selected and timed on',async t=>{
+  const f=agyFixture(t);
+  assert.equal(f.warmup.state().nextFiveHourAt,null);
+  f.warmup.configure({enabled:true,windows:['fiveHour'],fiveHourSchedule:{enabled:true,times:['08:00'],timeZone:'UTC'}});
+  assert.equal(typeof f.warmup.state().nextFiveHourAt,'number');
+  f.warmup.configure({windows:['weekly']});assert.equal(f.warmup.state().nextFiveHourAt,null);
+  f.warmup.configure({windows:['fiveHour'],fiveHourSchedule:{enabled:false,times:['08:00'],timeZone:'UTC'}});
+  assert.equal(f.warmup.state().nextFiveHourAt,null);
+  f.warmup.configure({enabled:false});assert.equal(f.warmup.state().nextFiveHourAt,null);
+});
+
+test('AGY config change during post-idle account recheck aborts the round',async t=>{
+  const f=agyFixture(t);f.warmup.configure({enabled:true,windows:['weekly']});
+  const weekly=(remaining,resetsAt)=>f.win('gemini-weekly','weekly',remaining,resetsAt);
+  f.points=[f.pt('2026-10-22T07:00:00Z','acct-a',[weekly(20,'2026-10-28T09:00:00Z')])];await f.warmup.tick();
+  f.points=[f.pt('2026-10-22T07:05:00Z','acct-a',[weekly(100,'2026-11-04T09:00:00Z')])];
+  let calls=0;f.accountHook=async()=>{if(++calls===2)f.warmup.configure({windows:['fiveHour']});};
+  await f.warmup.tick();assert.equal(f.sends,0,'revision checked after the await catches the change');
+  f.accountHook=null;await f.warmup.tick();assert.equal(f.sends,0,'weekly closed under new selection next round too');
 });
 
 test('selected model is used exactly, recorded and never silently replaced',async()=>{

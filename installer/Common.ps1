@@ -34,3 +34,23 @@ function Get-OwnedProcesses($installation) {
     $paths=@((Join-Path $root 'installer\guard.mjs'),(Join-Path $root 'src\supervisor.mjs'),(Join-Path $root 'src\server.mjs'),(Join-Path $root 'src\relay-server.mjs'),(Join-Path $root 'gateway\dist\index.js'),(Join-Path $root 'gateway\scripts\public-entry.mjs'))
     @(Get-CimInstance Win32_Process -Filter "name = 'node.exe'" | Where-Object { $line=$_.CommandLine; @($paths | Where-Object { $line -and $line.Contains($_) }).Count -gt 0 })
 }
+function Wait-ProcessesExit([int[]]$Ids,[int]$TimeoutMs=5000) {
+    $deadline=[DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while($true){
+        $alive=@($Ids|Where-Object{Get-Process -Id $_ -ErrorAction SilentlyContinue})
+        if(-not $alive.Count){return $true}
+        if([DateTime]::UtcNow -ge $deadline){return $false}
+        Start-Sleep -Milliseconds 100
+    }
+}
+function Stop-ProcessesAndWait($processes,[int]$TimeoutMs=5000) {
+    $ids=@($processes|Where-Object{$_ -and $_.ProcessId -and [int]$_.ProcessId -ne $PID}|ForEach-Object{[int]$_.ProcessId}|Sort-Object -Unique)
+    if(-not $ids.Count){return}
+    foreach($id in $ids){Stop-Process -Id $id -ErrorAction SilentlyContinue}
+    if(Wait-ProcessesExit $ids $TimeoutMs){return}
+    foreach($id in $ids){Stop-Process -Id $id -Force -ErrorAction SilentlyContinue}
+    if(-not (Wait-ProcessesExit $ids $TimeoutMs)){
+        $alive=@($ids|Where-Object{Get-Process -Id $_ -ErrorAction SilentlyContinue})
+        throw "Background processes did not exit: PID $($alive -join ', ')"
+    }
+}

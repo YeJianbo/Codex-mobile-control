@@ -5,9 +5,11 @@ import readline from 'node:readline';
 import {isDeepStrictEqual} from 'node:util';
 import {DatabaseSync} from 'node:sqlite';
 import {calendarRange} from './analytics-core.mjs';
-import {readHermesUsage,readDeepSeekUsage,collectHarnessUsage,harnessSummary} from './harness-usage.mjs';
-import {readZcodeUsage} from './zcode-usage.mjs';
-import {readOpenCodeUsage,collectOpenCodeActivity,openCodeActivitySummary} from './opencode-usage.mjs';
+import {readRetentionDays,retentionCutoff} from './request-retention.mjs';
+import {usageModelKey,readHermesUsage,readDeepSeekUsage,collectHarnessUsage,harnessSummary} from './harness-usage.mjs';
+import {readZcodeUsage,readZcodeUsageFast} from './zcode-usage.mjs';
+import {readUsageProjection,usageReaderInstalled,usageFallback} from './usage-reader.mjs';
+import {projectOpenCodeV2,readOpenCodeUsage,collectOpenCodeActivity,openCodeActivitySummary} from './opencode-usage.mjs';
 import {readPiUsage,readResearchAgentUsage} from './agent-native-usage.mjs';
 
 const number=value=>Number.isFinite(Number(value))?Math.max(0,Number(value)):0;
@@ -19,6 +21,11 @@ export function claudeUncachedInput(model,usage){
 }
 const empty=()=>({input:0,output:0,cacheRead:0,cacheWrite:0,reasoning:0,requests:0,sessions:0,turns:0});
 function files(root,name,depth=0){if(depth>8||!fs.existsSync(root))return [];const result=[];for(const item of fs.readdirSync(root,{withFileTypes:true})){const target=path.join(root,item.name);if(item.isDirectory())result.push(...files(target,name,depth+1));else if(item.isFile()&&name(item.name))result.push(target);}return result;}
+// Local natural-day boundaries for the two-day active window: today and
+// yesterday stay mutable (incremental), everything older is sealed in the
+// persisted history and is never re-derived from raw transcripts again.
+const localDayStart=(offset=0)=>{const d=new Date();d.setDate(d.getDate()+offset);d.setHours(0,0,0,0);return d.getTime();};
+const activeWindowStart=()=>localDayStart(-1);
 async function* jsonl(file){const stream=fs.createReadStream(file,{encoding:'utf8'});const lines=readline.createInterface({input:stream,crlfDelay:Infinity});try{for await(const line of lines){if(line.length>1024*1024)continue;try{yield JSON.parse(line);}catch{}}}finally{lines.close();stream.destroy();}}
 const usageFields=Object.keys(empty());
 /**
@@ -28,34 +35,59 @@ const usageFields=Object.keys(empty());
  * first `text` block marks the first visible output. Blocks whose timestamps
  * are absent leave the field null; nothing is inferred from neighbouring turns.
  */
-function claudeTiming(records){
-  const starts=new Map(),blocks=new Map();
-  for(const record of records){
-    if(record.type==='api-request'&&record.id){
-      const at=Date.parse(record.timestamp);
-      if(Number.isFinite(at))starts.set(record.id,at);
-      continue;
-    }
-    if(record.type!=='assistant'||!record.requestRef)continue;
-    const at=Date.parse(record.timestamp);
-    if(!Number.isFinite(at))continue;
-    const content=Array.isArray(record.message?.content)?record.message.content:[];
-    const hasText=content.some(item=>item?.type==='text'&&typeof item.text==='string'&&item.text.trim());
-    const entry=blocks.get(record.requestRef)||{first:at,last:at,firstText:null};
-    if(at<entry.first)entry.first=at;
-    if(at>entry.last)entry.last=at;
-    if(hasText&&(entry.firstText===null||at<entry.firstText))entry.firstText=at;
-    blocks.set(record.requestRef,entry);
+function claudeFile(file){
+ const starts=new Map(),blocks=new Map(),rows=[];
+ function add(record){
+  if(record?.type!=='assistant'&&record?.type!=='api-request')return;
+  const time=Date.parse(record.timestamp);
+  if(!Number.isFinite(time))return;
+  if(record.type==='api-request'){
+   if(record.id)starts.set(record.id,time);
+   return;
   }
-  const timing=new Map();
-  for(const [ref,entry] of blocks){
-    const start=starts.get(ref);
-    if(start===undefined)continue;
-    const durationMs=entry.last>=start?entry.last-start:null;
-    const firstTextMs=durationMs!==null&&entry.firstText!==null&&entry.firstText>=start?entry.firstText-start:null;
-    timing.set(ref,{durationMs,firstTextMs,startedAt:start});
+  const {requestRef,message}=record;
+  if(requestRef){
+   const visible=usageReaderInstalled?record.visible===true:(Array.isArray(message?.content)&&message.content.some(item=>item?.type==='text'&&typeof item.text==='string'&&item.text.trim()));
+   const entry=blocks.get(requestRef)??{last:time,firstText:null};
+   if(time>entry.last)entry.last=time;
+   if(visible&&(entry.firstText===null||time<entry.firstText))entry.firstText=time;
+   blocks.set(requestRef,entry);
   }
-  return timing;
+  if(!message?.usage||message.model==='<synthetic>')return;
+  const usage=message.usage;
+  rows.push({usageId:message.id||record.uuid||file+':'+time,time,model:message.model||'????',sessionId:record.sessionId||file,
+   input:claudeUncachedInput(message.model,usage),output:number(usage.output_tokens),cacheRead:number(usage.cache_read_input_tokens),
+   cacheWrite:number(usage.cache_creation_input_tokens),reasoning:0,requests:1,turns:0,requestRef,
+   ...(record.effort?{effort:String(record.effort).slice(0,40)}:{})});
+ }
+ function finish(){
+  return rows.map(({requestRef,...row})=>{
+   const start=starts.get(requestRef),block=blocks.get(requestRef);
+   if(start!==undefined&&block&&block.last>=start){
+    row.durationMs=block.last-start;row.timingBasis='native-recorded';
+    if(block.firstText!==null&&block.firstText>=start)row.firstTextMs=block.firstText-start;
+   }
+   return row;
+  });
+ }
+ return {add,finish};
+}
+
+async function claudeBatch(files){
+ const readers=files.map(claudeFile);
+ if(!usageReaderInstalled){
+  for(const [i,file] of files.entries())for await(const record of jsonl(file))readers[i].add(record);
+ }else{
+  const seen=files.map(()=>0);
+  const page=await readUsageProjection('claude',{files},chunk=>{
+   for(const [i,record] of chunk){
+    readers[i].add(record);seen[i]++;
+   }
+  });
+  if(!Array.isArray(page?.counts)||page.counts.length!==files.length||seen.some((n,i)=>n!==page.counts[i]))
+   throw Error('Claude 用量读取未完成');
+ }
+ return readers.map(reader=>reader.finish());
 }
 function collectRecords(rows){
  const groups=new Map(),hourly=new Map();
@@ -64,6 +96,7 @@ function collectRecords(rows){
   const day=hourly.get(key)||{date,hour,model:row.model,...empty()};
   const label=String(row.model||'未知模型').slice(0,120),group=groups.get(label)||{model:label,...empty(),sessionIds:new Set()};
   for(const field of usageFields){day[field]+=number(row[field]);if(field!=='sessions')group[field]+=number(row[field]);}
+  if(row.daily)group.sessions+=row.sessions;
   if(row.sessionId)group.sessionIds.add(row.model+':'+row.sessionId);
   hourly.set(key,day);groups.set(label,group);
  }
@@ -81,7 +114,7 @@ function finish(source,range,bounds,rows,coverage,days){
    groups.set(item.model,group);
   }
  }
- const list=[...groups.values()].map(({sessionIds,...group})=>({...group,sessions:sessionIds.size})).sort((a,b)=>(b.input+b.output+b.turns)-(a.input+a.output+a.turns)),totals=empty();
+ const list=[...groups.values()].map(({sessionIds,...group})=>({...group,sessions:group.sessions+sessionIds.size})).sort((a,b)=>(b.input+b.output+b.turns)-(a.input+a.output+a.turns)),totals=empty();
  for(const group of list)for(const field of usageFields)totals[field]+=group[field];
  return {source,range,since:window.since,until:window.until,totals,groups:list,modelSeries,coverage};
 }
@@ -91,6 +124,111 @@ function openCodeSourceStamp(home){
   try{const stat=fs.statSync(target,{bigint:true});return [target,...['ino','size','mtimeNs','ctimeNs'].map(key=>String(stat[key]))];}
   catch(error){if(error.code==='ENOENT')return [target,null];throw error;}
  }));
+}
+
+/**
+ * Merge rows loaded from a neighbouring retained range into a snapshot.
+ * Identity is usageId when present (all native readers except grok emit
+ * one); rows without it fall back to full-content equality with
+ * multiplicity, so an identical reloaded row is never double-counted and
+ * a changed row replaces its stale copy in place.
+ */
+function mergeRetainedRows(existing,incoming){
+ if(!incoming?.length)return existing;
+ const keyOf=row=>row&&typeof row==='object'&&row.usageId!=null?'id:'+row.usageId:'json:'+JSON.stringify(row);
+ const positions=new Map(),counts=new Map();
+ for(let i=0;i<existing.length;i++){const key=keyOf(existing[i]);counts.set(key,(counts.get(key)||0)+1);if(key.startsWith('id:')&&!positions.has(key))positions.set(key,i);}
+ let result=null;
+ for(const row of incoming){
+  const key=keyOf(row);
+  if(key.startsWith('id:')){
+   const position=positions.get(key);
+   if(position!==undefined){if(JSON.stringify((result||existing)[position])!==JSON.stringify(row)){(result??=existing.slice())[position]=row;}continue;}
+  }else{
+   const count=counts.get(key)||0;
+   if(count>0){counts.set(key,count-1);continue;}
+  }
+  result??=existing.slice();
+  if(key.startsWith('id:'))positions.set(key,result.length);
+  result.push(row);
+ }
+ return result||existing;
+}
+
+// WAL recovery and last-reader checkpoints can briefly lock the history file.
+const historyReadOptions={readOnly:true,timeout:1000};
+
+function usageHistory(db){
+ return db.prepare("SELECT 1 FROM sqlite_master WHERE name='usage_daily'").get()
+  ? '(SELECT source,id,time,data FROM usage UNION ALL SELECT source,model AS id,time,data FROM usage_daily)'
+  : 'usage';
+}
+
+// Consume one local day at a time. Never carry identifiers, native payloads
+// or individual timestamps into the long-lived model totals.
+function archiveExpired(db,source,cutoff){
+ const expired=db.prepare('SELECT time,data FROM usage WHERE source=? AND time<? ORDER BY time');
+ const save=db.prepare('INSERT INTO usage_daily(source,date,model,time,data) VALUES(?,?,?,?,?)');
+ let time,date,rows=[];
+ const flush=()=>{
+  const put=row=>save.run(source,date,row.model,time,JSON.stringify({daily:true,time,...row}));
+  if(source==='opencode:activity'){
+   const {metrics,tools}=collectOpenCodeActivity(rows);
+   put({model:'',metrics,tools:[...tools],sessions:new Set(rows.map(r=>r.sessionId)).size});
+   return;
+  }
+  const simple=source==='claude'||source==='grok';
+  const part=simple?collectRecords(rows):collectHarnessUsage(source,rows);
+  const samples=new Map(),ecnu=new Map();
+  for(const row of rows){
+   const key=simple?String(row.model||'\u672a\u77e5\u6a21\u578b').slice(0,120):usageModelKey(row.model);
+   samples.set(key,(samples.get(key)||0)+1);
+   // ECNU quota windows can span the detail boundary and use peak rates.
+   if(usageModelKey(key).startsWith('ecnu')){
+    const buckets=ecnu.get(key)??new Map(),hour=new Date(row.time).setMinutes(0,0,0);
+    const id=hour+':'+!!row.partialUsage;
+    const bucket=buckets.get(id)??{time:hour,partial:!!row.partialUsage,input:0,cached:0,output:0,samples:0};
+    bucket.input+=number(row.input);bucket.cached+=number(row.cacheRead)+number(row.cacheWrite);
+    bucket.output+=number(row.output);bucket.samples++;
+    buckets.set(id,bucket);ecnu.set(key,buckets);
+   }
+  }
+  let daySessions=part.sessions?.size;
+  for(const {sessionIds,cost,...group} of part.groups.values()){
+   put({...group,ecnu:ecnu.has(group.model)?[...ecnu.get(group.model).values()]:undefined,samples:samples.get(group.model),sessions:sessionIds.size,daySessions,dailyCost:cost,hasGlm:part.hasGlm});
+   daySessions=0;
+  }
+ };
+ for(const item of expired.iterate(source,cutoff)){
+  const start=new Date(item.time).setHours(0,0,0,0);
+  if(start!==time){
+   if(rows.length)flush();
+   time=start;date=localDate(start);rows=[];
+  }
+  rows.push(JSON.parse(item.data));
+ }
+ if(!rows.length)return false;
+ flush();
+ db.prepare('DELETE FROM usage WHERE source=? AND time<?').run(source,cutoff);
+ return true;
+}
+
+function openCodeScope(db){
+ const scope={source:'opencode-native-sqlite',
+  sessions:db.prepare("SELECT count(DISTINCT json_extract(data,'$.sessionId')) n FROM usage WHERE source='opencode:activity'").get().n,
+  usageRecords:db.prepare("SELECT count(*) n FROM usage WHERE source='opencode'").get().n};
+ if(usageHistory(db)!=='usage'){
+  scope.sessions+=db.prepare("SELECT sum(json_extract(data,'$.sessions')) n FROM usage_daily WHERE source='opencode:activity'").get().n??0;
+  scope.usageRecords+=db.prepare("SELECT sum(json_extract(data,'$.samples')) n FROM usage_daily WHERE source='opencode'").get().n??0;
+ }
+ return scope;
+}
+
+function archivedBefore(db,source){
+ const last=db.prepare('SELECT time FROM usage_daily WHERE source=? ORDER BY time DESC LIMIT 1').get(source);
+ if(!last)return -Infinity;
+ const day=new Date(last.time);
+ return day.setDate(day.getDate()+1);
 }
 
 export class ExternalUsage{
@@ -115,34 +253,71 @@ export class ExternalUsage{
   if(this.summaries.size>24)this.summaries.delete(this.summaries.keys().next().value);
   return result;
  }
- async records(source){const recent=this.cache.get(source);if(recent&&Date.now()-recent.checkedAt<this.refreshMs)return recent;const root=source==='claude'?path.join(this.home,'.claude','projects'):path.join(this.home,'.grok','sessions');const selected=files(root,source==='claude'?n=>n.endsWith('.jsonl'):n=>n==='events.jsonl'||n==='usage.json');const signature=selected.map(file=>{const stat=fs.statSync(file,{bigint:true});return [file,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');}).join('|');const previous=this.cache.get(source);if(previous?.signature===signature){previous.checkedAt=Date.now();return previous;}const rows=[];let meteredSessions=0,activityOnlySessions=0;
+ async records(source){
+  this.rotate();
+  const recent=this.cache.get(source);
+  if(recent&&Date.now()-recent.checkedAt<this.refreshMs)return recent;
+  const root=source==='claude'?path.join(this.home,'.claude','projects'):path.join(this.home,'.grok','sessions');
+  const windowStart=this.sealedWindowStart(source),stamps=new Map();
+  for(const file of files(root,source==='claude'?n=>n.endsWith('.jsonl'):n=>n==='events.jsonl'||n==='usage.json')){
+   let stat;
+   try{stat=fs.statSync(file,{bigint:true});}catch(error){if(error.code==='ENOENT')continue;throw error;}
+   if(windowStart!=null&&stat.mtimeMs<BigInt(windowStart))continue;
+   stamps.set(file,[stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':'));
+  }
+  const selected=[...stamps.keys()],signature=selected.map(file=>file+':'+stamps.get(file)).join('|');
+  if(recent?.signature===signature){recent.checkedAt=Date.now();return recent;}
+  const rows=[];let meteredSessions=0,activityOnlySessions=0;
   if(source==='claude'){
    const messages=new Map(),parsed=this.claudeFiles??=new Map();
+   // Keep the original traversal order for equal metering records. Only
+   // changed transcripts cross the reader pipe, in bounded groups.
+   const pending=selected.filter(file=>parsed.get(file)?.signature!==stamps.get(file));
+   let next=0;
+   const projected=new Map();
    for(const file of selected){
-    const stat=fs.statSync(file,{bigint:true}),stamp=[stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');let entries=parsed.get(file)?.signature===stamp?parsed.get(file).rows:null;
+    const stamp=stamps.get(file);
+    let entries=parsed.get(file)?.signature===stamp?parsed.get(file).rows:null;
     if(!entries){
-     const timingRecords=[],rows=[];
-     // Keep only timing metadata while streaming; full prompts/tool results
-     // must not remain resident until the entire transcript has been read.
-     for await(const record of jsonl(file)){
-      if(record.type==='api-request')timingRecords.push({type:record.type,id:record.id,timestamp:record.timestamp});
-      else if(record.type==='assistant'&&record.requestRef)timingRecords.push({type:record.type,requestRef:record.requestRef,timestamp:record.timestamp,message:{content:Array.isArray(record.message?.content)?record.message.content.map(block=>({type:block?.type,text:typeof block?.text==='string'&&block.text.trim()?'text':''})):[]}});
-      if(record.type!=='assistant'||!record.message?.usage||record.message.model==='<synthetic>')continue;
-      const usage=record.message.usage,time=Date.parse(record.timestamp);if(!Number.isFinite(time))continue;
-      rows.push({usageId:record.message.id||record.uuid||file+':'+time,time,model:record.message.model||'????',sessionId:record.sessionId||file,input:claudeUncachedInput(record.message.model,usage),output:number(usage.output_tokens),cacheRead:number(usage.cache_read_input_tokens),cacheWrite:number(usage.cache_creation_input_tokens),reasoning:0,requests:1,turns:0,requestRef:record.requestRef,...(record.effort?{effort:String(record.effort).slice(0,40)}:{})});
+     if(!projected.has(file)){
+      const batch=pending.slice(next,next+16);
+      next+=batch.length;
+      const page=await claudeBatch(batch);
+      batch.forEach((key,i)=>projected.set(key,page[i]));
      }
-     const timing=claudeTiming(timingRecords);entries=rows.map(({requestRef,...row})=>{const measured=timing.get(requestRef);return {...row,...(measured?.durationMs!=null?{durationMs:measured.durationMs,timingBasis:'native-recorded'}:{}),...(measured?.firstTextMs!=null?{firstTextMs:measured.firstTextMs}:{})};});
+     entries=projected.get(file);
+     projected.delete(file);
      parsed.delete(file);const bytes=Buffer.byteLength(JSON.stringify(entries));if(bytes<=8*1024*1024)parsed.set(file,{signature:stamp,rows:entries,bytes});
     }
     for(const row of entries){const key=row.model+':'+row.usageId,old=messages.get(key);if(!old||row.output+row.input+row.cacheRead+row.cacheWrite>old.output+old.input+old.cacheRead+old.cacheWrite)messages.set(key,row);}
    }
    const active=new Set(selected);let budget=0;for(const [file,item] of [...parsed].reverse()){budget+=item.bytes;if(!active.has(file)||budget>8*1024*1024)parsed.delete(file);}
-   rows.push(...messages.values());
+   for(const row of messages.values())rows.push(row);
   }
   else {const metered=new Set();for(const file of selected.filter(f=>path.basename(f)==='usage.json')){try{if(fs.statSync(file).size>4*1024*1024)continue;const usage=JSON.parse(fs.readFileSync(file,'utf8')),id=usage.sessionId||path.basename(path.dirname(file));if(!Array.isArray(usage.turns))continue;metered.add(id);for(const turn of usage.turns){const time=Date.parse(turn.endedAt||usage.updatedAt);if(!Number.isFinite(time))continue;const models=turn.modelUsage&&Object.keys(turn.modelUsage).length?Object.entries(turn.modelUsage):[[turn.primaryModelId||'未知模型',turn]];for(const [model,v] of models)rows.push({time,model,sessionId:id,input:number(v.inputTokens),output:number(v.outputTokens),cacheRead:number(v.cachedReadTokens),cacheWrite:number(v.cacheCreationTokens),reasoning:number(v.reasoningTokens),requests:number(v.modelCalls),turns:model===turn.primaryModelId?1:0});}}catch{}}meteredSessions=metered.size;const activity=new Set();for(const file of selected.filter(f=>path.basename(f)==='events.jsonl')){let model='未知模型';for await(const record of jsonl(file)){if(record.type!=='turn_started')continue;const time=Date.parse(record.ts),id=record.session_id||path.basename(path.dirname(file));if(!Number.isFinite(time)||metered.has(id))continue;if(record.model_id)model=record.model_id;activity.add(id);rows.push({time,model,sessionId:id,turns:1});}}activityOnlySessions=activity.size;}
-  const result={signature,rows:this.retain(source,rows),meteredSessions,activityOnlySessions,checkedAt:Date.now()};this.cache.set(source,result);return result;
+  const result={signature,rows:this.retain(source,windowStart==null?rows:rows.filter(r=>r.time>=windowStart),{activeStart:windowStart}),meteredSessions,activityOnlySessions,checkedAt:Date.now()};this.cache.set(source,result);return result;
  }
- retain(source,rows,{readback=true}={}){
+ rotate(){
+  const cutoff=retentionCutoff(readRetentionDays(path.dirname(this.historyDir)));
+  if(cutoff===this.lastCutoff)return;
+  const file=path.join(this.historyDir,'external-history.sqlite');
+  if(fs.existsSync(file)){
+   const db=new DatabaseSync(file,historyReadOptions);
+   let sources=[];
+   try{
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE name='usage'").get())
+     sources=db.prepare('SELECT DISTINCT source FROM usage WHERE time<?').all(cutoff);
+   }finally{db.close();}
+   for(const {source} of sources)this.retain(source,[],{readback:false});
+  }
+  // Another worker can already have compacted these rows.
+  if(this.lastCutoff!==undefined){
+   this.cache.clear();this.summaries.clear();this.dailyUsage?.clear();
+   this.openCodeActivityDays=null;this.claudeFiles?.clear();this.deepseekFiles?.clear();
+  }
+  this.lastCutoff=cutoff;
+ }
+ retain(source,rows,{readback=true,activeStart=null}={}){
   fs.mkdirSync(this.historyDir,{recursive:true});const db=new DatabaseSync(path.join(this.historyDir,'external-history.sqlite'));
   try{
    // A statistics worker reads this database concurrently; in the default
@@ -159,18 +334,21 @@ export class ExternalUsage{
    // Sources whose rows are re-derived from native records on every read must
    // overwrite the stored copy, otherwise a newly parsed field (durationMs,
    // firstTextMs, effort) would never reach history written by an older build.
-   const incremental=['opencode','opencode:activity','zcode','deepseek','claude','hermes'].includes(source);
-   const put=db.prepare(incremental?'INSERT INTO usage VALUES(?,?,?,?) ON CONFLICT(source,id) DO UPDATE SET time=excluded.time,data=excluded.data WHERE usage.time IS NOT excluded.time OR usage.data IS NOT excluded.data':'INSERT OR REPLACE INTO usage VALUES(?,?,?,?)');
+   const put=db.prepare('INSERT INTO usage VALUES(?,?,?,?) ON CONFLICT(source,id) DO UPDATE SET time=excluded.time,data=excluded.data WHERE usage.time IS NOT excluded.time OR usage.data IS NOT excluded.data');
    const bump=db.prepare('INSERT INTO usage_source_state(source,version,at) VALUES(?,1,?) ON CONFLICT(source) DO UPDATE SET version=usage_source_state.version+1,at=excluded.at');
-   db.exec('BEGIN');
+   db.exec('CREATE TABLE IF NOT EXISTS usage_daily(source TEXT,date TEXT,model TEXT,time REAL,data TEXT,PRIMARY KEY(source,date,model));CREATE INDEX IF NOT EXISTS usage_daily_time ON usage_daily(source,time)');
+   const cutoff=retentionCutoff(readRetentionDays(path.dirname(this.historyDir)));
+   db.exec('BEGIN IMMEDIATE');
+   const sealed=archivedBefore(db,source);
+   if(sealed!==-Infinity)rows=rows.filter(row=>row.time>=sealed);
    let changed=false;
    const occurrences=new Map();
    for(const row of rows){const base=JSON.stringify([row.model,row.sessionId,row.time]),n=occurrences.get(base)||0;occurrences.set(base,n+1);const id=row.usageId||base+':'+n;if(put.run(source,id,row.time,JSON.stringify(row)).changes>0)changed=true;}
-   if(source==='grok'){
+   if(source==='grok'&&rows.length){
     const metered=new Set(rows.filter(r=>r.requests>0).map(r=>r.sessionId));
-    for(const item of db.prepare('SELECT id,data FROM usage WHERE source=?').all(source)){const r=JSON.parse(item.data);if(!r.requests&&metered.has(r.sessionId)&&db.prepare('DELETE FROM usage WHERE source=? AND id=?').run(source,item.id).changes>0)changed=true;}
+    for(const item of db.prepare(activeStart!=null?'SELECT id,data FROM usage WHERE source=? AND time>=?':'SELECT id,data FROM usage WHERE source=?').all(...(activeStart!=null?[source,activeStart]:[source]))){const r=JSON.parse(item.data);if(!r.requests&&metered.has(r.sessionId)&&db.prepare('DELETE FROM usage WHERE source=? AND id=?').run(source,item.id).changes>0)changed=true;}
    }
-   if(source==='opencode'){
+   if(source==='opencode'&&rows.length){
     // A later native step record replaces the legacy message fallback for that call.
     const retained=db.prepare('SELECT id,data FROM usage WHERE source=?').all(source).map(item=>({...item,row:JSON.parse(item.data)}));
     const measured=new Set(retained.filter(item=>item.row.measurement==='step').map(item=>item.row.nativeMessageId));
@@ -179,12 +357,13 @@ export class ExternalUsage{
    // Only real additions, updates or deletions of this source's rows advance
    // its version; an idempotent refresh leaves the marker (and every cache
    // keyed on it) untouched, and other sources never see this write.
+   if(archiveExpired(db,source,cutoff))changed=true;
    if(changed)bump.run(source,Date.now());
    db.exec('COMMIT');
    // Delta callers already hold the stored rows in memory; skipping the full
    // readback (tens of thousands of JSON.parse calls) is the point of the delta.
    if(!readback)return [];
-   return db.prepare('SELECT data FROM usage WHERE source=?').all(source).map(r=>JSON.parse(r.data));
+   return db.prepare('SELECT data FROM '+usageHistory(db)+' WHERE source=?').all(source).map(r=>JSON.parse(r.data));
   }finally{db.close();}
  }
  /**
@@ -228,7 +407,7 @@ export class ExternalUsage{
  /** The incremental cursor survives restarts; losing it only costs one full read. */
  loadNativeCursor(source){
   try{
-   const db=new DatabaseSync(path.join(this.historyDir,'external-history.sqlite'),{readOnly:true});
+   const db=new DatabaseSync(path.join(this.historyDir,'external-history.sqlite'),historyReadOptions);
    try{
     const row=db.prepare('SELECT stamp,last_rowid,count,at FROM usage_native_cursor WHERE source=?').get(source);
     return row?{stamp:row.stamp,lastRowid:Number(row.last_rowid),count:Number(row.count),scannedAt:Number(row.at)}:undefined;
@@ -265,17 +444,17 @@ export class ExternalUsage{
   // remove. Deferring to a macrotask lets the caller finish first; the job is
   // registered synchronously so concurrent requests still single-flight.
   let resolveDone;
-  const job=new Promise(resolve=>{resolveDone=resolve;});
+  const job=new Promise(resolve=>{resolveDone=resolve;}),cutoff=this.lastCutoff;
   setTimeout(()=>{
     Promise.resolve().then(scan)
-     .then(data=>{if(data)this.cache.set(source,data);})
+     .then(data=>{if(data&&cutoff===this.lastCutoff)this.cache.set(source,data);})
      .catch(()=>{})
      .finally(()=>{this.backgroundRefreshes.delete(source);resolveDone();});
   },0);
   this.backgroundRefreshes.set(source,job);job.catch(()=>{});
  }
  scanSource(source){
-  if(source==='zcode')return this.scanZcode();
+  if(source==='zcode')return this.scanZcode(readZcodeUsageFast);
   if(source==='pi'||source==='research')return this.scanPiResearch(source);
   if(source==='deepseek'||source==='hermes')return this.scanDeepseekHermes(source);
   // A misrouted scan would retain one source's rows under another source's
@@ -287,49 +466,206 @@ export class ExternalUsage{
   * reads the rowid delta plus a recent window and skips retain entirely when
   * nothing changed — the 46k-row table never leaves the database.
   */
- scanZcode(){
+ scanZcode(read=readZcodeUsage){
+  this.rotate();
   const recent=this.cache.get('zcode');
+  const start=this.sealedWindowStart('zcode');
   const cursor=recent?.nativeCursor??this.loadNativeCursor('zcode');
-  const native=readZcodeUsage(this.home,{environment:this.environment,cursor});
-  let rows;
-  if(!recent)rows=this.retain('zcode',native.rows);
-  else if(native.full||!native.cursor)rows=isDeepStrictEqual(recent.nativeRows,native.rows)&&isDeepStrictEqual(recent.nativeCoverage,native.coverage)?recent.rows:this.retain('zcode',native.rows);
-  else if(native.rows.length===0)rows=recent.rows;
+  const native=read(this.home,{environment:this.environment,cursor,sinceMs:start},readUsageProjection);
+  return native instanceof Promise?native.then(result=>this.applyZcodeScan(result,recent,start)):this.applyZcodeScan(native,recent,start);
+ }
+ applyZcodeScan(native,recent,start){
+  const pass=rows=>start==null?rows:rows.filter(r=>r.time>=start);
+  const activeRows=pass(native.rows);
+  let rows,bounds={};
+  // A window-bounded restored snapshot keeps its bounds through every
+  // branch that reuses or merges its rows; only a full retain readback
+  // (sealed + active) clears them.
+  const carryRecent=recentRows=>{if(recent?.historySince!=null)bounds={historySince:recentRows===recent.rows?recent.historySince:Math.min(recent.historySince,start??recent.historySince),historyUntil:recent.historyUntil};};
+  // Every write branch is window-filtered when sealed history exists: a full
+  // native read must never overwrite already-sealed days with re-derived
+  // (or deleted-away) old rows. Retain readback returns sealed + active.
+  if(!recent||activeRows.some(row=>row.time<this.lastCutoff))rows=this.retain('zcode',activeRows);
+  else if(native.full||!native.cursor){rows=isDeepStrictEqual(pass(recent.nativeRows||[]),activeRows)&&isDeepStrictEqual(recent.nativeCoverage,native.coverage)?recent.rows:this.retain('zcode',activeRows);if(rows===recent.rows)carryRecent(rows);}
+  else if(activeRows.length===0){rows=recent.rows;carryRecent(rows);}
   else{
-   // Compare by usageId before writing: the recent window re-reads unchanged
-   // rows on every refresh, and an all-identical delta must neither open a
-   // write transaction nor produce a new rows array.
-   const merged=this.mergeStored(recent.rows,native.rows);
-   if(merged!==recent.rows)this.retain('zcode',native.rows,{readback:false});
-   rows=merged;
+   const merged=this.mergeStored(recent.rows,activeRows);
+   if(merged!==recent.rows)this.retain('zcode',activeRows,{readback:false});
+   rows=merged;carryRecent(rows);
   }
   this.saveNativeCursor('zcode',native.cursor);
-  return {rows,coverage:{...native.coverage,available:native.coverage.available||rows.length>0,historyOnly:!native.coverage.available&&rows.length>0},nativeRows:native.full?native.rows:recent?.nativeRows,nativeCursor:native.cursor,checkedAt:Date.now()};
+  return {rows,...bounds,coverage:{...native.coverage,available:native.coverage.available||rows.length>0,historyOnly:!native.coverage.available&&rows.length>0},nativeRows:native.full?activeRows:pass(recent?.nativeRows||[]),nativeCursor:native.cursor,checkedAt:Date.now()};
+ }
+ /**
+  * Retain one source's active-window rows onto its previous snapshot.
+  * Merging locally (instead of re-parsing the whole retained table on
+  * readback) keeps unchanged row objects identical, so UsageDays can
+  * reuse their day rollups by reference instead of deep-comparing every
+  * row; the write itself is still the same upserts retain() performs.
+  * A bounded previous snapshot keeps its bounds for ensureCoverage.
+  */
+ retainActive(source,recent,activeRows){
+  if(recent&&Array.isArray(recent.rows)&&!activeRows.some(row=>row.time<this.lastCutoff)){
+   const saved=this.mergeStored(recent.rows,activeRows);
+   if(saved!==recent.rows)this.retain(source,activeRows,{readback:false});
+   return {saved,bounds:recent.historySince!=null?{historySince:recent.historySince,historyUntil:recent.historyUntil}:{}};
+  }
+  return {saved:this.retain(source,activeRows),bounds:{}};
  }
  async scanPiResearch(source){
-  const researchDir=this.environment.AA_DATA_DIR;
-  const native=source==='pi'?await readPiUsage(this.home,this.environment):readResearchAgentUsage(researchDir);
+  this.rotate();
+  const researchDir=this.environment.AA_DATA_DIR||'D:\\codex\\project\\2026-10-08\\task\\autoacademic-rewrite\\data-v07-scientific';
+  // Active window first: when sealed history exists the native reader is
+  // told the window start up front, so old files/rows are never parsed or
+  // returned — only first backfill (no sealed rows yet) reads everything.
+  const windowStart=this.sealedWindowStart(source);
+  const native=source==='pi'?await readPiUsage(this.home,this.environment,windowStart!=null?{sinceMs:windowStart}:{}):readResearchAgentUsage(researchDir,windowStart!=null?{sinceMs:windowStart}:{});
   const recent=this.cache.get(source);
   if(recent&&isDeepStrictEqual(recent.nativeRows,native.rows)&&isDeepStrictEqual(recent.nativeCoverage,native.coverage)){recent.checkedAt=Date.now();return recent;}
-  const saved=this.retain(source,native.rows);
-  return {rows:saved,nativeRows:native.rows,nativeCoverage:native.coverage,coverage:{...native.coverage,available:native.coverage.available||saved.length>0,historyOnly:!native.coverage.available&&saved.length>0},checkedAt:Date.now()};
+  const {saved,bounds}=this.retainActive(source,recent,windowStart==null?native.rows:native.rows.filter(r=>r.time>=windowStart));
+  return {rows:saved,...bounds,nativeRows:native.rows,nativeCoverage:native.coverage,coverage:{...native.coverage,available:native.coverage.available||saved.length>0,historyOnly:!native.coverage.available&&saved.length>0},checkedAt:Date.now()};
  }
   async scanDeepseekHermes(source){
+  this.rotate();
   const home=source==='deepseek'?process.env.DSH_HOME||path.join(this.home,'.dsh'):process.env.HERMES_HOME||path.join(process.env.LOCALAPPDATA||path.join(this.home,'AppData','Local'),'hermes');
   const recent=this.cache.get(source);
-   const native=source==='hermes'?readHermesUsage(home):await readDeepSeekUsage(home,{cache:this.deepseekFiles??=new Map()});
+  const windowStart=this.sealedWindowStart(source);
+   const native=source==='hermes'?readHermesUsage(home,windowStart!=null?{sinceMs:windowStart}:{}):await readDeepSeekUsage(home,{cache:this.deepseekFiles??=new Map(),...(windowStart!=null?{sinceMs:windowStart}:{})});
   if(recent&&isDeepStrictEqual(recent.nativeRows,native.rows)&&isDeepStrictEqual(recent.nativeCoverage,native.coverage)){recent.checkedAt=Date.now();return recent;}
-  const saved=this.retain(source,native.rows);
-  return {rows:saved,nativeRows:native.rows,nativeCoverage:native.coverage,coverage:{...native.coverage,available:native.coverage.available||saved.length>0,historyOnly:!native.coverage.available&&saved.length>0},checkedAt:Date.now()};
+  const {saved,bounds}=this.retainActive(source,recent,windowStart==null?native.rows:native.rows.filter(r=>r.time>=windowStart));
+  return {rows:saved,...bounds,nativeRows:native.rows,nativeCoverage:native.coverage,coverage:{...native.coverage,available:native.coverage.available||saved.length>0,historyOnly:!native.coverage.available&&saved.length>0},checkedAt:Date.now()};
  }
-  restoreDeepSeekUsage(){
+ /**
+  * Start of the two-day active window when this source already has sealed
+  * (pre-window) rows in the persisted history; null on first backfill, when
+  * a full scan is the only way to build the history. Sealed rows are never
+  * re-derived: refreshes only retain rows inside the window and read the
+  * sealed days back from the retained table, so deleting or archiving the
+  * raw transcripts of old days cannot deduct them.
+  */
+ sealedWindowStart(source,{archivedOnly=false}={}){
+  try{
+   const db=new DatabaseSync(path.join(this.historyDir,'external-history.sqlite'),historyReadOptions);
+   try{
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").get())return null;
+    const start=activeWindowStart();
+    if(usageHistory(db)!=='usage'){
+     const sealed=archivedBefore(db,source);
+     if(archivedOnly)return Number.isFinite(sealed)?sealed:null;
+     if(sealed!==-Infinity)return Math.max(sealed,start);
+    }
+    if(archivedOnly)return null;
+    return db.prepare('SELECT 1 FROM usage WHERE source=? AND time<? LIMIT 1').get(source,start)?start:null;
+   }finally{db.close();}
+  }catch{return null;}
+ }
+ /** Rows of one source inside a time range, straight from the retained
+  * table. Returns null when the database is unavailable so callers keep
+  * their previous snapshot instead of claiming empty coverage. */
+ loadRetainedRange(sources,{since=null,sinceExclusive=false,until=null,untilExclusive=false}={}){
+  const file=path.join(this.historyDir,'external-history.sqlite');
+  if(!fs.existsSync(file))return null;
+  const db=new DatabaseSync(file,historyReadOptions);
+  try{
+   // Read usage and activity from one snapshot when widening an OpenCode window.
+   db.exec('BEGIN');
+   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").get())return null;
+   let sql='SELECT data FROM '+usageHistory(db)+' WHERE source=?',params=[];
+   if(since!=null){sql+=` AND time${sinceExclusive?'>':'>='}?`;params.push(since);}
+   if(until!=null){sql+=` AND time${untilExclusive?'<':'<='}?`;params.push(until);}
+   sql+=' ORDER BY time,id';
+   const query=db.prepare(sql);
+   return sources.map(source=>{
+    const rows=[];
+    for(const row of query.iterate(source,...params))rows.push(JSON.parse(row.data));
+    return rows;
+   });
+  }finally{db.close();}
+ }
+ /** Ranges a bounded snapshot still lacks for the requested window. */
+ missingRetainedRanges(data,window){
+  if(!data||data.historySince==null||!window)return [];
+  const ranges=[];
+  if(window.since<data.historySince)ranges.push({since:window.since,sinceExclusive:false,until:data.historySince,untilExclusive:true});
+  if(data.historyUntil!=null&&window.until>data.historyUntil)ranges.push({since:data.historyUntil,sinceExclusive:true,until:window.until,untilExclusive:false});
+  return ranges;
+ }
+ /**
+  * Expand a window-bounded restored snapshot by exactly the missing time
+  * ranges. The loaded ranges are disjoint from what is already held, so
+  * merging cannot duplicate rows; rows a previous native merge already
+  * brought in are deduped by mergeRetainedRows. Bounds advance only
+  * after a successful load.
+  */
+ ensureCoverage(data,source,window){
+  const ranges=this.missingRetainedRanges(data,window);
+  if(!ranges.length)return data;
+  for(const range of ranges){
+   const loaded=this.loadRetainedRange([source],range)?.[0];
+   if(loaded==null)return data;
+   data.rows=mergeRetainedRows(data.rows||[],loaded);
+  }
+  if(window.since<data.historySince)data.historySince=window.since;
+  if(data.historyUntil!=null&&window.until>data.historyUntil)data.historyUntil=window.until;
+  return data;
+ }
+ ensureOpenCodeCoverage(data,window){
+  const ranges=this.missingRetainedRanges(data,window);
+  if(!ranges.length)return data;
+  for(const range of ranges){
+   const loaded=this.loadRetainedRange(['opencode','opencode:activity'],range);
+   if(!loaded)return data;
+   const [loadedRows,loadedEvents]=loaded;
+   data.rows=mergeRetainedRows(data.rows||[],loadedRows);
+   data.events=mergeRetainedRows(data.events||[],loadedEvents);
+  }
+  if(window.since<data.historySince)data.historySince=window.since;
+  if(data.historyUntil!=null&&window.until>data.historyUntil)data.historyUntil=window.until;
+  return data;
+ }
+ /**
+  * Cold-start snapshot for every source: the retained rows themselves.
+  * checkedAt stays 0 so the caller treats it as stale and refreshes in the
+  * background instead of blocking on a native scan. With a window, only
+  * rows inside it are parsed (the common first paint asks for a week
+  * while the table holds a year of history); the snapshot then records
+  * its bounds and ensureCoverage loads older ranges on demand, so a
+  * later wider query still sees the complete history.
+  */
+ restorePersistedUsage(source,window){
+  const file=path.join(this.historyDir,'external-history.sqlite');
+  if(!fs.existsSync(file))return null;
+  try{
+   const db=new DatabaseSync(file,historyReadOptions);
+   try{
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").get())return null;
+    const at=db.prepare('SELECT at FROM usage_source_state WHERE source=?').get(source)?.at;
+    if(window){
+     if(!db.prepare(`SELECT 1 FROM ${usageHistory(db)} WHERE source=? LIMIT 1`).get(source))return null;
+     const rows=[];
+     for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source=? AND time>=? AND time<=? ORDER BY time,id`).iterate(source,window.since,window.until))rows.push(JSON.parse(row.data));
+     return {rows,coverage:{available:true,historyOnly:true},checkedAt:0,readAt:at?Number(at):0,restored:true,historySince:window.since,historyUntil:window.until};
+    }
+    const rows=[];
+    for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source=?`).iterate(source))rows.push(JSON.parse(row.data));
+    if(!rows.length)return null;
+    return {rows,coverage:{available:true,historyOnly:true},checkedAt:0,readAt:at?Number(at):0,restored:true};
+   }finally{db.close();}
+  }catch{return null;}
+ }
+  restoreDeepSeekUsage(window){
    const file=path.join(this.historyDir,'external-history.sqlite');
    if(!fs.existsSync(file))return null;
-   const db=new DatabaseSync(file,{readOnly:true});
+   const db=new DatabaseSync(file,historyReadOptions);
    try{
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").get())return null;
     const rows=[];
-    for(const row of db.prepare("SELECT data FROM usage WHERE source='deepseek'").iterate())rows.push(JSON.parse(row.data));
+    if(window){
+     if(!db.prepare(`SELECT 1 FROM ${usageHistory(db)} WHERE source='deepseek' LIMIT 1`).get())return null;
+     for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source='deepseek' AND time>=? AND time<=? ORDER BY time,id`).iterate(window.since,window.until))rows.push(JSON.parse(row.data));
+     return {rows,coverage:{available:true,historyOnly:true,periodBasis:'native_events'},checkedAt:0,historySince:window.since,historyUntil:window.until};
+    }
+    for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source='deepseek'`).iterate())rows.push(JSON.parse(row.data));
     return rows.length?{rows,coverage:{available:true,historyOnly:true,periodBasis:'native_events'},checkedAt:0}:null;
    }finally{db.close();}
   }
@@ -345,7 +681,7 @@ export class ExternalUsage{
  static sourceMarker(file,source){
   if(source!=='agy'){
    try{
-    const db=new DatabaseSync(file,{readOnly:true});
+    const db=new DatabaseSync(file,historyReadOptions);
     try{
      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_source_state'").get())return 'v'+(db.prepare('SELECT version FROM usage_source_state WHERE source=?').get(source)?.version??0);
     }finally{db.close();}
@@ -354,15 +690,50 @@ export class ExternalUsage{
   return JSON.stringify([file,file+'-wal'].map(f=>{try{const s=fs.statSync(f,{bigint:true});return [String(s.ino),String(s.size),String(s.mtimeNs),String(s.ctimeNs)];}catch{return null;}}));
  }
 
- readOpenCodeSnapshot(home,signature){
+ async readOpenCodeSnapshot(home,signature){
+   const projection=await projectOpenCodeV2(home);
+   if(!projection&&fs.existsSync(path.join(home,'opencode.db')))usageFallback('opencode');
    const data=this.cache.get('opencode');
-   const native=readOpenCodeUsage(home),readAt=Date.now(),sourceChangedDuringRead=signature!==openCodeSourceStamp(home);
+   const native=readOpenCodeUsage(home,projection),readAt=Date.now(),sourceChangedDuringRead=signature!==openCodeSourceStamp(home);
+   for(const [key,source] of [['rows','opencode'],['events','opencode:activity']]){
+    const start=this.sealedWindowStart(source,{archivedOnly:true});
+    if(Number.isFinite(start))native[key]=native[key].filter(row=>row.time>=start);
+   }
    // Metadata-only writes and WAL checkpoints do not require saving the same metering rows again.
-   const rows=data&&isDeepStrictEqual(data.nativeRows,native.rows)?data.rows:this.retain('opencode',native.rows);
-   const events=data&&isDeepStrictEqual(data.nativeEvents,native.events)?data.events:this.retain('opencode:activity',native.events);
+   // Changed snapshots merge onto the cached rows instead of re-parsing
+   // both retained tables on readback: unchanged row objects keep their
+   // identity (and their UsageDays rollups), and retain() still performs
+   // the same upserts plus the step-over-message fallback deletion. The
+   // local filter mirrors that deletion for the merged copy.
+   let rows,events;
+   if(data&&isDeepStrictEqual(data.nativeRows,native.rows))rows=data.rows;
+   else if(data&&Array.isArray(data.rows)&&!native.rows.some(row=>row.time<this.lastCutoff)){
+    this.retain('opencode',native.rows,{readback:false});
+    const merged=this.mergeStored(data.rows,native.rows);
+    const measured=new Set(merged.filter(row=>row.measurement==='step').map(row=>row.nativeMessageId));
+    rows=merged.filter(row=>!(row.measurement==='message'&&measured.has(row.nativeMessageId)));
+   }else rows=this.retain('opencode',native.rows);
+   if(data&&isDeepStrictEqual(data.nativeEvents,native.events))events=data.events;
+   else if(data&&Array.isArray(data.events)&&!native.events.some(row=>row.time<this.lastCutoff)){
+    this.retain('opencode:activity',native.events,{readback:false});
+    events=this.mergeStored(data.events,native.events);
+   }else events=this.retain('opencode:activity',native.events);
    const retained=rows.length>0||events.length>0;
+   const carried=data?.historySince!=null&&(Array.isArray(data.rows)||Array.isArray(data.events))?{historySince:data.historySince,historyUntil:data.historyUntil}:{};
+   // Merging from a bounded snapshot can miss retained-only sessions
+   // outside its window, so the all-time scope counts come from the
+   // retained tables (covering indexes) instead of the merged arrays.
+   let activityScope;
+   if(carried.historySince!=null){
+    try{
+     const db=new DatabaseSync(path.join(this.historyDir,'external-history.sqlite'),historyReadOptions);
+     try{
+      activityScope=openCodeScope(db);
+     }finally{db.close();}
+    }catch{activityScope=undefined;}
+   }
    // Keep the pre-read stamp so a concurrent commit is checked again by the next request.
-   const result={signature,rows,events,nativeRows:native.rows,nativeEvents:native.events,readAt,sourceChangedDuringRead,coverage:{...native.coverage,available:native.coverage.available||retained,historyOnly:!native.coverage.available&&retained}};
+   const result={signature,rows,events,...carried,...(activityScope?{activityScope}:{}),nativeRows:native.rows,nativeEvents:native.events,readAt,sourceChangedDuringRead,coverage:{...native.coverage,available:native.coverage.available||retained,historyOnly:!native.coverage.available&&retained}};
    if(!sourceChangedDuringRead)this.saveOpenCodeSnapshot(result);
    return result;
  }
@@ -378,38 +749,53 @@ export class ExternalUsage{
    }finally{db.close();}
   }catch{/* The live summary is still usable; an incomplete checkpoint is not restored. */}
  }
- restoreOpenCodeSnapshot(){
+ restoreOpenCodeSnapshot(window){
   try{
-   const db=new DatabaseSync(path.join(this.historyDir,'external-history.sqlite'),{readOnly:true});
+   const db=new DatabaseSync(path.join(this.historyDir,'external-history.sqlite'),historyReadOptions);
    try{
-    db.exec('PRAGMA busy_timeout=250; BEGIN');
+    db.exec('BEGIN');
     const stored=db.prepare('SELECT data FROM opencode_snapshot WHERE id=1').get();
     if(!stored)return null;
     const {schema,signature,readAt,coverage,versions}=JSON.parse(stored.data);
     if(schema!==1||typeof signature!=='string'||!Number.isFinite(readAt)||!coverage||!isDeepStrictEqual(versions,this.openCodeSnapshotVersions(db)))return null;
     const rows=[],events=[];
-    for(const row of db.prepare("SELECT source,data FROM usage WHERE source IN ('opencode','opencode:activity')").iterate()){
+    if(window){
+     // Only the requested window is parsed; the snapshot bounds let
+     // ensureOpenCodeCoverage pull older ranges from the same retained
+     // tables when a wider query arrives. Scope counts stay all-time
+     // (the usage_session index serves the distinct-session count).
+     for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source='opencode' AND time>=? AND time<=? ORDER BY time,id`).iterate(window.since,window.until))rows.push(JSON.parse(row.data));
+     for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source='opencode:activity' AND time>=? AND time<=? ORDER BY time,id`).iterate(window.since,window.until))events.push(JSON.parse(row.data));
+     return {signature,readAt,coverage,rows,events,sourceChangedDuringRead:false,historySince:window.since,historyUntil:window.until,activityScope:openCodeScope(db)};
+    }
+    for(const row of db.prepare(`SELECT source,data FROM ${usageHistory(db)} WHERE source IN ('opencode','opencode:activity')`).iterate()){
       (row.source==='opencode'?rows:events).push(JSON.parse(row.data));
     }
     return {signature,readAt,coverage,rows,events,sourceChangedDuringRead:false};
    }finally{db.close();}
   }catch{return null;}
  }
- opencode(range,bounds,{allowRetained=false}={}){
+ async opencode(range,bounds,{allowRetained=false}={}){
+  this.rotate();
   const home=path.join(this.environment.XDG_DATA_HOME||path.join(this.home,'.local','share'),'opencode'),signature=openCodeSourceStamp(home);
-  let data=this.cache.get('opencode')??(allowRetained?this.restoreOpenCodeSnapshot():null);
+  const window=calendarRange(range,Date.now(),bounds);
+  let data=this.cache.get('opencode')??(allowRetained?this.restoreOpenCodeSnapshot(window):null);
   const cached=data?.signature===signature;
   if(!cached){
    if(data&&allowRetained)this.kickRefresh('opencode',()=>this.readOpenCodeSnapshot(home,signature));
-   else data=this.readOpenCodeSnapshot(home,signature);
+   else data=await this.readOpenCodeSnapshot(home,signature);
   }
   this.cache.set('opencode',data);
   data.checkedAt=Date.now();
-  const window=calendarRange(range,Date.now(),bounds);
+  this.ensureOpenCodeCoverage(data,window);
   const result=this.aggregate('opencode',range,bounds,data,()=>{
    const summary=harnessSummary('opencode',data.rows,window,data.coverage,this.daysFor('opencode'));
    this.openCodeActivityDays??=new UsageDays(collectOpenCodeActivity);
-   data.activityScope??={source:'opencode-native-sqlite',sessions:new Set(data.events.map(row=>row.sessionId)).size,usageRecords:data.rows.length};
+   if(!data.activityScope){
+    const sessions=new Set();let archived=0;
+    for(const event of data.events)if(event.daily)archived+=event.sessions;else sessions.add(event.sessionId);
+    data.activityScope={source:'opencode-native-sqlite',sessions:sessions.size+archived,usageRecords:data.rows.reduce((n,row)=>n+(row.daily?row.samples:1),0)};
+   }
    const activity=openCodeActivitySummary(this.openCodeActivityDays.read(data.events,window),summary.modelSeries,window,data.coverage,data.activityScope);
    return {...summary,range,activity};
   });
@@ -422,18 +808,44 @@ export class ExternalUsage{
   * single-flight background scan updates it for the next request. Only a cold
   * cache pays the synchronous scan.
   */
+ /**
+  * No snapshot anywhere yet: answer "building" instead of a fake zero or a
+  * synchronous full scan. coverage.available=false (and freshness.state)
+  * is what separates this from a real empty history.
+  */
+ buildingSummary(source,range,bounds){
+  const coverage={available:false,building:true};
+  const result=['claude','grok'].includes(source)
+   ? finish(source,range,bounds,[],{kind:'tokens',...coverage,reasoningIncludedInOutput:true},this.daysFor(source))
+   : {...harnessSummary(source,[],calendarRange(range,Date.now(),bounds),coverage,this.daysFor(source)),range};
+  return {...result,coverage,freshness:{state:'building',readAt:0,stale:true}};
+ }
  async summary(source,range='week',bounds={}){
+  this.rotate();
   if(!['zcode','claude','grok','deepseek','hermes','opencode','pi','research'].includes(source))throw new Error('统计来源无效');
   if(source==='opencode')return this.opencode(range,bounds,{allowRetained:true});
   if(['zcode','pi','research','deepseek','hermes'].includes(source)){
    let data=this.cache.get(source);
-    if(!data){
-     data=(source==='deepseek'?this.restoreDeepSeekUsage():null)??await this.scanSource(source);
-     this.cache.set(source,data);
-    }
-    if(Date.now()-data.checkedAt>=this.refreshMsFor(source))this.kickRefresh(source);
-   return this.aggregate(source,range,bounds,data,()=>({...harnessSummary(source,data.rows,calendarRange(range,Date.now(),bounds),data.coverage,this.daysFor(source)),range}));
+   const window=calendarRange(range,Date.now(),bounds);
+   if(!data){
+    data=this.restorePersistedUsage(source,window)??(source==='deepseek'?this.restoreDeepSeekUsage(window):null);
+    if(!data){this.kickRefresh(source);return this.buildingSummary(source,range,bounds);}
+    this.cache.set(source,data);
+   }else this.ensureCoverage(data,source,window);
+   if(Date.now()-data.checkedAt>=this.refreshMsFor(source))this.kickRefresh(source);
+   return this.aggregate(source,range,bounds,data,()=>({...harnessSummary(source,data.rows,window,data.coverage,this.daysFor(source)),range}));
   }
-  const data=await this.records(source);return this.aggregate(source,range,bounds,data,()=>finish(source,range,bounds,data.rows,{kind:'tokens',available:true,reasoningIncludedInOutput:true,meteredSessions:data.meteredSessions,activityOnlySessions:data.activityOnlySessions},this.daysFor(source)));
+  // claude/grok: persisted snapshot first, transcript scan in the background.
+  // Awaiting records() here used to walk and stat every history file on the
+  // request path once the 60s window expired.
+  let data=this.cache.get(source);
+  const window=calendarRange(range,Date.now(),bounds);
+  if(!data){
+   data=this.restorePersistedUsage(source,window);
+   if(!data){this.kickRefresh(source,()=>this.records(source));return this.buildingSummary(source,range,bounds);}
+   this.cache.set(source,data);
+  }else this.ensureCoverage(data,source,window);
+  if(Date.now()-(data.checkedAt||0)>=this.refreshMs)this.kickRefresh(source,()=>this.records(source));
+  return this.aggregate(source,range,bounds,data,()=>finish(source,range,bounds,data.rows,{kind:'tokens',available:true,reasoningIncludedInOutput:true,meteredSessions:data.meteredSessions,activityOnlySessions:data.activityOnlySessions},this.daysFor(source)));
  }
 }

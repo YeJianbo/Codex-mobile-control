@@ -44,7 +44,7 @@ test('mobile AGY keeps independent Gemini pools, group metadata, future pools, a
  legacy=true;const old=(await service.read()).quota;assert.equal(old.windows.length,0);assert.equal(old.stale,true);assert.match(old.reason,/旧版逐模型/);
 });
 
-test('AGY reads the requested desktop summary and identifies pruned mirrors without hiding CLI histories',()=>{
+test('AGY reads the requested desktop summary and identifies pruned mirrors without hiding CLI histories',async()=>{
  assert.equal(agySessionHarness({session:'native-id-different-from-gateway-id'}),'antigravity');
  assert.equal(agySessionHarness({transport:'cli'}),'antigravity');
  assert.equal(agySessionHarness({transport:'acp'}),'antigravity');
@@ -63,7 +63,7 @@ test('AGY reads the requested desktop summary and identifies pruned mirrors with
   for(const id of ['aaaaaaaa-aaaa','bbbbbbbb-bbbb'])new DatabaseSync(path.join(root,'conversations',id+'.db')).close();
   const cli=path.join(dir,'.gemini','antigravity-cli','conversations');fs.mkdirSync(cli,{recursive:true});fs.writeFileSync(path.join(cli,'dddddddd-dddd.db'),'');
   const service=new AgyDesktopSessions();assert.equal(service.list().length,2);
-  assert.equal(service.read('antigravity-bbbbbbbb-bbbb').thread.title,'requested');
+  assert.equal((await service.readAsync('antigravity-bbbbbbbb-bbbb')).thread.title,'requested');
   assert.equal(service.isUnavailableMirror('antigravity-cccccccc-cccc'),true);
   assert.equal(service.isUnavailableMirror('antigravity-dddddddd-dddd'),false);
   assert.equal(service.isUnavailableMirror('antigravity-new-session'),false);
@@ -147,7 +147,7 @@ test('mobile AGY reads desktop Gemini quota separately from the CLI refresh erro
  }
 });
 
-test('AGY desktop history separates PlannerResponse thinking into reasoning.summary while keeping answer and tools intact across reloads',()=>{
+test('AGY desktop history separates PlannerResponse thinking into reasoning.summary while keeping answer and tools intact across reloads',async()=>{
  const varint=n=>{const out=[];let v=n;while(v>=0x80){out.push((v&0x7f)|0x80);v>>>=7;}out.push(v);return Buffer.from(out);};
  const bytes=(field,value)=>{const buf=Buffer.isBuffer(value)?value:Buffer.from(value,'utf8');return Buffer.concat([varint((field<<3)|2),varint(buf.length),buf]);};
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agy-desktop-thinking-')),previous=process.env.USERPROFILE;
@@ -164,8 +164,8 @@ test('AGY desktop history separates PlannerResponse thinking into reasoning.summ
   cdb.prepare('INSERT INTO steps VALUES(1,15,3,?)').run(bytes(20,Buffer.concat([bytes(1,'桌面公开答案'),bytes(3,'桌面内部思考'),bytes(7,Buffer.concat([bytes(2,'view_file'),bytes(3,'{"path":"a.ts"}')]))])));
   cdb.close();
   const service=new AgyDesktopSessions();
-  const first=service.read('antigravity-11111111-1111').events;
-  const second=service.read('antigravity-11111111-1111').events;
+  const first=(await service.readAsync('antigravity-11111111-1111')).events;
+  const second=(await service.readAsync('antigravity-11111111-1111')).events;
   assert.deepEqual(second,first);
   assert.equal(first.find(e=>e.type==='user.message').text,'问题');
   const reasoning=first.filter(e=>e.type==='reasoning.summary');

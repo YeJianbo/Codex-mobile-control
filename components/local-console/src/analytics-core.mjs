@@ -15,7 +15,7 @@ export function calendarRange(range='week',now=Date.now(),bounds={}){
     return {since:start.getTime(),until,from:bounds.from,to:bounds.to};
   }
   const start=new Date(now);start.setHours(0,0,0,0);
-  if(range==='yesterday'){start.setDate(start.getDate()-1);return {since:start.getTime(),until:start.getTime()+86400000-1};}
+  if(range==='yesterday'){const until=start.getTime()-1;start.setDate(start.getDate()-1);return {since:start.getTime(),until};}
   if(range==='week')start.setDate(start.getDate()-(start.getDay()+6)%7);
   if(range==='month')start.setDate(1);
   if(range==='year'){start.setMonth(0,1);}
@@ -27,6 +27,8 @@ export function classifyTool(name){
   if(/exec|shell|terminal|run_command|(^|[.:_])js$/.test(name))return 'command';
   return 'other';
 }
+// Stored tool categories are re-derived only when this version changes; bump it whenever classifyTool's mapping changes.
+export const ANALYTICS_CLASSIFIER_VERSION=1;
 export function normalizeAnalyticsTier(value){if(typeof value!=='string'||!value.trim())return null;const v=value.toLowerCase();if(['fast','priority'].includes(v))return 'fast';if(['default','standard'].includes(v))return 'standard';return v.slice(0,80);}
 export const ANALYTICS_DIMENSION_VERSION=3;
 export function initialAnalyticsState(){return {id:null,created:null,turn:null,previous:null,fork:false,skipped:0,resets:0,legacyTokens:0,dimensionVersion:ANALYTICS_DIMENSION_VERSION,skillVersion:1,lineVersion:1,model:null,effort:null,tier:null,threadTier:null};}

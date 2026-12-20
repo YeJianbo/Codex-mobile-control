@@ -165,8 +165,13 @@ private fun statisticsNativeTps(payload:JSONObject):Map<String,Double>{
         while(true){
             page=page.copy(loading=true,error="",data=cache[request]?:page.data?.takeIf{statisticsContentKey(page.dataRequest)==statisticsContentKey(request)},dataRequest=request,message=page.message.takeIf{page.dataRequest==request}.orEmpty())
             try{
-                val result=vm.managementRequest(request)
+                var result=vm.managementRequest(request)
                 currentCoroutineContext().ensureActive()
+                if((result.optJSONArray("pendingSources")?.length()?:0)>0){
+                    if(page.dataRequest==request)page=page.copy(data=result,loading=true,error="")
+                    result=vm.managementRequest(request)
+                    currentCoroutineContext().ensureActive()
+                }
                 cache[request]=result
                 if(cache.size>24)cache.remove(cache.keys.first())
                 if(page.dataRequest==request)page=page.copy(data=result,loading=false,error="")
@@ -216,7 +221,7 @@ private fun statisticsNativeTps(payload:JSONObject):Map<String,Double>{
     modifier:Modifier=Modifier,
 ){
     val data=state.data?.takeIf{statisticsContentKey(state.dataRequest)==statisticsContentKey(selection.route())}
-    NativeManagementPage("详细统计","",back,modifier.testTag("statisticsManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",onRefresh,enabled=connected&&!state.loading&&state.busy.isBlank())}){
+    NativeManagementPage("用量统计","",back,modifier.testTag("statisticsManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",onRefresh,enabled=connected&&!state.loading&&state.busy.isBlank())}){
         val scroll=rememberScrollState()
         LaunchedEffect(selection.tab){scroll.scrollTo(0)}
         Column(Modifier.weight(1f).nativeManagementScroll(scroll).padding(horizontal=16.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){

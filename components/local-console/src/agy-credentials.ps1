@@ -23,9 +23,9 @@ public static class AgyCredential {
   [DllImport("advapi32", EntryPoint="CredDeleteW", CharSet=CharSet.Unicode, SetLastError=true)]
   static extern bool DeleteNative(string target,uint type,uint flags);
   [DllImport("advapi32")] static extern void CredFree(IntPtr value);
-  public static string Read() {
+  public static string Read(string target) {
     IntPtr value;
-    if(!ReadNative("gemini:antigravity",1,0,out value)) {
+    if(!ReadNative(target,1,0,out value)) {
       if(Marshal.GetLastWin32Error()==1168) return null;
       throw new InvalidOperationException("credential read failed");
     }
@@ -37,25 +37,64 @@ public static class AgyCredential {
       return Encoding.UTF8.GetString(bytes);
     } finally { CredFree(value); }
   }
-  public static void Write(string payload) {
+  public static bool Exists(string target) {
+    return Read(target)!=null;
+  }
+  static string UserNameFor(string target) {
+    IntPtr value;
+    if(!ReadNative(target,1,0,out value)) {
+      if(Marshal.GetLastWin32Error()==1168) return "antigravity";
+      throw new InvalidOperationException("credential read failed");
+    }
+    try {
+      Credential cred=(Credential)Marshal.PtrToStructure(value,typeof(Credential));
+      return cred.UserName??"antigravity";
+    } finally { CredFree(value); }
+  }
+  public static void Write(string target,string payload) {
+    string userName=UserNameFor(target);
     byte[] bytes=Encoding.UTF8.GetBytes(payload);
     IntPtr blob=Marshal.AllocHGlobal(bytes.Length);
     try {
       Marshal.Copy(bytes,0,blob,bytes.Length);
-      Credential cred=new Credential {Type=1,TargetName="gemini:antigravity",UserName="antigravity",CredentialBlobSize=(uint)bytes.Length,CredentialBlob=blob,Persist=2};
+      Credential cred=new Credential {Type=1,TargetName=target,UserName=userName,CredentialBlobSize=(uint)bytes.Length,CredentialBlob=blob,Persist=2};
       if(!WriteNative(ref cred,0)) throw new InvalidOperationException("credential write failed");
     } finally { Marshal.FreeHGlobal(blob); }
   }
-  public static void Clear() {
-    if(!DeleteNative("gemini:antigravity",1,0) && Marshal.GetLastWin32Error()!=1168) throw new InvalidOperationException("credential delete failed");
+  public static void Clear(string target) {
+    if(!DeleteNative(target,1,0) && Marshal.GetLastWin32Error()!=1168) throw new InvalidOperationException("credential delete failed");
   }
 }
 '@
   $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+  $legacy = 'gemini:antigravity'
+  $unified = 'gemini:antigravity-unified'
+  function Resolve-Target([string]$requested) {
+    if ($requested) {
+      if ($requested -ne $legacy -and $requested -ne $unified) { throw 'unsupported target' }
+      return $requested
+    }
+    if ([AgyCredential]::Exists($unified)) { return $unified }
+    if ([AgyCredential]::Exists($legacy)) { return $legacy }
+    return $unified
+  }
   switch ($request.action) {
-    'read' { $value = [AgyCredential]::Read(); @{payload=$value} | ConvertTo-Json -Compress }
-    'write' { [AgyCredential]::Write([string]$request.payload); if ([AgyCredential]::Read() -cne [string]$request.payload) { throw 'verification failed' }; '{"ok":true}' }
-    'clear' { [AgyCredential]::Clear(); '{"ok":true}' }
+    'read' {
+      $target = Resolve-Target ([string]$request.target)
+      $value = [AgyCredential]::Read($target)
+      @{payload=$value;target=$target} | ConvertTo-Json -Compress
+    }
+    'write' {
+      $target = Resolve-Target ([string]$request.target)
+      [AgyCredential]::Write($target, [string]$request.payload)
+      if ([AgyCredential]::Read($target) -cne [string]$request.payload) { throw 'verification failed' }
+      @{ok=$true;target=$target} | ConvertTo-Json -Compress
+    }
+    'clear' {
+      $target = Resolve-Target ([string]$request.target)
+      [AgyCredential]::Clear($target)
+      @{ok=$true;target=$target} | ConvertTo-Json -Compress
+    }
     default { throw 'unsupported operation' }
   }
 } catch { [Console]::Error.Write('AGY credential operation failed'); exit 1 }

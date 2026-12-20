@@ -146,3 +146,24 @@
 @media(prefers-reduced-motion:reduce){
   .request-records-page .request-record-model::before{transition:none}
 }
+
+/* ---------- 与统计页对齐的垂直节奏 ----------
+   两页共用同一套页头与标签，但统计页在标签下方是
+   12px → 12px 的三层，请求记录页只有 0 → 6px，内容整体高了一格。
+   这里把标签到筛选栏、筛选栏到列表统一成统计页的 12px。 */
+.request-records-page .request-records-heading .management-tabs{margin:2px 0 12px}
+.request-records-page .request-records-filters{padding:0 0 12px}
+.request-records-page > search{margin:0 0 12px}
+.request-records-page .request-records-list{margin-top:0}
+/* 头部与筛选栏之间不再叠加外层 row-gap。 */
+.request-records-page > .heading.request-records-heading{row-gap:6px}
+
+/* 筛选栏到列表之间原本隔了 37px（search 的 12px + 列表头的 25px 自身高度），
+   而统计页同类间隔只有 12px。把列表头并入筛选区的下沿，统一 12px。 */
+.request-records-page > .request-records-filters{
+  margin-bottom:12px;
+}
+.request-records-page .request-list-head{
+  margin:0 0 4px;
+  min-height:0;
+}

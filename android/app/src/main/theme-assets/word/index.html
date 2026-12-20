@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src data: blob:; font-src 'self' data: blob:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=820,maximum-scale=5,user-scalable=yes">
+<title>Loading</title>
+<style>
+@font-face { font-family:STIX; src:url("math.woff2") format("woff2"); }
+#paper math { font-family:STIX,math; }
+html,body { margin:0; background:#e6e8ec; color:#111; -webkit-text-size-adjust:none; }
+#paper .docx-wrapper { background:transparent; padding:12px; gap:14px; }
+#paper .docx-wrapper>section.docx { margin:0; flex:none; box-shadow:0 1px 5px #0002; }
+</style>
+<script defer src="renderer.js"></script>
+<script defer src="reader.js"></script>
+</head>
+<body><main id="paper"></main></body>
+</html>

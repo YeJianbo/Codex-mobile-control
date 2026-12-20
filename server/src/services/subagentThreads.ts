@@ -19,6 +19,15 @@ export function subagentMetadata(row:Record<string,unknown>):ThreadRecord['subag
   };
 }
 
+export type ParentDelegation = {mode:'auto'|'explicit'|'worker';model?:string};
+
+export function codexParentDelegation(row:Record<string,unknown>|undefined):ParentDelegation {
+  if(!row)return {mode:'explicit'};
+  if(subagentMetadata(row))return {mode:'worker'};
+  const model=typeof row.model==='string'?row.model:undefined;
+  return {model,mode:model&&/^gpt-\d+(?:\.\d+)*-astra$/i.test(model)?'auto':'explicit'};
+}
+
 // Page main conversations, then retain their entire agent tree. Agents should
 // neither displace their parent from a page nor disappear on a selected retry.
 function familyRoot(row:ThreadRecord,byId:Map<string,ThreadRecord>):string {
@@ -34,7 +43,14 @@ export function subagentThreadScope(rows:ThreadRecord[],matches:(row:ThreadRecor
   const selected=new Set(rows.filter(matches).map(row=>familyRoot(row,byId)));
   return rows.filter(row=>selected.has(familyRoot(row,byId)));
 }
-import {sidebarPage} from './sidebarPage.js';
+// Refresh a stable-sized prefix instead of offset paging a list whose recency
+// changes while a turn runs. Selected/pinned entries do not consume the page.
+export function sidebarPage<T>(rows:T[],limit:number|undefined,keep:(row:T)=>boolean=()=>false){
+  if(limit===undefined)return {rows,hasMore:false};
+  const ordinary=rows.filter(row=>!keep(row));
+  const visible=new Set(ordinary.slice(0,limit));
+  return {rows:rows.filter(row=>keep(row)||visible.has(row)),hasMore:ordinary.length>limit};
+}
 export function subagentSidebarPage(rows:ThreadRecord[],limit:number|undefined,keep:(row:ThreadRecord)=>boolean){
   if(limit===undefined)return {rows,hasMore:false};
   let hasSubagent=false;

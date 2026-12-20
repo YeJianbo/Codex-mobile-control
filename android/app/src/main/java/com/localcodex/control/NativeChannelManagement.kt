@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -185,19 +186,21 @@ private class ChannelManagementController(private val scope:CoroutineScope,priva
     select:(String,String)->Unit,action:(ManagedChannelOperation)->Unit,dismiss:()->Unit,confirm:()->Unit,verify:(String)->Unit,cancelLogin:()->Unit
 ){
     val enabled=connected&&!state.loading&&state.busy.isBlank()
-    NativeManagementPage("QQ / 微信","",back,modifier=Modifier.testTag("channelManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
-        Column(Modifier.weight(1f).fillMaxWidth().nativeManagementScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
-            if(!connected)Text("连接电脑后管理消息通道")
+    NativeManagementPage("QQ 与微信","",back,modifier=Modifier.testTag("channelManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
+        Column(Modifier.weight(1f).fillMaxWidth().nativeManagementScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(16.dp)){
+            if(!connected)Text("连接电脑后管理消息通道",fontSize=13.sp,color=NativeMuted)
             if(state.loading||state.busy.isNotBlank())LinearProgressIndicator(Modifier.fillMaxWidth())
-            if(state.error.isNotBlank())Text(state.error,color=MaterialTheme.colors.error,modifier=Modifier.testTag("channelManagementError"))
-            if(state.message.isNotBlank())Text(state.message,fontSize=13.sp,modifier=Modifier.testTag("channelManagementResult"))
-            for(kind in listOf("qq","weixin")){
-                val accounts=state.accounts.filter{it.channel==kind}
-                val account=accounts.firstOrNull{it.id==state.selected[kind]}?:accounts.firstOrNull()
-                NativeChannelPlatformCard(kind,account,accounts,kind in state.available,state.loaded,enabled,projects,state.login,state.loginWorking,state.pairing,
-                    {select(kind,it)},action,verify,cancelLogin)
+            if(state.error.isNotBlank())Text(state.error,color=MaterialTheme.colors.error,fontSize=13.sp,modifier=Modifier.testTag("channelManagementError"))
+            if(state.message.isNotBlank())Text(state.message,fontSize=13.sp,color=NativeMuted,modifier=Modifier.testTag("channelManagementResult"))
+            NativeSettingsSection("消息通道") {
+                NativeSettingsGroup {
+                    listOf("qq","weixin").forEachIndexed{index,kind->
+                        if(index>0)Divider(Modifier.padding(start=16.dp,end=16.dp),color=NativeInk.copy(alpha=.065f),thickness=.5.dp)
+                        NativeChannelPlatform(kind,state,enabled,projects,select,action,verify,cancelLogin)
+                    }
+                }
             }
-            Text("发送文字开始任务。支持 /状态、/结果、/停止、/新会话；审批在手机或电脑控制台处理。",fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
+            NativeChannelCommandHelp()
         }
     }
     state.confirmation?.let{operation->
@@ -220,7 +223,20 @@ private class ChannelManagementController(private val scope:CoroutineScope,priva
     }
 }
 
-@Composable private fun NativeChannelPlatformCard(
+/** One row per platform: live state and account choice stay on top, the
+ *  workspace and credentials open underneath, and the destructive actions sit
+ *  at the bottom where they are hardest to hit by accident. */
+@Composable private fun NativeChannelPlatform(
+    kind:String,state:ChannelManagementState,enabled:Boolean,projects:List<Project>,
+    select:(String,String)->Unit,action:(ManagedChannelOperation)->Unit,verify:(String)->Unit,cancelLogin:()->Unit
+){
+    val accounts=state.accounts.filter{it.channel==kind}
+    val account=accounts.firstOrNull{it.id==state.selected[kind]}?:accounts.firstOrNull()
+    NativeChannelPlatformContent(kind,account,accounts,kind in state.available,state.loaded,enabled,projects,state.login,state.loginWorking,state.pairing,
+        {select(kind,it)},action,verify,cancelLogin)
+}
+
+@Composable private fun NativeChannelPlatformContent(
     kind:String,account:ManagedChannelAccount?,accounts:List<ManagedChannelAccount>,available:Boolean,loaded:Boolean,enabled:Boolean,
     projects:List<Project>,login:ManagedChannelLogin?,loginWorking:Boolean,pairing:ManagedChannelPairing?,select:(String)->Unit,action:(ManagedChannelOperation)->Unit,
     verify:(String)->Unit,cancelLogin:()->Unit
@@ -230,42 +246,70 @@ private class ChannelManagementController(private val scope:CoroutineScope,priva
     // Secrets stay in this form only until the user submits a concrete operation.
     var appSecret by remember(account?.id){mutableStateOf("")}
     var accountMenu by remember{mutableStateOf(false)}
+    var showSetup by remember(account?.id){mutableStateOf(account==null)}
     val ready=enabled&&loaded&&available
     val uri=LocalUriHandler.current
     val name=if(kind=="qq")"QQ 官方机器人" else "微信"
+    val muted=NativeMuted
     val operation={type:String->ManagedChannelOperation(kind,type,account?.id.orEmpty(),projectPath,appId,appSecret)}
-    DashboardCard(Modifier.testTag("channelPlatform:$kind")){
-        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-            Text(name,Modifier.weight(1f),fontSize=17.sp,fontWeight=FontWeight.SemiBold)
-            Text(when{!loaded->"读取中";!available->"不可用";account==null->"未配置";account.transport=="reconnecting"->"正在重连";else->when(account.state){"connected"->"已连接";"connecting"->"正在连接";"error"->"连接失败";"unavailable"->"不可用";else->"未连接"}},fontSize=12.sp,color=if(account?.state=="connected")MaterialTheme.colors.primary else MaterialTheme.colors.onSurface.copy(alpha=.6f))
+    val credentialsReady=appId.trim().matches(Regex("^\\d{4,30}$"))&&(appSecret.trim().length>=8||appSecret.isBlank()&&account?.configured==true&&appId==account.appId)
+    val status=when{!loaded->"读取中";!available->"不可用";account==null->"未配置";account.transport=="reconnecting"->"正在重连";else->when(account.state){"connected"->"已连接";"connecting"->"正在连接";"error"->"连接失败";"unavailable"->"不可用";else->"未连接"}}
+    val positive=account?.state=="connected"
+    Column(Modifier.fillMaxWidth().testTag("channelPlatform:$kind"),verticalArrangement=Arrangement.spacedBy(8.dp)){
+        Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+            Text(name,Modifier.weight(1f),fontSize=15.sp,lineHeight=20.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
+            Text(status,fontSize=12.sp,fontWeight=FontWeight.Medium,maxLines=1,color=if(positive)MaterialTheme.colors.primary else muted)
         }
-        if(accounts.size>1)Box{
-            OutlinedButton(onClick={accountMenu=true},enabled=ready){Text(account?.label?:"选择通道账号")}
+        if(accounts.size>1)Box(Modifier.padding(horizontal=16.dp)){
+            OutlinedButton(onClick={accountMenu=true},enabled=ready){Text(account?.label?:"选择通道账号",maxLines=1,overflow=TextOverflow.Ellipsis)}
             NativeDropdownMenu(accountMenu,{accountMenu=false}){accounts.forEach{item->DropdownMenuItem(onClick={select(item.id);accountMenu=false}){Text(item.label)}}}
         }
-        if(account?.lastError?.isNotBlank()==true)Text(account.lastError,color=MaterialTheme.colors.error,fontSize=13.sp)
+        if(account?.lastError?.isNotBlank()==true)Text(account.lastError,Modifier.padding(horizontal=16.dp),color=MaterialTheme.colors.error,fontSize=12.sp,lineHeight=17.sp)
         if(account!=null){
-            Text((if(account.configured)"已保存登录配置" else "尚未保存登录配置")+" · ${account.bindingCount} 个会话绑定",fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-            if(kind=="weixin"&&account.ownerId.isNotBlank())Text("微信身份：${account.ownerId}",fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
+            val binding=if(account.configured)"已保存登录配置" else "尚未保存登录配置"
+            Text("$binding · ${account.bindingCount} 个会话绑定"+(if(kind=="weixin"&&account.ownerId.isNotBlank())" · ${account.ownerId}" else ""),
+                Modifier.padding(horizontal=16.dp),fontSize=12.sp,lineHeight=17.sp,color=muted,maxLines=2,overflow=TextOverflow.Ellipsis)
         }
-        ChannelProjectChoice(projectPath,projects,ready){projectPath=it}
-        OutlinedButton(onClick={action(operation("save-project"))},enabled=ready&&projectPath!=account?.projectPath.orEmpty()){Text("保存会话设置")}
-        if(kind=="qq"){
-            if(account!=null)NativeQqAuthorization(account.id,account.authorizedCount,pairing,ready,{action(operation("pair"))},{action(operation("revoke-access"))})
-            OutlinedTextField(appId,{appId=it.take(30)},label={Text("QQ AppID")},singleLine=true,enabled=ready,modifier=Modifier.fillMaxWidth().testTag("channelQqAppId"))
-            OutlinedTextField(appSecret,{appSecret=it.take(512)},label={Text(if(account?.configured==true)"AppSecret（留空保留）" else "QQ AppSecret")},visualTransformation=PasswordVisualTransformation(),singleLine=true,enabled=ready,modifier=Modifier.fillMaxWidth().testTag("channelQqSecret"))
-            val credentialsReady=appId.trim().matches(Regex("^\\d{4,30}$"))&&(appSecret.trim().length>=8||appSecret.isBlank()&&account?.configured==true&&appId==account.appId)
-            Button(onClick={val next=operation("connect-qq");appSecret="";action(next)},enabled=ready&&credentialsReady,modifier=Modifier.fillMaxWidth()){Text("保存并连接")}
-            TextButton(onClick={uri.openUri("https://q.qq.com/")}){Text("打开 QQ 机器人开放平台")}
+        if(kind=="qq"&&account!=null)Box(Modifier.padding(horizontal=16.dp)){NativeQqAuthorization(account.id,account.authorizedCount,pairing,ready,{action(operation("pair"))},{action(operation("revoke-access"))})}
+        if(account==null||showSetup){
+            Column(Modifier.padding(start=16.dp,end=16.dp,bottom=12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                ChannelProjectChoice(projectPath,projects,ready){projectPath=it}
+                DashboardAction("保存会话设置",{action(operation("save-project"))},Modifier.fillMaxWidth(),enabled=ready&&projectPath!=account?.projectPath.orEmpty())
+                if(kind=="qq"){
+                    OutlinedTextField(appId,{appId=it.take(30)},label={Text("QQ AppID")},singleLine=true,enabled=ready,modifier=Modifier.fillMaxWidth().testTag("channelQqAppId"))
+                    OutlinedTextField(appSecret,{appSecret=it.take(512)},label={Text(if(account?.configured==true)"AppSecret（留空保留）" else "QQ AppSecret")},visualTransformation=PasswordVisualTransformation(),singleLine=true,enabled=ready,modifier=Modifier.fillMaxWidth().testTag("channelQqSecret"))
+                    Button(onClick={val next=operation("connect-qq");appSecret="";action(next)},enabled=ready&&credentialsReady,modifier=Modifier.fillMaxWidth()){Text("保存并连接")}
+                    TextButton(onClick={uri.openUri("https://q.qq.com/")}){Text("打开 QQ 机器人开放平台")}
+                }else{
+                    Button(onClick={action(operation("login"))},enabled=ready,modifier=Modifier.fillMaxWidth().testTag("channelWeixinLogin")){Text("微信扫码连接")}
+                    if(login!=null&&login.accountId==account?.id)NativeChannelLoginContent(login,loginWorking,ready,verify,cancelLogin)
+                }
+            }
         }else{
-            Button(onClick={action(operation("login"))},enabled=ready,modifier=Modifier.fillMaxWidth().testTag("channelWeixinLogin")){Text("微信扫码连接")}
-            if(login!=null&&login.accountId==account?.id)NativeChannelLoginContent(login,loginWorking,ready,verify,cancelLogin)
+            TextButton(onClick={showSetup=true},enabled=ready,modifier=Modifier.padding(horizontal=12.dp)){Text("工作区与登录配置")}
         }
         if(account!=null){
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                TextButton(onClick={action(operation("connect"))},enabled=ready&&account.configured){Text("重新连接")}
-                TextButton(onClick={action(operation("disconnect"))},enabled=ready&&account.state in listOf("connected","connecting","error")){Text("断开")}
-                TextButton(onClick={action(operation("remove"))},enabled=ready){Text("清除登录",color=MaterialTheme.colors.error)}
+            Row(Modifier.fillMaxWidth().padding(start=16.dp,end=16.dp,bottom=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                TextButton(onClick={action(operation("connect"))},enabled=ready&&account.configured){Text("重新连接",fontSize=13.sp,maxLines=1)}
+                TextButton(onClick={action(operation("disconnect"))},enabled=ready&&account.state in listOf("connected","connecting","error")){Text("断开",fontSize=13.sp,maxLines=1)}
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick={action(operation("remove"))},enabled=ready){Text("清除登录",fontSize=13.sp,maxLines=1,color=MaterialTheme.colors.error)}
+            }
+        }
+    }
+}
+
+@Composable private fun NativeChannelCommandHelp(){
+    var expanded by remember{mutableStateOf(false)}
+    NativeSettingsGroup {
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().nativeSettingsRowClick(onClick={expanded=!expanded}).heightIn(min=56.dp)
+                .padding(horizontal=16.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+                Text("消息命令",Modifier.weight(1f),fontSize=15.sp,fontWeight=FontWeight.Medium)
+                Icon(painterResource(if(expanded)R.drawable.ic_lucide_chevron_up else R.drawable.ic_lucide_chevron_down),null,Modifier.size(16.dp),tint=NativeMuted)
+            }
+            if(expanded)Column(Modifier.padding(start=16.dp,end=16.dp,bottom=14.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+                Text("发送文字开始任务。命令：/状态、/结果、/停止、/新会话。审批在手机或电脑控制台处理。",fontSize=12.sp,lineHeight=18.sp,color=NativeMuted)
             }
         }
     }
@@ -274,18 +318,18 @@ private class ChannelManagementController(private val scope:CoroutineScope,priva
 @Composable private fun ChannelProjectChoice(value:String,projects:List<Project>,enabled:Boolean,onSelect:(String)->Unit){
     var open by remember{mutableStateOf(false)}
     Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
-        Text("新会话",fontSize=13.sp)
+        Text("新会话",fontSize=12.sp,color=NativeMuted)
         Box{
             OutlinedButton(onClick={open=true},enabled=enabled,modifier=Modifier.fillMaxWidth()){
-                Text(projects.firstOrNull{it.path==value}?.name?:nativeDisplayPath(value).ifBlank{"通用助理 · 不绑定项目"},maxLines=2)
+                Text(projects.firstOrNull{it.path==value}?.name?:nativeDisplayPath(value).ifBlank{"通用助理 · 不绑定项目"},maxLines=2,overflow=TextOverflow.Ellipsis)
             }
             NativeDropdownMenu(open,{open=false}){
                 DropdownMenuItem(onClick={onSelect("");open=false}){Text("通用助理 · 不绑定项目")}
                 projects.forEach{project->DropdownMenuItem(onClick={onSelect(project.path);open=false}){Column{Text(project.name);Text(nativeDisplayPath(project.path),fontSize=11.sp,maxLines=2,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colors.onSurface.copy(alpha=.6f))}}}
             }
         }
-        if(value.isNotBlank())Text(value,fontSize=11.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.6f))
-        if(value.isBlank())Text("普通聊天使用独立助理空间，需要处理项目时再指定目录。",fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
+        if(value.isNotBlank())Text(value,fontSize=11.sp,color=NativeMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
+        else Text("普通聊天使用独立助理空间，需要处理项目时再指定目录。",fontSize=12.sp,lineHeight=17.sp,color=NativeMuted)
     }
 }
 
@@ -302,8 +346,8 @@ private class ChannelManagementController(private val scope:CoroutineScope,priva
         "need_verifycode"->"请填写微信显示的验证码";"verify_code_blocked"->"验证次数过多，请重新扫码";"scaned_but_redirect"->"正在继续验证"
         "binded_redirect"->"请在微信调整机器人绑定后重新扫码";"error"->"扫码检查未完成，请重新扫码";else->"正在等待微信"
     }
-    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp),horizontalAlignment=Alignment.CenterHorizontally){
-        if(login.active&&bitmap!=null)Image(bitmap,"微信登录二维码",Modifier.sizeIn(maxWidth=280.dp,maxHeight=280.dp).size(256.dp).background(Color.White).testTag("channelWeixinQr"))
+    Column(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp),verticalArrangement=Arrangement.spacedBy(10.dp),horizontalAlignment=Alignment.CenterHorizontally){
+        if(login.active&&bitmap!=null)Image(bitmap,"微信登录二维码",Modifier.sizeIn(maxWidth=256.dp,maxHeight=256.dp).size(256.dp).background(Color.White).testTag("channelWeixinQr"))
         Text(status,fontSize=13.sp,modifier=Modifier.testTag("channelWeixinLoginStatus"))
         if(login.status=="need_verifycode"){
             OutlinedTextField(code,{code=it.take(40)},label={Text("微信显示的验证码")},singleLine=true,enabled=enabled&&!working,modifier=Modifier.fillMaxWidth())

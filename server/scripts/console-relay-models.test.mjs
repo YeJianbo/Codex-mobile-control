@@ -54,7 +54,7 @@ test('new relay threads and resumed relay threads retain their provider; source 
     if(method==='thread/resume')return {thread:{id:params.threadId,status:{type:'idle'}}};
     assert.fail('unexpected RPC '+method);
   };
-  const store={threads,approvals:[],recentEventsForThread:()=>[],upsertThread:async row=>{const entry={...row,title:row.title||'fixture'};threads.push(entry);return entry;}};
+  const store={threads,approvals:[],isThreadHidden:()=>false,recentEventsForThread:()=>[],upsertThread:async row=>{const entry={...row,title:row.title||'fixture'};threads.push(entry);return entry;}};
   const manager=new SessionManager(rpc,{publish:()=>{}},store);
   let resumed;
   try{

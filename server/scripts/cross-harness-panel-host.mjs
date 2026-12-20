@@ -14,7 +14,7 @@ const secret=()=>randomBytes(24).toString('hex');
 const equal=(a,b)=>typeof a==='string'&&typeof b==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 const allowed=new Set(['cross_harness_list','cross_harness_status','cross_harness_wait','cross_harness_followup','cross_harness_stop','cross_harness_archive','cross_harness_approval']);
 async function connectMcp(parentId){
-  const server=createCrossHarnessMcpServer({env:{...process.env,CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:parentId,CODEX_MOBILE_CONTROL_PARENT_REQUEST_ID:''},panel:false});
+  const server=createCrossHarnessMcpServer({env:{...process.env,CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:parentId,CODEX_MOBILE_CONTROL_PARENT_REQUEST_ID:''},panel:false,enableUiApproval:true});
   const client=new Client({name:'codex-subagent-panel',version:panelVersion});
   const [ct,st]=InMemoryTransport.createLinkedPair();await Promise.all([server.connect(st),client.connect(ct)]);
   return {call:(name,args)=>client.callTool({name,arguments:args},undefined,{timeout:100000}),close:()=>Promise.all([client.close(),server.close()])};

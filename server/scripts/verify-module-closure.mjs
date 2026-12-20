@@ -11,6 +11,7 @@ if (!targets.length) {
 }
 
 const importPattern = /(?:from\s*|import\s*\(\s*)['"](\.[^'"]+)['"]/g;
+const urlPattern = /\bnew\s+URL\(\s*(['"])(\.\.?\/[^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g;
 const missing = [];
 let scanned = 0;
 
@@ -31,6 +32,20 @@ function walk(directory) {
   }
 }
 
+function isOptionalUrlReference(source, match) {
+  // launcher probes a deployed bundle before falling back; an fs.access/stat
+  // guard on the derived local proves the missing path is a supported case.
+  const lineStart = source.lastIndexOf('\n', match.index) + 1;
+  const prefix = source.slice(lineStart, match.index);
+  const assigned = prefix.match(/([A-Za-z_$][\w$]*)\s*=\s*[^=]*$/);
+  if (assigned) {
+    const name = assigned[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tail = source.slice(match.index, Math.min(source.length, match.index + 400));
+    if (new RegExp(`(?:fs\\.)?(?:promises\\.)?(?:access|stat|existsSync?)\\([^)]*\\b${name}\\b`).test(tail)) return true;
+  }
+  return false;
+}
+
 function inspect(file) {
   scanned++;
   const source = fs.readFileSync(file, 'utf8');
@@ -38,6 +53,13 @@ function inspect(file) {
     const target = path.resolve(path.dirname(file), match[1]);
     if (fs.existsSync(target)) continue;
     missing.push({ file, specifier: match[1] });
+  }
+  for (const match of source.matchAll(urlPattern)) {
+    const specifier = match[2].replace(/[?#].*$/, '');
+    const target = path.resolve(path.dirname(file), specifier);
+    if (fs.existsSync(target)) continue;
+    if (isOptionalUrlReference(source, match)) continue;
+    missing.push({ file, specifier: match[2] });
   }
 }
 

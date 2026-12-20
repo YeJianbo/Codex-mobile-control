@@ -463,7 +463,7 @@ test('two visible user/schedule/external messages form separate logical groups, 
     setTimeout(){},
   };
   win.window=win;
-  const actionsCode=fs.readFileSync(new URL('../public/ui-theme/js/02-message-actions.js',import.meta.url),'utf8');
+  const actionsCode=fs.readFileSync('F:/Code/Codex-mobile-control/server/public/ui-theme/js/02-message-actions.js','utf8');
   vm.runInNewContext(actionsCode,{window:win,document:doc,navigator:win.navigator,MutationObserver:win.MutationObserver,Event:win.Event,setTimeout:win.setTimeout});
 
   assert.equal(commentary.querySelectorAll(':scope > .msg-actions').length,0,'process-internal commentary must not get action bar');
@@ -474,4 +474,22 @@ test('two visible user/schedule/external messages form separate logical groups, 
   await a2.querySelector(':scope > .msg-actions').children[0]._on_click({stopPropagation(){}});
   await a3.querySelector(':scope > .msg-actions').children[0]._on_click({stopPropagation(){}});
   assert.deepEqual(copied,['第一阶段结果\n\n最终改动已落地','第二组最终结论']);
+});
+
+test('real fixture projection keeps one process per turn across compaction, puts answered question inside, and keeps final reply visible across late diff',async()=>{
+  const fixturePath='F:/Code/Codex-mobile-control/.tmp/reply-layout-real-events-20261113.json';
+  if(!fs.existsSync(fixturePath))return;
+  const {conversationBlocks}=await import('../public/console-core.js');
+  const raw=JSON.parse(fs.readFileSync(fixturePath,'utf8'));
+  const rows=groupToolActivity(conversationBlocks(raw,'01a07e7c-8f28-7a53-9825-0152b461a685'));
+  assert.equal(rows.filter(r=>r.title==='用时 15分 31秒').length,1);
+  assert.equal(rows.filter(r=>r.type==='context.compaction').length,0);
+  assert.equal(rows.filter(r=>r.type==='approval.requested').length,0);
+  const lastProcess=rows.filter(r=>r.type==='process.completed').at(-1);
+  assert.ok(lastProcess.children.some(c=>c.type==='context.compaction'));
+  const summary=dshProcessSummary(lastProcess.children.flatMap(c=>c.activities||[c]),{running:false});
+  assert.equal(summary.title,'处理过程');
+  const finalReply=rows.find(r=>r.type==='message.delta');
+  assert.ok(finalReply&&finalReply.text.includes('5 亿 GLM-5.3-Flash Token'));
+  assert.equal(finalReply.replyGroupTail,true);
 });

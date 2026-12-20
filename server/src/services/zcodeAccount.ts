@@ -4,7 +4,6 @@ import path from 'node:path';
 import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {createHash,createDecipheriv,randomUUID} from 'node:crypto';
-import {findAgentExecutable} from './agentExecutable.js';
 import {appHome} from './paths.js';
 
 export const zcodeHome=()=>path.join(process.env.ZCODE_DATA_BASE_DIR||os.homedir(),'.zcode');
@@ -86,7 +85,7 @@ let keyringSecret:{account:string;value:string|null}|null=null;
 let keyringPending:Promise<void>|null=null;
 let keyringSecretAt=0;
 function osKeyringSecret():string|null{return keyringSecret?.value??null;}
-function warmZcodeKeyring():Promise<void>{
+export function warmZcodeKeyring():Promise<void>{
   if(process.platform!=='win32')return Promise.resolve();
   const account=sha(path.resolve(credentialFile()));
   if(keyringSecret?.account===account&&Date.now()-keyringSecretAt<keyringCacheMs())return Promise.resolve();
@@ -239,6 +238,7 @@ export async function readZcodeClaimIdentity(){
     const config=await readJson(process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG||path.join(appHome(),'zcode-bridge','config.json'));
     claimConfigFile=process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE||config.env?.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
     if(!claimConfigFile){
+      const {findAgentExecutable}=await import('./agentExecutable.js');
       const executable=await findAgentExecutable('zcode');
       let cli=executable.args?.[0]||executable.command;
       if(/\.(cmd|bat)$/i.test(cli)){
@@ -337,17 +337,23 @@ export async function readZcodeQuotas(file:string){
 
 /** Credentials stay in this process; only entitlement and model IDs cross stdio. */
 async function readZcodeAccountUncached(file:string):Promise<ZcodeAccount>{
-  const [builtin,settings,encrypted]=await Promise.all([readJson(file),readJson(path.join(zcodeHome(),'v2','setting.json')),readJson(path.join(zcodeHome(),'v2','credentials.json')),warmZcodeKeyring()]);
-  const load=(key:string)=>typeof encrypted[key]==='string'?decryptZcodeCredential(encrypted[key]).trim():'';
+  const [builtin,settings,credentialRead]=await Promise.all([readJson(file),readJson(path.join(zcodeHome(),'v2','setting.json')),
+    readJson(path.join(zcodeHome(),'v2','credentials.json')).then(data=>({data,reason:''}),()=>({data:{},reason:'无法读取 ZCode 账号凭据'})),
+    warmZcodeKeyring()]);
+  const load=(key:string)=>typeof credentialRead.data[key]==='string'?decryptZcodeCredential(credentialRead.data[key]).trim():'';
   const family=settings.providerFamilyDomain,selection=settings.providerFamilyConnectionSelections?.[family];
-  const headers=await zcodeSourceHeaders(file);
-  let identity='';
+  let identity='',reason=credentialRead.reason;
   if(family==='bigmodel'||family==='zai'){
-    const stored=load(`oauth:${family}:user_info`);
-    if(stored){try{identity=String(JSON.parse(stored).id||'');}catch{throw Error('ZCode 账号资料无效，请重新登录');}}
+    try{
+      const stored=load(`oauth:${family}:user_info`);
+      if(stored){
+        try{identity=String(JSON.parse(stored).id||'');}
+        catch{reason='ZCode 账号资料无效，请重新登录';}
+      }
+    }catch(error){reason=(error as Error).message;}
   }
+  const headers:Record<string,string>=identity?await zcodeSourceHeaders(file):{};
   const providers:Record<string,any>={},states:Record<string,any>={},materials=new Map<string,AccountMaterial>();
-  let reason='';
   const rules=builtin.config?.providerConfigRules?.providerRules||[];
   await Promise.all(rules.filter((rule:any)=>rule.config?.access?.type==='zhipu-account').map(async(rule:any)=>{
     const {providerId,config}=rule,access=config.access,current=access.accountType===family&&!!identity&&(access.mode==='start-plan'||selection?.kind===access.mode);
@@ -401,7 +407,7 @@ async function readZcodeAccountUncached(file:string):Promise<ZcodeAccount>{
   return {snapshot:{revision:'gateway-account:'+accountRevision,basedOnZCodeBuiltinRevision:revision,providers,states},reason,
     auth:async params=>{
       const material=materials.get(params.providerId),access=params.accountAccess;
-      if(!material||params.modelSelection?.providerId!==material.providerId||access?.accountType&&access.accountType!==material.family||params.expectedAccountScope&&params.expectedAccountScope!==material.accountScope)return {headersApplied:false,errorMessage:'ZCode 当前账号未授权此模型，请刷新账号'};
+      if(!material||params.modelSelection?.providerId!==material.providerId||access?.accountType&&access.accountType!==material.family||params.expectedAccountScope&&params.expectedAccountScope!==material.accountScope)return {headersApplied:false,errorMessage:reason||'ZCode 当前账号未授权此模型，请刷新账号'};
       if(params.rejectedProjectTokenFingerprint===sha(material.apiKey))return {headersApplied:false,errorMessage:'ZCode 已拒绝当前凭据，请在桌面端刷新登录'};
       // Never send a stale account key after a desktop login/account switch.
       const [latest,latestSettings]=await Promise.all([readJson(path.join(zcodeHome(),'v2','credentials.json')),readJson(path.join(zcodeHome(),'v2','setting.json'))]);

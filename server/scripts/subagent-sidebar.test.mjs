@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {subagentMetadata,subagentSidebarPage,subagentThreadScope} from '../dist/services/subagentThreads.js';
-import {listThreadsWithCodexHistory} from '../dist/services/codexSessions.js';
+import {listThreadsWithSources} from '../dist/services/codexSessions.js';
 import {sidebarThreadRoots,subagentLabel,threadFamilyRunning,sidebarInactiveAgents,conversationParent,conversationLineage,subagentRunning,conversationRunningAgents,mergeSubagentHistory,compareSubagentHistory} from '../public/thread-family.js';
 const row=(id,fields={})=>({id,title:id,status:'idle',createdAt:'2026-10-01T00:00:00Z',updatedAt:'2026-10-01T00:00:00Z',...fields});
 const parent=row('main'),other=row('other');
@@ -81,7 +81,7 @@ test('desktop SQLite source enriches stored running children without exporting i
   insert.run('main','X:/fixture','Main','',1000,1000,500,0,0,0,'vscode',null,null,null);
   insert.run('child','X:/fixture',null,'<INTERNAL INSTRUCTIONS>',2000,2000,500,0,0,0,JSON.stringify({subagent:{thread_spawn:{parent_thread_id:'main'}}}),'Sol','sol','/root/review');
   db.close();
-  const result=await listThreadsWithCodexHistory([row('child',{status:'running'})]);
+  const {threads:result}=await listThreadsWithSources([row('child',{status:'running'})],true,['child'],[]);
   assert.equal(result.find(t=>t.id==='child').status,'running');
   assert.deepEqual(result.find(t=>t.id==='child').subagent,child.subagent);
   assert.equal(result.find(t=>t.id==='child').title,'review');

@@ -9,14 +9,14 @@ import {zcodeRun} from '../src/services/zcodeClient.ts';
 import {zcodeToolStream} from '../src/services/zcodeStream.ts';
 import {agentUpdates,planEntriesText} from '../src/services/agentProtocol.ts';
 import {zcodeWorkflowProgressSummary,zcodeWorkflowProgressEvent} from '../src/services/zcodeWorkflowProgress.ts';
-import {readZcodeNativeEvents,zcodeEvents,ZcodeNativeSessions} from '../src/services/zcodeNativeSessions.ts';
+import {readZcodeNativeEvents,ZcodeNativeSessions} from '../src/services/zcodeNativeSessions.ts';
 import {closeHistoryWorkers} from '../src/services/historyWorkers.ts';
 
 // The real ZCode database (read-only) backs every replay assertion below, so
 // the mappings are verified against actual workflow runs instead of fixtures.
-const realDbDir=process.env.CMC_TEST_ZCODE_STORAGE_DIR;
-const realDbFile=realDbDir?path.join(realDbDir,'db','db.sqlite'):undefined;
-const realDbAvailable=Boolean(realDbFile&&fs.existsSync(realDbFile));
+const realDbDir='C:/Users/YeJianbo/.zcode/cli';
+const realDbFile=path.join(realDbDir,'db','db.sqlite');
+const realDbAvailable=fs.existsSync(realDbFile);
 const openRealDb=()=>new DatabaseSync(realDbFile,{readOnly:true});
 
 function fixture(t){
@@ -122,7 +122,7 @@ test('the real workflow run replays from dwf_event rows with identical payloads 
  const run=db.prepare('SELECT id,name FROM dwf_run WHERE parent_session_id=? ORDER BY time_created LIMIT 1').get(parent);
  const childCount=db.prepare("SELECT COUNT(*) n FROM session WHERE task_type='workflow_child'").get().n;
  db.close();
- const events=await readZcodeNativeEvents(parent,'zcode-replay','completed');
+ const events=(await readZcodeNativeEvents(parent,'zcode-replay','completed')).events??[];
  const workflow=events.filter(row=>row.type==='workflow.progress');
  assert.equal(workflow.length,rows.length,'every real dwf_event row must replay');
  for(const [index,event] of workflow.entries()){
@@ -170,7 +170,7 @@ test('the real todo table replays as the current plan.updated card',async t=>{
  const todoWrites=db.prepare("SELECT COUNT(*) n FROM part WHERE session_id=? AND json_extract(data,'$.tool')='TodoWrite'").get(session.session_id).n;
  db.close();
  assert(todos.length>0,'the fixture session must hold real todo rows');
- const events=await readZcodeNativeEvents(session.session_id,'zcode-todo','completed');
+ const events=(await readZcodeNativeEvents(session.session_id,'zcode-todo','completed')).events??[];
  const plans=events.filter(row=>row.type==='plan.updated');
  assert(plans.length>0,'todo history must surface plan cards');
  const expected=planEntriesText(todos);
@@ -253,7 +253,7 @@ test('timeline_event separators map by their real fields instead of being droppe
  part('a2-text','a2',{type:'text',text:'完成'},now+510);
  db.prepare("UPDATE session SET last_outcome='completed',time_updated=? WHERE id=?").run(now+600,native);
  db.close();
- const events=await readZcodeNativeEvents(native,'zcode-timeline','completed');
+ const events=(await readZcodeNativeEvents(native,'zcode-timeline','completed')).events??[];
  // A model switch is a separator event, not reply text: sending it as
  // message.delta merged it into the assistant's prose on the phone.
  const models=events.filter(row=>row.type==='model.changed');
@@ -306,9 +306,15 @@ test('fixture todo rows and dwf runs replay into the shared event shapes',async 
  db.prepare('INSERT INTO part VALUES(?,?,?,?,?,?,?)').run('m2-todo','m2',native,0,now+70,now+70,JSON.stringify({type:'tool',callID:'call_t',tool:'TodoWrite',state:{status:'completed',input:{todos:[{content:'第一步',status:'in_progress'}]}}}));
  db.prepare('INSERT INTO todo VALUES(?,?,?,?,?,?,?)').run(native,'第一步','completed','high',0,now,now+80);
  db.prepare('INSERT INTO todo VALUES(?,?,?,?,?,?,?)').run(native,'第二步','pending','medium',1,now,now+80);
+ // A separate session with no todo/workflow extras still maps its transcript
+ // without any stitched plan rows.
+ const plainNative='sess_plain';
+ db.prepare('INSERT INTO session VALUES(?,NULL,?,?,?,?,?,NULL,NULL,NULL)').run(plainNative,'/project','无附加会话','interactive',now,now+100);
+ db.prepare('INSERT INTO message VALUES(?,?,?,?,?,?)').run('plain-m1',plainNative,1,now,now,JSON.stringify({role:'user',anchor:{turnId:'t1'},semantics:{uiVisibility:'visible'}}));
+ db.prepare('INSERT INTO part VALUES(?,?,?,?,?,?,?)').run('plain-p1','plain-m1',plainNative,0,now,now,JSON.stringify({type:'text',text:'跑工作流'}));
  db.prepare("UPDATE session SET last_outcome='completed',time_updated=? WHERE id=?").run(now+100,native);
  db.close();
- const replayed=await readZcodeNativeEvents(native,'zcode-dwf','completed');
+ const replayed=(await readZcodeNativeEvents(native,'zcode-dwf','completed')).events??[];
  const workflow=replayed.filter(row=>row.type==='workflow.progress');
  assert.deepEqual(workflow.map(row=>row.kind),['run-started','phase-entered','node-executing','node-progress','run-settled']);
  for(const [index,row] of workflow.entries()){
@@ -329,10 +335,8 @@ test('fixture todo rows and dwf runs replay into the shared event shapes',async 
  // Plans: the TodoWrite snapshot, then the newer todo-table state.
  const plans=replayed.filter(row=>row.type==='plan.updated');
  assert.deepEqual(plans.map(row=>row.text),['进行中 第一步','✓ 第一步\n待开始 第二步']);
- // zcodeEvents stays backward compatible without extras.
- const plain=zcodeEvents('thread',{id:native,status:'completed',time_created:now,time_updated:now+100},
-  [{id:'m1',time_created:now,time_updated:now,data:JSON.stringify({role:'user',anchor:{turnId:'t1'},semantics:{uiVisibility:'visible'}})}],
-  [{id:'m1-text',message_id:'m1',time_created:now,time_updated:now,data:JSON.stringify({type:'text',text:'跑工作流'})}]);
+ // A plain transcript session without extras stays free of plan.updated rows.
+ const plain=(await readZcodeNativeEvents(plainNative,'thread','completed')).events??[];
  assert.equal(plain.find(row=>row.type==='user.message').text,'跑工作流');
  assert.equal(plain.filter(row=>row.type==='plan.updated').length,0);
 });

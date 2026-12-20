@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {readRetentionDays,retentionCutoff} from './request-retention.mjs';
 import fs from 'node:fs';import path from 'node:path';import {parentPort,workerData} from 'node:worker_threads';
 import {canonicalRollout,rolloutChunks} from './rollout-reader.mjs';
 import {analyticsDb} from './analytics-db.mjs';import {initialAnalyticsState,parseAnalyticsRecord,ANALYTICS_DIMENSION_VERSION} from './analytics-core.mjs';
@@ -7,6 +9,55 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));const CHUNK=256*1024;
 async function inventory(){const files=new Map();async function walk(dir,archived){let entries;try{entries=await fs.promises.readdir(dir,{withFileTypes:true});}catch(e){if(e.code==='ENOENT')return;throw e;}for(const e of entries){if(cancelled)return;const file=path.join(dir,e.name);if(e.isDirectory())await walk(file,archived);else if(e.isFile()&&e.name.startsWith('rollout-')&&/\.jsonl(?:\.zst)?$/.test(e.name)){let st;try{st=await fs.promises.stat(file);}catch(e){if(e.code==='ENOENT')continue;throw e;}const logical=canonicalRollout(file),compressed=file.endsWith('.zst');if(!files.has(logical)||!compressed)files.set(logical,{path:logical,source:file,compressed,size:st.size,mtime:st.mtimeMs,identity:`${compressed?'zst:':''}${st.dev}:${st.ino}:${st.birthtimeMs}`,archived});}}}await walk(path.join(workerData.home,'sessions'),0);await walk(path.join(workerData.home,'archived_sessions'),1);return [...files.values()].sort((a,b)=>b.mtime-a.mtime);}
 const insertEvent=db.prepare('INSERT INTO events(key,kind,time,session,input,cached,output,reasoning,tool,category,model,effort,tier,credit_meter,dim_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,3) ON CONFLICT(key) DO UPDATE SET model=excluded.model,effort=excluded.effort,tier=excluded.tier,credit_meter=COALESCE(events.credit_meter,excluded.credit_meter),dim_version=3 WHERE events.kind=\'token\' AND (events.dim_version<3 OR events.credit_meter IS NULL)');
 const insertRef=db.prepare('INSERT OR IGNORE INTO refs(path,key) VALUES(?,?)');
+// A rollout reset can orphan only its own keys. Delete the event with its
+// last reference, in the same statement (also inside the compressed-file transaction).
+db.exec(`CREATE TEMP TRIGGER drop_unreferenced_event AFTER DELETE ON main.refs
+  WHEN NOT EXISTS (SELECT 1 FROM refs WHERE key=OLD.key)
+  BEGIN DELETE FROM events WHERE key=OLD.key; END`);
+const cutoff=retentionCutoff(readRetentionDays(path.dirname(path.dirname(workerData.db))),workerData.now);
+const seen=db.prepare('SELECT 1 FROM token_seen WHERE digest=?');
+const mark=db.prepare('INSERT OR IGNORE INTO token_seen VALUES(?)');
+const rollup=db.prepare(`INSERT INTO token_rollups(time,session,model,tier,effort,dim_version,long_context,invalid,samples,input,cached,output,reasoning)
+  VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?)
+  ON CONFLICT DO UPDATE SET samples=samples+1,input=input+excluded.input,cached=cached+excluded.cached,
+    output=output+excluded.output,reasoning=reasoning+excluded.reasoning`);
+// Only a 128-bit fingerprint survives a replay, including when the retention
+// window is widened. Rollout paths and turn IDs never enter the dedup table.
+function digest(key){return createHash('sha256').update(key).digest().subarray(0,16);}
+function fold(e){
+  if(!mark.run(digest(e.key)).changes)return;
+  const hour=new Date(e.time).setMinutes(0,0,0);
+  rollup.run(hour,e.session,e.model??null,e.tier??null,e.effort??null,e.dim_version===undefined?ANALYTICS_DIMENSION_VERSION:e.dim_version,
+    Number(e.input>272000),Number(e.cached>e.input),e.input??0,e.cached??0,e.output??0,e.reasoning??0);
+}
+function storeEvent(source,e){
+  if(e.kind==='token'){
+    if(e.time<cutoff)return fold(e);
+    if(seen.get(digest(e.key)))return;
+  }
+  insertEvent.run(e.key,e.kind,e.time,e.session,e.input||0,e.cached||0,e.output||0,e.reasoning||0,e.tool||null,e.category||null,e.model||null,e.effort||null,e.tier||null,e.creditMeter?JSON.stringify(e.creditMeter):null);
+  insertRef.run(source,e.key);
+}
+// Compact before resetting any file checkpoints. Each bounded batch is atomic
+// with its refs and fingerprints, so cancellation can resume on the next scan.
+async function compactHistory(){
+  const batchSize=512;
+  const batch=db.prepare("SELECT key,time,session,model,tier,effort,dim_version,input,cached,output,reasoning FROM events WHERE kind='token' AND time<? ORDER BY time LIMIT ?");
+  const removeRefs=db.prepare('DELETE FROM refs WHERE key=?');
+  const removeEvent=db.prepare('DELETE FROM events WHERE key=?');
+  while(!cancelled){
+    db.exec('BEGIN IMMEDIATE');
+    const rows=batch.all(cutoff,batchSize);
+    for(const row of rows){
+      fold(row);
+      if(!removeRefs.run(row.key).changes)removeEvent.run(row.key);
+    }
+    db.exec('COMMIT');
+    if(rows.length<batchSize)break;
+    await wait(1);
+  }
+}
+const resetRefs=db.prepare('DELETE FROM refs WHERE path=?');
 const save=db.prepare('INSERT OR REPLACE INTO files(path,identity,size,mtime,offset,state,session,created,skipped,archived) VALUES(?,?,?,?,?,?,?,?,?,?)');
 const read=db.prepare('SELECT * FROM files WHERE path=?');
 let totalBytes=0,doneBytes=0,readBytes=0,completedFiles=0,lastReport=0;
@@ -20,13 +71,13 @@ async function indexCompressed(file,fileCount){
   db.exec('BEGIN');
   try{
     const lineBackfill=old?.skipped>0&&cached?.lineVersion!==1&&old.identity===file.identity&&old.size===file.size&&old.mtime===file.mtime;
-    if(!lineBackfill){db.prepare('DELETE FROM refs WHERE path=?').run(file.path);if(old)db.exec('DELETE FROM events WHERE key NOT IN (SELECT key FROM refs)');}
+    if(!lineBackfill)resetRefs.run(file.path);
     for await(const chunk of rolloutChunks(file.source,{onBytes:n=>{readBytes+=n;doneBytes+=n;}})){
       if(cancelled)throw Object.assign(new Error('cancelled'),{cancelled:true});
       position+=chunk.length;
       for(const row of await lines.push(chunk)){
         if(row.error){state.skipped++;continue;}
-        for(const e of parseAnalyticsRecord(row.record,state,row.position)){insertEvent.run(e.key,e.kind,e.time,e.session,e.input||0,e.cached||0,e.output||0,e.reasoning||0,e.tool||null,e.category||null,e.model||null,e.effort||null,e.tier||null,e.creditMeter?JSON.stringify(e.creditMeter):null);insertRef.run(file.path,e.key);}
+        for(const e of parseAnalyticsRecord(row.record,state,row.position)){storeEvent(file.path,e);}
       }
       if(Date.now()-lastReport>500)report({fileCount,currentFile:path.basename(file.source)});
       const throttle=position/(24*1024*1024)*1000-(Date.now()-timeAtStart);await wait(Math.max(1,Math.min(50,throttle)));
@@ -39,6 +90,7 @@ async function indexCompressed(file,fileCount){
   }catch(e){db.exec('ROLLBACK');throw e;}
 }
 try{
+  await compactHistory();
   const files=await inventory();if(cancelled)throw Object.assign(new Error('cancelled'),{cancelled:true});totalBytes=files.reduce((s,f)=>s+f.size,0);
   // Missing rollouts retain their numeric events and references as usage history.
   report({fileCount:files.length});
@@ -46,7 +98,7 @@ try{
     let oldState;try{oldState=JSON.parse(old?.state);}catch{}
     const lineBackfill=old?.skipped>0&&oldState?.lineVersion!==1&&old.identity===file.identity&&file.size>=old.offset;
     const reset=workerData.rebuild||!old||old.identity!==file.identity||file.size<old.offset||(file.size===old.size&&file.mtime!==old.mtime)||lineBackfill;
-    if(reset){if(!lineBackfill||workerData.rebuild){db.prepare('DELETE FROM refs WHERE path=?').run(file.path);if(old)db.exec('DELETE FROM events WHERE key NOT IN (SELECT key FROM refs)');}state=initialAnalyticsState();offset=0;}else {try{state=JSON.parse(old.state);}catch{state=initialAnalyticsState();}offset=old.offset;}
+    if(reset){if(!lineBackfill||workerData.rebuild)resetRefs.run(file.path);state=initialAnalyticsState();offset=0;}else {try{state=JSON.parse(old.state);}catch{state=initialAnalyticsState();}offset=old.offset;}
     if(!reset&&(state.dimensionVersion!==ANALYTICS_DIMENSION_VERSION||state.skillVersion!==1)){state=initialAnalyticsState();offset=0;}
     doneBytes+=offset;
     if(!reset&&state.complete&&file.size===old.size&&file.mtime===old.mtime){doneBytes+=file.size-offset;completedFiles++;continue;}state.complete=false;
@@ -55,7 +107,7 @@ try{
     }
     const fd=await fs.promises.open(file.path,'r'),lines=new AnalyticsLines(offset);let position=offset,committed=offset,lastSaved=-1,readAtStart=readBytes,timeAtStart=Date.now();
     try{while(position<file.size&&!cancelled){const chunk=Buffer.allocUnsafe(Math.min(CHUNK,file.size-position));const n=(await fd.read(chunk,0,chunk.length,position)).bytesRead;if(!n)break;position+=n;readBytes+=n;doneBytes+=n;const rows=await lines.push(chunk.subarray(0,n));db.exec('BEGIN');
-      for(const row of rows){if(row.error)state.skipped++;else for(const e of parseAnalyticsRecord(row.record,state,row.position)){insertEvent.run(e.key,e.kind,e.time,e.session,e.input||0,e.cached||0,e.output||0,e.reasoning||0,e.tool||null,e.category||null,e.model||null,e.effort||null,e.tier||null,e.creditMeter?JSON.stringify(e.creditMeter):null);insertRef.run(file.path,e.key);}committed=row.end;}
+      for(const row of rows){if(row.error)state.skipped++;else for(const e of parseAnalyticsRecord(row.record,state,row.position)){storeEvent(file.path,e);}committed=row.end;}
       // Checkpoints only advance to full line boundaries. No conversation text is persisted in this cache.
       if(committed!==lastSaved){save.run(file.path,file.identity,file.size,file.mtime,committed,JSON.stringify(state),state.id,state.created,state.skipped,file.archived);lastSaved=committed;}db.exec('COMMIT');
       if(Date.now()-lastReport>500)report({fileCount:files.length,currentFile:path.basename(file.path)});
@@ -63,5 +115,6 @@ try{
     }}finally{await fd.close();}
     state.complete=position>=file.size&&!cancelled;save.run(file.path,file.identity,file.size,file.mtime,committed,JSON.stringify(state),state.id,state.created,state.skipped,file.archived);completedFiles++;
   }
-  db.exec('DELETE FROM events WHERE key NOT IN (SELECT key FROM refs)');report({fileCount:files.length});parentPort.postMessage({type:'done',cancelled,at:new Date().toISOString()});
+  if(workerData.rebuild&&!cancelled)db.exec('DELETE FROM events WHERE key NOT IN (SELECT key FROM refs)');
+  report({fileCount:files.length});parentPort.postMessage({type:'done',cancelled,at:new Date().toISOString()});
 }catch(e){try{db.exec('ROLLBACK');}catch{}parentPort.postMessage(e.cancelled?{type:'done',cancelled:true,at:new Date().toISOString()}:{type:'failure',message:e.message});}finally{db.close();parentPort.close();}

@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
@@ -183,17 +184,25 @@ private data class MaintenanceConfirmation(
     val snapshot=state.snapshot
     var keep by remember{mutableStateOf("5")}
     var days by remember{mutableStateOf("7")}
-    NativeManagementPage("配置与恢复","诊断与维护",back,modifier=Modifier.testTag("nativeDiagnosticsManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
+    NativeManagementPage("诊断与维护","",back,modifier=Modifier.testTag("nativeDiagnosticsManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
         LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp)),verticalArrangement=Arrangement.spacedBy(12.dp)){
             item{ManagementFeedback(state.connected,state.busy,state.error,state.message)}
             item{performance()}
-            item{DashboardCard{
-                Text("维护工具",fontWeight=FontWeight.SemiBold)
-                MaintenanceAction("系统诊断","检查配置、模型目录、账号索引、工具路径和后台进程。","运行诊断",enabled){action("diagnose",JSONObject())}
-                MaintenanceAction("修复可修复项","先显示修复清单，确认后执行。","预览修复",enabled){action("repair-preview",JSONObject())}
-                MaintenanceAction("脱敏诊断报告","查看运行摘要与事件记录，可保存 JSON 或确认发送。","查看报告",enabled){action("report",JSONObject())}
-                MaintenanceAction("备份当前配置","保留当前 Codex 配置的恢复入口。","创建备份",enabled){action("backup",JSONObject())}
-            }}
+            item {
+                NativeSettingsSection("维护工具") {
+                    NativeSettingsGroup {
+                        Column(Modifier.padding(horizontal=14.dp,vertical=8.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                            MaintenanceAction("系统诊断","配置、模型目录与后台进程","运行诊断",enabled){action("diagnose",JSONObject())}
+                            Divider(color=NativeWash)
+                            MaintenanceAction("故障修复","确认修复清单后执行","预览修复",enabled){action("repair-preview",JSONObject())}
+                            Divider(color=NativeWash)
+                            MaintenanceAction("脱敏报告","运行摘要与事件记录","查看报告",enabled){action("report",JSONObject())}
+                            Divider(color=NativeWash)
+                            MaintenanceAction("配置备份","保留当前 Codex 配置","创建备份",enabled){action("backup",JSONObject())}
+                        }
+                    }
+                }
+            }
             if(state.checks.isNotEmpty())item{DashboardCard{
                 Text("诊断结果",fontWeight=FontWeight.SemiBold)
                 state.checks.forEach{check->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){
@@ -285,22 +294,42 @@ private data class ExtensionsRenderState(val mcp:List<McpEntry>,val skills:List<
     var query by remember{mutableStateOf("")}
     val enabled=state.connected&&!state.busy
     val skills=state.skills.filter{query.isBlank()||it.name.contains(query,true)||it.description.contains(query,true)}
-    NativeManagementPage("扩展","MCP 与 Skills",back,modifier=Modifier.testTag("nativeExtensionsManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp)),verticalArrangement=Arrangement.spacedBy(12.dp)){
+    NativeManagementPage("MCP 与技能","",back,modifier=Modifier.testTag("nativeExtensionsManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=rememberNativeManagementListState(),
+            contentPadding=nativeManagementPadding(PaddingValues(horizontal=16.dp,vertical=12.dp)),verticalArrangement=Arrangement.spacedBy(8.dp)){
             item{ManagementFeedback(state.connected,state.busy,state.error,state.message)}
-            item{Text("MCP 服务 · ${state.mcp.size}",fontWeight=FontWeight.SemiBold);Text("开关写入配置并保留备份，通常需要重新加载 Codex。",fontSize=12.sp)}
-            items(state.mcp,key={it.id}){entry->DashboardCard{
-                Row(verticalAlignment=Alignment.CenterVertically){
-                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){Text(entry.id,fontWeight=FontWeight.Medium);Text("${entry.type} · ${entry.target}",fontSize=12.sp);Text(if(entry.enabled)"已启用" else "已停用",fontSize=11.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))}
-                    Switch(entry.enabled,{toggle(entry,it)},enabled=enabled,modifier=Modifier.testTag("mcpToggle:${entry.id}"))
+            item {
+                NativeSettingsSection("MCP 服务 · ${state.mcp.size}") {
+                    Text("切换后可能需要重新加载 Codex",Modifier.padding(start=4.dp),fontSize=12.sp,color=NativeMuted)
                 }
-            }}
+            }
+            items(state.mcp,key={it.id}) { entry ->
+                NativeSettingsGroup {
+                    Row(Modifier.fillMaxWidth().padding(start=14.dp,end=8.dp,top=4.dp,bottom=4.dp),
+                        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                            Text(entry.id,fontWeight=FontWeight.Medium,fontSize=15.sp)
+                            Text("${entry.type} · ${entry.target}",fontSize=12.sp,color=NativeMuted,
+                                maxLines=2,overflow=TextOverflow.Ellipsis)
+                        }
+                        DashboardSwitch(entry.enabled,{toggle(entry,it)},enabled=enabled,modifier=Modifier.testTag("mcpToggle:${entry.id}"))
+                    }
+                }
+            }
             if(state.loaded&&state.mcp.isEmpty())item{Text("未发现用户配置的 MCP 服务",fontSize=13.sp)}
-            item{Column(verticalArrangement=Arrangement.spacedBy(10.dp)){
-                Text("本地 Skills · ${state.skills.size}",fontWeight=FontWeight.SemiBold)
-                OutlinedTextField(query,{query=it},label={Text("搜索技能")},singleLine=true,modifier=Modifier.fillMaxWidth())
-            }}
-            items(skills){skill->DashboardCard{Text(skill.name,fontWeight=FontWeight.Medium);if(skill.description.isNotBlank())Text(skill.description,fontSize=13.sp)}}
+            item {
+                NativeSettingsSection("本地技能 · ${state.skills.size}",Modifier.padding(top=8.dp)) {
+                    OutlinedTextField(query,{query=it},label={Text("搜索技能")},singleLine=true,modifier=Modifier.fillMaxWidth(),shape=Radius.Button)
+                }
+            }
+            items(skills) { skill ->
+                NativeSettingsGroup {
+                    Column(Modifier.fillMaxWidth().padding(14.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                        Text(skill.name,fontWeight=FontWeight.Medium,fontSize=15.sp)
+                        if(skill.description.isNotBlank())Text(skill.description,fontSize=13.sp,lineHeight=19.sp,color=NativeMuted)
+                    }
+                }
+            }
             if(state.loaded&&skills.isEmpty())item{Text(if(query.isBlank())"未发现本地技能" else "没有匹配的技能",fontSize=13.sp)}
         }
     }
@@ -312,16 +341,12 @@ private data class HarnessEntry(val id:String,val name:String,val profiles:List<
 private data class HarnessRenderState(val entries:List<HarnessEntry>,val loaded:Boolean,val sourceAvailable:Boolean,val busy:Boolean,val error:String,val message:String,val connected:Boolean)
 
 @Composable internal fun NativeHarnessManagement(vm:NativeViewModel,back:()->Unit){
-    var subpage by remember(vm.state.address){mutableStateOf("")}
-    val active=LocalManagementPageActive.current&&subpage.isBlank()
+    val active=LocalManagementPageActive.current
     val requests=rememberManagementRequests(vm,"harnesses",active)
     var confirmation by remember(vm.state.address){mutableStateOf<MaintenanceConfirmation?>(null)}
-    if(subpage=="claude"){NativeClaudeConfiguration(vm){subpage=""};return}
-    if(subpage=="opencode"){NativeOpenCodeConfiguration(vm){subpage=""};return}
-    if(subpage=="codex"){NativeRelayConfiguration(vm){subpage=""};return}
     val source=requests.state
     val entries=remember(source.data){maintenanceHarnesses(source.data)}
-    NativeHarnessManagementContent(HarnessRenderState(entries,source.data!=null,source.data?.optBoolean("sourceAvailable")==true,source.busy,source.error,source.message,vm.state.connected),back,{requests.run{reload("harnesses")}},onConfigure={subpage=it}){app,profile->
+    NativeHarnessManagementContent(HarnessRenderState(entries,source.data!=null,source.data?.optBoolean("sourceAvailable")==true,source.busy,source.error,source.message,vm.state.connected),back,{requests.run{reload("harnesses")}}){app,profile->
         if(vm.state.connected&&active)requests.run{
             val result=call("harnesses/switch-preview",JSONObject().put("app",app.id).put("id",profile.id))
             if(!result.optBoolean("canSwitch",true))throw IllegalStateException(result.maintenanceText("message").ifBlank{"当前配置不能切换，请先结束运行任务"})
@@ -340,21 +365,14 @@ private data class HarnessRenderState(val entries:List<HarnessEntry>,val loaded:
     }}
 }
 
-@Composable private fun NativeHarnessManagementContent(state:HarnessRenderState,back:()->Unit,refresh:()->Unit,onConfigure:(String)->Unit,onSwitch:(HarnessEntry,HarnessProfileEntry)->Unit){
+@Composable private fun NativeHarnessManagementContent(state:HarnessRenderState,back:()->Unit,refresh:()->Unit,onSwitch:(HarnessEntry,HarnessProfileEntry)->Unit){
     val enabled=state.connected&&!state.busy
-    NativeManagementPage("Harness 配置","本机工具",back,modifier=Modifier.testTag("nativeHarnessManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
+    NativeManagementPage("切换服务配置","",back,modifier=Modifier.testTag("nativeHarnessManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
         LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp)),verticalArrangement=Arrangement.spacedBy(12.dp)){
             item{ManagementFeedback(state.connected,state.busy,state.error,state.message)}
-            item{Text("按本机实际配置识别当前选择。Claude Code 支持热加载；Gemini CLI 新进程使用新配置；Claude Desktop 切换后需重新打开。",fontSize=12.sp)}
             if(state.loaded&&!state.sourceAvailable)item{Text("未发现 CC Switch 数据库，仍显示工作台保存的配置。",fontSize=12.sp)}
-            items(state.entries,key={it.id}){app->DashboardCard(Modifier.testTag("harnessManagement:${app.id}")){
+            items(state.entries.filter{it.id!="codex"},key={it.id}){app->DashboardCard(Modifier.testTag("harnessManagement:${app.id}")){
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){Text(app.name,Modifier.weight(1f),fontWeight=FontWeight.SemiBold);Text(when{app.mode=="1p"->"官方模式";app.external->"外部配置";app.activeId.isNotBlank()->"已识别当前配置";else->"未识别"},fontSize=11.sp)}
-                if(app.id=="codex"){
-                    Text("官方账号和中转模型在账号与中转配置中管理。",fontSize=13.sp)
-                    TextButton(onClick={onConfigure("codex")},enabled=enabled){Text("Codex 中转与模型")}
-                }else{
-                    if(app.id=="claude")TextButton(onClick={onConfigure("claude")},enabled=enabled){Text("编辑 Claude 配置")}
-                    if(app.id=="opencode")TextButton(onClick={onConfigure("opencode")},enabled=enabled){Text("供应商与模型配置")}
                     if(app.profiles.isEmpty())Text("没有该工具的供应商配置",fontSize=13.sp)
                     app.profiles.forEach{profile->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
@@ -365,7 +383,6 @@ private data class HarnessRenderState(val entries:List<HarnessEntry>,val loaded:
                             app.managed->TextButton(onClick={onSwitch(app,profile)},enabled=enabled){Text("预览切换")}
                             else->Text("暂无切换适配",Modifier.padding(start=10.dp),fontSize=11.sp)}
                     }}
-                }
             }}
         }
     }

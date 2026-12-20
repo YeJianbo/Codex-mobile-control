@@ -1,3 +1,4 @@
+import {hasPublicProxyMarker} from '../routes/auth.js';
 import {spawn,type ChildProcess} from 'node:child_process';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {BlockList,createConnection,createServer,isIP} from 'node:net';
@@ -9,16 +10,37 @@ import type WebSocket from 'ws';
 const networks=new BlockList();
 for(const [address,prefix] of [['10.0.0.0',8],['172.16.0.0',12],['192.168.0.0',16],['169.254.0.0',16],['127.0.0.0',8]] as const)networks.addSubnet(address,prefix,'ipv4');
 for(const [address,prefix] of [['fc00::',7],['fe80::',10],['::1',128]] as const)networks.addSubnet(address,prefix,'ipv6');
-export function isLocalDesktopSocket(request:IncomingMessage){
-  if(request.headers['x-public-proxy-secret']||request.headers['x-forwarded-for']||request.headers.forwarded)return false;
-  let address=(request.socket.remoteAddress||'').split('%')[0]!;
+function normalizeDesktopPeer(raw:string){
+  let address=(raw||'').split('%')[0]!.trim();
   if(address.toLowerCase().startsWith('::ffff:')&&isIP(address.slice(7))===4)address=address.slice(7);
+  return address.toLowerCase();
+}
+function isPrivatePeer(raw:string){
+  const address=normalizeDesktopPeer(raw);
+  const version=isIP(address);
+  return version!==0&&networks.check(address,version===4?'ipv4':'ipv6');
+}
+export function isLocalDesktopSocket(request:IncomingMessage){
+  if(hasPublicProxyMarker(request.headers)||request.headers['x-forwarded-for']||request.headers.forwarded)return false;
+  const address=normalizeDesktopPeer(request.socket.remoteAddress||'');
   const version=isIP(address);
   if(version===0||!networks.check(address,version===4?'ipv4':'ipv6'))return false;
   const loopback=address==='::1'||(version===4&&address.startsWith('127.'));
   return loopback||('encrypted' in request.socket&&request.socket.encrypted===true);
 }
-type Session={id:string;password:string;port:number;owner:string;peer:string;child:ChildProcess;timer:NodeJS.Timeout;used:boolean;createdAt:number;disconnect?:()=>void};
+type Session={id:string;password:string;port:number;owner:string;peer:string;child:ChildProcess;timer:NodeJS.Timeout;used:boolean;createdAt:number;inputBlocked:boolean;disconnect?:()=>void};
+const INPUT_BLOCKED_STATUS='[status] input-blocked';
+const INPUT_OK_STATUS='[status] input-ok';
+// Two water marks for the Windows -> phone direction. Above HIGH the TCP source is
+// paused and the WebSocket is allowed to drain; below LOW it is resumed. FUSE is the
+// extreme case that ends the session rather than letting memory grow without bound.
+// 256KB/64KB rather than 1MB/256KB: at a ~37KB compressed full frame (75% scale)
+// 1MB of queued frames is ~27 frames of stale picture - seconds of lag that has to
+// drain before anything current is shown, which reads as a frozen screen while the
+// desktop keeps changing underneath it. The hysteresis ratio is unchanged.
+const HIGH_WATER=256*1024;
+const LOW_WATER=64*1024;
+const FUSE=8*1024*1024;
 export class DesktopControl {
   private sessions=new Map<string,Session>();
   private creating=0;
@@ -40,11 +62,15 @@ export class DesktopControl {
     // that the old one is gone, so take the slot back instead of answering
     // "in use" and making the user retry.
     if(this.sessions.size+this.creating<2)return;
-    for(const session of this.sessions.values())if(session.owner===owner&&session.peer===peer){this.remove(session);return;}
+    const normalizedPeer=normalizeDesktopPeer(peer);
+    for(const session of this.sessions.values())if(session.owner===owner&&session.peer===normalizedPeer){this.remove(session);return;}
+    // 双栈局域网下同一设备可能交替使用 IPv4/IPv6；已校验同一 owner 时优先回收其旧会话。
+    for(const session of this.sessions.values())if(session.owner===owner){this.remove(session);return;}
   }
   async create(owner:string,peer:string,scale:50|75|100=100){
     if(process.platform!=='win32')throw Error('远程桌面目前支持 Windows');
-    this.reclaim(owner,peer);
+    const normalizedPeer=normalizeDesktopPeer(peer);
+    this.reclaim(owner,normalizedPeer);
     // An unattached session (client died before attaching) frees its slot within
     // seconds: wait for that instead of failing an attempt the phone would retry
     // blindly. A session another device is actively using keeps its slot and is
@@ -52,7 +78,7 @@ export class DesktopControl {
     for(let waited=0;this.closing===false&&this.sessions.size+this.creating>=2&&waited<8000;waited+=250){
       if([...this.sessions.values()].every(session=>session.used)&&this.creating===0)break;
       await new Promise(resolve=>setTimeout(resolve,250));
-      this.reclaim(owner,peer);
+      this.reclaim(owner,normalizedPeer);
     }
     if(this.closing||this.sessions.size+this.creating>=2)throw Error('远程桌面正在使用');
     this.creating++;
@@ -64,8 +90,23 @@ export class DesktopControl {
     const password=randomBytes(6).toString('base64url');
     const env={...process.env};for(const key of Object.keys(env))if(key.toUpperCase().startsWith('VNC_'))delete env[key];
     Object.assign(env,{VNC_BIND:`127.0.0.1:${port}`,VNC_PASSWORD:password,VNC_TLS:'off',VNC_STATE:'off',VNC_SCALE:String(scale)});
-    const child=spawn(fileURLToPath(new URL('./vncfree-server.exe',import.meta.url)),[],{windowsHide:true,env,stdio:'ignore'});
-    const session:Session={id:randomUUID(),password,port,owner,peer,child,used:false,createdAt:Date.now(),timer:setTimeout(()=>{},1)};
+    const child=spawn(fileURLToPath(new URL('./vncfree-server.exe',import.meta.url)),[],{windowsHide:true,env,stdio:['ignore','ignore','pipe']});
+    const session:Session={id:randomUUID(),password,port,owner,peer:normalizedPeer,child,used:false,createdAt:Date.now(),inputBlocked:false,timer:setTimeout(()=>{},1)};
+    // The VNC server reports UIPI/higher-integrity input blocking on stderr; drain
+    // it continuously so the pipe never fills and the phone can show the hint.
+    let statusBuffer='';
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data',(chunk:string)=>{
+      statusBuffer=(statusBuffer+chunk).slice(-8192);
+      let newline=statusBuffer.indexOf('\n');
+      while(newline>=0){
+        const line=statusBuffer.slice(0,newline).trim();statusBuffer=statusBuffer.slice(newline+1);
+        if(line===INPUT_BLOCKED_STATUS)session.inputBlocked=true;
+        else if(line===INPUT_OK_STATUS)session.inputBlocked=false;
+        newline=statusBuffer.indexOf('\n');
+      }
+    });
+    child.stderr?.resume();
     clearTimeout(session.timer);session.timer=setTimeout(()=>this.remove(session),30000);session.timer.unref();this.sessions.set(session.id,session);
     let failed:Error|undefined;child.once('error',error=>{failed=error;this.remove(session)});child.once('exit',()=>this.remove(session));
     try{
@@ -82,7 +123,10 @@ export class DesktopControl {
   }
   attach(id:string,owner:string,peer:string,ws:WebSocket,authorized:()=>boolean){
     const session=this.sessions.get(id);
-    if(!session||session.used||session.owner!==owner||session.peer!==peer){ws.close(1008,'invalid_session');return;}
+    // The upgrade already authenticated the same device token/certificate; a
+    // dual-stack phone may legitimately switch IPv4/IPv6 between create/attach,
+    // so require only the same owners and a local private peer.
+    if(!session||session.used||session.owner!==owner||!isPrivatePeer(peer)){ws.close(1008,'invalid_session');return;}
     session.used=true;clearTimeout(session.timer);
     // Pointer packets are 6 bytes; Nagle would hold them up behind previous
     // writes and add up to ~40ms of drag latency.
@@ -97,10 +141,28 @@ export class DesktopControl {
     },this.heartbeatMs);heartbeat.unref();
     ws.on('pong',()=>{awaitingPong=false;});
     session.disconnect=close;
-    tcp.on('data',data=>{if(ws.readyState!==1)return close();if(ws.bufferedAmount>8*1024*1024)return close();ws.send(data,{binary:true},error=>{if(error)close()});});
+    let paused=false;
+    const resumeIfDrained=()=>{
+      if(!paused||stopped)return;
+      if(ws.bufferedAmount>LOW_WATER)return;
+      paused=false;tcp.resume();
+    };
+    tcp.on('data',data=>{
+      if(ws.readyState!==1)return close();
+      // The fuse stays as the last resort; the water marks below handle ordinary
+      // slow links by stopping the source instead of dropping the session.
+      if(ws.bufferedAmount>FUSE)return close();
+      if(!paused&&ws.bufferedAmount>=HIGH_WATER){paused=true;tcp.pause();}
+      ws.send(data,{binary:true},error=>{if(error)return close();resumeIfDrained();});
+    });
     tcp.on('error',close);tcp.on('close',close);
     ws.on('message',(data,binary)=>{if(!binary||!authorized()||!this.sessions.has(session.id))return close();const bytes=Array.isArray(data)?Buffer.concat(data):Buffer.isBuffer(data)?data:Buffer.from(data);if(!tcp.write(bytes))ws.pause();});
     tcp.on('drain',()=>{if(!stopped)ws.resume();});ws.on('error',close);ws.on('close',close);
+  }
+  sessionStatus(id:string,owner:string){
+    const session=this.sessions.get(id);
+    if(!session||!session.used||session.owner!==owner)return null;
+    return {inputBlocked:session.inputBlocked};
   }
   close(){this.closing=true;for(const session of [...this.sessions.values()])this.remove(session);}
 }
@@ -111,6 +173,13 @@ export function registerDesktopControl(app:FastifyInstance,desktop:DesktopContro
     if(raw!==undefined&&!['50','75','100'].includes(raw))return reply.code(400).send({error:'无效的传输分辨率'});
     const scale=raw===undefined?100:Number(raw) as 50|75|100;
     return reply.header('Cache-Control','no-store').send(await desktop.create(token(request),request.raw.socket.remoteAddress||'',scale));
+  });
+  app.get('/api/desktop/session/status',async(request,reply)=>{
+    if(!isLocalDesktopSocket(request.raw))return reply.code(403).send({error:'远程桌面仅支持内网连接'});
+    const id=(request.query as {id?:string}).id||'';
+    const status=desktop.sessionStatus(id,token(request));
+    if(!status)return reply.code(404).send({error:'会话不存在'});
+    return reply.header('Cache-Control','no-store').send(status);
   });
   app.addHook('onClose',async()=>desktop.close());
 }

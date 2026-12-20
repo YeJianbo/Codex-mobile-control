@@ -19,12 +19,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable internal fun NativeHarnessVisibilityPage(hidden:Set<String>,change:(String,Boolean)->Unit,back:()->Unit){
-    NativeManagementPage("助手显示","",back){
-        Column(Modifier.weight(1f).nativeManagementScroll(rememberScrollState()).padding(16.dp)){
+    NativeManagementPage("侧栏显示的助手","",back){
+        NativeSettingsBody {
             NativeSettingsGroup{
                 nativeHarnesses.forEachIndexed{index,agent->
                     if(index>0)Divider(Modifier.padding(start=60.dp,end=16.dp),color=NativeInk.copy(alpha=.065f),thickness=.5.dp)
-                    Row(Modifier.fillMaxWidth().heightIn(min=60.dp).padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically){
+                    Row(Modifier.fillMaxWidth().heightIn(min=56.dp).padding(start=14.dp,end=10.dp),verticalAlignment=Alignment.CenterVertically){
                         NativeHarnessIcon(agent,Modifier.size(24.dp),NativeInk)
                         Text(nativeAgentName(agent),Modifier.weight(1f).padding(horizontal=12.dp),fontSize=15.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
                         DashboardSwitch(agent !in hidden,{change(agent,it)},

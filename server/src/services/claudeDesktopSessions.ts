@@ -2,9 +2,7 @@ import {promises as fs} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {watch} from 'chokidar';
-import {isMainThread} from 'node:worker_threads';
-import {execa} from 'execa';
-import {historyWorkerCall} from './historyWorkers.js';
+import {rustRead} from './rustRead.js';
 import type {GatewayEvent,ThreadRecord} from '../types.js';
 import type {StateStore} from './stateStore.js';
 import type {EventHub} from './eventHub.js';
@@ -14,40 +12,65 @@ const home=()=>process.env.CLAUDE_CONFIG_DIR||path.join(os.homedir(),'.claude');
 const desktopRoots=()=>['Claude','Claude-3p'].map(name=>path.join(process.env.LOCALAPPDATA||path.join(os.homedir(),'AppData','Local'),name,'claude-code-sessions'));
 const iso=(value:number)=>new Date(Number.isFinite(value)&&value>0?value:0).toISOString();
 const alive=(pid:number)=>{try{process.kill(pid,0);return true;}catch{return false;}};
-async function directories(root:string){try{return (await fs.readdir(root,{withFileTypes:true})).filter(e=>e.isDirectory()).map(e=>path.join(root,e.name));}catch{return [];}}
-async function readJson(file:string){try{return JSON.parse(await fs.readFile(file,'utf8'));}catch{return null;}}
-async function desktopModelLabels(root:string):Promise<Map<string,string>>{
-  const library=path.join(path.dirname(root),'configLibrary'),meta=await readJson(path.join(library,'_meta.json'));
-  if(typeof meta?.appliedId!=='string'||! /^[0-9a-f-]{36}$/i.test(meta.appliedId))return new Map();
-  const profile=await readJson(path.join(library,meta.appliedId+'.json'));
-  const labels=new Map<string,string>();
-  for(const model of Array.isArray(profile?.inferenceModels)?profile.inferenceModels:[]){
-    if(typeof model?.name==='string'&&typeof model.labelOverride==='string'&&model.labelOverride.trim())labels.set(model.name,model.labelOverride.trim());
-  }
-  return labels;
+type RustPeer={sessionId:string;pid:number;procStart?:unknown;status?:unknown;entrypoint?:unknown};
+type RustDesktopRow={
+  id:string;sessionId:string;cliSessionId:string;file:string;
+  metaMtimeMs:number;jsonlMtimeMs:number;jsonlSize:number;
+  createdMs:number;updatedMs:number;title:string;cwd:string;
+  model:string|null;modelLabel:string|null;effort:unknown;
+};
+type RustClaudeDesktopIndex=
+  |{unchanged:true}
+  |{unchanged?:false;peers:RustPeer[];rows:RustDesktopRow[];stamp?:string|null};
+export type ClaudeDesktopEventSelection={eventIds?:string[];recentSearch?:boolean;count?:number;turns?:number;outputSourceEventId?:string};
+function eventSelectionInput(selection?:ClaudeDesktopEventSelection){
+  const input:Record<string,unknown>={};
+  if(selection?.eventIds!==undefined)input.eventIds=selection.eventIds;
+  if(selection?.recentSearch)input.recentSearch=true;
+  if(typeof selection?.count==='number'&&Number.isInteger(selection.count)&&selection.count>0)input.count=selection.count;
+  if(typeof selection?.turns==='number'&&Number.isInteger(selection.turns)&&selection.turns>0)input.turns=selection.turns;
+  if(typeof selection?.outputSourceEventId==='string')input.outputSourceEventId=selection.outputSourceEventId;
+  return input;
+}
+async function readDesktopEvents(file:string,threadId:string,status:string,selection?:ClaudeDesktopEventSelection):Promise<GatewayEvent[]>{
+  const events=await rustRead<GatewayEvent[]>('claude_desktop_events',{
+    file,threadId,status,maxBytes:8*1024*1024,
+    ...eventSelectionInput(selection),
+  });
+  if(!Array.isArray(events))throw new Error('Claude Desktop 历史读取服务不可用');
+  return events;
 }
 
 export class ClaudeDesktopSessions{
   private cache:DesktopSession[]=[];
-  private metadata=new Map<string,{revision:string;value:any}>();
   private at=0;
   private pending?:Promise<DesktopSession[]>;
-  private printProcesses=new Map<string,{value:boolean;checkedAt:number}>();
+  private indexStamp?:string;
+  private lastPeers:RustPeer[]=[];
+  private lastRows:RustDesktopRow[]=[];
+  private printProcesses=new Map<string,{value:boolean;verified:boolean;checkedAt:number}>();
   private async isPrintProcess(pid:number,started:unknown):Promise<boolean>{
-    const key=`${pid}:${String(started??'')}`,cached=this.printProcesses.get(key);
-    if(cached&&(cached.value||Date.now()-cached.checkedAt<15000))return cached.value;
-    let value=false;
+    const startedKey=String(started??''),key=`${pid}:${startedKey}`,cached=this.printProcesses.get(key);
+    // A live process's command line cannot change, so a verdict keyed by pid
+    // plus start time holds in both directions until the scan stops seeing
+    // that process - no repeat probe. Without a start stamp the pid alone can
+    // be recycled by another process, and the verdict keeps its short TTL.
+    if(cached&&((startedKey&&cached.verified)||Date.now()-cached.checkedAt<15000))return cached.value;
+    let value=false,verified=false;
     try{
       if(process.platform==='win32'){
-        const script=`$p=Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'; if ($p.CommandLine -match '(?:^|\\s)(?:-p|--print)(?:\\s|$)') {'1'} else {'0'}`;
+        const script=`$p=Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'; if (!$p.CommandLine) { exit 2 }; if ($p.CommandLine -match '(?:^|\\s)(?:-p|--print)(?:\\s|$)') {'1'} else {'0'}`;
+        const {execa}=await import('execa');
         const result=await execa(path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'),['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,timeout:5000,reject:false});
-        value=result.exitCode===0&&result.stdout.trim()==='1';
+        const output=result.stdout.trim();
+        verified=result.exitCode===0&&(output==='0'||output==='1');
+        value=verified&&output==='1';
       }else{
         const args=(await fs.readFile(`/proc/${pid}/cmdline`,'utf8')).split('\0');
-        value=args.includes('-p')||args.includes('--print');
+        value=args.includes('-p')||args.includes('--print');verified=true;
       }
     }catch{}
-    this.printProcesses.set(key,{value,checkedAt:Date.now()});
+    this.printProcesses.set(key,{value,verified,checkedAt:Date.now()});
     return value;
   }
   invalidate(){this.at=0;}
@@ -57,89 +80,96 @@ export class ClaudeDesktopSessions{
     return this.pending;
   }
   async find(id:string){return id.startsWith('claude-desktop-')?(await this.list()).find(row=>row.thread.id===id)||null:null;}
-  private async scan(){
-    const active=new Map<string,boolean>(),seenProcesses=new Set<string>();
-    const peerRoot=path.join(home(),'sessions');
-    for(const name of await fs.readdir(peerRoot).catch(()=>[])){
-      if(!/^\d+\.json$/.test(name))continue;
-      const peer=await readJson(path.join(peerRoot,name));
+  private async resolveActivePeers(peers:RustPeer[]):Promise<Map<string,boolean>>{
+    const active=new Map<string,boolean>(),seenProcesses=new Set<string>(),livePeers:RustPeer[]=[];
+    for(const peer of peers){
       if(peer&&typeof peer.sessionId==='string'&&Number.isInteger(peer.pid)&&alive(peer.pid)){
-        const key=`${peer.pid}:${String(peer.procStart??'')}`;seenProcesses.add(key);
+        seenProcesses.add(`${peer.pid}:${String(peer.procStart??'')}`);
+        livePeers.push(peer);
+      }
+    }
+    // Bound process creation when a cold scan finds several legacy peers.
+    for(let offset=0;offset<livePeers.length;offset+=4){
+      await Promise.all(livePeers.slice(offset,offset+4).map(async peer=>{
         const busy=peer.status==='busy'||(!peer.status&&peer.entrypoint==='sdk-cli'&&await this.isPrintProcess(peer.pid,peer.procStart));
         active.set(peer.sessionId,Boolean(active.get(peer.sessionId)||busy));
-      }
+      }));
     }
     for(const key of this.printProcesses.keys())if(!seenProcesses.has(key))this.printProcesses.delete(key);
-    const rows=new Map<string,DesktopSession>(),seen=new Set<string>();
-    for(const root of desktopRoots()){
-      const labels=path.basename(path.dirname(root))==='Claude-3p'?await desktopModelLabels(root):new Map<string,string>();
-      for(const account of await directories(root))for(const scope of await directories(account)){
-      for(const name of await fs.readdir(scope).catch(()=>[])){
-        if(!/^local_[0-9a-f-]+\.json$/i.test(name))continue;
-        const metaFile=path.join(scope,name),m=await fs.stat(metaFile).catch(()=>null);
-        if(!m)continue;
-        seen.add(metaFile);
-        const revision=`${m.mtimeMs}:${m.size}`,cached=this.metadata.get(metaFile);
-        const meta=cached?.revision===revision?cached.value:await readJson(metaFile);
-        if(meta)this.metadata.set(metaFile,{revision,value:meta});
-        else this.metadata.delete(metaFile);
-        if(!meta||meta.isArchived||typeof meta.sessionId!=='string'||typeof meta.cliSessionId!=='string'||typeof meta.cwd!=='string'||!meta.cwd)continue;
-        if(!/^[0-9a-f-]{36}$/i.test(meta.cliSessionId)||!/^local_[0-9a-f-]{36}$/i.test(meta.sessionId))continue;
-        const project=meta.cwd.replace(/[^a-zA-Z0-9]/g,'-'),file=path.join(home(),'projects',project,meta.cliSessionId+'.jsonl');
-        const s=await fs.stat(file).catch(()=>null);
-        if(!s)continue;
-        const updated=Math.max(Number(meta.lastActivityAt)||0,s.mtimeMs,Number(meta.createdAt)||0);
-        const status:ThreadRecord['status']=active.get(meta.cliSessionId)?'running':'idle';
-        const id='claude-desktop-'+meta.sessionId.slice(6);
-        const modelLabel=typeof meta.model==='string'?labels.get(meta.model):undefined;
-        const row={sessionId:meta.sessionId,cliSessionId:meta.cliSessionId,file,revision:`${m.mtimeMs}:${s.mtimeMs}:${s.size}:${status}:${modelLabel||''}`,model:typeof meta.model==='string'?'claude::'+meta.model:undefined,modelLabel,effort:meta.effort,
-          thread:{id,title:typeof meta.title==='string'&&meta.title.trim()?meta.title:'Claude 会话',projectPath:meta.cwd,status,createdAt:iso(Number(meta.createdAt)||m.birthtimeMs),updatedAt:iso(updated)}};
-        const old=rows.get(id);if(!old||old.thread.updatedAt<row.thread.updatedAt)rows.set(id,row);
-      }
-    }
-    }
-    for(const key of this.metadata.keys())if(!seen.has(key))this.metadata.delete(key);
-    this.cache=[...rows.values()];this.at=Date.now();return this.cache;
+    return active;
   }
-  async read(id:string){
+  private buildSessions(sourceRows:RustDesktopRow[],active:Map<string,boolean>):DesktopSession[]{
+    const rows=new Map<string,DesktopSession>();
+    for(const item of sourceRows){
+      const status:ThreadRecord['status']=active.get(item.cliSessionId)?'running':'idle';
+      const modelLabel=item.modelLabel??undefined;
+      const row:DesktopSession={
+        sessionId:item.sessionId,cliSessionId:item.cliSessionId,file:item.file,
+        revision:`${item.metaMtimeMs}:${item.jsonlMtimeMs}:${item.jsonlSize}:${status}:${modelLabel||''}`,
+        model:typeof item.model==='string'?'claude::'+item.model:undefined,modelLabel,effort:item.effort as string|undefined,
+        thread:{id:item.id,title:item.title,projectPath:item.cwd,status,createdAt:iso(item.createdMs),updatedAt:iso(item.updatedMs)},
+      };
+      const old=rows.get(item.id);
+      if(!old||old.thread.updatedAt<row.thread.updatedAt)rows.set(item.id,row);
+    }
+    return [...rows.values()];
+  }
+  private async scan(){
+    const rustIndex=await rustRead<RustClaudeDesktopIndex>('claude_desktop_index',{
+      claudeHome:home(),
+      roots:desktopRoots(),
+      ...(this.indexStamp?{previous:this.indexStamp}:{}),
+    });
+    if(!rustIndex)throw new Error('Claude Desktop 会话索引服务不可用');
+    if(rustIndex.unchanged===true){
+      if(!this.indexStamp)throw new Error('Claude Desktop 会话索引服务不可用');
+      // Re-check live PIDs even when session files are unchanged so process exits flip running->idle promptly.
+      const active=await this.resolveActivePeers(this.lastPeers);
+      let changed=false;
+      for(const item of this.cache){
+        const nextStatus:ThreadRecord['status']=active.get(item.cliSessionId)?'running':'idle';
+        if(item.thread.status!==nextStatus){changed=true;break;}
+      }
+      if(changed)this.cache=this.buildSessions(this.lastRows,active);
+      this.at=Date.now();return this.cache;
+    }
+    if(!Array.isArray(rustIndex.peers)||!Array.isArray(rustIndex.rows))throw new Error('Claude Desktop 会话索引服务不可用');
+    this.indexStamp=typeof rustIndex.stamp==='string'?rustIndex.stamp:undefined;
+    this.lastPeers=rustIndex.peers;
+    this.lastRows=rustIndex.rows;
+    const active=await this.resolveActivePeers(rustIndex.peers);
+    this.cache=this.buildSessions(rustIndex.rows,active);
+    this.at=Date.now();return this.cache;
+  }
+  private async readEvents(session:DesktopSession,selection?:ClaudeDesktopEventSelection){
+    return readDesktopEvents(session.file,session.thread.id,session.thread.status,selection);
+  }
+  async read(id:string,selection?:ClaudeDesktopEventSelection){
     const session=await this.find(id);if(!session)return null;
-    const events=isMainThread?await historyWorkerCall<GatewayEvent[]>('readClaudeDesktopEvents',[session.file,id,session.thread.status]):await readClaudeDesktopEvents(session.file,id,session.thread.status);
+    const events=await this.readEvents(session,selection);
     return {...session,events};
   }
-}
-export async function readClaudeDesktopEvents(file:string,threadId:string,status:string):Promise<GatewayEvent[]>{
-  const handle=await fs.open(file,'r');let text:string;
-  try{const stat=await handle.stat(),start=Math.max(0,stat.size-8*1024*1024),buffer=Buffer.alloc(stat.size-start),read=await handle.read(buffer,0,buffer.length,start);text=buffer.subarray(0,read.bytesRead).toString('utf8');if(start)text=text.slice(text.indexOf('\n')+1);}
-  finally{await handle.close();}
-  const events:GatewayEvent[]=[];let turnId='',lastStop='';
-  for(const line of text.split('\n')){
-    let row:any;try{row=JSON.parse(line);}catch{continue;}
-    if(row.isSidechain||row.isMeta||!['user','assistant'].includes(row.type)||!row.uuid)continue;
-    const at=typeof row.timestamp==='string'?row.timestamp:undefined,blocks=Array.isArray(row.message?.content)?row.message.content:[],base={threadId,createdAt:at};
-    if(row.type==='user'){
-      const value=typeof row.message?.content==='string'?row.message.content:blocks.filter((b:any)=>b.type==='text').map((b:any)=>b.text||'').join('\n');
-      if(value.trim()){
-        turnId='claude-turn:'+row.uuid;lastStop='';
-        events.push({...base,type:'turn.started',turnId,eventId:`claude-desktop:${row.uuid}:turn`});
-        events.push({...base,type:'user.message',turnId,itemId:row.uuid,eventId:`claude-desktop:${row.uuid}:user`,text:value});
-      }
-      for(const block of blocks)if(block.type==='tool_result'&&block.tool_use_id){
-        const value=typeof block.content==='string'?block.content:Array.isArray(block.content)?block.content.filter((x:any)=>x.type==='text').map((x:any)=>x.text||'').join('\n'):'';
-        if(value)events.push({...base,type:'tool.output',turnId,itemId:block.tool_use_id,eventId:`claude-desktop:${row.uuid}:${block.tool_use_id}:output`,text:value});
-        events.push({...base,type:'tool.completed',turnId,itemId:block.tool_use_id,eventId:`claude-desktop:${row.uuid}:${block.tool_use_id}:done`,status:block.is_error?'error':'ok'});
-      }
-    }else{
-      lastStop=row.message?.stop_reason||lastStop;
-      for(let index=0;index<blocks.length;index++){
-        const block=blocks[index],eventId=`claude-desktop:${row.uuid}:${index}`;
-        if(block.type==='text'&&block.text)events.push({...base,type:'message.delta',turnId,itemId:row.uuid,eventId,text:block.text,textComplete:true});
-        else if(block.type==='thinking'&&block.thinking)events.push({...base,type:'reasoning.summary',turnId,itemId:row.uuid,eventId,text:block.thinking});
-        else if(block.type==='tool_use'&&block.id)events.push({...base,type:'tool.started',turnId,itemId:block.id,eventId,title:block.name||'执行工具',detail:JSON.stringify(block.input??{})});
-      }
-      if(lastStop==='end_turn'&&turnId){events.push({...base,type:'turn.completed',turnId,eventId:`claude-desktop:${row.uuid}:end`,status:'completed'});lastStop='';}
-    }
+  async readEventsByIds(id:string,eventIds:string[]):Promise<(GatewayEvent|null)[]>{
+    if(!eventIds.length)return [];
+    const session=await this.find(id);if(!session)return eventIds.map(()=>null);
+    const events=await this.readEvents(session,{eventIds:[...new Set(eventIds)]});
+    const byId=new Map<string,GatewayEvent>();
+    for(const event of events)if(typeof event.eventId==='string')byId.set(event.eventId,event);
+    return eventIds.map(eventId=>byId.get(eventId)??null);
   }
-  return events;
+  async readEventById(id:string,eventId:string,type?:string):Promise<GatewayEvent|null>{
+    const session=await this.find(id);if(!session)return null;
+    const events=await this.readEvents(session,{eventIds:[eventId]});
+    return events.find(event=>event.eventId===eventId&&(type===undefined||event.type===type))??null;
+  }
+  async readOutputSourceEventById(id:string,eventId:string):Promise<GatewayEvent|null>{
+    const session=await this.find(id);if(!session)return null;
+    const events=await this.readEvents(session,{outputSourceEventId:eventId});
+    return events.find(event=>event.eventId===eventId)??null;
+  }
+}
+export async function readClaudeDesktopEvents(file:string,threadId:string,status:string,selection?:ClaudeDesktopEventSelection):Promise<GatewayEvent[]>{
+  return readDesktopEvents(file,threadId,status,selection);
 }
 export const claudeDesktopSessions=new ClaudeDesktopSessions();
 export async function watchClaudeDesktopSessions(store:StateStore,hub:EventHub,owned:(id:string)=>boolean){

@@ -4,7 +4,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 
-const base=process.env.CMC_HARNESS_CHECK_ROOT||path.resolve('.tmp','harness-live');
+const base=process.env.CMC_HARNESS_CHECK_ROOT||'D:/codex/build/Codex-mobile-control/harness-live';
 await fs.mkdir(base,{recursive:true});
 const run=path.join(base,new Date().toISOString().replace(/[:.]/g,'-'));await fs.mkdir(run);
 process.env.CODEX_MOBILE_CONTROL_HOME=path.join(run,'state');

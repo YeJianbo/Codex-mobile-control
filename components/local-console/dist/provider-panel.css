@@ -12,45 +12,56 @@
 
 .pv-error{margin:0 0 12px;padding:8px 12px;border:1px solid #e7c9c4;border-radius:10px;background:#fbf1ef;color:#9c3b2c;font-size:13.5px;line-height:1.6}
 .pv-error[hidden]{display:none}
-.pv-empty{margin:0;padding:36px 16px;text-align:center;font-size:14px;color:var(--muted,#526358)}
+.pv-empty{margin:0;padding:36px 16px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;font-size:14px;color:var(--muted,#526358)}
+.pv-list>.pv-empty{grid-column:1/-1}
+.pv-empty p{margin:0}
+.pv-empty button{min-height:34px;padding:0 14px;border:1px solid var(--border,#dfe7e2);border-radius:8px;background:#fff;color:#2f3d33;font-size:13px;cursor:pointer}
+.pv-empty [data-pv-add-provider]{border-color:var(--green,#285c46);background:var(--green,#285c46);color:#fff}
 
-.pv-list{display:flex;flex-direction:column;gap:10px;min-width:0}
+/* 供应商列表：一列铺满会让每条模型行横跨一千多像素，读起来要左右扫。
+   按 280px 均分可用宽度，1280 宽下排 3–4 列，卡片约 300–320px。
+   行内等高：模型数不同的卡底边仍然对齐，地址与密钥收到卡片底部。 */
+.pv-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px;min-width:0;align-items:stretch}
+.pv-card{display:flex;flex-direction:column}
+.pv-models{flex:1 1 auto}
+.pv-extra{margin-top:auto}
+@media(max-width:900px){.pv-list{grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}}
+@media(max-width:640px){.pv-list{grid-template-columns:1fr}}
 
 /* ---- 卡片 ---- */
-/* 品牌主色。用 data-brand 而不是内联 style：控制台的 CSP 是
-   style-src 'self'，内联 style 属性会被浏览器丢掉，自定义属性读出来是空值。 */
-.pv-card[data-brand=openai]{--pv-accent:#10a37f}
-.pv-card[data-brand=claude]{--pv-accent:#c15f3c}
-.pv-card[data-brand=gemini]{--pv-accent:#3b82f6}
-.pv-card[data-brand=deepseek]{--pv-accent:#4d6bfe}
-.pv-card[data-brand=grok]{--pv-accent:#262626}
-.pv-card[data-brand=glm]{--pv-accent:#3b5bdb}
-.pv-card[data-brand=qwen]{--pv-accent:#615ced}
+/* 只有 ECNU 与 OpenCode 两家自有服务有主题色，其余中转用默认灰。
+   用 data-brand 而不是内联 style：控制台的 CSP 是 style-src 'self'，
+   内联 style 属性会被浏览器丢掉，自定义属性读出来是空值。 */
 .pv-card[data-brand=ecnu]{--pv-accent:#285c46}
-.pv-card[data-brand=longcat]{--pv-accent:#e8590c}
-.pv-card[data-brand=muse]{--pv-accent:#7c3aed}
-.pv-card[data-brand=minimax]{--pv-accent:#e03131}
-.pv-card[data-brand=moonshot]{--pv-accent:#16191e}
-.pv-card[data-brand=nvidia]{--pv-accent:#76b900}
-.pv-card[data-brand=xiaomi]{--pv-accent:#ff6900}
-.pv-card[data-brand=hy]{--pv-accent:#0e7fc0}
-.pv-card[data-brand=hermes]{--pv-accent:#7048e8}
-.pv-card[data-brand=step]{--pv-accent:#1098ad}
-.pv-card[data-brand=pi]{--pv-accent:#5f3dc4}
+.pv-card[data-brand=opencode]{--pv-accent:#e07b39}
 
-.pv-card{--pv-accent:#7b8a80;position:relative;min-width:0;padding:0 0 2px;border:1px solid var(--border,#dfe7e2);border-radius:14px;background:var(--surface,#fff);overflow:hidden}
-.pv-card::before{content:'';position:absolute;inset:0 auto 0 0;width:3px;background:var(--pv-accent,#7b8a80)}
+/* 第三方中转没有品牌色，之前十几张卡共用一片灰，扫读时分不出谁是谁。
+ 颜色按名称哈希后落到八个固定槽位之一；CSP 禁止内联 style，所以用枚举而非变量注入。 */
+.pv-card[data-brand=relay][data-accent='0']{--pv-accent:#3b82f6}
+.pv-card[data-brand=relay][data-accent='1']{--pv-accent:#8b5cf6}
+.pv-card[data-brand=relay][data-accent='2']{--pv-accent:#ec4899}
+.pv-card[data-brand=relay][data-accent='3']{--pv-accent:#14b8a6}
+.pv-card[data-brand=relay][data-accent='4']{--pv-accent:#f59e0b}
+.pv-card[data-brand=relay][data-accent='5']{--pv-accent:#0ea5e9}
+.pv-card[data-brand=relay][data-accent='6']{--pv-accent:#10b981}
+.pv-card[data-brand=relay][data-accent='7']{--pv-accent:#f43f5e}
+
+.pv-card{--pv-more-size:30px;--pv-accent:#7b8a80;position:relative;min-width:0;padding:0 0 2px;border:1px solid var(--border,#dfe7e2);border-radius:14px;background:var(--surface,#fff);overflow:visible}
+.pv-card:has(.pv-menu:not([hidden])){z-index:20}
+.pv-card::before{content:'';position:absolute;inset:0 auto 0 0;width:3px;border-radius:14px 0 0 14px;background:var(--pv-accent,#7b8a80)}
 .pv-card.is-off{background:#fbfcfb}
 .pv-card.is-off .pv-mark,.pv-card.is-off .pv-brand{opacity:.55}
 
-.pv-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto auto auto;align-items:center;gap:10px;padding:12px 14px 12px 16px}
-.pv-mark{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:10px;background:color-mix(in srgb,var(--pv-accent,#7b8a80) 12%,#fff);color:var(--pv-accent,#7b8a80);font-size:13px;font-weight:600;letter-spacing:-.02em;flex:none}
+.pv-head{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto auto auto;align-items:center;gap:10px;padding:11px 14px 11px 16px}
+.pv-mark{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:9px;background:color-mix(in srgb,var(--pv-accent,#7b8a80) 12%,#fff);color:var(--pv-accent,#7b8a80);font-size:12px;font-weight:600;letter-spacing:-.01em;flex:none}
 .pv-id{min-width:0}
-.pv-id h3{margin:0;font-size:15px;font-weight:600;line-height:1.35;color:#1f2b24;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv-url{margin:1px 0 0;font-size:12.5px;line-height:1.4;color:#6b7367;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv-brand{flex:none;font-size:12px;line-height:1.4;color:var(--pv-accent,#7b8a80);white-space:nowrap}
-.pv-stat{flex:none;font-size:12.5px;color:#5f665c;white-space:nowrap;font-variant-numeric:tabular-nums}
-.pv-state{flex:none;font-size:12px;line-height:1.4;white-space:nowrap;color:#5f665c}
+.pv-id h3{margin:0;font-size:14px;font-weight:600;line-height:1.35;color:#1f2b24;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv-url{margin:1px 0 0;font-size:12px;line-height:1.4;color:#7a8279;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 「中转」对所有第三方供应商都是同一个词，没有信息量，只在有主题色时才显示品牌名。 */
+.pv-brand{flex:none;font-size:11.5px;line-height:1.4;color:var(--pv-accent,#7b8a80);white-space:nowrap}
+.pv-card[data-brand=relay] .pv-brand{display:none}
+.pv-stat{flex:none;font-size:12px;color:#6b7367;white-space:nowrap;font-variant-numeric:tabular-nums}
+.pv-state{flex:none;font-size:11.5px;line-height:1.4;white-space:nowrap;color:#6b7367}
 .pv-state.is-on{color:#2c6a4d}
 .pv-state.is-error{color:#a8452f}
 .pv-state.is-off{color:#8b9186}
@@ -59,7 +70,7 @@
 .pv-more:hover{background:#f1f4f1;color:#1f2b24}
 .pv-more[aria-expanded=true]{background:#eef2ef;color:#1f2b24}
 
-.pv-menu{position:absolute;right:14px;top:52px;z-index:30;display:grid;gap:2px;min-width:136px;padding:5px;border:1px solid var(--border,#dfe7e2);border-radius:10px;background:var(--surface,#fff);box-shadow:0 10px 28px #14291f22}
+.pv-menu{position:absolute;right:14px;top:calc(100% + 2px);z-index:30;display:grid;gap:2px;min-width:136px;padding:5px;border:1px solid var(--border,#dfe7e2);border-radius:10px;background:var(--surface,#fff);box-shadow:0 10px 28px #14291f22}
 .pv-menu[hidden]{display:none}
 .pv-menu button{width:100%;min-height:34px;padding:0 10px;border:0;border-radius:8px;background:transparent;box-shadow:none;text-align:left;justify-content:flex-start;font-size:14px}
 .pv-menu button:hover{background:#f1f4f1}
@@ -81,20 +92,42 @@
 .pv-switch-sm input:checked+span::after{transform:translateX(14px)}
 
 /* ---- 模型行 ---- */
-.pv-models{margin:0;padding:0 14px 10px 16px;list-style:none;display:flex;flex-direction:column}
-.pv-model{display:grid;grid-template-columns:minmax(0,1fr) auto 96px 34px;align-items:center;gap:10px;padding:7px 0;border-top:1px solid #eef1ee}
+/* 一家供应商通常 2–5 个模型，行距放宽会显得松散；这里按密集列表做：
+   行高 34px、分隔线 1px、右侧控件与文字基线对齐。 */
+.pv-models{margin:0;padding:0 14px 6px 16px;list-style:none;display:flex;flex-direction:column;flex:1 1 auto}
+/* 模型行固定 36px。不要用 flex 均分行高：模型少的卡（1–2 个）
+   会把单行撑到 60–70px，比正常行距大一倍，更显突兀。
+   等高造成的底部空白由 .pv-models 的 flex 吸收，不动行距。 */
+/* 右侧预留 40px（卡头「⋯」按钮 30px + 间距 10px）。
+   卡头的开关后面还有一个「⋯」，模型行没有；不留这段空位，
+   行内开关会比卡头开关右移 40px，竖线上对不齐。 */
+.pv-model{display:grid;grid-template-columns:minmax(0,1fr) 48px 80px 34px;align-items:center;gap:10px;padding:5px calc(var(--pv-more-size,30px) + 10px) 5px 0;border-top:1px solid #f0f3f0;flex:0 0 auto;min-height:36px}
 .pv-model:first-child{border-top:0}
-.pv-model.is-off .pv-model-name,.pv-model.is-off .pv-ctx{color:#98a094}
-/* 全局 button 规则带 justify-content:center，模型名会被挤到行中间。
-   这里必须显式贴左，并让按钮只占自己的那列。 */
-.pv-model-open{display:flex;justify-content:flex-start;align-items:baseline;gap:8px;width:100%;min-width:0;margin:0;padding:2px 0;border:0;background:none;box-shadow:none;text-align:left;cursor:pointer;font:inherit;color:inherit}
-.pv-model-open:hover .pv-model-name{text-decoration:underline;text-underline-offset:3px}
-.pv-model-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13.5px;line-height:1.5;color:#22352c;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.pv-model-alias{flex:none;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#7b8378}
-.pv-ctx{font-size:12.5px;line-height:1.4;color:#6b7367;white-space:nowrap;font-variant-numeric:tabular-nums}
+/* 全局 button 规则带 justify-content:center，模型名会被挤到行中间；
+   同时 console-management-ui.css 用
+   `:is(.harness-workspace,...) :is(button,input:not([type=checkbox])…,select)`
+   （特异性 0,4,1）把所有控件抬到 42px。单类规则压不过它，
+   下面这组按 0,4,2 写，专治供应商卡内部的密集列表。 */
+.pv-model.is-off .pv-model-label,.pv-model.is-off .pv-ctx{color:#9aa29b}
+main .harness-workspace .pv-card .pv-model .pv-model-open{display:flex;justify-content:flex-start;align-items:baseline;gap:8px;width:100%;min-width:0;margin:0;padding:3px 0;border:0;background:none;box-shadow:none;text-align:left;cursor:pointer;font:inherit;color:inherit;height:auto;min-height:26px;white-space:normal;line-height:1.45}
+main .harness-workspace .pv-card .pv-model .pv-model-open:hover .pv-model-label{text-decoration:underline;text-underline-offset:3px}
+main .harness-workspace .pv-card .pv-model .pv-key select{height:26px;min-height:26px;padding:0 6px;border-radius:7px;font-size:12px}
+main .harness-workspace .pv-card .pv-head .pv-more{width:30px;min-width:30px;height:30px;min-height:30px;padding:0;border-radius:8px;font-size:15px}
+main .harness-workspace .pv-card .pv-head .pv-menu button{justify-content:flex-start;width:100%;height:34px;min-height:34px;padding:0 10px;border:0;border-radius:8px;font-size:13.5px;text-align:left}
+main .harness-workspace .pv-card .pv-extra .pv-extra-body li button{flex:none;width:auto;height:26px;min-height:26px;padding:0 8px;border-radius:7px;font-size:12px}
+main .harness-workspace .pv-card .pv-extra .pv-extra-body form input{flex:1 1 150px;height:32px;min-height:32px;padding:0 8px;border-radius:7px;font-size:12.5px}
+main .harness-workspace .pv-card .pv-extra .pv-extra-body form button{flex:none;width:auto;height:32px;min-height:32px;padding:0 10px;border-radius:7px;font-size:12.5px}
+main .harness-workspace .pv-card .pv-model .pv-model-form input,
+main .harness-workspace .pv-card .pv-model .pv-model-form select{height:32px;min-height:32px;padding:0 9px;border-radius:7px;font-size:13px}
+dialog.pv-dialog .pv-check input[type=checkbox]{width:16px;min-width:16px;height:16px;min-height:16px;margin:0;padding:0;flex:none}
+dialog.pv-dialog input.secret-mask.revealed,.pv-extra-body input.secret-mask.revealed{-webkit-text-security:none}
+main .harness-workspace .pv-card .pv-model .pv-model-form .pv-form-actions button{width:auto;height:30px;min-height:30px;padding:0 12px;border-radius:8px;font-size:13px}
+/* 收起态只显示一个名字（显示名优先，其次模型 ID）。模型 ID 放不下时省略。 */
+.pv-model-label{min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:1.5;color:#22352c}
+.pv-ctx{font-size:12px;line-height:1.4;color:#7a8279;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right}
 
 .pv-key{display:flex;flex-direction:row;align-items:center;flex:none;margin:0;padding:0}
-.pv-key select{width:96px;max-width:96px;min-height:28px;margin:0;padding:0 6px;border:1px solid var(--border,#dfe7e2);border-radius:7px;background:#fff;font-size:12.5px;color:#4c534a}
+.pv-key select{width:100%;max-width:100%;box-sizing:border-box;min-height:26px;margin:0;padding:0 6px;border:1px solid var(--border,#dfe7e2);border-radius:7px;background:#fff;font-size:12px;color:#4c534a}
 
 /* 行内编辑表单：展开后占满整行 */
 .pv-model-form{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:4px 0 10px;padding:12px;border:1px solid #e6ece7;border-radius:10px;background:#fafcfa}
@@ -114,23 +147,30 @@
 .pv-extra>summary::before{content:'▸';font-size:11px;color:#8b9186;transition:transform .12s}
 .pv-extra[open]>summary::before{transform:rotate(90deg)}
 .pv-extra>summary small{margin-left:auto;font-size:12px;color:#8b9186;font-variant-numeric:tabular-nums}
-.pv-extra-body{display:grid;grid-template-columns:1fr 1fr;gap:18px;padding:2px 0 14px}
-.pv-extra-body h4{margin:0 0 8px;font-size:12.5px;font-weight:600;color:#6b7367}
-.pv-extra-body ul{margin:0 0 8px;padding:0;list-style:none;display:flex;flex-direction:column;gap:4px}
-.pv-extra-body li{display:flex;align-items:center;gap:8px;min-width:0}
-.pv-extra-body code{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 6px;border-radius:6px;background:#f3f6f3;font-size:12.5px;color:#3d4a3f}
-.pv-extra-body li span{flex:none;font-size:13px;color:#3d4a3f}
-.pv-secret{flex:1 1 auto}
-.pv-extra-body li button{flex:none;min-height:26px;padding:0 8px;font-size:12.5px}
-.pv-extra-body form{display:flex;gap:6px;flex-wrap:wrap}
-.pv-extra-body input{flex:1 1 150px;min-width:0;min-height:32px;margin:0;padding:0 8px;font-size:13px}
-.pv-extra-body form button{flex:none;min-height:32px;padding:0 10px;font-size:13px}
+/* 两列各自独立：左列地址、右列密钥。列宽相同，行内控件对齐，
+   不再出现"地址框窄、密钥框宽"的错位。 */
+.pv-extra-body{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 24px;padding:2px 0 14px;align-items:start}
+.pv-extra-body>section{min-width:0}
+.pv-extra-body h4{margin:0 0 8px;font-size:12px;font-weight:600;letter-spacing:.02em;color:#7a8279}
+.pv-extra-body ul{margin:0 0 8px;padding:0;list-style:none;display:flex;flex-direction:column;gap:2px}
+/* 地址行：地址 + 移除；密钥行：名称/明文 + 查看 + 删除。
+   统一成 4 列，第一列放宽，按钮固定贴右，两类行左右边界一致。 */
+.pv-extra-body li{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;align-items:center;gap:6px;min-width:0;min-height:30px}
+.pv-extra-body li>code,.pv-extra-body li>span:first-child{grid-column:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv-extra-body code{padding:3px 7px;border-radius:6px;background:#f4f7f4;font-size:12px;line-height:1.5;color:#3d4a3f}
+.pv-extra-body li>span:first-child{font-size:12.5px;color:#3d4a3f}
+.pv-extra-body li button{flex:none;height:26px;min-height:26px;padding:0 8px;border-radius:7px;font-size:12px;white-space:nowrap}
+.pv-extra-body form{display:flex;gap:6px;flex-wrap:nowrap;min-width:0}
+.pv-extra-body form input{flex:1 1 auto;min-width:0;height:30px;min-height:30px;margin:0;padding:0 8px;border-radius:7px;font-size:12.5px}
+.pv-extra-body form button{flex:none;height:30px;min-height:30px;padding:0 10px;border-radius:7px;font-size:12.5px;white-space:nowrap}
+/* 密钥行没有"移除地址"按钮，第二列按钮贴右。 */
+.pv-extra-body li button:last-child{margin-left:0}
 
 /* ---- 弹窗 ---- */
-.pv-dialog{width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 40px);padding:0;border:1px solid var(--border,#dfe7e2);border-radius:16px;background:var(--surface,#fff);color:#253830;box-shadow:0 24px 72px #14291f30}
+.pv-dialog{width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 40px);padding:0;overflow:hidden;border:1px solid var(--border,#dfe7e2);border-radius:16px;background:var(--surface,#fff);color:#253830;box-shadow:0 24px 72px #14291f30}
 .pv-dialog::backdrop{background:#15231c66;backdrop-filter:blur(3px)}
 .pv-dialog form{display:flex;flex-direction:column;margin:0;max-height:calc(100dvh - 40px)}
-.pv-dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:18px 20px 12px}
+.pv-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 20px 12px}
 .pv-dialog-head h2{margin:0;font-size:17px;font-weight:600}
 .pv-dialog-head p{margin:2px 0 0;font-size:13px;color:#6b7367}
 .pv-dialog-head button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;border-radius:8px;font-size:15px}
@@ -143,12 +183,19 @@
 .pv-secret-field{display:flex;gap:6px}
 .pv-secret-field input{flex:1 1 auto}
 .pv-secret-field button{flex:none;min-height:38px;padding:0 12px;font-size:13px}
-.pv-check{flex-direction:row!important;align-items:center;gap:8px!important;margin:0;font-size:13.5px}
-.pv-check input{width:auto;min-width:0;margin:0}
+.pv-check{flex-direction:row!important;align-items:center;gap:8px!important;margin:0;font-size:13px;color:#4c534a}
+/* 全局 :is(input…) 会把复选框压成细条；弹窗挂在 body，不能靠 .harness-workspace 限定。 */
+.pv-dialog .pv-check{flex-direction:row!important;align-items:center;gap:8px!important;margin:0;font-size:13px;color:#4c534a}
 
 /* 常用地址预设条由 endpoint-presets.js 插到 baseUrl 标签前面，
-   在 .pv-fields 的两列网格里要独占整行。 */
-.pv-dialog .ep-presets{grid-column:1/-1;margin:0}
+   在 .pv-fields 的两列网格里要独占整行。
+   20 多个 chip 全铺开会占三行，把名称/地址/密钥拆散；默认只留两行，
+   展开后再看全部。 */
+.pv-dialog .ep-presets{grid-column:1/-1;margin:0;max-height:74px;overflow:hidden;position:relative}
+.pv-dialog .ep-presets.is-open{max-height:none}
+.pv-dialog .ep-presets-toggle{grid-column:1/-1;justify-self:start;height:26px;min-height:26px;margin:-4px 0 0;padding:0 9px;border:1px solid var(--border,#dfe7e2);border-radius:7px;background:#fff;color:#5f665c;font-size:12px;line-height:1}
+.pv-dialog .ep-presets-toggle:hover{border-color:#c9d3cb;color:#2f3d33}
+.pv-dialog .ep-chip{height:28px;padding:0 9px;font-size:12px}
 
 .pv-dialog-models{margin:0 0 12px;padding-top:14px;border-top:1px solid #eef1ee}
 .pv-dialog-models>header{display:flex;align-items:center;gap:12px;margin:0 0 8px}
@@ -156,6 +203,7 @@
 .pv-dialog-models>header small{font-size:12.5px;font-weight:400;color:#6b7367}
 .pv-dialog-models>header button{margin-left:auto;min-height:34px;padding:0 12px;font-size:13.5px}
 .pv-discovery{margin:0 0 8px;min-height:18px;font-size:13px;line-height:1.5;color:#6b7367}
+.pv-discovery.is-error{color:#ad3e3e}
 .pv-search-row{display:flex;gap:8px;margin:0 0 8px}
 .pv-search-row input{flex:1 1 auto;min-width:0;min-height:34px;margin:0;font-size:13.5px}
 .pv-search-row button{flex:none;min-height:34px;padding:0 12px;font-size:13px;white-space:nowrap}
@@ -175,17 +223,37 @@
 
 .pv-selected{display:flex;flex-direction:column;gap:6px;margin:12px 0 0}
 .pv-selected:empty{display:none}
-.pv-selected-model{padding:8px 10px;border:1px solid #e6ece7;border-radius:9px;background:#fbfcfb}
-.pv-selected-model>div{display:flex;align-items:center;gap:10px}
-.pv-selected-model strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.pv-selected-model>div button{margin-left:auto;flex:none;min-height:26px;padding:0 8px;font-size:12.5px}
-.pv-selected-model label{display:flex;flex-direction:column;align-items:stretch;gap:4px;margin:6px 0 0;font-size:12.5px;color:#5f665c}
-.pv-selected-model input[type=text]{width:100%;min-height:32px;margin:0;padding:0 9px;font-size:13.5px}
-.pv-selected-model details{margin-top:6px}
-.pv-selected-model details summary{font-size:12.5px;color:#6b7367;cursor:pointer;list-style:none;padding:2px 0}
+/* 模型条目：一行放 ID、显示名、显示开关和移除。之前每个字段各占一行，
+   三个模型就要滚两屏，和供应商卡片里 36px 一行的密度完全脱节。 */
+.pv-selected-model{padding:0;border:1px solid #e6ece7;border-radius:9px;background:#fbfcfb}
+.pv-pick-head{display:grid;grid-template-columns:minmax(96px,150px) minmax(0,1fr) auto auto auto;align-items:center;gap:8px;padding:6px 8px 6px 10px}
+.pv-pick-head:has(details[open]){grid-template-rows:auto auto;row-gap:6px}
+.pv-selected-model strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#3a4a40}
+.pv-pick-head input[data-pv-name]{width:100%;min-width:0;height:28px;min-height:28px;margin:0;padding:0 8px;font-size:12.5px}
+/* `dialog form input`（0,2,2）与 `main :is(input,button)` 会把这里的小控件
+   撑到 38/44px，模型行因此从 36px 变成 76px。用 `dialog.pv-dialog` 打头的
+   0,3,2 选择器压住，行高才回到紧凑的单行密度。 */
+dialog.pv-dialog .pv-pick-head input[data-pv-name],
+dialog.pv-dialog .pv-selected-model input[type=number]{
+  width:100%;min-width:0;height:28px;min-height:28px;margin:0;padding:0 8px;border-radius:7px;font-size:12.5px;
+}
+dialog.pv-dialog .pv-selected-model input[type=number]{width:130px}
+dialog.pv-dialog .pv-pick-head>button{
+  height:28px;min-height:28px;padding:0 9px;border-radius:7px;font-size:12.5px;
+}
+dialog.pv-dialog .pv-pick-head{
+  min-height:0;padding:5px 8px 5px 10px;
+}
+.pv-pick-head .pv-check{display:inline-flex;flex-direction:row;align-items:center;gap:5px;margin:0;font-size:12.5px;color:#5f665c;white-space:nowrap}
+.pv-pick-head>button{flex:none;height:28px;min-height:28px;padding:0 9px;border-radius:7px;font-size:12.5px}
+.pv-selected-model details{margin:0}
+.pv-selected-model details summary{padding:0;font-size:12px;color:#9aa298;cursor:pointer;list-style:none;white-space:nowrap}
 .pv-selected-model details summary::-webkit-details-marker{display:none}
-.pv-selected-model details label{margin-top:8px}
-.pv-selected-model input[type=number]{width:100%;min-height:32px;margin:0;padding:0 9px;font-size:13.5px}
+.pv-selected-model details summary::after{content:' ▾';font-size:9px}
+.pv-selected-model details[open]{grid-column:1/-1;padding:2px 0 6px}
+.pv-selected-model details[open] summary::after{content:' ▴'}
+.pv-selected-model details label{display:flex;flex-direction:row;align-items:center;gap:8px;margin:0;padding:0;font-size:12.5px;color:#5f665c}
+.pv-selected-model input[type=number]{width:130px;height:28px;min-height:28px;margin:0;padding:0 8px;font-size:12.5px}
 
 .pv-dialog footer{display:flex;align-items:center;gap:10px;padding:12px 20px 16px;border-top:1px solid #eef1ee;background:#fbfcfb}
 .pv-dialog footer .pv-form-error{flex:1 1 auto;min-width:0}
@@ -193,24 +261,63 @@
 .pv-dialog footer [data-pv-save]{border-color:var(--green,#285c46);background:var(--green,#285c46);color:#fff}
 
 @media(max-width:760px){
-  .pv-head{grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:'mark id more' 'mark stat state';row-gap:6px;padding:12px 12px 12px 16px}
+  .pv-head{grid-template-columns:auto minmax(0,1fr) auto auto;grid-template-areas:'mark id switch more' 'mark stat state state';row-gap:6px;padding:12px 14px 12px 16px}
   .pv-mark{grid-area:mark;align-self:start}
   .pv-id{grid-area:id}
   .pv-brand{display:none}
   .pv-stat{grid-area:stat}
   .pv-state{grid-area:state;justify-self:end}
-  .pv-switch{display:none}
+  .pv-head .pv-switch{grid-area:switch;display:inline-flex}
   .pv-more{grid-area:more}
-  .pv-menu{top:auto;bottom:44px}
+  .pv-menu{right:14px}
   .pv-model{grid-template-columns:minmax(0,1fr) auto 34px}
   .pv-model .pv-key{display:none}
-  .pv-model-form{grid-template-columns:1fr}
-  .pv-extra-body{grid-template-columns:1fr}
-  .pv-fields{grid-template-columns:1fr}
+  .pv-model-form{grid-template-columns:minmax(0,1fr)}
+  .pv-extra-body{grid-template-columns:minmax(0,1fr)}
+  .pv-extra-body form{flex-wrap:wrap}
+  .pv-extra-body form input{flex:1 1 130px}
+  .pv-extra-body form button{flex:1 1 auto}
+  .pv-fields{grid-template-columns:minmax(0,1fr)}
+  .pv-pick-head{grid-template-columns:minmax(0,1fr) auto auto;grid-template-rows:none;gap:6px 8px}
+  .pv-pick-head>strong{grid-column:1;grid-row:1;min-width:0}
+  .pv-pick-head .pv-check{grid-column:2;grid-row:1}
+  .pv-pick-head>button{grid-column:3;grid-row:1}
+  .pv-pick-head input[data-pv-name]{grid-column:1/-1;grid-row:2}
+  .pv-pick-head details{grid-column:1/-1;grid-row:3}
+  .pv-pick-head:has(details[open]){grid-template-rows:auto auto auto}
+  .pv-dialog footer{flex-wrap:wrap}
+  .pv-dialog footer .pv-form-error{flex:1 1 100%}
+  .pv-dialog footer>button{flex:1 1 auto}
+}
+
+@media(max-width:480px){
+  .pv-dialog-head{padding:14px 14px 10px}
+  .pv-dialog-body{padding:0 14px 8px}
+  .pv-dialog footer{padding:12px 14px 14px}
+  .pv-search-row{flex-wrap:wrap}
+  .pv-search-row input{flex:1 1 100%}
+  .pv-search-row button{flex:1 1 auto}
+  .pv-dialog-models>header{flex-wrap:wrap}
 }
 
 @media(pointer:coarse){
-  .pv-more{width:40px;min-width:40px;height:40px;min-height:40px}
-  .pv-switch{width:44px;min-width:44px;height:28px}
+  .pv-card{--pv-more-size:44px}
+  main .harness-workspace .pv-card .pv-head .pv-more{width:44px;min-width:44px;height:44px;min-height:44px}
+  .pv-more{width:44px;min-width:44px;height:44px;min-height:44px}
+  .pv-switch{width:44px;min-width:44px;height:44px;min-height:44px}
   .pv-extra>summary{min-height:44px}
+  main .harness-workspace .pv-card .pv-model .pv-model-open{min-height:44px}
+  main .harness-workspace .pv-card .pv-head .pv-menu button{height:44px;min-height:44px;font-size:14px}
+  main .harness-workspace .pv-card .pv-extra .pv-extra-body li button{height:38px;min-height:38px;padding:0 10px;font-size:13px}
+  main .harness-workspace .pv-card .pv-extra .pv-extra-body form input{height:40px;min-height:40px}
+  main .harness-workspace .pv-card .pv-extra .pv-extra-body form button{height:40px;min-height:40px}
+  main .harness-workspace .pv-card .pv-model .pv-model-form input,
+  main .harness-workspace .pv-card .pv-model .pv-model-form select{height:40px;min-height:40px;font-size:15px}
+  main .harness-workspace .pv-card .pv-model .pv-model-form .pv-form-actions button{height:40px;min-height:40px}
+  dialog.pv-dialog .pv-check input[type=checkbox]{width:20px;min-width:20px;height:20px;min-height:20px}
+  .pv-dialog .pv-fields input[type=text],.pv-dialog .pv-fields input[type=url]{min-height:44px}
+  .pv-dialog-models>header button,.pv-search-row button,.pv-manual button{min-height:44px}
+  dialog.pv-dialog .pv-pick-head>button{height:44px;min-height:44px}
+  dialog.pv-dialog .pv-pick-head input[data-pv-name],dialog.pv-dialog .pv-selected-model input[type=number]{height:40px;min-height:40px}
+  .pv-dialog footer>button{min-height:44px}
 }

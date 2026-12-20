@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
@@ -79,6 +80,8 @@ private class PiProviderRequests(
     var state by mutableStateOf(PiProviderLoad())
         private set
     private var job: Job? = null
+    private var freeModelsJob: Job? = null
+    private var freeModelsTicket = 0
     private var ticket = 0
 
     private fun run(work: suspend () -> Unit) {
@@ -141,8 +144,9 @@ private class PiProviderRequests(
      */
     fun loadFreeModels() {
         if (state.loadingFree) return
+        val current = ++freeModelsTicket
         state = state.copy(loadingFree = true)
-        job = scope.launch {
+        freeModelsJob = scope.launch {
             try {
                 val body = request("$piRoute/builtin-free", null)
                 val rows = body.optJSONArray("models") ?: JSONArray()
@@ -158,27 +162,33 @@ private class PiProviderRequests(
                         reasoning = row.optBoolean("reasoning", false),
                     )
                 }
-                state = state.copy(
+                if (current == freeModelsTicket) state = state.copy(
                     freeModels = models,
-                    loadingFree = false,
                     message = body.optString("message").ifBlank { "已找到 ${models.size} 个免费模型" },
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                state = state.copy(
-                    loadingFree = false,
+                if (current == freeModelsTicket) state = state.copy(
                     error = error.message.orEmpty().ifBlank { "读取免费模型失败" },
                 )
+            } finally {
+                if (current == freeModelsTicket) {
+                    state = state.copy(loadingFree = false)
+                    freeModelsJob = null
+                }
             }
         }
     }
 
     fun cancel() {
         ticket++
+        freeModelsTicket++
         job?.cancel()
         job = null
-        state = state.copy(busy = false)
+        freeModelsJob?.cancel()
+        freeModelsJob = null
+        state = state.copy(busy = false, loadingFree = false)
     }
 }
 
@@ -197,7 +207,7 @@ internal fun NativePiProviderManagement(vm: NativeViewModel, back: () -> Unit) {
 
     NativePiProviderContent(
         requests.state, connected, editor,
-        { editor = null }, requests::load, { editor = it }, requests::loadFreeModels,
+        back, requests::load, { editor = it }, requests::loadFreeModels,
     ) { draft -> requests.save(draft) }
 
     pendingDelete?.let { (id, label) ->
@@ -230,12 +240,15 @@ internal fun NativePiProviderContent(
 ) {
     val providers = remember(state.data) { piProviderRows(state.data) }
     val enabled = connected && !state.busy
+    // Toolbar and system back follow the visible level: the editor returns to the
+    // list, and only the list leaves the screen.
+    val handleBack: () -> Unit = { if (editor != null) edit(null) else back() }
     NativeManagementPage(
         title = if (editor != null) {
             if (editor.originalId.isBlank()) "添加 Pi 供应商" else "编辑 Pi 供应商"
         } else "Pi 供应商",
         subtitle = "本机工具",
-        onBack = back,
+        onBack = handleBack,
         modifier = Modifier.testTag("piProviderManagement"),
         actions = {
             if (editor == null) ChromeButton(R.drawable.ic_lucide_rotate_cw, "刷新", refresh, enabled = connected && !state.busy)
@@ -260,51 +273,72 @@ internal fun NativePiProviderContent(
                     ) { edit(null) }
                 }
             } else {
+                // 标题行承担新增入口，说明按使用位置落到编辑表单，不再用整块文字把按钮挤下去。
                 item {
-                    DashboardCard {
-                        Text("Pi 供应商与模型", fontWeight = FontWeight.SemiBold)
-                        Text("Pi 在启动时读取自己的 models.json。这里保存后，新会话的模型选择器会列出新配置。", fontSize = 13.sp)
-                        Text("API Key 只写入凭据存储，配置文件里保存的是引用，不会明文落盘。", fontSize = 12.sp)
-                        Button(
+                    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+                        SettingsSectionLabel(if (providers.isEmpty()) "供应商" else "供应商 · ${providers.size}")
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
                             onClick = { edit(PiProviderDraft()) },
                             enabled = enabled,
-                            modifier = Modifier.testTag("addPiProvider"),
+                            modifier = Modifier.testTag("addPiProvider").heightIn(min = 44.dp),
                         ) { Text("添加供应商") }
                     }
                 }
-                if (providers.isEmpty()) item { Text("还没有 Pi 供应商。", fontSize = 13.sp) }
-                items(providers, key = { it.id }) { provider ->
-                    DashboardCard(Modifier.testTag("piProvider:${provider.id}")) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(provider.name.ifBlank { provider.id }, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                            Text("${provider.models.size} 个模型", fontSize = 12.sp)
-                        }
-                        Text(provider.id + " · " + provider.api, fontSize = 12.sp)
-                        if (provider.baseUrl.isNotBlank()) Text(provider.baseUrl, fontSize = 12.sp)
-                        if (provider.credentialRef.isNotBlank()) Text("凭据：" + provider.credentialRef, fontSize = 12.sp)
-                        if (provider.hasCompat) Text("已套用端点兼容设置", fontSize = 12.sp)
-                        provider.models.take(6).forEach { model ->
-                            Text(
-                                "· " + (model.name.ifBlank { model.id }) +
-                                    (if (model.contextWindow > 0) " · ${model.contextWindow} 上下文" else "") +
-                                    (if (model.reasoning) " · 推理" else ""),
-                                fontSize = 12.sp,
-                            )
-                        }
-                        if (provider.models.size > 6) Text("… 另有 ${provider.models.size - 6} 个模型", fontSize = 12.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { edit(provider.toDraft()) }, enabled = enabled) { Text("编辑") }
-                            // A copy must not carry the original id: that id is the
-                            // key in models.json, so saving under it would silently
-                            // overwrite the provider the copy came from.
-                            TextButton(
-                                onClick = { edit(provider.toDraft().copy(id = "", originalId = "")) },
-                                enabled = enabled,
-                            ) { Text("复制") }
-                        }
+                if (providers.isEmpty()) {
+                    item { Text("还没有 Pi 供应商。", fontSize = 13.sp, color = NativeMuted) }
+                } else {
+                    // 每个供应商保持独立列表项，懒加载与既有按行定位不变；
+                    // 分组由上方分节标签和一个紧凑行样式体现。
+                    items(providers, key = { it.id }) { provider ->
+                        NativeSettingsGroup { PiProviderListRow(provider, enabled, edit) }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PiProviderListRow(
+    provider: PiProviderRow,
+    enabled: Boolean,
+    edit: (PiProviderDraft?) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().testTag("piProvider:${provider.id}").padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 6.dp)) {
+        Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(provider.name.ifBlank { provider.id }, fontSize = 15.sp, lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(provider.id + " · " + provider.api, fontSize = 12.sp, lineHeight = 16.sp,
+                    color = NativeMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text("${provider.models.size} 个模型", Modifier.padding(start = 10.dp), fontSize = 12.sp, color = NativeMuted)
+        }
+        if (provider.baseUrl.isNotBlank()) Text(provider.baseUrl, Modifier.padding(top = 4.dp, end = 8.dp), fontSize = 12.sp,
+            lineHeight = 16.sp, color = NativeMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (provider.credentialRef.isNotBlank()) Text("凭据：" + provider.credentialRef, fontSize = 12.sp, color = NativeMuted,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (provider.hasCompat) Text("已套用端点兼容设置", fontSize = 12.sp, color = NativeMuted)
+        provider.models.take(6).forEach { model ->
+            Text(
+                "· " + (model.name.ifBlank { model.id }) +
+                    (if (model.contextWindow > 0) " · ${model.contextWindow} 上下文" else "") +
+                    (if (model.reasoning) " · 推理" else ""),
+                fontSize = 12.sp, lineHeight = 17.sp, color = NativeMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (provider.models.size > 6) Text("… 另有 ${provider.models.size - 6} 个模型", fontSize = 12.sp, color = NativeMuted)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { edit(provider.toDraft()) }, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) { Text("编辑") }
+            // A copy must not carry the original id: that id is the
+            // key in models.json, so saving under it would silently
+            // overwrite the provider the copy came from.
+            TextButton(
+                onClick = { edit(provider.toDraft().copy(id = "", originalId = "")) },
+                enabled = enabled,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) { Text("复制") }
         }
     }
 }
@@ -357,6 +391,7 @@ private fun PiProviderEditor(
             visualTransformation = PasswordVisualTransformation(), singleLine = true,
             enabled = enabled, modifier = Modifier.fillMaxWidth(),
         )
+        Text("密钥只写入凭据存储，配置文件保存引用，不会明文落盘。", fontSize = 12.sp, lineHeight = 17.sp, color = NativeMuted)
         models.forEachIndexed { index, model ->
             DashboardCard {
                 Text("模型 ${index + 1}", fontWeight = FontWeight.Medium)
@@ -441,6 +476,7 @@ private fun PiProviderEditor(
             }
         }
         if (error.isNotBlank()) Text(error, color = MaterialTheme.colors.error)
+        Text("保存后写入 models.json，Pi 的新会话会列出这里的模型。", fontSize = 12.sp, lineHeight = 17.sp, color = NativeMuted)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {

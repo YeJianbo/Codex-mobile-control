@@ -1,6 +1,8 @@
 package com.localcodex.control
 
 import android.Manifest
+import android.content.ClipData
+import android.content.Intent
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
@@ -127,4 +129,48 @@ internal data class NativeSaveAction(val saving:Boolean,val save:()->Unit)
             if(nativeNeedsStoragePermission(context)){saving=true;pending=block;permission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)}else execute(block)
         }
     }
+}
+
+internal data class NativeFileActions(val saving:Boolean,val share:()->Unit,val openWith:()->Unit)
+
+@Composable internal fun rememberNativeShareAction(
+    prepare:suspend (OutputStream)->Pair<String,String>,
+):NativeFileActions {
+    val context=LocalContext.current
+    val scope=rememberCoroutineScope()
+    var busy by remember{mutableStateOf(false)}
+    fun launchFile(view:Boolean){
+        if(!busy){
+            busy=true
+            scope.launch{
+                var staged:File?=null
+                try{
+                    val send=withContext(Dispatchers.IO){
+                        val dir=File(context.cacheDir,"outputs/shares")
+                        check(dir.isDirectory||dir.mkdirs()){"无法创建分享目录"}
+                        val temp=File.createTempFile("share-",".part",dir)
+                        staged=temp
+                        val (name,mime)=temp.outputStream().buffered().use{prepare(it)}
+                        val display=nativeOutputName(name)
+                        val file=File(dir,temp.nameWithoutExtension+"."+display.substringAfterLast('.',"bin").take(16))
+                        check(temp.renameTo(file)){"无法准备分享文件"}
+                        staged=file
+                        val uri=FileProvider.getUriForFile(context,context.packageName+".files",file,display)
+                        val typeHint=mime.substringBefore(';').takeUnless{it.isBlank()||it=="application/octet-stream"}?:nativeOutputMime(display)
+                        Intent(if(view)Intent.ACTION_VIEW else Intent.ACTION_SEND).apply{
+                            if(view)setDataAndType(uri,typeHint)
+                            else{type=typeHint;putExtra(Intent.EXTRA_STREAM,uri)}
+                            clipData=ClipData.newUri(context.contentResolver,display,uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    }
+                    context.startActivity(Intent.createChooser(send,if(view)"用其他应用打开" else "分享文件"))
+                    staged=null
+                }catch(error:CancellationException){throw error}
+                catch(error:Exception){Toast.makeText(context,error.message?:(if(view)"无法打开文件" else "分享失败"),Toast.LENGTH_LONG).show()}
+                finally{staged?.delete();busy=false}
+            }
+        }
+    }
+    return NativeFileActions(busy,{launchFile(false)},{launchFile(true)})
 }

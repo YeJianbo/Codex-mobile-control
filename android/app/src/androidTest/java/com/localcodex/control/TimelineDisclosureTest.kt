@@ -8,6 +8,7 @@ import androidx.compose.material.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.core.app.ApplicationProvider
@@ -153,16 +154,17 @@ class TimelineDisclosureTest {
         captureDetail("pi-native-text-visible.png")
     }
 
-    @Test fun reasoningChunksShowOneCompleteHeadingAndKeepTheWholeBody(){
+    @Test fun reasoningChunksRenderInlineWithTheWholeBody(){
         val vm=NativeViewModel(ApplicationProvider.getApplicationContext<Application>())
         val first=ChatEvent(type="reasoning.summary",threadId="thinking-ui",turnId="one",eventId="r1",itemId="thinking",text="VM")
         val events=listOf(first,first.copy(eventId="r2",text=" 构建检查\n\n正文完整保留。"))
         val blocks=nativeTimeline(events,"thinking-ui")
         ui.setContent{MaterialTheme{Column{blocks.forEach{NativeTimelineBlock(vm,it,{})}}}}
-        ui.onNodeWithTag("processToggle:${blocks.first{it.children.isNotEmpty()}.key}").performClick()
+        ui.onNodeWithTag("processToggle:${blocks.first{it.children.isNotEmpty()}.key}").assertDoesNotExist()
         ui.onNodeWithText("VM",substring=false).assertDoesNotExist()
-        ui.onNodeWithTag("activityGroupHeader").assertIsDisplayed().performClick()
-        ui.onAllNodesWithText("VM 构建检查")[1].performClick()
+        // 单段思考没有折叠标题：正文直接可读，且分段 chunk 拼成一段完整正文。
+        ui.onAllNodesWithTag("activityGroupHeader").assertCountEquals(0)
+        ui.onNodeWithTag("activityReasoningBody").assertIsDisplayed()
         ui.waitUntil(timeoutMillis=5000){
             runCatching{
                 androidx.test.espresso.Espresso.onView(org.hamcrest.Matchers.allOf(
@@ -171,7 +173,14 @@ class TimelineDisclosureTest {
                     .check(androidx.test.espresso.assertion.ViewAssertions.matches(androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
             }.isSuccess
         }
-        captureDetail("reasoning-complete-body.png")
+        // uiAutomation.takeScreenshot() 在这台模拟器上整屏回白，改从已布局的测试根窗口取像素。
+        ui.waitForIdle()
+        val shot=ui.onRoot().captureToImage().asAndroidBitmap()
+        try{
+            java.io.File(ui.activity.getExternalFilesDir(null),"reasoning-complete-body.png").outputStream().use{shot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)}
+        }finally{shot.recycle()}
+        // 没有可点的标题，正文不会因为点击而消失。
+        ui.onNodeWithTag("activityReasoningBody").assertIsDisplayed()
     }
 
     private fun captureDetail(name:String){
@@ -254,9 +263,9 @@ class TimelineDisclosureTest {
             ui.onNodeWithContentDescription("展开详情").assertDoesNotExist()
             ui.onNodeWithTag("activityGroupHeader").assertIsDisplayed()
             ui.runOnIdle { status.value=terminal }
-            ui.onNodeWithContentDescription("展开详情").assertIsDisplayed()
+            ui.onNodeWithContentDescription("展开详情").assertDoesNotExist()
             ui.onNodeWithContentDescription("收起详情").assertDoesNotExist()
-            val header=ui.onNodeWithText("用时 5秒").fetchSemanticsNode().boundsInRoot
+            val header=ui.onNodeWithTag("activityGroupHeader").fetchSemanticsNode().boundsInRoot
             androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withText("本轮结果 $terminal"))
                 .check(androidx.test.espresso.assertion.ViewAssertions.matches(androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
             val reply=ui.onNodeWithTag("row:message.delta").fetchSemanticsNode().boundsInRoot
@@ -398,7 +407,6 @@ class TimelineDisclosureTest {
                 }
             }
         }
-        ui.onNodeWithTag("processToggle:${blocks.first { it.children.isNotEmpty() }.key}").performClick()
         ui.onNodeWithTag("activityGroupHeader").performClick()
         captureDetail("operation-edit-expanded.png")
         ui.onNodeWithText("编辑 · Demo.kt").assertIsDisplayed()
@@ -452,9 +460,7 @@ class TimelineDisclosureTest {
                 }
             }
         }
-        ui.onNodeWithTag("processToggle:${blocks.first { it.children.isNotEmpty() }.key}").performClick()
         ui.onNodeWithTag("activityGroupHeader").performClick()
-        ui.onNodeWithText("代码审查 · 排查编辑页性能").performClick()
         ui.waitUntil(timeoutMillis = 3000) {
             ui.onAllNodesWithTag("activitySubagentDetail").fetchSemanticsNodes().isNotEmpty()
         }

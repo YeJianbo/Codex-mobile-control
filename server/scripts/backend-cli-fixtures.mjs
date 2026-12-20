@@ -1,5 +1,41 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import net from 'node:net';
+import os from 'node:os';
+import {createInterface} from 'node:readline';
+
+// Detached hosts intentionally survive a gateway restart. Only close those that
+// authenticate against this test's fresh home, after the last gateway exits.
+export async function stopFixtureHosts(home) {
+  if (path.dirname(path.resolve(home)) !== path.resolve(os.tmpdir()) ||
+      !/^cmc-(?:permissions|role-matrix|home)-[a-zA-Z0-9]{6}$/.test(path.basename(home))) {
+    throw Error('Expected an isolated gateway fixture');
+  }
+  for (const name of await fs.readdir(home)) {
+    if (!/^agent-host(?:-[a-z0-9-]+)?\.json$/.test(name)) continue;
+    const {port,token,pid} = JSON.parse(await fs.readFile(path.join(home,name),'utf8'));
+    const socket = net.createConnection({host:'127.0.0.1',port});
+    const lines = createInterface({input:socket});
+    socket.setTimeout(2500,()=>socket.destroy(Error('Fixture host did not respond')));
+    try {
+      socket.write(JSON.stringify({type:'hello',token})+'\n');
+      for await (const line of lines) {
+        const ready = JSON.parse(line);
+        if (ready.type !== 'ready' || ready.pid !== pid || !Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
+          throw Error('Unexpected fixture host identity');
+        }
+        process.kill(pid);
+        break;
+      }
+    } catch (error) {
+      if (error.code !== 'ECONNREFUSED' && error.code !== 'ESRCH') throw error;
+    } finally {
+      lines.close();
+      socket.destroy();
+    }
+  }
+}
+
 
 // Windows mock executables for the actual gateway/CLI adapter path. No account or tools.
 export async function backendCliFixtures(home){

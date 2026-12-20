@@ -23,10 +23,29 @@ export function functionRelayTools(body){
   // A reasoning item without its encrypted payload is a lookup in the issuer's
   // store. OpenCode cannot resolve IDs from older turns or another provider;
   // keep self-contained reasoning and the actual messages/tool results.
-  const input=Array.isArray(body.input)?body.input.filter(item=>item.type!=='reasoning'||typeof item.encrypted_content==='string'&&item.encrypted_content.length>0).map(item=>{
-    if(item.type==='custom_tool_call'){names.add(item.name);const {input,...rest}=item;return {...rest,type:'function_call',arguments:JSON.stringify({input})};}
-    if(item.type==='custom_tool_call_output')return {...item,type:'function_call_output'};
-    return item;
+  const textOutputsByCall=new Map();
+  const input=Array.isArray(body.input)?body.input.flatMap(item=>{
+    if(item.type==='reasoning'&&(typeof item.encrypted_content!=='string'||!item.encrypted_content.length))return [];
+    if(item.type==='custom_tool_call'){
+      names.add(item.name);
+      const {input,...rest}=item;
+      return [{...rest,type:'function_call',arguments:JSON.stringify({input})}];
+    }
+    if(item.type==='custom_tool_call_output'){
+      const result={...item,type:'function_call_output'};
+      if(typeof item.call_id==='string'&&item.call_id&&typeof item.output==='string'){
+        const previous=textOutputsByCall.get(item.call_id);
+        if(previous){
+          // A yielded exec can emit a cell receipt and progress under one call ID.
+          const separator=previous.output&&!previous.output.endsWith('\n')?'\n':'';
+          previous.output+=separator+item.output;
+          return [];
+        }
+        textOutputsByCall.set(item.call_id,result);
+      }
+      return [result];
+    }
+    return [item];
   }):body.input;
   const choice=value=>value?.type==='custom'?{...value,type:'function'}:value?.type==='allowed_tools'?{...value,tools:value.tools.map(choice)}:value;
   return {body:{...body,...(tools?{tools}:{}),...(input!==undefined?{input}:{}),...(body.tool_choice?{tool_choice:choice(body.tool_choice)}:{})},names};

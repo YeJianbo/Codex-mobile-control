@@ -121,15 +121,18 @@ test('pi records its own request duration so session speed is measurable',async(
   const piHome=path.join(root,'pi-home'),piConsole=path.join(root,'pi-console'),sessionDir=path.join(piHome,'.pi','agent','sessions','project');
   fs.mkdirSync(sessionDir,{recursive:true});
   const entries=[
-    {type:'session',id:'pi-session',timestamp:'2026-11-12T12:00:00.000Z'},
-    {type:'message',id:'u1',timestamp:'2026-11-12T12:00:01.000Z',message:{role:'user',content:'hi'}},
-    {type:'message',id:'a1',timestamp:'2026-11-12T12:00:04.000Z',message:{role:'assistant',model:'deepseek-v4.1-flash',provider:'opencode',durationMs:3000,usage:{input:100,cacheRead:900,cacheWrite:0,output:200}}},
-    {type:'message',id:'u2',timestamp:'2026-11-12T12:00:05.000Z',message:{role:'user',content:'again'}},
-    {type:'message',id:'a2',timestamp:'2026-11-12T12:00:08.000Z',message:{role:'assistant',model:'deepseek-v4.1-flash',provider:'opencode',durationMs:3000,usage:{input:50,cacheRead:950,cacheWrite:0,output:100}}},
+    {type:'session',id:'pi-session',timestamp:new Date(now-8000).toISOString()},
+    {type:'message',id:'u1',timestamp:new Date(now-7000).toISOString(),message:{role:'user',content:'hi'}},
+    {type:'message',id:'a1',timestamp:new Date(now-4000).toISOString(),message:{role:'assistant',model:'deepseek-v4.1-flash',provider:'opencode',durationMs:3000,usage:{input:100,cacheRead:900,cacheWrite:0,output:200}}},
+    {type:'message',id:'u2',timestamp:new Date(now-3000).toISOString(),message:{role:'user',content:'again'}},
+    {type:'message',id:'a2',timestamp:new Date(now).toISOString(),message:{role:'assistant',model:'deepseek-v4.1-flash',provider:'opencode',durationMs:3000,usage:{input:50,cacheRead:950,cacheWrite:0,output:100}}},
   ];
   fs.writeFileSync(path.join(sessionDir,'session.jsonl'),entries.map(entry=>JSON.stringify(entry)).join('\n')+'\n');
   const piUsage=new ExternalUsage(piHome,{dir:path.join(piConsole,'analytics'),environment:{PI_CODING_AGENT_DIR:path.join(piHome,'.pi','agent')}});
   await piUsage.summary('pi','week');
+  // Cold summary answers building and scans in the background (single-flight);
+  // the retained rows land when that job settles.
+  await piUsage.backgroundRefreshes?.get('pi');
   const records=new RequestRecords({directory:piConsole,usage:{},refresh:async()=>{}});
   const speed=records.sessionSpeed('pi','pi-session');
   assert.deepEqual({samples:speed.samples,outputTokens:speed.outputTokens,durationMs:speed.durationMs},{samples:2,outputTokens:300,durationMs:6000});

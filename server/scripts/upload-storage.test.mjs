@@ -21,8 +21,8 @@ test('manual upload cleanup preserves drafts, queues, active work and paths outs
     const folder=path.join(root,'files',file(5).id);await fs.mkdir(folder);await fs.writeFile(path.join(folder,'content'),'content');await fs.writeFile(path.join(folder,'meta.json'),JSON.stringify({id:file(5).id,name:'资料.txt',size:7,mime:'text/plain'}));
     await fs.writeFile(path.join(root,'keep-unknown.txt'),'keep');
     const put=await app.inject({method:'PUT',url:'/api/uploads/drafts',payload:{owner:'fixture-owner',items:[image(2)]}});assert.equal(put.statusCode,200);
-    store.writeFollowup('queued',{status:'queued',images:[{id:image(3).id}],files:[]});
-    store.writeFollowup('editing',{status:'editing',images:[],files:[{id:file(5).id}]});
+    await store.writeFollowup('queued',{id:'queued',threadId:'upload-test',status:'queued',images:[{id:image(3).id}],files:[]},true);
+    await store.writeFollowup('editing',{id:'editing',threadId:'upload-test',status:'editing',images:[],files:[{id:file(5).id}]},true);
     const uploaded=await app.inject({method:'POST',url:'/api/uploads/images',headers:{'x-upload-owner':'fixture-owner'},payload:{name:'草稿图.png',dataUrl:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/5cAAAAASUVORK5CYII='}});
     assert.equal(uploaded.statusCode,200);const newImage={kind:'image',id:uploaded.json().id};
     const listing=(await app.inject({method:'GET',url:'/api/uploads/storage'})).json();
@@ -33,7 +33,7 @@ test('manual upload cleanup preserves drafts, queues, active work and paths outs
     assert.equal(result.deletedCount,1);assert.equal(result.deletedBytes,1);assert.equal(result.skipped.length,4);assert.equal(result.failed.length,0);
     assert.equal(await fs.readFile(path.join(root,'keep-unknown.txt'),'utf8'),'keep');assert(await fs.stat(path.join(root,image(4).id)));assert(await fs.stat(path.join(folder,'content')));
     store.close();store=new StateStore();await store.load();storage=new UploadStorage(store,async()=>blocked);assert((await storage.list()).items.find(row=>row.id===image(2).id).protectedReason);
-    store.setUploadDrafts('fixture-owner',[]);store.removeFollowup('editing');result=await storage.cleanup([image(2),file(5)]);assert.equal(result.deletedCount,2);assert(result.deletedBytes>7);assert.equal(result.failed.length,0);
+    await store.setUploadDrafts('fixture-owner',[]);await store.removeFollowup('editing','upload-test',await store.readFollowup('editing'));result=await storage.cleanup([image(2),file(5)]);assert.equal(result.deletedCount,2);assert(result.deletedBytes>7);assert.equal(result.failed.length,0);
     const outside=path.join(home,'outside');await fs.mkdir(outside);await fs.writeFile(path.join(outside,'content'),'outside');await fs.writeFile(path.join(outside,'meta.json'),JSON.stringify({id:file(6).id}));
     await fs.symlink(outside,path.join(root,'files',file(6).id),'junction');result=await storage.cleanup([file(6)]);assert.equal(result.deletedCount,0);assert.equal(await fs.readFile(path.join(outside,'content'),'utf8'),'outside');
     console.log(JSON.stringify({selectedOnly:true,draftsPersist:true,uploadPinned:true,queueEditingProtected:true,busyBlocked:true,outsidePathPreserved:true}));

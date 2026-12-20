@@ -17,7 +17,7 @@ test('project instructions use the authorized workspace and detect concurrent ed
     if(id===first||id===second||id==='claude-'+first)return project;
     if(id===other)return otherProject;
     throw Error('not authorized');
-  },undefined);
+  });
   const url=(id,agent='codex',scope='project')=>`/api/agent-instructions?scope=${scope}&agent=${agent}&threadId=${id}`;
   try{
     await fs.mkdir(project);

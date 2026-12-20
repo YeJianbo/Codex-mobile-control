@@ -13,6 +13,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -45,13 +48,27 @@ import kotlinx.coroutines.launch
 ){
     val liquid=LocalNativeTheme.current.floating
     if(expanded){
-        Row(modifier.fillMaxSize().then(if(liquid)Modifier.nativeGlassBackdrop() else Modifier).testTag("expandedLayout")){
+        val palette=LocalNativeTheme.current.palette
+        val chatWidth=840.dp
+        Row(modifier.fillMaxSize().testTag("expandedLayout")){
             if(sidebarVisible){
                 NativeSidebarFrame(Modifier.width(304.dp).fillMaxHeight().testTag("persistentSidebar"),drawerBackgroundColor,drawerContent)
                 Divider(Modifier.fillMaxHeight().width(1.dp),color=MaterialTheme.colors.onSurface.copy(alpha=.06f))
             }
-            Box(Modifier.weight(1f).fillMaxHeight(),contentAlignment=Alignment.TopCenter){
-                Box(Modifier.widthIn(max=840.dp).fillMaxSize(),propagateMinConstraints=true){content()}
+            // The opaque chat and sidebar already paint their own backgrounds.
+            val gutters=if(!liquid)Modifier else Modifier.drawWithCache{
+                val margin=((size.width-chatWidth.roundToPx())/2f).coerceAtLeast(0f)
+                val wash=Brush.verticalGradient(listOf(palette.gradientStart,palette.chat,palette.gradientEnd),endY=size.height)
+                onDrawBehind{
+                    if(margin>0f){
+                        val strip=Size(kotlin.math.ceil(margin),size.height)
+                        drawRect(wash,size=strip)
+                        drawRect(wash,topLeft=Offset(size.width-strip.width,0f),size=strip)
+                    }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxHeight().then(gutters),contentAlignment=Alignment.TopCenter){
+                Box(Modifier.widthIn(max=chatWidth).fillMaxSize(),propagateMinConstraints=true){content()}
             }
         }
     }else{
@@ -65,7 +82,9 @@ import kotlinx.coroutines.launch
                 onDragStarted={drawerState.startDrag()},onDragStopped={drawerState.settle(it,widthPx)})){
                 // Both layers follow the same gesture, with a small depth offset
                 // in the sidebar rather than another independently timed effect.
-                NativeSidebarFrame(Modifier.width(width).fillMaxHeight().graphicsLayer{
+                NativeSidebarFrame(Modifier.width(width).fillMaxHeight().drawWithContent{
+                    if(drawerState.isOpen)drawContent()
+                }.graphicsLayer{
                     translationX=-18.dp.toPx()*(1f-drawerState.progress)
                 }.testTag("drawerSidebar")
                     .then(if(drawerState.isOpen)Modifier else Modifier.clearAndSetSemantics{}),drawerBackgroundColor,drawerContent)
@@ -95,7 +114,7 @@ import kotlinx.coroutines.launch
 
 @Composable private fun NativeSidebarFrame(modifier:Modifier,color:Color,content:@Composable ColumnScope.()->Unit){
     val theme=LocalNativeTheme.current
-    Box(modifier.background(color).nativeGlassBackdrop()){
+    Box(if(theme.floating)modifier.nativeGlassBackdrop() else modifier.background(color)){
         if(theme.floating&&!theme.dark)Box(Modifier.matchParentSize().background(theme.palette.surface.copy(alpha=.22f)))
         Column(Modifier.fillMaxSize(),content=content)
     }

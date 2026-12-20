@@ -1,6 +1,7 @@
 import type {GatewayEvent} from '../types.js';
 import {summarizeFileChanges} from './fileChanges.js';
 import {deferMobileActivityDetails,mobileDeferredActivityTypes,type DeferredActivityEvent} from './codexSessions.js';
+import {isMobileSubagentReceipt} from './mobileActivityDetails.js';
 
 // 与 Android 端 nativeActivityItems 保持一致的操作计数，仅读取轻量元数据，不扫描 diff/正文。
 function countMobileActivityOperations(group:GatewayEvent[]):number {
@@ -50,16 +51,30 @@ function countMobileActivityOperations(group:GatewayEvent[]):number {
 
 const reasoningMarkdown=/[#*_`>\[\]()]|https?:\/\/|\b(?:the|and|then|with|for|from|this|that|these|those|now|next|check|checking|verify|verifying|look|looking|need|needs|should|must|will|can|could|would|use|using|run|running|file|files|code|test|tests)\b/i;
 const reasoningFragment=/^[\s\p{P}\p{S}]*$/u;
+const genericReasoningTitle=/^(?:思考(?:摘要|过程)?|正在思考|thinking|reasoning(?: summary)?|summary)[.。…\s]*$/i;
+function readableReasoningTitle(value:string):string {
+  const title=value.replace(/^[\s#*_]+|[\s*_]+$/g,'');
+  if(genericReasoningTitle.test(title))return '';
+  return /\p{Script=Han}{2}/u.test(title)||/[A-Za-z]+[\s-]+[A-Za-z]+/.test(title)?title:'';
+}
 /** Pick a readable thought sentence from the complete group, never its final transport fragment. */
 function reasoningSummary(group:GatewayEvent[]):string {
-  let text='';
+  let text='',title='';
   for(const event of group){
-    if(event.type!=='reasoning.summary'||typeof event.text!=='string')continue;
-    text=event.textComplete||event.textSnapshot?event.text:text+event.text;
+    if(event.type!=='reasoning.summary')continue;
+    const eventTitle='title' in event&&typeof event.title==='string'?readableReasoningTitle(event.title):'';
+    if(eventTitle)title=eventTitle;
+    const chunk=event.text||('detail' in event&&typeof event.detail==='string'?event.detail:'');
+    if(chunk)text=event.textComplete||event.textSnapshot?chunk:text+chunk;
   }
-  const clean=text.replace(/<signature>[\s\S]*?<\/signature>/g,'').replace(/\r/g,'');
+  if(title)return title;
+  // Adjacent `**heading**` summary blocks glued by a shared-id fold regain
+  // their paragraph break so the heading below matches the first block alone.
+  const clean=text.replace(/<signature>[\s\S]*?<\/signature>/g,'').replace(/\r/g,'').replace(/([^\n*])\*\*\*\*([^\n*])/g,'$1**\n\n**$2');
+  const heading=clean.match(/^[\t ]*\*\*([^*\n]{1,160})\*\*[\t ]*$/m)?.[1];
+  if(heading){const readable=readableReasoningTitle(heading);if(readable)return readable;}
   const sentences=(clean.match(/[^.!?。！？\n]+[.!?。！？]?/g)||[]).map(value=>value.trim())
-    .filter(value=>value.length>=16&&!reasoningFragment.test(value));
+    .filter(value=>!reasoningFragment.test(value)&&(value.length>=16||readableReasoningTitle(value)));
   const complete=sentences.filter(value=>/[.!?。！？]$/.test(value));
   return [...complete].reverse().find(value=>reasoningMarkdown.test(value))
     ||complete.at(-1)
@@ -87,14 +102,25 @@ export class MobileActivityHistory {
       const summary=reasoningSummary(group);
       const latestPlan=[...group].reverse().find(e=>e.type==='plan.updated'&&'text' in e&&typeof e.text==='string'&&e.text.trim());
       const activityPlan=latestPlan&&'text' in latestPlan&&typeof latestPlan.text==='string'?latestPlan.text.slice(0,8000):'';
+      let remainingReasoning=8000;
+      const detailEvents=operationCount===0?group.map((event,index)=>{
+        if(event.type!=='reasoning.summary')return deferred[index];
+        const size=(event.text?.length??0)+('detail' in event&&typeof event.detail==='string'?event.detail.length:0);
+        if(size>remainingReasoning)return deferred[index];
+        remainingReasoning-=size;
+        return event;
+      }):deferred;
       this.groups.delete(id);
-      this.groups.set(id,{threadId:first.threadId,events:deferred});
+      this.groups.set(id,{threadId:first.threadId,events:detailEvents});
       while(this.groups.size>500)this.groups.delete(this.groups.keys().next().value!);
       // Per-event metadata already contains parsed counts; do not rescan full patches for the group.
       result.push({...deferred[0],...(maxCreatedAt?{updatedAt:maxCreatedAt}:{}),fileChanges:summarizeFileChanges(deferred),activityGroupId:id,...(summary?.trim()?{activitySummary:summary.trim().slice(0,160)}:{}),...(activityPlan?{activityPlan}:{}),activityCount:operationCount,...(failed?{status:'error'}:{})} as DeferredActivityEvent);
       group.length=0;
     };
-    for(const event of events){if(mobileDeferredActivityTypes.has(event.type))group.push(event);else{flush();result.push(event);}}
+    for(const event of events){
+      if(mobileDeferredActivityTypes.has(event.type)&&!isMobileSubagentReceipt(event))group.push(event);
+      else{flush();result.push(isMobileSubagentReceipt(event)?deferMobileActivityDetails(event):event);}
+    }
     flush();return result;
   }
   group(threadId:string,id:string):(GatewayEvent|DeferredActivityEvent)[]|undefined {

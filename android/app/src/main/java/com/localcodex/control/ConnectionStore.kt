@@ -149,7 +149,9 @@ class ConnectionStore internal constructor(
     fun clearCredentials() {
         temporarySecrets.clear()
         securePrefs?.let { runCatching { it.edit().remove("token").remove("remotePassword").commit() } }
-        prefs.edit().remove("token").remove("remotePassword").commit()
+        prefs.edit().remove("token").remove("remotePassword").also{edit->
+            prefs.all.keys.filter{it.startsWith("sidebar:")}.forEach{edit.remove(it)}
+        }.commit()
         storageStatusValue = if (securePrefs != null) CredentialStorageStatus.ENCRYPTED else CredentialStorageStatus.KEYSTORE_UNAVAILABLE
     }
 
@@ -169,12 +171,15 @@ class ConnectionStore internal constructor(
     }
     internal suspend fun saveSidebar(baseUrl:String,agent:String,fingerprint:String,snapshot:NativeSidebarSnapshot){
         if(baseUrl.isBlank())return
-        val key=sidebarKey(baseUrl,agent,fingerprint);val ownerToken=token()
+        val key=sidebarKey(baseUrl,agent,fingerprint)
+        // Preserve submission order and credential ownership across dispatcher hops.
+        val ownerToken=token()
         sidebarWrites.withLock {
-            if(token()!=ownerToken)return@withLock
-            val encoded=withContext(Dispatchers.Default){snapshot.encode()}
-            // Credential changes clear sidebar snapshots; an older encoder must not restore them.
-            if(token()==ownerToken&&prefs.getString(key,null)!=encoded)prefs.edit().putString(key,encoded).apply()
+            val changed=withContext(Dispatchers.Default){
+                snapshot.encode().takeUnless{prefs.getString(key,null)==it}
+            }?:return@withLock
+            // Recheck and publish on the same main-thread turn as credential updates.
+            if(token()==ownerToken)prefs.edit().putString(key,changed).apply()
         }
     }
 

@@ -25,10 +25,13 @@ test('native model summaries merge provider and Gemini effort variants without m
 test('external token summaries reuse only the current dataset and keep date ranges separate',async()=>{
  const usage=new ExternalUsage();
  let data={rows:[{time:Date.now()-1000,model:'grok-build',input:100,output:10,requests:1,sessionId:'s'}],meteredSessions:1};
- usage.records=async()=>data;
+ // Grok summaries consume the current snapshot while records refreshes in the background.
+ data.checkedAt=Date.now();
+ usage.cache.set('grok',data);
  const first=await usage.summary('grok','week');assert.equal(await usage.summary('grok','week'),first);
  assert.notEqual(await usage.summary('grok','year'),first);
  data={...data,rows:[{...data.rows[0],input:200}]};
+ usage.cache.set('grok',data);
  const changed=await usage.summary('grok','week');assert.equal(changed.totals.input,200);assert.notEqual(changed,first);
  assert.equal(usage.summaries.size,1,'old datasets are released rather than retained in every range cache');
 });

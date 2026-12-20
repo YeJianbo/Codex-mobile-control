@@ -9,7 +9,7 @@ import {glmQuote,museQuote,harnessSummary} from '../../components/local-console/
 import {nativeSpeedDb} from '../../components/local-console/src/native-speed.mjs';
 import {analyticsDb} from '../../components/local-console/src/analytics-db.mjs';
 import {RequestRecords,requestRecord} from '../../components/local-console/src/request-records.mjs';
-import {readOpenCodeUsage} from '../../components/local-console/src/opencode-usage.mjs';
+import {readOpenCodeUsage,projectOpenCodeV2} from '../../components/local-console/src/opencode-usage.mjs';
 import {ExternalUsage} from '../../components/local-console/src/external-usage.mjs';
 
 test('GLM 5.3 shared quote counts cached input once and keeps recorded charges',()=>{
@@ -73,6 +73,30 @@ test('OpenCode pairs each step start and finish so tool time cannot leak into an
   const result=readOpenCodeUsage(directory).rows;
   assert.deepEqual(result.map(row=>row.durationMs),[1000,2000]);
   assert.deepEqual(result.map(row=>requestRecord(row,{source:'opencode'}).averageTPS),[20,10]);
+});
+
+test('OpenCode streams a projection larger than one frame and rejects a partial snapshot',async t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'opencode-stream-'));
+  const db=new DatabaseSync(path.join(directory,'opencode.db'));
+  t.after(()=>{db.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:5});});
+  db.exec("CREATE TABLE session(id TEXT,time_created INTEGER);CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);INSERT INTO session VALUES('s',1000)");
+  const initial=await projectOpenCodeV2(directory);
+  if(!initial)return t.skip('standalone console without gateway');
+  assert.deepEqual(initial.sessions,[{id:'s',time_created:1000}]);
+  db.exec("CREATE TABLE session_v2(id TEXT,time_created INTEGER);CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);INSERT INTO session_v2 VALUES('v2',1000)");
+  const put=db.prepare('INSERT INTO session_message VALUES(?,?,?,?,?,?,?)');
+  const data=JSON.stringify({model:{id:'m'.repeat(8192)},tokens:{input:100,output:20},content:[{type:'text',text:'private'}]});
+  db.exec('BEGIN');
+  for(let i=0;i<2048;i++)put.run('a'+i,'v2','assistant',i,2000,3000,data);
+  db.exec('COMMIT');
+  const page=await projectOpenCodeV2(directory);
+  assert.equal(page.current.length,2048);
+  assert.equal(page.current.at(-1).id,'a2047');
+  assert.equal(page.content.length,2048);
+  assert(!('text' in page.content[0]));
+  // Fail after several chunks. A partial result cannot replace a good snapshot.
+  put.run('bad','v2','assistant',2048,Buffer.from('invalid'),3000,data);
+  await assert.rejects(projectOpenCodeV2(directory),/OpenCode/);
 });
 
 test('OpenCode cold usage restores the indexed snapshot and refreshes changed native data',async t=>{

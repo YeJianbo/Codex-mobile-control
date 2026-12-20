@@ -322,7 +322,7 @@ dialog.qc-history-dialog::backdrop{
 .qc-history-dialog .qc-9{background:#b91c1c}
 .qc-history-dialog [data-warmup-plan-form]{display:block!important}
 .qc-history-dialog.quota-non-codex [data-qc-credits],
-.qc-history-dialog.quota-non-codex [data-qc-warmup]{display:none!important}
+.qc-history-dialog.quota-non-codex [data-qc-warmup] .qc-warmup-details{display:none!important}
 @media (max-width:760px){
   dialog.qc-history-dialog{width:calc(100vw - 12px);height:min(90dvh,840px);max-height:92dvh;border-radius:14px}
   .qc-history-dialog .qc-dialog-shell{height:100%}

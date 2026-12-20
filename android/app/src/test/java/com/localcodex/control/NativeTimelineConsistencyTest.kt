@@ -12,6 +12,19 @@ import org.junit.Test
 class NativeTimelineConsistencyTest {
     private fun seq(vararg events: ChatEvent) = events.toList()
 
+    @Test fun liveReceiptKeepsItsPlaceAcrossNewerHistoryAndEventualReplay(){
+        val user=ChatEvent(type="user.message",threadId="t",eventId="history:u",text="检查",createdAt="2026-12-13T01:00:00Z")
+        val receipt=ChatEvent(type="tool.completed",threadId="t",eventId="live:r",turnId="turn",itemId="subagent-notification:a",title="子代理已完成",detail="构建通过",createdAt="2026-12-13T01:00:01Z")
+        val later=ChatEvent(type="tool.completed",threadId="t",eventId="history:x",turnId="turn",itemId="tool-x",title="检查输出",createdAt="2026-12-13T01:00:03Z")
+        var events=seq(user,receipt)
+        repeat(3){
+            events=reconcileNativeHistory(events,seq(user,later),hasMore=false)
+            assertEquals(seq(user,receipt,later),events)
+        }
+        val replay=seq(user,receipt.copy(eventId="history:r"),later)
+        assertEquals(replay,reconcileNativeHistory(events,replay,hasMore=false))
+    }
+
     @Test fun aFinalAnswerDiffReceiptDoesNotCreateATrailingOperationWhileTheEndMarkerLags(){
         val changes=listOf(NativeFileChange("a.kt",2,1),NativeFileChange("b.kt",3,0))
         val events=seq(
@@ -238,7 +251,10 @@ class NativeTimelineConsistencyTest {
         val processes = historyBlocks.filter { it.event.type == "process.completed" }
         assertEquals(1, processes.size)
         val processActivities = processes.single().children.flatMap { it.activities }
-        assertEquals(listOf("wait-call", "subagent-notification:agent-1", "subagent-notification:agent-2"), processActivities.map { it.itemId })
+        assertEquals(listOf("wait-call"), processActivities.map { it.itemId })
+        val receipts = historyBlocks.filter { isNativeSubagentReceipt(it.event) }
+        assertEquals(listOf("subagent-notification:agent-1", "subagent-notification:agent-2"), receipts.map { it.event.itemId })
+        assertTrue(receipts.all { it.activities.isEmpty() && it.children.isEmpty() })
         assertTrue(processActivities.none { it.title.contains("重复子代理通知") })
         assertFalse(processes.single().event.title.contains("重复子代理通知"))
         assertFalse(processes.single().event.title.contains("子代理回调"))
@@ -393,9 +409,12 @@ class NativeTimelineConsistencyTest {
         assertEquals(3, blocks.count { it.copyable })
         val firstProcess = blocks[1]
         assertEquals("process.completed", firstProcess.event.type)
-        val activities = firstProcess.children.flatMap { nativeActivityItems(it.activities) }
-        assertTrue(activities.any { it.detail.contains("worker-1") })
-        assertTrue(activities.any { it.detail.contains("子代理回调原文详情") })
+        val activities = firstProcess.children.flatMap { it.activities }
+        assertEquals(listOf("call-1"), activities.map { it.itemId })
+        val receipts = blocks.filter { isNativeSubagentReceipt(it.event) }.map { it.event }
+        assertEquals(listOf("cb1", "cb2"), receipts.map { it.eventId })
+        assertTrue(receipts.first().detail.contains("worker-1"))
+        assertEquals("子代理回调原文详情", nativeSubagentReceiptResult(receipts.last()))
     }
 
     @Test
@@ -778,5 +797,129 @@ class NativeTimelineConsistencyTest {
         val processIdx = blocks.indexOfFirst { it.event.type == "process.completed" }
         val finalIdx = blocks.indexOfFirst { it.event.type == "message.delta" }
         assertTrue(processIdx in 0 until finalIdx)
+    }
+
+    @Test fun unphasedHarnessSegmentsFoldIntermediatesAcrossPiZCodeAndOpenCodeShapes() {
+        // Live ACP shapes carry no phase on any harness: Pi, ZCode and OpenCode
+        // all stream text segments (the segment id grows after a tool) through
+        // the same gateway events, so the shared timeline folds the segment
+        // spoken before the tool, keeps the last segment as the answer, and
+        // replays the same split from history.
+        fun sequence(thread:String,firstItem:String,lastItem:String):List<ChatEvent> = listOf(
+            ChatEvent(type="user.message",threadId=thread,eventId="u1",text="检查面板"),
+            ChatEvent(type="turn.started",threadId=thread,eventId="s1",turnId="one"),
+            ChatEvent(type="message.delta",threadId=thread,eventId="m0",turnId="one",itemId=firstItem,text="中间说明"),
+            ChatEvent(type="tool.started",threadId=thread,eventId="t0",turnId="one",itemId="call-1",title="read",command="panel.kt"),
+            ChatEvent(type="tool.completed",threadId=thread,eventId="t1",turnId="one",itemId="call-1",status="ok"),
+            ChatEvent(type="message.delta",threadId=thread,eventId="m1",turnId="one",itemId=lastItem,text="最终结论"),
+            ChatEvent(type="turn.completed",threadId=thread,eventId="e1",turnId="one",status="completed"),
+        )
+        val shapes=listOf(
+            Triple("pi-harness","one:reply:0","one:reply:1"),
+            Triple("zcode-harness","one:step-1:0","one:step-2:1"),
+            Triple("opencode-harness","one:chunk-1:0","one:chunk-2:1"),
+        )
+        for((thread,firstItem,lastItem) in shapes){
+            val events=sequence(thread,firstItem,lastItem)
+            val finished=nativeTimeline(events,thread)
+            assertEquals("$thread top level",listOf("user.message","process.completed","message.delta"),finished.map{it.event.type})
+            val process=finished[1]
+            assertEquals("$thread process order",listOf("message.delta","tool.started"),process.children.map{it.event.type})
+            assertEquals("中间说明",process.children.first().event.text)
+            assertTrue("$thread intermediate has no reply scope",process.children.first().replyScope.isEmpty())
+            assertEquals("最终结论",finished.last().event.text)
+            assertEquals("最终结论",finished.last().copyText)
+            assertEquals(1,finished.count{it.copyable})
+            val history=events.map{it.copy(eventId="history:t:session:"+it.eventId,textComplete=it.type=="message.delta"||it.textComplete)}
+            val replayed=nativeTimeline(history,thread)
+            assertEquals(finished.map{it.event.type to it.event.text},replayed.map{it.event.type to it.event.text})
+            assertEquals(process.children.map{it.event.type to it.event.text},replayed[1].children.map{it.event.type to it.event.text})
+        }
+    }
+
+    @Test fun zcodeNativeHistoryStepsFoldCommentaryAndKeepTheLastStepAsAnswer() {
+        // ZCode native replay marks every model step but the last as commentary
+        // and leaves the answer step unphased; the timeline keeps that split.
+        val thread="zcode-native"
+        val events=listOf(
+            ChatEvent(type="user.message",threadId=thread,eventId="zcode-history:s:u1",text="检查面板"),
+            ChatEvent(type="turn.started",threadId=thread,eventId="zcode-history:s:s1",turnId="turn-1"),
+            ChatEvent(type="message.delta",threadId=thread,eventId="zcode-history:s:p1",turnId="turn-1",itemId="p1",phase="commentary",text="先看代码",textComplete=true),
+            ChatEvent(type="tool.started",threadId=thread,eventId="zcode-history:s:p2:start",turnId="turn-1",itemId="call-1",title="read"),
+            ChatEvent(type="tool.completed",threadId=thread,eventId="zcode-history:s:p2:end",turnId="turn-1",itemId="call-1",status="ok"),
+            ChatEvent(type="message.delta",threadId=thread,eventId="zcode-history:s:p3",turnId="turn-1",itemId="p3",text="已完成检查",textComplete=true),
+            ChatEvent(type="turn.completed",threadId=thread,eventId="zcode-history:s:e1",turnId="turn-1",status="completed"),
+        )
+        val blocks=nativeTimeline(events,thread)
+        assertEquals(listOf("user.message","process.completed","message.delta"),blocks.map{it.event.type})
+        assertEquals(listOf("先看代码"),blocks[1].children.filter{it.event.type=="message.delta"}.map{it.event.text})
+        assertEquals("已完成检查",blocks.last().event.text)
+        assertEquals("已完成检查",blocks.last().copyText)
+    }
+
+    @Test fun unphasedMultiSegmentFinalWithoutContinuedWorkIsNotFoldedToItsLastParagraph() {
+        // Two unphased paragraphs of one answer separated only by a model switch:
+        // no work continued after the first paragraph, so both stay outside and
+        // both belong to the one copyable answer.
+        val thread="pi-multi"
+        val events=seq(
+            ChatEvent(type="user.message",threadId=thread,eventId="u1",text="总结"),
+            ChatEvent(type="turn.started",threadId=thread,eventId="s1",turnId="one"),
+            ChatEvent(type="message.delta",threadId=thread,eventId="m0",turnId="one",itemId="one:reply:0",text="第一段结论"),
+            ChatEvent(type="model.changed",threadId=thread,eventId="mc1",turnId="one",fromModel="model-a",toModel="model-b",text="模型切换：model-a → model-b"),
+            ChatEvent(type="message.delta",threadId=thread,eventId="m1",turnId="one",itemId="one:reply:0b",text="第二段结论"),
+            ChatEvent(type="turn.completed",threadId=thread,eventId="e1",turnId="one",status="completed"),
+        )
+        val blocks=nativeTimeline(events,thread)
+        val replies=blocks.filter{it.event.type=="message.delta"}
+        assertEquals(listOf("第一段结论","第二段结论"),replies.map{it.event.text})
+        assertTrue(blocks.none{it.event.type=="process.completed"})
+        assertEquals("第一段结论\n\n第二段结论",replies.last().copyText)
+        assertEquals(1,blocks.count{it.copyable})
+    }
+
+    @Test fun unphasedTurnWithoutFinalTextKeepsItsLastTextVisibleOnError() {
+        // The only unphased text of a failed turn is its last body: it stays
+        // outside even though a tool ran after it, and the failure stays outside.
+        val events=seq(
+            ChatEvent(type="user.message",threadId="t",eventId="u1",text="检查"),
+            ChatEvent(type="turn.started",threadId="t",eventId="s1",turnId="one"),
+            ChatEvent(type="message.delta",threadId="t",eventId="m0",turnId="one",itemId="one:reply:0",text="开始检查"),
+            ChatEvent(type="tool.started",threadId="t",eventId="t0",turnId="one",itemId="call-1",title="read"),
+            ChatEvent(type="turn.completed",threadId="t",eventId="e1",turnId="one",status="error",text="限流失败"),
+        )
+        val blocks=nativeTimeline(events,"t")
+        assertEquals(listOf("开始检查"),blocks.filter{it.event.type=="message.delta"}.map{it.event.text})
+        val process=blocks.single{it.event.type=="process.completed"}
+        assertTrue(process.children.none{it.event.type=="message.delta"})
+        assertTrue(blocks.any{it.event.text=="限流失败"})
+    }
+
+    @Test fun unphasedInterruptedTurnFoldsEarlierSegmentsAndKeepsTheLastVisible() {
+        val events=seq(
+            ChatEvent(type="user.message",threadId="t",eventId="u1",text="检查"),
+            ChatEvent(type="turn.started",threadId="t",eventId="s1",turnId="one"),
+            ChatEvent(type="message.delta",threadId="t",eventId="m0",turnId="one",itemId="one:reply:0",text="第一段进度"),
+            ChatEvent(type="tool.started",threadId="t",eventId="t0",turnId="one",itemId="call-1",title="read"),
+            ChatEvent(type="message.delta",threadId="t",eventId="m1",turnId="one",itemId="one:reply:1",text="最后可见正文"),
+            ChatEvent(type="turn.completed",threadId="t",eventId="e1",turnId="one",status="interrupted"),
+        )
+        val blocks=nativeTimeline(events,"t")
+        assertEquals(listOf("最后可见正文"),blocks.filter{it.event.type=="message.delta"}.map{it.event.text})
+        val process=blocks.single{it.event.type=="process.completed"}
+        assertEquals(listOf("第一段进度"),process.children.filter{it.event.type=="message.delta"}.map{it.event.text})
+        assertTrue(blocks.none{it.event.type=="turn.completed"})
+    }
+
+    @Test fun singleUnphasedAnswerIsNeverFoldedAway() {
+        val blocks=nativeTimeline(seq(
+            ChatEvent(type="user.message",threadId="t",eventId="u1",text="问"),
+            ChatEvent(type="turn.started",threadId="t",eventId="s1",turnId="one"),
+            ChatEvent(type="message.delta",threadId="t",eventId="m0",turnId="one",itemId="one:reply:0",text="只有最终答复"),
+            ChatEvent(type="turn.completed",threadId="t",eventId="e1",turnId="one",status="completed"),
+        ),"t")
+        assertEquals(listOf("user.message","message.delta"),blocks.map{it.event.type})
+        assertTrue(blocks.last().copyable)
+        assertEquals("只有最终答复",blocks.last().copyText)
     }
 }

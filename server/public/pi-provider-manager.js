@@ -16,9 +16,199 @@ const PROTOCOLS = [
   "mistral-conversations",
 ];
 
+// Sign in with ChatGPT only exists on the gateway machine's own loopback page,
+// and only over the origin Pi itself sends the user to. The server keeps its own
+// assertCrossHarnessLocal check; this is the UI half of the same boundary.
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
+// Pi's bundled openai-chatgpt flow authorizes at this host. Any other origin in
+// an authorization URL is not an OpenAI consent page, so it is never offered.
+const OPENAI_AUTH_ORIGIN = "https://auth.openai.com";
+
 export function createPiProviderManager({ $, api, run, toast, errorMessage }) {
   let providers = [];
   let editing = null;
+  let openAI = null;
+  let authProblem = "";
+  let attemptOpen = false;
+  let signingIn = false;
+  let checking = false;
+  let refreshing = false;
+  let callbackRequired = false;
+  let loadSeq = 0;
+
+  // Origin check for the authorization URL Pi returned. URL.origin already
+  // normalizes default ports and case; a string prefix comparison would accept
+  // https://auth.openai.com.attacker.example.
+  function authOriginOf(value) {
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" ? url.origin : "";
+    } catch {
+      return "";
+    }
+  }
+  const isTrustedAuthUrl = (value) => authOriginOf(value) === OPENAI_AUTH_ORIGIN;
+
+  function statusText(status) {
+    if (!status) return "";
+    if (!status.authorized) return "";
+    if (status.authType === "oauth" && status.subscription) {
+      return status.expiresAt ? `授权到 ${status.expiresAt.slice(0, 10)} 到期。` : "";
+    }
+    if (status.authType === "oauth") return "该授权不含 ChatGPT 方案用量，模型可能无法调用。";
+    return "当前使用 API Key。";
+  }
+
+  function badgeText(status) {
+    if (!status) return "读取中";
+    if (!status.authorized) return "未授权";
+    if (status.authType === "oauth" && status.subscription) return "ChatGPT 订阅";
+    if (status.authType === "oauth") return "已登录";
+    return "API Key";
+  }
+
+  function renderOpenAI() {
+    const card = $("piOpenAIAuth");
+    card.hidden = !LOOPBACK_HOSTS.includes(location.hostname);
+    if (card.hidden) return;
+    const status = openAI;
+    const authorized = Boolean(status?.authorized);
+    const keyStillActive = authorized && status.authType === "api_key";
+    $("piOpenAIAuthBadge").textContent = authProblem ? "未授权" : keyStillActive ? badgeText(status) : signingIn ? "授权中" : badgeText(status);
+    // While an OAuth attempt runs the existing key keeps working; say so instead
+    // of leaving a blank line that implies the key was replaced.
+    $("piOpenAIAuthStatus").textContent = authProblem || (signingIn ? (keyStillActive ? statusText(status) : "") : statusText(status));
+    // One attempt at a time: while this page's attempt is still on the server,
+    // only checking or cancelling it is offered. A second sign-in would collide
+    // with Pi's fixed loopback callback port.
+    $("piOpenAISignIn").hidden = authorized || attemptOpen;
+    $("piOpenAISignIn").disabled = attemptOpen || refreshing;
+    // An API key is a separate credential. Signing in with ChatGPT is only ever
+    // offered as this explicit switch, never applied on its own.
+    $("piOpenAISwitch").hidden = !keyStillActive || attemptOpen;
+    $("piOpenAISwitch").disabled = attemptOpen || refreshing;
+    $("piOpenAICheck").hidden = !attemptOpen;
+    $("piOpenAICheck").disabled = checking;
+    $("piOpenAIRefresh").hidden = !(authorized && status.authType === "oauth");
+    $("piOpenAIRefresh").disabled = refreshing || attemptOpen;
+    $("piOpenAICancel").hidden = !attemptOpen;
+    $("piOpenAICancel").disabled = !attemptOpen;
+    $("piOpenAISignOut").hidden = !authorized;
+    $("piOpenAISignOut").disabled = attemptOpen || refreshing;
+    $("piOpenAIAuthLink").hidden = !signingIn;
+    const anchor = $("piOpenAIAuthAnchor");
+    // The href is only ever set after the origin check; a rejected URL leaves no
+    // clickable link and no partial value behind.
+    anchor.hidden = !isTrustedAuthUrl(anchor.dataset.url || "");
+    $("piOpenAIAuthCallback").hidden = !(signingIn && callbackRequired);
+    $("piOpenAICallbackSubmit").disabled = !signingIn;
+    $("piOpenAICallbackToggle").hidden = !signingIn || callbackRequired;
+    $("piOpenAICallbackToggle").disabled = !signingIn;
+  }
+
+  function startSignIn(authorizationUrl) {
+    const anchor = $("piOpenAIAuthAnchor");
+    attemptOpen = true;
+    if (!isTrustedAuthUrl(authorizationUrl)) {
+      delete anchor.dataset.url;
+      anchor.removeAttribute("href");
+      signingIn = false;
+      callbackRequired = false;
+      // The server attempt is real even though its URL was refused, so the user
+      // can cancel it here instead of retrying into the same busy callback port.
+      authProblem = "授权地址不是 OpenAI 官方页面。可取消后重试。";
+      renderOpenAI();
+      return;
+    }
+    authProblem = "";
+    anchor.dataset.url = authorizationUrl;
+    anchor.href = authorizationUrl;
+    signingIn = true;
+    // A loopback callback normally ends the flow without any input here; the
+    // manual field is only a fallback for a gateway reached from another device,
+    // which is exactly the case this page cannot see. It starts hidden.
+    callbackRequired = false;
+    renderOpenAI();
+  }
+
+  function endSignIn() {
+    signingIn = false;
+    callbackRequired = false;
+    const anchor = $("piOpenAIAuthAnchor");
+    delete anchor.dataset.url;
+    anchor.removeAttribute("href");
+    $("piOpenAICallbackUrl").value = "";
+  }
+
+  // Only a completed OAuth grant settles the attempt. An API key keeps
+  // authorized=true during the OAuth flow, so that value alone must not close
+  // the card: the loopback callback has not happened yet and the server still
+  // holds Pi's fixed callback port. A subscription:false OAuth grant is still a
+  // real sign-in and settles normally.
+  const settlesAttempt = (status) => Boolean(status?.authorized) && status.authType === "oauth";
+
+  // One authorization check, shared by the button and the window-focus hint.
+  // There is no interval: the browser calls this once when the consent page
+  // hands focus back, and the user can always ask again with 检查授权.
+  async function checkAuthorization() {
+    if (checking) return;
+    checking = true;
+    renderOpenAI();
+    try {
+      const result = await api("/api/pi/openai/status");
+      const status = result.status || null;
+      authProblem = "";
+      openAI = status;
+      if (settlesAttempt(status)) {
+        // The loopback callback already reached the gateway; stop waiting and
+        // drop the one-time URL so a stale link cannot be reused.
+        attemptOpen = false;
+        endSignIn();
+      }
+    } catch (error) {
+      // Kept in authProblem so the next render keeps this text instead of
+      // replacing it with the (unknown) status wording.
+      authProblem = `读取 ChatGPT 授权状态失败：${errorMessage(error)}`;
+    } finally {
+      checking = false;
+      renderOpenAI();
+    }
+  }
+
+  async function loadOpenAI() {
+    const card = $("piOpenAIAuth");
+    if (!LOOPBACK_HOSTS.includes(location.hostname)) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    try {
+      const result = await api("/api/pi/openai/status");
+      authProblem = "";
+      openAI = result.status || null;
+      if (settlesAttempt(openAI)) {
+        attemptOpen = false;
+        endSignIn();
+      }
+    } catch (error) {
+      authProblem = `读取 ChatGPT 授权状态失败：${errorMessage(error)}`;
+    }
+    renderOpenAI();
+  }
+
+  async function load() {
+    const seq = ++loadSeq;
+    try {
+      const result = await api("/api/pi/providers");
+      if (seq !== loadSeq) return;
+      providers = result.providers || [];
+      render();
+    } catch (error) {
+      if (seq !== loadSeq) return;
+      $("piProviderStatus").textContent = `读取 Pi 配置失败：${errorMessage(error)}`;
+    }
+    await loadOpenAI();
+  }
 
   const el = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -188,14 +378,119 @@ export function createPiProviderManager({ $, api, run, toast, errorMessage }) {
     }
   }
 
-  async function load() {
-    try {
-      const result = await api("/api/pi/providers");
-      providers = result.providers || [];
-      render();
-    } catch (error) {
-      $("piProviderStatus").textContent = `读取 Pi 配置失败：${errorMessage(error)}`;
-    }
+  // Re-reads providers after a model refresh so the list on the page reflects
+  // what the server actually wrote, without reloading the console.
+  async function reloadProviders() {
+    const result = await api("/api/pi/providers");
+    providers = result.providers || [];
+    render();
+  }
+
+  async function beginSignIn() {
+    run(async () => {
+      const result = await api("/api/pi/openai/sign-in", { method: "POST", body: {} });
+      openAI = result.status || openAI;
+      startSignIn(result.authorizationUrl || "");
+    }, $("piOpenAISignIn"));
+  }
+
+  // Cancels only when this page has an attempt open. The server side is already
+  // idempotent, but gating here keeps a stray click from clearing an attempt
+  // another tab started.
+  function maybeCancelAttempt() {
+    if (!attemptOpen) return;
+    run(async () => {
+      const result = await api("/api/pi/openai/sign-in/cancel", { method: "POST", body: {} });
+      openAI = result.status || null;
+      authProblem = "";
+      attemptOpen = false;
+      endSignIn();
+      renderOpenAI();
+      toast("已取消 OpenAI 授权");
+    }, $("piOpenAICancel"));
+  }
+
+  // One focus-driven status check while an attempt is open. The consent page
+  // hands focus back after the loopback callback; there is no interval, and an
+  // already-authorized card never re-requests on focus.
+  function bindFocusCheck() {
+    window.addEventListener("focus", () => {
+      if (!attemptOpen || checking) return;
+      if (!LOOPBACK_HOSTS.includes(location.hostname)) return;
+      void checkAuthorization();
+    });
+  }
+
+  function bindOpenAI() {
+    $("piOpenAISignIn").addEventListener("click", () => {
+      if (attemptOpen) return;
+      beginSignIn();
+    });
+    // The API key stays in place until this switch is used; an explicit ChatGPT
+    // sign-in is the only thing that replaces it, through the same auth contract.
+    $("piOpenAISwitch").addEventListener("click", () => {
+      if (attemptOpen) return;
+      beginSignIn();
+    });
+    $("piOpenAICheck").addEventListener("click", () => void checkAuthorization());
+    $("piOpenAICancel").addEventListener("click", () => {
+      maybeCancelAttempt();
+    });
+    $("piOpenAICallbackToggle").addEventListener("click", () => {
+      if (!signingIn) return;
+      callbackRequired = true;
+      renderOpenAI();
+      $("piOpenAICallbackUrl").focus();
+    });
+    $("piOpenAICallbackSubmit").addEventListener("click", () => {
+      const field = $("piOpenAICallbackUrl");
+      const value = field.value.trim();
+      if (!value) return toast("请粘贴浏览器最终的跳转地址");
+      if (!/^https?:\/\//i.test(value)) return toast("跳转地址必须以 http:// 或 https:// 开头");
+      run(async () => {
+        try {
+          const result = await api("/api/pi/openai/sign-in/callback", { method: "POST", body: { url: value } });
+          openAI = result.status || null;
+          endSignIn();
+          renderOpenAI();
+          toast("ChatGPT 授权已完成");
+          await reloadProviders();
+        } finally {
+          // Never keep a credential-bearing URL in the field, even on failure.
+          field.value = "";
+        }
+      }, $("piOpenAICallbackSubmit"));
+    });
+    $("piOpenAIRefresh").addEventListener("click", () => {
+      if (refreshing) return;
+      refreshing = true;
+      renderOpenAI();
+      run(async () => {
+        try {
+          const result = await api("/api/pi/openai/models/refresh", { method: "POST", body: {} });
+          openAI = result.status || openAI;
+          renderOpenAI();
+          // The models land in models.json; the provider list is the same read
+          // the page already uses, so refreshing it needs no page reload.
+          await reloadProviders();
+          toast(`已刷新 ${result.models?.length ?? 0} 个 OpenAI 模型`);
+        } finally {
+          refreshing = false;
+          renderOpenAI();
+        }
+      });
+    });
+    $("piOpenAISignOut").addEventListener("click", () => {
+      if (signingIn) return;
+      run(async () => {
+        const result = await api("/api/pi/openai/sign-out", { method: "POST", body: {} });
+        openAI = result.status || null;
+        endSignIn();
+        renderOpenAI();
+        await reloadProviders();
+        toast("已退出 ChatGPT 授权");
+      }, $("piOpenAISignOut"));
+    });
   }
 
   function bind() {
@@ -225,6 +520,9 @@ export function createPiProviderManager({ $, api, run, toast, errorMessage }) {
         toast("Pi 供应商已保存");
       });
     });
+    bindOpenAI();
+    bindFocusCheck();
+    renderOpenAI();
     resetForm();
   }
 

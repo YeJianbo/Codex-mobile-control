@@ -2,6 +2,8 @@ package com.localcodex.control
 
 import androidx.activity.ComponentActivity
 import androidx.compose.material.*
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -13,6 +15,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The Pi provider screen is the only place a user can change what Pi sessions
@@ -24,8 +27,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 class NativePiProviderUiTest {
     @get:Rule val ui=createAndroidComposeRule<ComponentActivity>()
     private val saved=CopyOnWriteArrayList<PiProviderDraft>()
-    private val removed=CopyOnWriteArrayList<String>()
-    private var refreshed=0
+    /** The real screen owns the editor state, so the fixture mirrors it instead of pinning null. */
+    private lateinit var editorState:MutableState<PiProviderDraft?>
 
     private val twoProviders=JSONObject().put("providers",JSONArray().apply{
         put(JSONObject()
@@ -67,35 +70,47 @@ class NativePiProviderUiTest {
 
     @Test fun editingAProviderKeepsIdentityAndPrefillsItsModels(){
         render(PiProviderLoad(data=twoProviders),connected=true)
-        ui.onNodeWithTag("piProvider:ecnu").performScrollTo()
-        ui.onNodeWithText("编辑").performClick()
-        ui.onNodeWithTag("savePiProvider").assertIsDisplayed()
-        // The id addresses the entry in models.json, so it must not be editable
-        // after the fact; the endpoint and the catalog are what change.
-        ui.onNodeWithText("供应商标识（用于 pi::标识/模型）").assertIsDisplayed()
+        editOn("ecnu")
+        ui.onNodeWithTag("savePiProvider").assertExists()
+        // The id addresses the entry in models.json, so the field keeps it but
+        // stays read-only; the endpoint and catalog come prefilled.
         ui.onNodeWithText("ecnu").assertIsNotEnabled()
-        ui.onNodeWithText("https://chat.ecnu.edu.cn/api/v1").assertIsDisplayed()
-        ui.onNodeWithText("ECNU Max").assertIsDisplayed()
-        ui.onNodeWithText("API Key（留空沿用 PI_ECNU_API_KEY）").assertIsDisplayed()
+        ui.runOnIdle{
+            val draft=editorState.value
+            assertNotNull(draft)
+            assertEquals("ecnu",draft?.originalId)
+            assertEquals("https://chat.ecnu.edu.cn/api/v1",draft?.baseUrl)
+            assertEquals("openai-completions",draft?.api)
+            assertEquals("PI_ECNU_API_KEY",draft?.credentialRef)
+            assertEquals(listOf("ecnu-max","ecnu-plus"),draft?.models?.map{it.id})
+            // Catalog details survive the row-to-draft mapping, including the
+            // image input flag the list row itself does not render.
+            with(draft!!.models.first()){
+                assertEquals("262144",contextWindow)
+                assertTrue(reasoning)
+                assertTrue(image)
+            }
+        }
     }
 
     @Test fun savingANewProviderEmitsTheWholeCatalog(){
         render(PiProviderLoad(data=twoProviders),connected=true)
         ui.onNodeWithTag("addPiProvider").performScrollTo().performClick()
-        ui.onNodeWithTag("savePiProvider").performClick()
+        ui.onNodeWithTag("savePiProvider").performScrollTo().performClick()
         // An empty form must not reach the gateway.
         assertTrue(saved.isEmpty())
-        ui.onNodeWithText("请填写供应商标识").assertIsDisplayed()
+        ui.onNodeWithText("请填写供应商标识").performScrollTo().assertIsDisplayed()
 
-        ui.onNodeWithText("供应商标识（用于 pi::标识/模型）").performTextInput("mistral")
-        ui.onNodeWithText("接口地址").performTextInput("https://api.mistral.ai/v1")
-        ui.onNodeWithText("API Key（留空沿用现有）").performTextInput("sk-test")
-        ui.onNodeWithText("模型 id").performTextInput("mistral-large")
-        ui.onNodeWithText("显示名称（可选）").performTextInput("Mistral Large")
-        ui.onNodeWithText("上下文窗口").performTextInput("131072")
-        ui.onNodeWithText("最大输出").performTextInput("8192")
-        ui.onNodeWithText("支持推理").performScrollTo()
-        ui.onNodeWithText("保存").performScrollTo().performClick()
+        // The fields carry no tags; traversal order follows the form: id, name,
+        // endpoint, key, then the single model's id, name, context and output.
+        type(0,"mistral")
+        type(2,"https://api.mistral.ai/v1")
+        type(3,"sk-test")
+        type(4,"mistral-large")
+        type(5,"Mistral Large")
+        type(6,"131072")
+        type(7,"8192")
+        ui.onNodeWithTag("savePiProvider").performScrollTo().performClick()
 
         assertEquals(1,saved.size)
         val draft=saved.single()
@@ -112,30 +127,75 @@ class NativePiProviderUiTest {
 
     @Test fun duplicatingAProviderStartsACopyWithAFreeIdentity(){
         render(PiProviderLoad(data=twoProviders),connected=true)
-        ui.onNodeWithTag("piProvider:ecnu").performScrollTo()
-        ui.onNodeWithText("复制").performClick()
-        ui.onNodeWithTag("savePiProvider").assertIsDisplayed()
+        copyOn("ecnu")
+        ui.onNodeWithTag("savePiProvider").assertExists()
         // A copy keeps the endpoint and catalog but must not reuse the id: the id
         // is the key in models.json, so saving under it would overwrite the original.
-        ui.onNodeWithText("ecnu").assertIsEnabled()
-        ui.onNodeWithText("https://chat.ecnu.edu.cn/api/v1").assertIsDisplayed()
-        ui.onNodeWithText("ECNU Max").assertIsDisplayed()
+        ui.runOnIdle{
+            val draft=editorState.value
+            assertNotNull(draft)
+            assertEquals("",draft?.id)
+            assertEquals("",draft?.originalId)
+            assertEquals("https://chat.ecnu.edu.cn/api/v1",draft?.baseUrl)
+            assertEquals(listOf("ecnu-max","ecnu-plus"),draft?.models?.map{it.id})
+        }
     }
 
-    private fun render(state:PiProviderLoad,connected:Boolean){
+    @Test fun backFromTheEditorReturnsToTheListBeforeLeavingTheScreen(){
+        val backs=AtomicInteger()
+        render(PiProviderLoad(data=twoProviders),connected=true){backs.incrementAndGet()}
+        editOn("ecnu")
+        ui.onNodeWithTag("savePiProvider").assertExists()
+        // Toolbar back closes only the editor and leaves the list in place.
+        ui.onNodeWithContentDescription("返回").performClick()
+        ui.onNodeWithTag("savePiProvider").assertDoesNotExist()
+        ui.onNodeWithTag("addPiProvider").assertExists()
+        ui.runOnIdle{assertEquals(0,backs.get());assertNull(editorState.value)}
+        // System back takes the same level dispatch, not the screen's outer exit.
+        editOn("opencode")
+        ui.onNodeWithTag("savePiProvider").assertExists()
+        ui.runOnUiThread{ui.activity.onBackPressedDispatcher.onBackPressed()}
+        ui.onNodeWithTag("savePiProvider").assertDoesNotExist()
+        ui.onNodeWithTag("addPiProvider").assertExists()
+        ui.runOnIdle{assertEquals(0,backs.get());assertNull(editorState.value)}
+        // Only the list level leaves the screen.
+        ui.onNodeWithContentDescription("返回").performClick()
+        ui.runOnIdle{assertEquals(1,backs.get())}
+    }
+
+    /** Both cards carry 编辑/复制, so the card tag has to scope the click. */
+    private fun editOn(id:String){
+        ui.onNode(hasText("编辑") and hasAnyAncestor(hasTestTag("piProvider:$id"))).performScrollTo().performClick()
+    }
+
+    private fun copyOn(id:String){
+        ui.onNode(hasText("复制") and hasAnyAncestor(hasTestTag("piProvider:$id"))).performScrollTo().performClick()
+    }
+
+    /** Index into the visible editor fields; each one needs to be on screen first. */
+    private fun type(index:Int,text:String){
+        val field=ui.onAllNodes(hasSetTextAction())[index]
+        field.performScrollTo().performTextInput(text)
+    }
+
+    private fun render(state:PiProviderLoad,connected:Boolean,onBack:()->Unit={}){
         val load=mutableStateOf(state)
+        val editor=mutableStateOf<PiProviderDraft?>(null)
+        editorState=editor
         ui.setContent{
             MaterialTheme(colors=lightColors(
                 primary=AppColor.LightPrimary,background=AppColor.LightBackground,
                 surface=AppColor.LightSurface,onSurface=AppColor.LightOnSurface,
             )){
-                NativePiProviderContent(
-                    load.value,connected,null,{},
-                    {refreshed++},
-                    {},
-                    {},
-                    {saved.add(it);load.value=PiProviderLoad(data=twoProviders,message="Pi 供应商已保存")},
-                )
+                CompositionLocalProvider(LocalManagementPageActive provides true){
+                    NativePiProviderContent(
+                        load.value,connected,editor.value,onBack,
+                        {},
+                        {editor.value=it},
+                        {},
+                        {saved.add(it);load.value=PiProviderLoad(data=twoProviders,message="Pi 供应商已保存")},
+                    )
+                }
             }
         }
     }

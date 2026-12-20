@@ -28,12 +28,12 @@ await assert.rejects(resolveImageFiles([{id: '../secret.png', name: 'x'}]), /无
 await assert.rejects(resolveImageFiles([{id: '99999999-2222-3333-4444-555555555555.png', name: 'x'}]), /ENOENT|无效/);
 console.log('ok image hand-off', images[0].absolutePath);
 
-assert.equal(agyContextWindow('antigravity::gemini-3.8-flash',{directory:home}), 300_000);
-assert.equal(agyContextWindow('antigravity::gemini-3.8-flash-high',{directory:home}), 300_000, '旧变体 id 也要识别');
-assert.equal(agyContextWindow('antigravity::desktop/gemini-4-hydrogen',{observedContext:486_926,directory:home}), 512_000, '动态超出 300K 时随观测上下文自动放大');
-assert.equal(agyContextWindow('antigravity::claude-sonnet-4-6',{directory:home}), 200_000);
-assert.equal(agyContextWindow('antigravity::gpt-oss-120b-medium',{directory:home}), 131_072);
-assert.equal(agyContextWindow('antigravity::fixture',{directory:home}), null, '未知模型不猜测窗口');
+assert.equal(await agyContextWindow('antigravity::gemini-3.8-flash',{directory:home}), 300_000);
+assert.equal(await agyContextWindow('antigravity::gemini-3.8-flash-high',{directory:home}), 300_000, '旧变体 id 也要识别');
+assert.equal(await agyContextWindow('antigravity::desktop/gemini-4-hydrogen',{observedContext:486_926,directory:home}), 512_000, '动态超出 300K 时随观测上下文自动放大');
+assert.equal(await agyContextWindow('antigravity::claude-sonnet-4-6',{directory:home}), 200_000);
+assert.equal(await agyContextWindow('antigravity::gpt-oss-120b-medium',{directory:home}), 131_072);
+assert.equal(await agyContextWindow('antigravity::fixture',{directory:home}), null, '未知模型不猜测窗口');
 console.log('ok context windows');
 
 const eof = 'API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF';
@@ -44,15 +44,15 @@ assert.equal(agyTailRecovered(true, false, 'segmentation fault'), false, '非传
 console.log('ok tail noise');
 
 const usageReader = new UsageReader({request: async () => ({}), on() {}, off() {}});
-usageReader.recordExternalQuota('antigravity:gemini-3.8-flash', [
+await usageReader.recordExternalQuota('antigravity:gemini-3.8-flash', [
   {name: 'Gemini Models', durationMins: 300, remainingPercent: 42},
   {name: 'Gemini Models', durationMins: 10080, remainingPercent: 78},
 ], Date.now());
-const trend = usageReader.externalQuotaTrend('antigravity:gemini-3.8-flash', 7);
+const trend = await usageReader.externalQuotaTrend('antigravity:gemini-3.8-flash', 7);
 assert.equal(trend.length, 2, '两个窗口都要记录');
 assert.deepEqual(trend.map((row) => row.durationMins).sort((a, b) => a - b), [300, 10080]);
-assert.equal(usageReader.externalQuotaTrend('antigravity:other', 7).length, 0, '不同模型互不串扰');
-usageReader.close();
+assert.equal((await usageReader.externalQuotaTrend('antigravity:other', 7)).length, 0, '不同模型互不串扰');
+await usageReader.close();
 console.log('ok quota trend samples', JSON.stringify(trend));
 
 await fsp.rm(home, {recursive: true, force: true});

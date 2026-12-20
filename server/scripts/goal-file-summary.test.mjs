@@ -15,8 +15,8 @@ test('remote start reports connection failure without launching the desktop',asy
 });
 test('queued user message dispatches once after running turn completes',async()=>{
  let status='running',sent=0;
- const queue=new FollowupQueue({readFollowups:()=>[],writeFollowup:()=>{},writeFollowupOrder:()=>{}},{canSteer:()=>false},async()=>status,async()=>{sent++;status='running'});
- try{queue.add({id:'q',threadId:'t',text:'retain',images:[],files:[]});await queue.tick();assert.equal(sent,0);status='completed';await queue.tick();await queue.tick();assert.equal(sent,1);assert.equal(queue.list('t').length,0);}finally{queue.close();}
+ const queue=await FollowupQueue.open({readActiveFollowups:()=>[],readFollowup:()=>undefined,writeFollowup:()=>{},writeFollowupOrder:()=>{},removeFollowup:()=>{}},{canSteer:()=>false},async()=>status,async()=>{sent++;status='running'});
+ try{await queue.add({id:'q',threadId:'t',text:'retain',images:[],files:[]});await queue.tick();assert.equal(sent,0);status='completed';await queue.tick();await queue.tick();assert.equal(sent,1);assert.equal(queue.list('t').length,0);}finally{queue.close();}
 });
 
 test('goal completion only reports a transition of the same goal once',()=>{
@@ -74,7 +74,7 @@ test('compacted activity exposes the latest reasoning title without loading oper
   {type:'reasoning.summary',threadId:'t',eventId:'b',itemId:'thought',text:'**检查横屏布局**\n详细思考'},
   {type:'tool.completed',threadId:'t',eventId:'c',itemId:'tool',detail:'private command result'},
  ]);
- assert.equal(compact[0].activitySummary,'**检查横屏布局**');
+ assert.equal(compact[0].activitySummary,'检查横屏布局');
  assert.equal(compact[0].detail,undefined);
  assert.equal(history.group('t','a|c')[1].title,'**检查横屏布局**');
  assert.equal(history.group('t','a|c')[1].detailsDeferred,true);

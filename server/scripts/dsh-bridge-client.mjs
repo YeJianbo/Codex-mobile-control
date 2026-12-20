@@ -119,6 +119,14 @@ export class DshBridgeClient{
   }
   approvalAnswer(requestId,decision){return this.call('/approval.answer',{body:{requestId,decision}});}
   questionAnswer(requestId,answers){return this.call('/question.answer',{body:{requestId,answers}});}
+  /** Redacted Host settings document view (all registered namespaces). */
+  settingsDescribe(signal){return this.call('/settings/describe',{method:'GET',signal});}
+  /** Path ops against one namespace; host answers the updated redacted view. */
+  settingsMutate(ns,ops,expectedRevision){return this.call('/settings/mutate',{body:{ns,ops,expectedRevision}});}
+  /** Merge patch into one namespace's user section; host answers the updated redacted view. */
+  settingsUpdate(ns,patch,expectedRevision){return this.call('/settings/update',{body:{ns,patch,expectedRevision}});}
+  /** Open the Host's own settings document (profile patch) in the native editor. Never takes a path. */
+  openSettingsDocument(){return this.call('/settings/openSettingsDocument',{body:{}});}
   attach(sessionId){return this.call('/attach',{body:{clientId:this.clientId,sessionId}});}
   detach(sessionId){return this.call('/detach',{body:{clientId:this.clientId,sessionId}});}
 

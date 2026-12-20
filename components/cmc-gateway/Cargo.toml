@@ -1,0 +1,28 @@
+[package]
+name = "cmc-gateway"
+default-run = "cmc-gateway"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+memchr = "2"
+ring = "0.17"
+base64 = "0.22.1"
+x509-parser = "0.18.1"
+subtle = "2.6"
+zstd = { version = "0.13", default-features = false }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "blob", "hooks"] }
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
+[profile.release]
+strip = true

@@ -15,6 +15,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -29,7 +30,7 @@ import java.util.Locale
 data class NativeSubagentCloseState(val thread:ThreadRecord?=null,val busy:Boolean=false,val confirmStop:Boolean=false,val message:String="",val error:String="")
 internal fun JSONObject.accountText(key:String)=if(isNull(key))"" else optString(key)
 internal fun JSONObject.accountRows(key:String):List<JSONObject>{val a=optJSONArray(key)?:return emptyList();return (0 until a.length()).mapNotNull{a.optJSONObject(it)}}
-private val accountServices=listOf("codex" to "Codex","agy" to "AGY / Antigravity","claude" to "Claude","deepseek" to "DeepSeek Harness","hermes" to "Hermes","opencode" to "OpenCode")
+private val accountServices=listOf("codex" to "Codex","agy" to "AGY / Antigravity","claude" to "Claude")
 
 internal data class AccountQuotaWindowData(val label:String,val remainingPercent:Double,val resetsAt:String="")
 
@@ -157,6 +158,7 @@ internal fun parseAccountQuotaWindows(account:JSONObject,service:String):List<Ac
     onSwitched:()->Unit={},
 ){
     var open by rememberSaveable(service){mutableStateOf(false)}
+    var openedResult by remember(service){mutableStateOf<JSONObject?>(null)}
     var selectedTarget by rememberSaveable(service,initialTarget,fixedTarget){mutableStateOf(fixedTarget?:initialTarget)}
     val connected=vm.state.connected
     val address=vm.state.address
@@ -169,13 +171,13 @@ internal fun parseAccountQuotaWindows(account:JSONObject,service:String):List<Ac
         onDispose{if(open)vm.cancelAccountRead(service)}
     }
     LaunchedEffect(open,current?.result){
-        if(open&&current?.result?.optBoolean("switched")==true){
+        if(open&&current?.result!==openedResult&&current?.result?.optBoolean("switched")==true){
             open=false
             latestSwitched()
         }
     }
     val buttonTag=if(service=="agy")"switchAgyQuotaAccount" else "switchQuotaAccount:$service"
-    TextButton(onClick={open=true},enabled=connected&&vm.accountsState.busy.isBlank(),contentPadding=PaddingValues(horizontal=8.dp),modifier=modifier.testTag(buttonTag)){
+    TextButton(onClick={openedResult=current?.result;open=true},enabled=connected&&vm.accountsState.busy.isBlank(),contentPadding=PaddingValues(horizontal=8.dp),modifier=modifier.testTag(buttonTag)){
         Text("$label ▾",fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
     }
     if(!open)return
@@ -278,15 +280,49 @@ internal fun parseAccountQuotaWindows(account:JSONObject,service:String):List<Ac
     val connected=vm.state.connected
     DisposableEffect(service,connected,active){
         val readingService=service
-        if(readingService.isNotBlank()&&readingService !in listOf("codex-relay","claude-profile","opencode")&&connected&&active)vm.loadAccounts(readingService)
+        if(readingService.isNotBlank()&&readingService !in listOf("codex-relay","claude-profile","opencode","pi","profiles")&&connected&&active)vm.loadAccounts(readingService)
         onDispose{vm.cancelAccountRead(readingService)}
     }
     when(service){
         "codex-relay"->NativeRelayConfiguration(vm){service=""}
         "claude-profile"->NativeClaudeConfiguration(vm){service=""}
         "opencode"->NativeOpenCodeConfiguration(vm){service=""}
+        "pi"->NativePiProviderManagement(vm){service=""}
+        "profiles"->NativeHarnessManagement(vm){service=""}
         else->NativeAccountsContent(vm.accountsState,service,connected,{service=it},{if(service.isBlank())back() else service=""},
             {vm.loadAccounts(service)},{action,body->vm.accountAction(service,action,body)},{body,key->vm.quickSwitchAccount(service,body,key)},vm::dismissAccountConfirmation)
+    }
+}
+
+/** Which harness mark each account source wears; the icon set is shared, not new art. */
+private fun harnessIdForService(service:String):String=when(service){
+    "codex"->"codex"
+    "agy"->"antigravity"
+    "claude"->"claude"
+    "deepseek"->"deepseek"
+    "hermes"->"hermes"
+    "pi"->"pi"
+    "opencode"->"opencode"
+    else->"codex"
+}
+
+private fun accountServiceSummary(service:String):String=when(service){
+    "codex"->"登录、切换与额度"
+    "agy"->"CLI 与桌面双账号"
+    "claude"->"已保存账号与额度"
+    else->"账号、登录状态与切换"
+}
+
+/** A quiet navigation row: one icon, a name, a one-line state, one chevron. */
+@Composable private fun AccountServiceRow(service:String,title:String,description:String,harness:String,divider:Boolean=false,onClick:()->Unit){
+    if(divider)Divider(Modifier.padding(start=60.dp,end=16.dp),color=MaterialTheme.colors.onSurface.copy(alpha=.065f),thickness=.5.dp)
+    Row(Modifier.fillMaxWidth().nativeSettingsRowClick(onClick=onClick).heightIn(min=60.dp).padding(start=14.dp,top=10.dp,end=12.dp,bottom=10.dp).testTag("accountService:$service"),verticalAlignment=Alignment.CenterVertically){
+        NativeHarnessIcon(harness,Modifier.size(24.dp),NativeInk)
+        Column(Modifier.weight(1f).padding(horizontal=12.dp),verticalArrangement=Arrangement.spacedBy(3.dp)){
+            Text(title,fontSize=15.sp,lineHeight=20.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
+            if(description.isNotBlank())Text(description,fontSize=12.sp,lineHeight=16.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.6f),maxLines=1,overflow=TextOverflow.Ellipsis)
+        }
+        Icon(painterResource(R.drawable.ic_lucide_chevron_right),null,Modifier.size(16.dp),tint=NativeInk.copy(alpha=.30f))
     }
 }
 
@@ -305,19 +341,34 @@ internal fun parseAccountQuotaWindows(account:JSONObject,service:String):List<Ac
     val loading=connected&&service.isNotBlank()&&(current==null||current.loading)
     val busy=loading||current?.busy?.isNotBlank()==true
     val pulse=rememberNativeRunningPulse(busy&&service.isNotBlank())
-    NativeManagementPage(accountServices.firstOrNull{it.first==service}?.second?:"账号","",back,modifier=Modifier.testTag("accountsPage:$service"),actions={
+    NativeManagementPage(accountServices.firstOrNull{it.first==service}?.second?:when(service){"deepseek"->"DeepSeek Harness";"hermes"->"Hermes";else->"账号与模型"},"",back,modifier=Modifier.testTag("accountsPage:$service"),actions={
         if(service.isNotBlank())Box(Modifier.width(88.dp).height(48.dp).testTag("accountRefreshArea"),contentAlignment=Alignment.Center){
             if(busy)NativeRunningTitle(if(loading)"正在读取…" else "正在处理…",pulse,fontSize=13.sp)
             else ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=connected,modifier=Modifier.fillMaxSize())
         }
     }){
-        Column(Modifier.weight(1f).fillMaxWidth().nativeManagementScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-            if(service.isBlank())(accountServices+listOf("codex-relay" to "Codex 中转与模型","claude-profile" to "Claude 中转配置")).forEach{(id,name)->
-                Surface(shape=Radius.Section,color=MaterialTheme.colors.surface){TextButton(onClick={navigate(id)},modifier=Modifier.fillMaxWidth().testTag("accountService:$id")){Column(Modifier.fillMaxWidth().padding(8.dp)){
-                    Text(name,fontSize=16.sp,fontWeight=FontWeight.Medium)
-                    Text(if(id in listOf("deepseek","hermes","opencode"))"供应商、服务地址与模型" else "账号、登录状态与切换",fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.6f))
-                }}}
-            } else {
+        if(service.isBlank())NativeSettingsBody{
+            NativeSettingsSection("账号"){
+                NativeSettingsGroup{
+                    accountServices.forEachIndexed{index,(id,name)->
+                        AccountServiceRow(id,name,accountServiceSummary(id),harnessIdForService(id),index>0){navigate(id)}
+                    }
+                }
+            }
+            NativeSettingsSection("模型与供应商"){
+                NativeSettingsGroup{
+                    AccountServiceRow("codex-relay","Codex 中转与模型","接口地址、模型与转发","codex"){navigate("codex-relay")}
+                    AccountServiceRow("claude-profile","Claude 中转配置","中转地址与模型","claude",divider=true){navigate("claude-profile")}
+                    listOf("pi" to "Pi","opencode" to "OpenCode","hermes" to "Hermes","deepseek" to "DeepSeek Harness").forEach{(id,name)->
+                        AccountServiceRow(id,name,"",harnessIdForService(id),divider=true){navigate(id)}
+                    }
+                }
+            }
+            NativeSettingsGroup{
+                NativeNavigationRow("切换服务配置","Claude、Gemini、OpenCode",R.drawable.ic_lucide_terminal,{navigate("profiles")})
+            }
+        }else{
+            Column(Modifier.weight(1f).fillMaxWidth().nativeManagementScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                 if(!connected)Text("连接电脑后管理账号")
                 current?.error?.takeIf{it.isNotBlank()}?.let{
                     Surface(shape=Radius.Inset,color=AppColor.StatusError.copy(alpha=.10f)){

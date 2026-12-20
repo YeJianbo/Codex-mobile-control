@@ -15,7 +15,9 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -24,7 +26,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
 import kotlinx.coroutines.flow.first
@@ -121,10 +122,13 @@ private fun screenOrigin(coordinates:LayoutCoordinates,view:View,screen:IntArray
     val view=LocalView.current
     val material=LocalNativeTheme.current.material
     val radius=with(LocalDensity.current){(if(frosted)material.overlayBlurDp else material.blurDp).coerceAtLeast(.1f).dp.toPx()}
-    val blur=remember(radius){BlurEffect(radius,radius,TileMode.Clamp)}
+    // Only the blurred backing is downsampled. Keep the visible panel, tint,
+    // text and hit targets at window resolution, including during motion.
+    val sample=when{radius>=15f->3;radius>=6f->2;else->1}
+    val blur=remember(radius){BlurEffect(radius/sample,radius/sample,TileMode.Clamp)}
     val density=LocalDensity.current
     val layoutDirection=LocalLayoutDirection.current
-    val lens=remember(liquid,density,radius){if(liquid&&Build.VERSION.SDK_INT>=33)with(density){NativeLiquidLens(radius,10.dp.toPx(),4.dp.toPx())} else null}
+    val lens=remember(liquid,density,radius){if(liquid&&Build.VERSION.SDK_INT>=33)with(density){NativeLiquidLens(radius/sample,10.dp.toPx()/sample,4.dp.toPx()/sample)} else null}
     var placement by remember{mutableStateOf<NativeGlassPlacement?>(null)}
     val screen=remember{IntArray(2)}
     val window=remember{IntArray(2)}
@@ -132,21 +136,46 @@ private fun screenOrigin(coordinates:LayoutCoordinates,view:View,screen:IntArray
         backdrop.consumers++
         onDispose{backdrop.consumers--}
     }
-    val padding=ceil(radius*2).toInt()
+    val padding=ceil(radius*2/sample).toInt()*sample
     // The filter belongs to the Compose layer invalidated by scene/motion
     // reads. A separately re-recorded filtered RenderNode can retain its old
     // output on Android 12 even while its sampling coordinates change.
     // Overscan preserves neighboring pixels for the blur at the panel edge.
     return layout{measurable,constraints->
-        val child=measurable.measure(constraints.offset(padding*2,padding*2))
-        layout((child.width-padding*2).coerceAtLeast(0),(child.height-padding*2).coerceAtLeast(0)){
+        // Intrinsic queries leave one axis unbounded. This decorative layer
+        // contributes no intrinsic size and only samples a measured panel.
+        if(!constraints.hasBoundedWidth || !constraints.hasBoundedHeight){
+            return@layout layout(constraints.minWidth,constraints.minHeight){}
+        }
+        val width=constraints.maxWidth
+        val height=constraints.maxHeight
+        val child=measurable.measure(Constraints.fixed(
+            (width+padding*2+sample-1)/sample,(height+padding*2+sample-1)/sample))
+        layout(width,height){
             child.place(-padding,-padding)
         }
     }.graphicsLayer{
-        val bounds=androidx.compose.ui.geometry.Size((size.width-padding*2).coerceAtLeast(0f),(size.height-padding*2).coerceAtLeast(0f))
+        transformOrigin=TransformOrigin(0f,0f)
+        scaleX=sample.toFloat()
+        scaleY=sample.toFloat()
+        val bounds=androidx.compose.ui.geometry.Size(size.width*sample-padding*2,size.height*sample-padding*2)
         val outline=shape.createOutline(bounds,layoutDirection,this)
         val corner=(outline as? Outline.Rounded)?.roundRect?.topLeftCornerRadius?.x?:0f
-        renderEffect=if(Build.VERSION.SDK_INT>=33&&lens!=null)lens.effect(bounds.width,bounds.height,corner,padding.toFloat()) else blur
+        renderEffect=if(Build.VERSION.SDK_INT>=33&&lens!=null)lens.effect(bounds.width/sample,bounds.height/sample,corner/sample,padding.toFloat()/sample) else blur
+    }.layout{measurable,constraints->
+        // Keep the sampled scene in its original coordinate system. Only the
+        // intermediate render target and its filter use the smaller grid.
+        val w=constraints.maxWidth
+        val h=constraints.maxHeight
+        val scene=measurable.measure(Constraints.fixed(w*sample,h*sample))
+        layout(w,h){
+            if(sample==1)scene.place(0,0)
+            else scene.placeWithLayer(0,0){
+                transformOrigin=TransformOrigin(0f,0f)
+                scaleX=1f/sample
+                scaleY=1f/sample
+            }
+        }
     }.onGloballyPositioned{placement=glassPlacement(it)}.drawWithContent {
         motionFrame()
         backdrop.scrollMotion?.invoke()

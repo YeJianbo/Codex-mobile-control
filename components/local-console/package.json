@@ -1,5 +1,5 @@
 {
-  "name": "aimami-local",
+  "name": "codex-control-local-console",
   "version": "0.12.11",
   "private": true,
   "type": "module",
@@ -16,18 +16,29 @@
     "test:gateway": "node gateway/scripts/smoke-test.mjs",
     "test:isolated": "node test/isolated-system.mjs",
     "test:sessions": "node test/native-session-integration.mjs",
-    "build:check": "node build.mjs --check"
+    "build:check": "node build.mjs --check",
+    "prices:check": "node scripts/check-model-prices.mjs"
   },
   "dependencies": {
+    "@dagrejs/dagre": "3.1.4",
+    "clsx": "^2.1.1",
+    "dompurify": "^3.5.1",
     "jsonc-parser": "^3.3.1",
+    "lucide-react": "^0.545.0",
+    "marked": "^18.4.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "smol-toml": "^1.8.0",
     "stream-chain": "^4.4.1",
     "stream-json": "^3.8.0",
+    "tailwind-merge": "^3.7.3",
     "tiktoken": "^1.0.22",
     "ws": "^8.18.3"
   },
   "devDependencies": {
+    "@tailwindcss/cli": "^4.3.5",
     "esbuild": "^0.28.2",
-    "jsdom": "^29.1.1"
+    "jsdom": "^29.1.1",
+    "tailwindcss": "^4.3.5"
   }
 }

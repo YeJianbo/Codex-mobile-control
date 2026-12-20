@@ -57,8 +57,10 @@ import org.json.JSONObject
 
 @Composable internal fun NativeQuotaWarmupPage(vm:NativeViewModel,back:()->Unit){
     NativeManagementPage("自动预热","",back){
-        Column(Modifier.weight(1f).nativeManagementScroll(androidx.compose.foundation.rememberScrollState()).padding(16.dp)){
-            DashboardCard{NativeQuotaWarmup(vm)}
+        NativeSettingsBody {
+            NativeSettingsGroup {
+                Box(Modifier.padding(14.dp)) { NativeQuotaWarmup(vm) }
+            }
         }
     }
 }

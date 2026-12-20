@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {randomUUID} from 'node:crypto';
-import {acquirePiRpc,piRpcModule} from './piRpc.js';
+import {parentPort,workerData} from 'node:worker_threads';
+import {acquirePiRpc,piCatalogModule,type PiRpcWorkspace} from './piRpc.js';
 import {piEcnuEnvironment} from './piEcnu.js';
 
 // Pi user sessions: native RPC through Pi's own RpcClient, mapped onto the same
@@ -25,23 +26,33 @@ interface Options{
   approve:(params:any)=>Promise<boolean>;
   ask?:(params:any)=>Promise<Record<string,string>|null>;
   controlCommand?:'compact';
+  /**
+   * Huddle wake: the prompt sent to Pi is only `/cmc-huddle <claim>` — never
+   * message body text. Dispatch counts as written only when Pi's native
+   * custom message_start (customType 'cmc-huddle', details.claim equal to
+   * this claim) arrives; the extension command's `handled` disposition alone
+   * never finishes the turn, which ends only at the real agent_settled.
+   */
+  huddleWake?:{claim:string;timeoutMs?:number};
+  /**
+   * Gateway-verified child session id when this Pi session runs a local
+   * CrossHarness child task. Absent for a user's own Pi thread.
+   */
+  peer?:{childId:string;proof?:string;askParent?:boolean};
+  workspace?:PiRpcWorkspace;
+  /** Local Pi read-only subagent: forwarded to the pool (separate session). */
+  readOnly?:boolean;
+  /** Real delegated/workflow child work: eligible for the pool progress reserve. */
+  progress?:boolean;
   /** Test seam. */
   acquire?:typeof acquirePiRpc;
 }
 
 export function piRpc(options:Options){
-  // Records are buffered until a consumer attaches. A turn can settle before the
-  // caller has subscribed to stdout (the prompt response and agent_settled can
-  // land in the same tick), and writing to an unread stream lost the whole reply.
+  // PassThrough retains unread data across end(). Replaying buffered lines
+  // on a late subscription would write after end on a pre-dispatch stop.
   const stdout=new PassThrough(),stderr=new PassThrough();
-  const buffered:string[]=[];
-  let consumer=false;
-  stdout.on('newListener',event=>{if(event==='data'){consumer=true;for(const line of buffered.splice(0))stdout.write(line);}});
-  const emit=(record:any)=>{
-    const line=JSON.stringify(record)+'\n';
-    if(!consumer){buffered.push(line);return;}
-    try{stdout.write(line);}catch{}
-  };
+  const emit=(record:any)=>{if(!stdout.writableEnded)stdout.write(JSON.stringify(record)+'\n');};
   const closeStreams=()=>{stdout.end();stderr.end();};
   // Every terminal path must give the pool lease back: the listener this turn
   // added is detached (so a pooled connection is not kept "in use" forever by a
@@ -49,12 +60,13 @@ export function piRpc(options:Options){
   // only — the pooled process stays for the conversation's next turn.
   let leaseReleased=false;
   const releaseLease=()=>{
-    if(leaseReleased)return;
+    if(leaseReleased||!handles)return;
     leaseReleased=true;
-    handles?.endTurn?.();
-    void handles?.close?.().catch(()=>undefined);
+    handles.endTurn?.();
+    void handles.close?.().catch(()=>undefined);
   };
   const acquire=options.acquire??acquirePiRpc;
+  const abort=new AbortController();
   let settled=false,stopping=false,actualModel:string|undefined;
   let pendingGuidance=0,finishPending=false;
   let compactStarted=false;
@@ -68,6 +80,25 @@ export function piRpc(options:Options){
   const promptDispatch=new Promise<{phase:'written'|'not_started'|'uncertain';error?:unknown;session?:string;actualModel?:string}>(resolve=>{resolveDispatch=resolve;});
   let dispatchResolved=false;
   const settleDispatch=()=>{if(dispatchResolved)return;dispatchResolved=true;resolveDispatch({phase:dispatchPhase,error:dispatchError,session:handles?.sessionId,actualModel});};
+  // AgentSessions waits for both dispatch and child completion on a failed
+  // start. A cancelled acquire may never return; a late lease is released by
+  // the stopping/settled check immediately after acquire.
+  let promptSent=false;
+  let endEarly!:(value:{exitCode:number})=>void;
+  const earlyEnd=new Promise<{exitCode:number}>(resolve=>{endEarly=resolve;});
+  const finishAbandonedDispatch=(error:Error,exitCode:number)=>{
+    if(dispatchResolved)return;
+    if(promptSent)dispatchPhase='uncertain';
+    dispatchError=error;
+    settleDispatch();
+    endEarly({exitCode});
+  };
+  // Huddle-wake confirmation state. The matching custom message arrives
+  // asynchronously after the extension command returns `handled`, so the
+  // prompt path waits on these instead of treating the RPC response as done.
+  let huddleMatched=false,huddleSettledEarly=false,huddleFailure:string|undefined;
+  const huddleWaiters:(()=>void)[]=[];
+  const notifyHuddle=()=>{for(const wake of huddleWaiters.splice(0))wake();};
 
   let handles:any;
   let messageId='reply';
@@ -131,6 +162,7 @@ export function piRpc(options:Options){
       ?{type:'result',is_error:true,result:turnFailure,...(usage?{usage}:{})}
       :{type:'result',is_error:false,result:'',...(usage?{usage}:{})});
     for(const release of settledWaiters.splice(0))release();
+    notifyHuddle();
     // The turn is over, so the caller's reader ends here — not when the prompt
     // response arrived, which is far earlier.
     closeStreams();
@@ -138,6 +170,19 @@ export function piRpc(options:Options){
   };
 
   const onEvent=(event:any)=>{
+    if(event?.type==='pi_process_exit'){
+      if(settled)return;
+      const detail='Pi 进程已退出，当前轮次未能正常完成';
+      finishAbandonedDispatch(Error(detail),1);
+      settled=true;
+      stderr.write(detail);
+      emit({type:'result',is_error:true,result:detail});
+      for(const release of settledWaiters.splice(0))release();
+      notifyHuddle();
+      closeStreams();
+      releaseLease();
+      return;
+    }
     if(settled)return;
     const type=event?.type;
     switch(type){
@@ -145,11 +190,18 @@ export function piRpc(options:Options){
         finishPending=false;
         emit({type:'system',subtype:'agent_start'});return;
       case 'agent_settled':
+        // A huddle wake that settles before its matching custom message can
+        // never produce one later (events are ordered): record the bounded
+        // failure instead of finishing the turn as a success.
+        if(options.huddleWake&&!huddleMatched){huddleSettledEarly=true;huddleFailure??='Huddle 唤醒在扩展消息送达前已结束';notifyHuddle();return;}
         // Only this means Pi has no further automatic work. agent_end still
         // allows retries, compaction recovery, steering and follow-ups.
         void finishTurn();return;
       case 'message_start':
         if(event.message?.role==='assistant')messageId=event.message?.id||'reply';
+        if(options.huddleWake&&!huddleMatched&&event.message?.role==='custom'&&event.message?.customType==='cmc-huddle'&&event.message?.details?.claim===options.huddleWake.claim){
+          huddleMatched=true;dispatchPhase='written';settleDispatch();notifyHuddle();
+        }
         return;
       case 'message_update':{
         const update=event.assistantMessageEvent;if(!update)return;
@@ -175,7 +227,11 @@ export function piRpc(options:Options){
         if(update.type==='text_delta'&&typeof update.delta==='string')
           emit({type:'assistant',message:{id:messageId,content:[{type:'text',text:update.delta}]}});
         else if(update.type==='thinking_delta'&&typeof update.delta==='string')
-          emit({type:'assistant',message:{id:messageId+':thinking',content:[{type:'thinking',thinking:update.delta}]}});
+          // contentIndex is the block identity: token deltas of one thinking
+          // block keep one id and splice seamlessly, while the next block
+          // (a new summary part) gets its own id instead of gluing onto the
+          // previous block's closing **.
+          emit({type:'assistant',message:{id:messageId+':thinking'+(Number.isInteger(update.contentIndex)&&update.contentIndex>=0?':'+update.contentIndex:''),content:[{type:'thinking',thinking:update.delta}]}});
         return;
       }
       case 'turn_end':{
@@ -248,6 +304,7 @@ export function piRpc(options:Options){
         if(typeof event.name==='string')emit({type:'system',session_title:event.name});
         return;
       case 'extension_error':
+        if(options.huddleWake&&!huddleMatched){huddleFailure??=`Huddle 扩展命令执行失败：${String(event.error??'未知错误')}`;notifyHuddle();}
         emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:'pi-extension',content:`扩展错误（${event.event}）：${event.error}`,is_error:true}]}});
         return;
       case 'bash_execution_update':
@@ -264,17 +321,24 @@ export function piRpc(options:Options){
     }
   };
 
-  const done=(async()=>{
+  const work=(async()=>{
     try{
       const env=await piEcnuEnvironment();
+      if(stopping||settled)return {exitCode:0};
       const separator=options.model&&options.model!=='default'?options.model.indexOf('/'):-1;
       handles=await acquire({
         cwd:options.cwd,
         session:options.session,
         ...(separator>0?{provider:options.model!.slice(0,separator),model:options.model!.slice(separator+1)}:options.model&&options.model!=='default'?{model:options.model}:{}),
         env,
+        ...(options.peer?{peer:options.peer}:{}),
+        ...(options.workspace?{workspace:options.workspace}:{}),
+        ...(options.readOnly?{readOnly:true}:{}),
+        ...(options.progress?{progress:true}:{}),
+        signal:abort.signal,
         onEvent,
       });
+      if(stopping||settled){releaseLease();return {exitCode:0};}
       // From here until settle this connection is this turn's, so the pool must
       // not evict or reap it even if no event arrives for a long time.
       handles.beginTurn?.();
@@ -286,15 +350,18 @@ export function piRpc(options:Options){
       if(separator>0){
         const provider=options.model!.slice(0,separator),modelId=options.model!.slice(separator+1);
         const applied=await handles.client.setModel(provider,modelId);
+        if(stopping||settled){releaseLease();return {exitCode:0};}
         // meta.actualModel holds the bare model id everywhere else in the
         // gateway, so strip the provider back off before reporting it.
         if(applied?.id)actualModel=String(applied.id);
       }
       if(options.effort){
         await handles.client.setThinkingLevel(options.effort);
+        if(stopping||settled){releaseLease();return {exitCode:0};}
         // Pi accepts the command even when it clamps an unsupported level. Read
         // the applied value before submitting any work under another strength.
         const state=await handles.client.getState();
+        if(stopping||settled){releaseLease();return {exitCode:0};}
         if(state.thinkingLevel!==options.effort)throw Error(`Pi 实际思考强度为 ${state.thinkingLevel??'未知'}，与所选 ${options.effort} 不一致，请刷新模型目录后重选`);
       }
       if(options.controlCommand==='compact'){
@@ -312,16 +379,63 @@ export function piRpc(options:Options){
             completeCompact?.({error:error.message});
           });
           const result=await completed;
-          if(stopping)return {exitCode:0};
+          if(stopping||settled){releaseLease();return {exitCode:0};}
           if(result.error)throw Error(result.error);
         }finally{child?.removeListener('exit',onExit);completeCompact=undefined;}
         await finishTurn();
         return {exitCode:0};
       }
+      if(options.huddleWake){
+        const claim=options.huddleWake.claim;
+        if(!/^native:[a-f0-9-]{36}$/.test(claim))throw Error('Huddle 唤醒 claim 无效');
+        // Confirm the extension command exists before sending anything: a
+        // missing command must fail bounded here, never degrade into the
+        // claim being delivered to the model as ordinary prompt text.
+        let commands:any;
+        try{commands=await handles.client.getCommands?.();}catch(error){throw Error(`Pi 扩展命令列表不可用，Huddle 唤醒未发送：${String((error as Error)?.message||error)}`);}
+        if(!Array.isArray(commands)||!commands.some((command:any)=>command?.name==='cmc-huddle'&&command?.source==='extension'))
+          throw Error('Pi 未提供 cmc-huddle 扩展命令，Huddle 唤醒未发送');
+        // The extension handler runs pi.sendMessage(triggerTurn) without
+        // awaiting the run, so the RPC response (`handled`) precedes the
+        // native custom message_start. Written is confirmed only by that
+        // matching message; handled alone must not finish the turn.
+        if(stopping||settled){releaseLease();return {exitCode:0};}
+        promptSent=true;
+        await handles.client.prompt(`/cmc-huddle ${claim}`);
+        if(stopping||settled){releaseLease();return {exitCode:0};}
+        const timeoutMs=options.huddleWake.timeoutMs!==undefined&&Number.isFinite(options.huddleWake.timeoutMs)&&options.huddleWake.timeoutMs>0?options.huddleWake.timeoutMs:30_000;
+        const startedAt=Date.now();
+        while(!huddleMatched&&!huddleFailure&&!settled&&!stopping){
+          const remaining=timeoutMs-(Date.now()-startedAt);
+          if(remaining<=0)break;
+          // Ref'd on purpose: this bound is what ends a silent refusal, and
+          // it is cleared the moment any huddle event wakes the wait.
+          await new Promise<void>(resolve=>{
+            const timer=setTimeout(()=>resolve(),remaining);
+            huddleWaiters.push(()=>{clearTimeout(timer);resolve();});
+          });
+        }
+        if(!huddleMatched)throw Error(huddleFailure??'Huddle 扩展命令已被拒绝，未收到匹配的扩展消息');
+        dispatchPhase='written';settleDispatch();
+        if(huddleSettledEarly&&!settled){await finishTurn();return {exitCode:0};}
+        if(settled)return {exitCode:0};
+        await new Promise<void>(resolve=>{
+          const deadline=setTimeout(()=>resolve(),6*60*60*1000);
+          deadline.unref?.();
+          settledWaiters.push(()=>{clearTimeout(deadline);resolve();});
+        });
+        return {exitCode:0};
+      }
       const text=(options.content||[]).filter((part:any)=>part?.type==='text').map((part:any)=>part.text).join('\n');
       const images=(options.content||[]).filter((part:any)=>part?.type==='image').map((part:any)=>({type:'image',data:part.source?.data,mimeType:part.source?.media_type}));
-      const disposition=await handles.client.prompt(text,images.length?images:undefined,options.mode==='steer'?'steer':undefined);
+      const prompt=options.workspace?.localWritablePaths?`仅使用 workspace_read、workspace_list、workspace_edit 和 workspace_write 在授权路径内工作。命令执行由父会话负责。\n\n${text}`:options.workspace?`Remote workspace task:\n\n${text}`:text;
+      promptSent=true;
+      const disposition=await handles.client.prompt(prompt,images.length?images:undefined,options.mode==='steer'?'steer':undefined);
+      if(stopping){releaseLease();return {exitCode:0};}
+      // The prompt response means the input was accepted even if a fast turn
+      // already settled while that response was resolving.
       dispatchPhase='written';settleDispatch();
+      if(settled)return {exitCode:0};
       // "handled" means an extension consumed the prompt and no run started.
       if(disposition==='handled'){await finishTurn();return {exitCode:0};}
       // The prompt response only means accepted. Waiting for agent_settled is
@@ -337,6 +451,7 @@ export function piRpc(options:Options){
       });
       return {exitCode:0};
     }catch(error){
+      if(stopping){settleDispatch();releaseLease();return {exitCode:0};}
       if(dispatchPhase!=='written'&&!dispatchError)dispatchError=error;
       settleDispatch();
       const detail=String((error as Error).message);
@@ -344,6 +459,7 @@ export function piRpc(options:Options){
         settled=true;
         stderr.write(detail);emit({type:'result',is_error:true,result:detail});
         for(const release of settledWaiters.splice(0))release();
+        notifyHuddle();
         closeStreams();
         releaseLease();
       }
@@ -357,8 +473,10 @@ export function piRpc(options:Options){
     }
   })();
 
+  const done=Promise.race([work,earlyEnd]);
   const interrupt=async()=>{
     stopping=true;
+    abort.abort();
     // Keep consuming events during abort: Pi emits agent_settled right after it
     // honours abort(), and that is the record the reader needs to see the turn
     // end. The old `stopped=true` guard dropped every event after Stop, so the
@@ -370,6 +488,7 @@ export function piRpc(options:Options){
         await handles.client.abort().catch(()=>undefined);
       }
     }finally{
+      finishAbandonedDispatch(Error('Pi 派发已停止'),0);
       // abort() resolves before agent_settled arrives. Emit the terminal record
       // now so Stop always ends the turn, even if the process is slow to settle.
       if(!settled){
@@ -379,6 +498,7 @@ export function piRpc(options:Options){
         closeStreams();
         releaseLease();
       }
+      notifyHuddle();
       completeCompact?.({error:'压缩已取消'});
     }
   };
@@ -464,30 +584,32 @@ async function answerExtensionUi(client:any,request:any,options:Options,emit:(re
     return;
   }
   if(method!=='confirm'&&method!=='select'&&method!=='input'&&method!=='editor')return;
+  const key=title||message;
   let response:any={cancelled:true};
   try{
     if(method==='confirm'){
-      const accepted=await options.approve({type:'confirm',title,detail:message}).catch(()=>false);
-      response={confirmed:accepted===true};
+      const question=message&&message!==title?`${title}\n${message}`:key;
+      const answers=await options.ask?.({questions:[{id:'pi-confirm',question,options:[{label:'允许',value:'允许'},{label:'取消',value:'取消'}]}]});
+      response={confirmed:answers?.[question]==='允许'};
     }else if(method==='select'){
       // askQuestions keys its answers q0, q1, ... in the order they were passed.
       // Keep the protocol's option values: Pi matches the returned value, while
       // the label is only what the user reads.
       const choices=(request.options??[]).map((option:any)=>({label:String(option?.label??option?.value??option),value:String(option?.value??option?.label??option)}));
-      const answers=await options.ask?.({questions:[{id:'pi-select',question:title||message,options:choices.map((choice:{label:string})=>({label:choice.label}))}]});
-      const picked=answers?.q0;
+      const answers=await options.ask?.({questions:[{id:'pi-select',question:key,options:choices.map((choice:{label:string})=>({label:choice.label}))}]});
+      const picked=answers?.[key]??answers?.q0;
       // Empty string is a real answer for input/editor but not for select; for
       // select only a matching option value counts.
       const match=picked===undefined?undefined:choices.find((choice:{label:string;value:string})=>choice.label===picked||choice.value===picked);
       response=match?{value:match.value}:{cancelled:true};
     }else if(method==='input'){
-      const answers=await options.ask?.({questions:[{id:'pi-input',question:title||message,...(typeof request?.placeholder==='string'?{placeholder:request.placeholder}:{})}]});
-      const value=answers?.q0;
+      const answers=await options.ask?.({questions:[{id:'pi-input',question:key,...(typeof request?.placeholder==='string'?{placeholder:request.placeholder}:{})}]});
+      const value=answers?.[key]??answers?.q0;
       // The protocol distinguishes "submitted an empty string" from "cancelled".
       response=typeof value==='string'?{value}:{cancelled:true};
     }else{
-      const answers=await options.ask?.({questions:[{id:'pi-editor',question:title||message,multiline:true,...(typeof request?.prefill==='string'?{initial:request.prefill}:{})}]});
-      const value=answers?.q0;
+      const answers=await options.ask?.({questions:[{id:'pi-editor',question:key,multiline:true,...(typeof request?.prefill==='string'?{initial:request.prefill}:{})}]});
+      const value=answers?.[key]??answers?.q0;
       response=typeof value==='string'?{value}:{cancelled:true};
     }
   }catch{response={cancelled:true};}
@@ -548,7 +670,7 @@ function toolFinalResult(result:any):{text:string;details?:unknown;images:{mimeT
 // credential they did not enter, or fail at call time — and a model that fails
 // after being offered is worse than one that was never listed.
 export async function readPiRpcCatalog(targetModel?:string){
-  const {root,module}=await piRpcModule();
+  const {root,module}=await piCatalogModule();
   const agentDir=process.env.PI_CODING_AGENT_DIR||path.join(os.homedir(),'.pi','agent');
   // Read the same native registry as a session, without starting another Pi
   // process or resolving credentials just to render a model picker.
@@ -586,7 +708,7 @@ export async function readPiRpcCatalog(targetModel?:string){
       model:`pi::${model.provider}/${model.id}`,
       displayName:`Pi · ${model.provider} / ${model.id}`,
       providerId:model.provider,providerName:model.provider,shortName:model.id,
-      ...(Number.isFinite(model.contextWindow)?{contextWindow:model.contextWindow}:{}),
+      ...(Number.isFinite(model.contextWindow)&&model.contextWindow>0?{contextWindow:model.contextWindow}:{}),
       supportedReasoningEfforts:levels.map((reasoningEffort:string)=>({reasoningEffort})),
       ...(levels.length?{defaultReasoningEffort:toggle?(preferred==='off'?'off':enabled):clampThinkingLevel(model,preferred)}:{}),
     };}),
@@ -594,6 +716,12 @@ export async function readPiRpcCatalog(targetModel?:string){
     supportsPlanMode:false,
     supportedCommands:['compact'],
   };
+}
+
+// Keep the fallback worker independent of the gateway route graph and its
+// other harnesses. The agent host calls the same reader directly.
+if(parentPort&&workerData==='pi-model-directory'){
+  parentPort.postMessage(await readPiRpcCatalog());
 }
 
 /**

@@ -7,6 +7,13 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!--
+      后台提醒服务保持一条到用户自己电脑的 WebSocket，接收审批请求和任务完成
+      事件。它既不做数据同步也不是设备间消息续传，所以 dataSync（target 35 起
+      有 6 小时/24 小时上限）和 remoteMessaging 都不准确。specialUse 没有运行时
+      限，也没有运行时前置权限，与实际用途一致。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <queries>
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -29,6 +36,7 @@
         </provider>
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
             android:exported="true">
@@ -47,6 +55,11 @@
         </activity>
         <service
             android:name=".NotificationMonitorService"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps an authenticated session open to the user's own paired desktop gateway so approval requests and task completions can be delivered as local notifications." />
+        </service>
     </application>
 </manifest>

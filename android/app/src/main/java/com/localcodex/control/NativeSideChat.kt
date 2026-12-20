@@ -17,6 +17,7 @@ internal data class NativeSideChatState(
     val images:List<NativeImage> = emptyList(),val uploads:List<NativeUploadedFile> = emptyList(),
     val uploading:Boolean=false,val uploadMessage:String="",val uploadProgress:NativeUploadProgress?=null,
     val loadingHistory:Boolean=false,val stopping:Boolean=false,
+    val submittingApprovals:Set<String> = emptySet(),
 )
 
 /** Each parent owns its draft, submission receipt and focused reader. */
@@ -46,6 +47,11 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
     var state by mutableStateOf(NativeSideChatState());private set
     private var reader:Job?=null
     private var api:GatewayClient?=null
+    // This side session's own forked client, reused across its reconnects so
+    // its replay cursor survives within the session. Never the main client:
+    // the focused side socket must not advance the main stream's cursor.
+    private var streamClient:GatewayClient?=null
+    private var streamSource:GatewayClient?=null
     private var generation=0
     private var readerOwner:Any?=null
     private var foreground=true
@@ -94,7 +100,7 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
         scope.launch{
             try{
                 val source=gateway()
-                val result=source.nativeJsonAsync("POST","/api/threads/$parentId/side",JSONObject())
+                val result=source.nativeJsonAsync("POST","/api/threads/${Uri.encode(parentId)}/side",JSONObject())
                 if(epoch!=generation)return@launch
                 state=state.copy(threadId=result.getJSONObject("thread").getString("id"),busy=false)
                 watch()
@@ -106,13 +112,13 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
     fun draft(value:String){state=state.copy(draft=value);saveDraft()}
     fun pickerFailed(message:String="无法打开文件选择器"){state=state.copy(error=message)}
     fun answer(id:String,key:String,value:String){state=state.copy(answers=state.answers+(id to (state.answers[id].orEmpty()+(key to value))))}
-    fun clear(){generation++;readerOwner=null;reader?.cancel();reader=null;upload?.cancel();upload=null;stopCheck?.cancel();stopCheck=null;stopRequestId="";activeTurnId="";lifecycleRevision++;api=null;pendingId="";pendingText="";pendingImages=emptyList();pendingFiles=emptyList();state=NativeSideChatState()}
+    fun clear(){generation++;readerOwner=null;reader?.cancel();reader=null;upload?.cancel();upload=null;stopCheck?.cancel();stopCheck=null;stopRequestId="";activeTurnId="";lifecycleRevision++;api=null;runCatching{streamClient?.close()};streamClient=null;streamSource=null;pendingId="";pendingText="";pendingImages=emptyList();pendingFiles=emptyList();state=NativeSideChatState()}
     fun retry(){if(state.threadId.isBlank())open(state.parentId) else {val stream=api;if(stream==null)watch() else scope.launch{snapshot(stream,state.threadId)}}}
     fun close(){
         if(state.busy||state.threadId.isBlank())return
         val id=state.threadId;val epoch=generation;state=state.copy(busy=true,error="")
         scope.launch{
-            try{gateway().nativeJsonAsync("POST","/api/threads/$id/side/close",JSONObject());if(epoch==generation){store.saveChatDraft(draftKey,"");store.saveAttachmentDraft(draftKey,emptyList(),emptyList());store.saveSidePending(draftKey,"");clear()}}
+            try{gateway().nativeJsonAsync("POST","/api/threads/${Uri.encode(id)}/side/close",JSONObject());if(epoch==generation){store.saveChatDraft(draftKey,"");store.saveAttachmentDraft(draftKey,emptyList(),emptyList());store.saveSidePending(draftKey,"");clear()}}
             catch(e:CancellationException){throw e}catch(e:Exception){if(epoch==generation)state=state.copy(busy=false,error=e.message.orEmpty())}
         }
     }
@@ -125,7 +131,13 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
             var attempts=0
             while(isActive&&state.threadId==id&&readerOwner===owner){
                 try{
-                    val stream=gateway().forkEventClient();api=stream
+                    val source=gateway()
+                    val existing=streamClient?.takeIf{streamSource===source}
+                    val stream=existing?:run{
+                        if(streamClient!==null)runCatching{streamClient?.close()}
+                        source.forkEventClient().also{streamClient=it;streamSource=source}
+                    }
+                    api=stream
                     stream.events(streamThreadId=id,discardPendingOnClose=true,traceLabel="side").collect{event->
                         if(readerOwner!==owner)return@collect
                         if(event.type=="connection.opened"){
@@ -153,12 +165,17 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
             if(!running)finishStop()
             state=state.copy(events=events,running=running,error=state.error.takeUnless(::idleStopMessage).orEmpty())
             if(pendingId.isNotBlank()){
-                val submission=stream.nativeJsonAsync("GET","/api/threads/$id/submission?requestId=$pendingId").optJSONObject("submission")
+                val submission=stream.nativeJsonAsync("GET","/api/threads/${Uri.encode(id)}/submission?requestId=${Uri.encode(pendingId)}").optJSONObject("submission")
                 if(state.threadId!=id||api!==stream)return
-                when(submission?.optString("state")){
+                when(submission?.optString("state").orEmpty()){
                     "accepted"->accepted()
                     "failed"->{state=state.copy(busy=false,pending=false);resetPending()}
-                    else->state=state.copy(busy=false,error="消息提交状态尚未确认，文字已保留，可点击核对状态")
+                    "processing"->state=state.copy(busy=false,error="消息正在处理中，可稍后点击核对提交状态")
+                    else->{
+                        // unknown/not_found/missing: never leave pending locking the composer forever.
+                        state=state.copy(busy=false,pending=false,error="消息提交状态未确认，文字与附件已保留，可重新发送")
+                        resetPending()
+                    }
                 }
             }
         }catch(e:CancellationException){throw e}catch(e:Exception){if(state.threadId==id&&api===stream)state=state.copy(error=e.message.orEmpty())}
@@ -259,22 +276,35 @@ internal class NativeSideChatController(private val scope:CoroutineScope,private
             if(stopRequestId==request){finishStop();state=state.copy(error="停止结果尚未确认，请核对状态后重试")}
         }
     }
-    fun approve(id:String,approved:Boolean){
-        val event=state.events.lastOrNull{it.approvalId==id}?:return
-        val epoch=generation;val source=gateway()
-        scope.launch{
-            try{withContext(Dispatchers.IO){source.nativeApproval(id,if(approved)"accept" else "decline")};if(epoch==generation)accept(ChatEvent(type="approval.resolved",threadId=event.threadId,approvalId=id))}
-            catch(e:CancellationException){throw e}catch(e:Exception){if(epoch==generation)state=state.copy(error=e.message.orEmpty())}
-        }
-    }
-    fun submitAnswers(id:String){
-        val values=JSONObject();state.answers[id].orEmpty().forEach{(key,value)->values.put(key,JSONObject().put("answers",JSONArray().put(value)))}
-        val epoch=generation;val thread=state.threadId;val source=gateway()
+    fun approvalResolved(id:String)=state.events.any{(it.type=="approval.resolved"&&it.approvalId==id)||nativeAnsweredApproval(it)==id}
+
+    private fun submitApproval(id:String,send:suspend (GatewayClient,String)->Unit){
+        if(id in state.submittingApprovals||approvalResolved(id))return
+        val epoch=generation
+        val thread=state.threadId
+        val source=gateway()
+        state=state.copy(submittingApprovals=state.submittingApprovals+id,error="")
         scope.launch{
             try{
-                source.nativeJsonAsync("POST","/api/approvals/$id/answer",JSONObject().put("threadId",thread).put("answers",values))
-                if(epoch==generation)accept(ChatEvent(type="approval.resolved",threadId=thread,approvalId=id))
-            }catch(e:CancellationException){throw e}catch(e:Exception){if(epoch==generation)state=state.copy(error=e.message.orEmpty())}
+                send(source,thread)
+                if(epoch==generation){
+                    if(!approvalResolved(id))accept(ChatEvent(type="approval.resolved",threadId=thread,approvalId=id))
+                    state=state.copy(answers=state.answers-id)
+                }
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                if(epoch==generation&&!approvalResolved(id))state=state.copy(error=e.message.orEmpty().ifBlank{"提交失败，请重试"})
+            }finally{
+                if(epoch==generation)state=state.copy(submittingApprovals=state.submittingApprovals-id)
+            }
         }
+    }
+    fun approve(id:String,approved:Boolean)=submitApproval(id){source,_->
+        withContext(Dispatchers.IO){source.nativeApproval(id,if(approved)"accept" else "decline")}
+    }
+    fun submitAnswers(id:String,answers:Map<String,String>)=submitApproval(id){source,thread->
+        val values=JSONObject()
+        answers.forEach{(key,value)->values.put(key,JSONObject().put("answers",JSONArray().put(value)))}
+        source.nativeJsonAsync("POST","/api/approvals/${Uri.encode(id)}/answer",JSONObject().put("threadId",thread).put("answers",values),timeoutSeconds=65)
     }
 }

@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {LocalConsoleClient} from './localConsole.js';
 import {piProviderStore} from './piProviderStore.js';
+import {requireAdmin} from '../routes/roleAuth.js';
 
 type Data=Record<string,any>;
 const object=(value:unknown):Data=>value&&typeof value==='object'&&!Array.isArray(value)?value as Data:{};
@@ -106,8 +107,16 @@ export function registerMobileMaintenance(app:FastifyInstance,client=new LocalCo
       return reply.code([409,503].includes(item.status??0)?item.status!:502).send({error:safeText(item.message,500)||'电脑维护操作失败，请刷新后重试'});
     }
   };
-  const get=(suffix:string,work:()=>Promise<Data>)=>app.get('/api/mobile-management/'+suffix,async(request,reply)=>respond(reply,async()=>{empty.parse(request.query);return work();}));
-  const post=<S extends z.ZodType>(suffix:string,schema:S,work:(body:z.output<S>,request:FastifyRequest)=>Promise<Data>)=>app.post('/api/mobile-management/'+suffix,async(request,reply)=>respond(reply,async()=>{empty.parse(request.query);return work(schema.parse(request.body),request);}));
+  const requiresLocalAdmin=(suffix:string)=>/^(?:channels|pi\/providers|opencode)(?:\/|$)/.test(suffix);
+  const get=(suffix:string,work:()=>Promise<Data>)=>app.get('/api/mobile-management/'+suffix,async(request,reply)=>{
+    const local=requiresLocalAdmin(suffix);
+    if((local||suffix==='maintenance/report')&&!await requireAdmin(request,reply,{localOnly:local}))return;
+    return respond(reply,async()=>{empty.parse(request.query);return work();});
+  });
+  const post=<S extends z.ZodType>(suffix:string,schema:S,work:(body:z.output<S>,request:FastifyRequest)=>Promise<Data>)=>app.post('/api/mobile-management/'+suffix,async(request,reply)=>{
+    if(!await requireAdmin(request,reply,{localOnly:requiresLocalAdmin(suffix)}))return;
+    return respond(reply,async()=>{empty.parse(request.query);return work(schema.parse(request.body),request);});
+  });
   const local=(route:string,body?:Data)=>client.managementRequest('/api/'+route,body,route==='backend/restart'?135000:65000);
 
   get('maintenance',async()=>maintenanceState(await local('state')));

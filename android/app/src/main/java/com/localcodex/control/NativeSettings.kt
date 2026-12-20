@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -26,7 +25,8 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.invisibleToUser
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -39,7 +39,10 @@ import androidx.compose.ui.unit.sp
     val easing=CubicBezierEasing(.22f,1f,.36f,1f)
     Box(Modifier.fillMaxSize().clipToBounds().testTag("settingsNavigationContainer")){
     AnimatedContent(destination,modifier=Modifier.fillMaxSize(),contentAlignment=Alignment.TopStart,transitionSpec={
-        val back=targetState.isEmpty()||targetState=="home"&&initialState.isNotEmpty()
+        val back=targetState.isEmpty()||targetState=="home"&&initialState.isNotEmpty()||
+            targetState=="appearance"&&initialState=="harness-visibility"||
+            targetState=="all-quotas"&&initialState in listOf("quota-usage","quota-warmup")||
+            targetState=="sessions"&&initialState=="archives"
         val enter=slideInHorizontally(tween(240,easing=easing)){if(back)-it/4 else it}
         val exit=slideOutHorizontally(tween(240,easing=easing)){if(back)it else -it/4}
         (enter togetherWith exit).apply{targetContentZIndex=if(back)-1f else 1f}.using(null)
@@ -48,7 +51,7 @@ import androidx.compose.ui.unit.sp
         if(page.isNotEmpty())saved.SaveableStateProvider(page){
             val active=page==destination
             CompositionLocalProvider(LocalManagementPageActive provides active){
-                Box(Modifier.fillMaxSize().focusProperties{canFocus=active}.semantics{if(!active)invisibleToUser()}){content(page)}
+                Box(Modifier.fillMaxSize().focusProperties{canFocus=active}.then(if(!active)Modifier.clearAndSetSemantics{}else Modifier)){content(page)}
             }
         }
         }
@@ -58,39 +61,36 @@ import androidx.compose.ui.unit.sp
 
 @Composable internal fun NativeSettingsHome(connected:Boolean,capabilities:List<String>,onBack:()->Unit,onNavigate:(String)->Unit,updateVersion:String=""){
     NativeManagementPage("设置","",onBack,modifier=Modifier.testTag("settingsHome")){
-        Column(Modifier.weight(1f).nativeManagementScroll(rememberScrollState()).padding(start=16.dp,end=16.dp,top=16.dp,bottom=28.dp),verticalArrangement=Arrangement.spacedBy(22.dp)){
-            Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-                SettingsSectionLabel("账号与服务")
+        NativeSettingsBody{
+            NativeSettingsSection("助手与会话"){
                 NativeSettingsGroup{
-                    SettingsRow("账号","登录账号、切换账号与模型配置",R.drawable.ic_lucide_circle_user_round,"accounts",onNavigate)
-                    SettingsRow("全部额度","各助手的账号额度与重置时间",R.drawable.ic_lucide_gauge,"all-quotas",onNavigate,divider=true)
-                    SettingsRow("自动预热","额度重置后的空闲预热、5 小时与 7 天窗口",R.drawable.ic_lucide_zap,"quota-warmup",onNavigate,divider=true)
-                    if(!connected||"agent-health" in capabilities)SettingsRow("助手管理","健康状态、版本与后端管理",R.drawable.ic_lucide_bot,"agents",onNavigate,divider=true)
-                    if(!connected||"automations" in capabilities)SettingsRow("定时任务","安排任务与调整运行时间",R.drawable.ic_lucide_clock_3,"automations",onNavigate,divider=true)
-                    SettingsRow("已归档与关闭","恢复归档、重新显示已关闭会话",R.drawable.ic_lucide_archive,"archives",onNavigate,divider=true)
+                    SettingsRow("全局指令","AGENTS.md",R.drawable.ic_lucide_file_text,"agent-instructions",onNavigate)
+                    SettingsRow("账号与模型","",R.drawable.ic_lucide_circle_user_round,"accounts",onNavigate,true)
+                    SettingsRow("会话管理","",R.drawable.ic_lucide_messages_square,"sessions",onNavigate,true)
+                    SettingsRow("子代理会话保留天数","",R.drawable.ic_lucide_clock_3,"subagent-retention",onNavigate,true)
+                    SettingsRow("MCP 与技能","",R.drawable.ic_lucide_puzzle,"extensions",onNavigate,true)
+                    SettingsRow("QQ 与微信","",R.drawable.ic_lucide_share_2,"channels",onNavigate,true)
+                    SettingsRow("Huddle","",R.drawable.ic_lucide_messages_square,"huddle",onNavigate,true)
                 }
             }
-            Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-                SettingsSectionLabel("管理工具")
+            NativeSettingsSection("额度与用量"){
                 NativeSettingsGroup{
-                    SettingsRow("助理","助理配置、模型与会话",R.drawable.ic_lucide_bot,"assistant",onNavigate)
-                    SettingsRow("扩展","MCP 服务、技能与插件",R.drawable.ic_lucide_puzzle,"extensions",onNavigate,divider=true)
-                    SettingsRow("诊断","服务状态、故障排查与维护",R.drawable.ic_lucide_activity,"diagnostics",onNavigate,divider=true)
-                    SettingsRow("会话管理","筛选、批量整理与恢复会话",R.drawable.ic_lucide_messages_square,"sessions",onNavigate,divider=true)
-                    SettingsRow("渠道","管理消息渠道与会话绑定",R.drawable.ic_lucide_share_2,"channels",onNavigate,divider=true)
-                    SettingsRow("Harness","运行方式与服务配置",R.drawable.ic_lucide_terminal,"harnesses",onNavigate,divider=true)
-                    SettingsRow("Pi 供应商","Pi 会话的供应商、接口与模型",R.drawable.ic_lucide_bot,"pi-providers",onNavigate,divider=true)
-                    SettingsRow("助手指令","编辑各助手的全局指令",R.drawable.ic_lucide_file_text,"agent-instructions",onNavigate,divider=true)
-                    SettingsRow("详细统计","用量明细、请求表现与筛选",R.drawable.ic_lucide_chart_spline,"statistics",onNavigate,divider=true)
+                    SettingsRow("账号额度","",R.drawable.ic_lucide_gauge,"all-quotas",onNavigate)
+                    SettingsRow("用量统计","",R.drawable.ic_lucide_chart_spline,"statistics",onNavigate,true)
                 }
             }
-            Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-                SettingsSectionLabel("应用")
+            NativeSettingsSection("应用"){
                 NativeSettingsGroup{
-                    SettingsRow("外观","主题、颜色与显示模式",R.drawable.ic_lucide_palette,"appearance",onNavigate)
-                    SettingsRow("助手显示","选择侧栏中显示的助手",R.drawable.ic_lucide_bot,"harness-visibility",onNavigate,divider=true)
-                    SettingsRow("存储与缓存","本地缓存与上传文件",R.drawable.ic_lucide_hard_drive,"storage",onNavigate,divider=true)
-                    SettingsRow("应用更新",if(updateVersion.isNotBlank())"发现新版本 $updateVersion" else "当前版本 ${BuildConfig.VERSION_NAME}",R.drawable.ic_lucide_arrow_down_to_line,"app-update",onNavigate,divider=true)
+                    SettingsRow("外观与侧栏","",R.drawable.ic_lucide_palette,"appearance",onNavigate)
+                    SettingsRow("存储与缓存","",R.drawable.ic_lucide_hard_drive,"storage",onNavigate,true)
+                    SettingsRow("应用更新",if(updateVersion.isNotBlank())"新版本 $updateVersion" else BuildConfig.VERSION_NAME,R.drawable.ic_lucide_arrow_down_to_line,"app-update",onNavigate,true)
+                }
+            }
+            NativeSettingsSection("电脑"){
+                NativeSettingsGroup{
+                    if(!connected||"agent-health" in capabilities)SettingsRow("助手状态与更新","",R.drawable.ic_lucide_activity,"agents",onNavigate)
+                    SettingsRow("诊断与维护","",R.drawable.ic_lucide_terminal,"diagnostics",onNavigate,!connected||"agent-health" in capabilities)
+                    if("local-console-management" in capabilities)SettingsRow("模型与服务","",R.drawable.ic_lucide_monitor,"console",onNavigate,true)
                 }
             }
         }
@@ -98,7 +98,7 @@ import androidx.compose.ui.unit.sp
 }
 
 @Composable internal fun NativeArchivedThreads(threads:List<ThreadRecord>,loading:Boolean,error:String,connected:Boolean,
-    refresh:()->Unit,restore:(ThreadRecord)->Unit,back:()->Unit){
+    refresh:()->Unit,restore:(ThreadRecord)->Unit,archive:(ThreadRecord)->Unit,busyIds:Set<String>,message:String,back:()->Unit){
     val muted=MaterialTheme.colors.onSurface.copy(alpha=.6f)
     NativeManagementPage("已归档与关闭","",back,modifier=Modifier.testTag("archivedThreadsPage"),actions={
         ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=connected&&!loading)
@@ -106,6 +106,7 @@ import androidx.compose.ui.unit.sp
         LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp)),verticalArrangement=Arrangement.spacedBy(10.dp)){
             if(!connected)item{Text("连接电脑后查看已归档与关闭的会话",fontSize=14.sp,color=muted)}
             if(error.isNotBlank())item{Text(error,color=MaterialTheme.colors.error,fontSize=13.sp)}
+            if(message.isNotBlank())item{Text(message,fontSize=13.sp,color=muted)}
             items(threads,key={it.id}){thread->
                 Surface(shape=Radius.Section,color=MaterialTheme.colors.surface){
                     Row(Modifier.fillMaxWidth().padding(start=16.dp,end=8.dp,top=10.dp,bottom=10.dp),verticalAlignment=Alignment.CenterVertically){
@@ -114,7 +115,8 @@ import androidx.compose.ui.unit.sp
                             Text(if(thread.closureKind=="gatewayClosed")"已关闭" else "已归档",fontSize=11.sp,color=muted)
                             if(thread.projectPath.isNotBlank())Text(nativeDisplayPath(thread.projectPath),maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=11.sp,color=muted)
                         }
-                        TextButton(onClick={restore(thread)},enabled=connected,modifier=Modifier.testTag("restoreArchived:${thread.id}")){Text(if(thread.closureKind=="gatewayClosed")"重新显示" else "恢复")}
+                        if(thread.closureKind=="gatewayClosed"&&thread.subagent==null&&nativeThreadAgent(thread)=="codex"&&!thread.readOnly&&!nativeReadOnlyThreadId(thread.id))TextButton(onClick={archive(thread)},enabled=connected&&thread.id !in busyIds,modifier=Modifier.testTag("archiveClosed:${thread.id}")){Text("归档")}
+                        TextButton(onClick={restore(thread)},enabled=connected&&thread.id !in busyIds,modifier=Modifier.testTag("restoreArchived:${thread.id}")){Text(if(thread.closureKind=="gatewayClosed")"重新显示" else "恢复")}
                     }
                 }
             }
@@ -131,7 +133,30 @@ import androidx.compose.ui.unit.sp
     }
 }
 
-@Composable internal fun SettingsSectionLabel(text:String){Text(text,Modifier.padding(start=16.dp),fontSize=13.sp,fontWeight=FontWeight.Medium,color=MaterialTheme.colors.onSurface.copy(alpha=.55f))}
+@Composable internal fun SettingsSectionLabel(text: String) {
+    Text(text, Modifier.padding(start = 4.dp).semantics { heading() }, fontSize = 13.sp,
+        lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, color = NativeMuted)
+}
+
+@Composable internal fun ColumnScope.NativeSettingsBody(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier.weight(1f).fillMaxWidth().nativeManagementScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+        content = content,
+    )
+}
+
+@Composable internal fun NativeSettingsSection(
+    title: String,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SettingsSectionLabel(title)
+        content()
+    }
+}
 
 @Composable internal fun Modifier.nativeSettingsRowClick(enabled:Boolean=true,role:Role=Role.Button,onClick:()->Unit):Modifier{
     val interaction=remember{MutableInteractionSource()}
@@ -142,7 +167,10 @@ import androidx.compose.ui.unit.sp
 
 @Composable private fun SettingsRow(title:String,description:String,icon:Int,route:String,onNavigate:(String)->Unit,divider:Boolean=false){
     if(divider)Divider(Modifier.padding(start=64.dp,end=16.dp),color=MaterialTheme.colors.onSurface.copy(alpha=.065f),thickness=.5.dp)
-    NativeNavigationRow(title,description,icon,{onNavigate(route)},Modifier.testTag("settings:$route"))
+    NativeNavigationRow(title,"",icon,{onNavigate(route)},Modifier.testTag("settings:$route")){
+        if(description.isNotBlank())Text(description,Modifier.widthIn(max=140.dp).padding(end=6.dp),color=NativeMuted,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+        Icon(painterResource(R.drawable.ic_lucide_chevron_right),null,Modifier.size(16.dp),tint=NativeMuted)
+    }
 }
 
 /** Settings and file lists share typography, touch targets and quiet icon badges. */
@@ -152,8 +180,9 @@ import androidx.compose.ui.unit.sp
         Icon(painterResource(R.drawable.ic_lucide_chevron_right),null,Modifier.size(16.dp),tint=NativeInk.copy(alpha=.30f))
     },
 ){
-    Row(modifier.fillMaxWidth().nativeSettingsRowClick(enabled=enabled,onClick=onClick).heightIn(min=68.dp)
-        .padding(horizontal=16.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+    val compact=description.isBlank()
+    Row(modifier.fillMaxWidth().nativeSettingsRowClick(enabled=enabled,onClick=onClick).heightIn(min=if(compact)52.dp else 68.dp)
+        .padding(horizontal=16.dp,vertical=if(compact)8.dp else 12.dp),verticalAlignment=Alignment.CenterVertically){
         Box(Modifier.size(36.dp).clip(Radius.Control).background(NativeInk.copy(alpha=.045f)),contentAlignment=Alignment.Center){
             Icon(painterResource(icon),null,Modifier.size(20.dp),tint=iconTint.copy(alpha=if(enabled)iconTint.alpha else .35f))
         }

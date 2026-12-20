@@ -447,7 +447,7 @@ test("G5 modelDirectory: Pi catalog obeys partial=1 budget and matches capabilit
   };
 
   const app = Fastify();
-  registerModelDirectory(app, codex, agents, undefined, {
+  registerModelDirectory(app, codex, agents, {
     budgetMs: 40,
     piStamp: () => "stamp-v1",
     readPiCatalog: async () => {

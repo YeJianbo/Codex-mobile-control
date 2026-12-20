@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {DatabaseSync} from 'node:sqlite';
-import {ZcodeConnection,zcodeRun,readZcodeCatalog,controlZcodeSession,configureZcodeControl,closeZcodeConnections} from '../src/services/zcodeClient.ts';
+import {ZcodeConnection,zcodeRun,readZcodeCatalog,controlZcodeSession,configureZcodeControl,closeZcodeConnections,terminalRecheckDefaults} from '../src/services/zcodeClient.ts';
 import {WebSocketServer} from 'ws';
 import {zcodeSessionTokens} from '../src/services/zcodeUsage.ts';
 import {readZcodeUsage} from '../../components/local-console/src/zcode-usage.mjs';
@@ -119,6 +119,41 @@ test('native model catalog reads image capability from the input-format object',
  assert(child.requests.some(row=>row.method==='session/close'&&row.params.expectedPersistence==='deferred'));
 });
 
+test('OpenCode Go runs and stays in the catalog when the ZCode account cannot be decrypted',async t=>{
+ const home=fixture(t),dir=path.join(home,'.zcode','v2');
+ const account='account:bigmodel-start-plan',provider='opencode-go-responses',model='deepseek-v4.1-flash';
+ fs.mkdirSync(dir,{recursive:true});
+ fs.writeFileSync(path.join(dir,'setting.json'),JSON.stringify({providerFamilyDomain:'bigmodel'}));
+ fs.writeFileSync(path.join(dir,'credentials.json'),JSON.stringify({'oauth:bigmodel:user_info':'enc:v2:os:fixture:a.b.c'}));
+ fs.writeFileSync(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE,JSON.stringify({revision:1,config:{providerConfigRules:{providerRules:[
+  {providerId:account,config:{access:{type:'zhipu-account',accountType:'bigmodel',mode:'start-plan'}}}
+ ]}}}));
+ const executable={command:process.execPath,args:['fixture.cjs'],source:'configured'};
+ let child,auth;
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='provider/updateAccountConfig')assert.equal(params.providers[account].access.entitled,false);
+  if(method==='session/create'&&params.model)assert.deepEqual(params.model,{providerId:provider,modelId:model,options:{reasoningLevel:'max'}});
+  const available=[{ref:{providerId:provider,modelId:model},label:model}];
+  emit({id,result:method==='session/create'?{settings:{model:{available}}}:method==='session/read'?{projection:{sessionId:params.sessionId,status:'idle'}}:{}});
+  if(method==='session/send'){
+   assert.deepEqual(params.modelSelection,{providerId:provider,modelId:model,options:{reasoningLevel:'max'}});
+   emit({id:'custom-auth',method:'interaction/requestProviderRuntimeHeaders',params:{providerId:provider}});
+  }
+ },(row,emit)=>{
+  auth=row.result;
+  const sessionId=child.requests.find(request=>request.method==='session/send').params.sessionId;
+  emit({method:'session/event',params:{sessionId,type:'turn.completed',payload:{response:'done'}}});
+ });
+ const catalog=await readZcodeCatalog(executable,home,launch);
+ assert.deepEqual(catalog.models.map(entry=>entry.model),['zcode::'+provider+'/'+model]);
+ const run=zcodeRun({executable,cwd:home,model:provider+'/'+model,effort:'max',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ run.stdout.resume();
+ assert.equal((await run).exitCode,0);
+ assert.deepEqual(auth,{headersApplied:false});
+ assert(!child.requests.some(row=>row.method==='provider/updateAccountConfig'));
+ assert.match((await readZcodeAccount(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE)).reason,/无法读取 ZCode 本机凭据/);
+});
+
 test('ZCode streams a turn, handles approval and questions, and keeps persistent native history',async t=>{
  fixture(t);let child,permission=false,question=false;
  const launch=()=>child=processMock((request,emit)=>{
@@ -220,6 +255,252 @@ test('ZCode promotes a guide its native queue admits instead of leaving it for t
  assert.equal(output.find(row=>row.type==='result').result,'引导结果');
  assert.equal(child.requests.filter(row=>row.method==='session/send').length,1);
  await assert.rejects(run.steer('已结束'),/不可引导/);
+});
+
+function fastTerminalRecheck(t,patch={}){
+ const previous={...terminalRecheckDefaults};
+ Object.assign(terminalRecheckDefaults,{intervalMs:2,hardAttempts:200,residualAttempts:3,...patch});
+ t.after(()=>Object.assign(terminalRecheckDefaults,previous));
+}
+const collectOutput=run=>{const output=[];run.stdout.on('data',data=>output.push(...data.toString().trim().split('\n').map(JSON.parse)));return output;};
+const waitFor=async(check,attempts=300)=>{for(let index=0;index<attempts&&!check();index++)await new Promise(resolve=>setTimeout(resolve,2));assert(check());};
+
+test('a terminal whose projection still shows the same live turn does not finish the run',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ let projection={status:'running',currentTurnId:'turn-1'};
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method!=='session/send')return;
+  emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.started',turnId:'turn-1',seq:1,payload:{}}});
+  emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.completed',turnId:'turn-1',seq:2,payload:{response:'第一轮结果'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await waitFor(()=>reads>=2);
+ assert(!output.some(row=>row.type==='result'),'the run must stay open while the projection still shows the turn live');
+ projection={status:'idle'};
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.filter(row=>row.type==='result').length,1);
+ assert.equal(output.find(row=>row.type==='result').result,'第一轮结果');
+});
+
+test('a projection with an accepted pending steer input holds the terminal until it clears',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ let projection={status:'idle',pendingSteerInputs:[{id:'queue_next'}]};
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method==='session/send')emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.completed',payload:{response:'本轮结果'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await waitFor(()=>reads>=2);
+ assert(!output.some(row=>row.type==='result'),'an accepted next input in the projection must not be lost to the first terminal');
+ projection={status:'idle'};
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.find(row=>row.type==='result').result,'本轮结果');
+});
+
+test('residual projection activity with no live turn finishes after the bounded recheck',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ const projection={status:'idle',target:{status:'active'},pendingPermissions:[{id:'p1'}],backgroundJobs:[{state:'running'}]};
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method==='session/send')emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.completed',payload:{response:'残留结果'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.find(row=>row.type==='result').result,'残留结果');
+ assert.equal(reads,4,'initial read plus the three residual rechecks, then the original result stands');
+ assert.equal(child.stdin.writableEnded,true,'a busy projection must not keep the connection reusable');
+});
+
+test('a delayed terminal from the previous turn does not preempt the live turn',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ let projection={status:'running',currentTurnId:'turn-1'};
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await run.promptDispatch;
+ const emitEvent=(type,turnId,seq,payload={})=>child.emit({method:'session/event',params:{sessionId:'sess_existing',type,turnId,seq,payload}});
+ emitEvent('turn.started','turn-1',1);
+ emitEvent('turn.completed','turn-1',2,{response:'旧轮结果'});
+ await waitFor(()=>reads>=1);
+ projection={status:'running',currentTurnId:'turn-2'};
+ emitEvent('turn.started','turn-2',3);
+ emitEvent('turn.completed','turn-1',2,{response:'旧轮结果'});
+ await new Promise(resolve=>setTimeout(resolve,25));
+ assert(!output.some(row=>row.type==='result'),'the stale terminal must not finish the new turn');
+ projection={status:'idle'};
+ emitEvent('turn.completed','turn-2',4,{response:'新轮结果'});
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.filter(row=>row.type==='result').length,1);
+ assert.equal(output.find(row=>row.type==='result').result,'新轮结果');
+});
+
+test('a failed terminal keeps its error after the live projection settles',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ let projection={status:'running',currentTurnId:'turn-1'};
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method!=='session/send')return;
+  emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.started',turnId:'turn-1',seq:1,payload:{}}});
+  emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.failed',turnId:'turn-1',seq:2,payload:{error:{message:'模型调用失败'}}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await waitFor(()=>reads>=2);
+ assert(!output.some(row=>row.type==='result'));
+ projection={status:'idle'};
+ assert.equal((await run).exitCode,1);
+ const result=output.find(row=>row.type==='result');
+ assert.equal(result.is_error,true);assert.equal(result.result,'模型调用失败');
+});
+
+test('an idle projection finishes a normal terminal on the first read',async t=>{
+ fixture(t);let child,reads=0;
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection:{status:'idle'}}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method==='session/send')emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.completed',payload:{response:'正常结果'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.find(row=>row.type==='result').result,'正常结果');
+ assert.equal(reads,1);
+});
+
+const EXEC_A='exec_11111111-1111-4111-8111-111111111111';
+const EXEC_B='exec_22222222-2222-4222-8222-222222222222';
+const bgLaunch=(emit,sid,seq,callId,execId,command='sleep 70')=>{
+ emit({method:'session/event',params:{sessionId:sid,type:'model.streaming',turnId:'turn-1',seq:seq++,payload:{kind:'tool_call',toolCallId:callId,toolName:'Bash',input:{command,run_in_background:true}}}});
+ emit({method:'session/event',params:{sessionId:sid,type:'tool.updated',turnId:'turn-1',seq:seq++,payload:{kind:'result',toolCallId:callId,toolName:'Bash',result:{success:true,content:[{type:'text',text:`Command running in background with ID: ${execId}. Output is being written to: C:\\Temp\\out.log. You will be notified when it completes.`}]}}}});
+ return seq;
+};
+const bgNotification=(child,sid,turnId,seq,execId,response)=>{
+ child.emit({method:'session/event',params:{sessionId:sid,type:'turn.started',turnId,seq:seq++,payload:{backgroundSource:'bash',originMeta:{backgroundSource:'bash',workId:execId,title:'fixture'},input:`<task-notification>\n<task-id>${execId}</task-id>\n<status>completed</status>\n</task-notification>`}}});
+ child.emit({method:'session/event',params:{sessionId:sid,type:'turn.completed',turnId,seq:seq++,payload:{response}}});
+};
+
+test('a background Bash job holds the run until its notification turn settles',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ let jobs=[{taskId:EXEC_A,toolCallId:'call_bg',toolName:'Bash',taskKind:'bash',status:'running'}];
+ let turnCount=1,eventSeq=40;
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection:{sessionId:params.sessionId,status:'idle',turnCount,backgroundJobs:jobs},runtime:{eventSeq}}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method!=='session/send')return;
+  const sid=params.sessionId;let seq=1;
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.started',turnId:'turn-1',seq:seq++,payload:{input:'fixture'}}});
+  seq=bgLaunch(emit,sid,seq,'call_bg',EXEC_A);
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.completed',turnId:'turn-1',seq:seq++,payload:{response:'ZCODE_BG_LAUNCHED'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await waitFor(()=>reads>=3);
+ assert(!output.some(row=>row.type==='result'),'the launch turn must not publish while its owned background job is still running');
+ jobs=[{...jobs[0],status:'completed'}];turnCount=2;eventSeq=41;
+ bgNotification(child,'sess_existing','turn-2',5,EXEC_A,'后续状态：后台任务已完成，退出码 0。');
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.filter(row=>row.type==='result').length,1);
+ assert.equal(output.find(row=>row.type==='result').result,'后续状态：后台任务已完成，退出码 0。');
+});
+
+test('multiple owned background jobs relay through their notification turns',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ let jobs=[
+  {taskId:EXEC_A,toolCallId:'call_a',toolName:'Bash',taskKind:'bash',status:'running'},
+  {taskId:EXEC_B,toolCallId:'call_b',toolName:'Bash',taskKind:'bash',status:'running'},
+ ];
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection:{sessionId:params.sessionId,status:'idle',turnCount:1,backgroundJobs:jobs},runtime:{eventSeq:40}}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method!=='session/send')return;
+  const sid=params.sessionId;let seq=1;
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.started',turnId:'turn-1',seq:seq++,payload:{input:'fixture'}}});
+  seq=bgLaunch(emit,sid,seq,'call_a',EXEC_A);
+  seq=bgLaunch(emit,sid,seq,'call_b',EXEC_B,'sleep 90');
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.completed',turnId:'turn-1',seq:seq++,payload:{response:'launched both'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await waitFor(()=>reads>=2);
+ jobs=[{...jobs[0],status:'completed'},jobs[1]];
+ bgNotification(child,'sess_existing','turn-2',10,EXEC_A,'A 已完成');
+ const afterFirst=reads;
+ await waitFor(()=>reads>=afterFirst+2);
+ assert(!output.some(row=>row.type==='result'),'the second owned job is still running after the first notification');
+ jobs=[jobs[0],{...jobs[1],status:'failed'}];
+ bgNotification(child,'sess_existing','turn-3',12,EXEC_B,'B 后台失败通知');
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.filter(row=>row.type==='result').length,1);
+ assert.equal(output.find(row=>row.type==='result').result,'B 后台失败通知');
+});
+
+test('a background job from an earlier run does not block this run',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ const jobs=[{taskId:'exec_99999999-9999-4999-8999-999999999999',toolCallId:'call_other_run',toolName:'Bash',taskKind:'bash',status:'running'}];
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection:{sessionId:params.sessionId,status:'idle',turnCount:3,backgroundJobs:jobs},runtime:{eventSeq:40}}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method==='session/send')emit({method:'session/event',params:{sessionId:params.sessionId,type:'turn.completed',payload:{response:'本轮结果'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.find(row=>row.type==='result').result,'本轮结果');
+ assert.equal(reads,4,'unowned residual job only gets the short residual recheck');
+});
+
+test('an owned job that ends without a notification turn finishes after confirmation',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ let jobs=[{taskId:EXEC_A,toolCallId:'call_bg',toolName:'Bash',taskKind:'bash',status:'running'}];
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection:{sessionId:params.sessionId,status:'idle',turnCount:1,backgroundJobs:jobs},runtime:{eventSeq:40}}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method!=='session/send')return;
+  const sid=params.sessionId;let seq=1;
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.started',turnId:'turn-1',seq:seq++,payload:{input:'fixture'}}});
+  seq=bgLaunch(emit,sid,seq,'call_bg',EXEC_A);
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.completed',turnId:'turn-1',seq:seq++,payload:{response:'ZCODE_BG_LAUNCHED'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await waitFor(()=>reads>=2);
+ assert(!output.some(row=>row.type==='result'));
+ jobs=[{...jobs[0],status:'lost'}];
+ await waitFor(()=>output.some(row=>row.type==='result'));
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.find(row=>row.type==='result').result,'ZCODE_BG_LAUNCHED');
+});
+
+test('a failed background job reports through its notification turn without failing the run',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0;
+ let jobs=[{taskId:EXEC_A,toolCallId:'call_bg',toolName:'Bash',taskKind:'bash',status:'running'}];
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){reads++;emit({id,result:{projection:{sessionId:params.sessionId,status:'idle',turnCount:1,backgroundJobs:jobs},runtime:{eventSeq:40}}});return;}
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method!=='session/send')return;
+  const sid=params.sessionId;let seq=1;
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.started',turnId:'turn-1',seq:seq++,payload:{input:'fixture'}}});
+  seq=bgLaunch(emit,sid,seq,'call_bg',EXEC_A);
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.completed',turnId:'turn-1',seq:seq++,payload:{response:'ZCODE_BG_LAUNCHED'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await waitFor(()=>reads>=2);
+ jobs=[{...jobs[0],status:'failed'}];
+ bgNotification(child,'sess_existing','turn-2',5,EXEC_A,'后台命令失败（退出码 1）');
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.find(row=>row.type==='result').result,'后台命令失败（退出码 1）');
 });
 
 test('ZCode snapshots replace cumulative totals and keep context separate',()=>{
@@ -357,7 +638,7 @@ test('shared turns reuse a session without spawning proxies and rebind approvals
   });
  });
  t.after(async()=>{closeZcodeConnections();for(const socket of server.clients)socket.terminate();await new Promise(resolve=>server.close(resolve));if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG;else process.env.CODEX_MOBILE_CONTROL_ZCODE_BRIDGE_CONFIG=previous;});
- const options={executable:{command:process.execPath,args:[cli],source:'configured'},cwd:home,session:'sess_reuse',model:'fixture/model',prompt:'test',ask:async()=>null};
+ const options={executable:{command:process.execPath,args:[cli],source:'configured'},cwd:home,session:'sess_reuse',model:'account/fixture',prompt:'test',ask:async()=>null};
  const outputs=[];
  for(const allow of [true,false]){
   const run=zcodeRun({...options,approve:async()=>allow});let output='';run.stdout.on('data',data=>output+=data);
@@ -420,4 +701,67 @@ test('resume falls back to the raw thread path when the registered workspace dri
  assert.deepEqual(resumeWorkspaces,[home,child],'first the derived workspace, then the registered raw path');
  assert.equal(calls.filter(row=>row.method==='session/send').length,1,'exactly one prompt, no duplicate submission');
  closeZcodeConnections();
+});
+
+test('peer-only MCP is the only descriptor a delegated ZCode session receives',async t=>{
+ fixture(t);
+ // Preflight failure keeps the created session, which is enough to inspect the
+ // session/create wire descriptor and the CLI environment.
+ let child;
+ const started=[];
+ const launch=(command,args,options)=>{started.push(options.env);child=processMock(({id,method},emit)=>emit(method==='session/setMode'?{id,error:{code:-1,message:'fixture failure'}}:{id,result:{}}));return child;};
+ const delegated=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),model:'account/GLM-5.3',prompt:'fixture',peerOnlyMcpThreadId:'child-42',peerProof:'proof-fixture-42',approve:async()=>true,ask:async()=>null},launch);
+ await delegated.promptDispatch;await delegated;
+ const servers=child.requests.find(request=>request.method==='session/create').params.mcpServers;
+ assert.equal(servers.length,1);
+ assert.equal(servers[0].name,'codex-mobile-control-peer');
+ assert.match(servers[0].args[0],/cross-harness-peer-mcp\.mjs$/);
+ assert.deepEqual(servers[0].env,[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:'child-42'},{name:'CODEX_MOBILE_CONTROL_PEER_PROOF',value:'proof-fixture-42'}],'the per-session proof rides only in the MCP descriptor env');
+ assert.equal(servers[0].isolation,'session');
+ // A Gemini-scoped child must not inherit the general control channel through
+ // the process environment; the identity lives only in the descriptor.
+ assert.equal(started[0].CODEX_MOBILE_CONTROL_PARENT_THREAD_ID,undefined);
+ assert.equal(started[0].CODEX_MOBILE_CONTROL_PEER_PROOF,undefined,'the proof never enters the ZCode session process environment');
+});
+
+test('a workflow step never leaves a general parent binding in the ZCode process environment',async t=>{
+ fixture(t);
+ // The real shape: the session caller still names the step's own thread as the
+ // parent, so both options are present at once. Only the descriptor may carry the
+ // peer identity; the process environment is the CLI's default for every session
+ // in the connection and would restore a general dispatch surface there.
+ //
+ // The host inherits a parent id in its own environment, so that ambient value is
+ // what must be proven gone. It is set for this test only and restored after.
+ const inherited=process.env.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID;
+ process.env.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID='fixture-ambient-parent';
+ t.after(()=>{
+   if(inherited===undefined)delete process.env.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID;
+   else process.env.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID=inherited;
+ });
+ let child;
+ const started=[];
+ const launch=(command,args,options)=>{started.push(options.env);child=processMock(({id,method},emit)=>emit(method==='session/setMode'?{id,error:{code:-1,message:'fixture failure'}}:{id,result:{}}));return child;};
+ const step=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),model:'account/GLM-5.3',prompt:'fixture',parentThreadId:'zcode-workflow-step',peerOnlyMcpThreadId:'zcode-workflow-step',approve:async()=>true,ask:async()=>null},launch);
+ await step.promptDispatch;await step;
+ const servers=child.requests.find(request=>request.method==='session/create').params.mcpServers;
+ assert.equal(servers.length,1);
+ assert.equal(servers[0].name,'codex-mobile-control-peer');
+ assert.match(servers[0].args[0],/cross-harness-peer-mcp\.mjs$/);
+ assert.deepEqual(servers[0].env,[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:'zcode-workflow-step'}]);
+ assert.equal(started[0].CODEX_MOBILE_CONTROL_PARENT_THREAD_ID,undefined,'the ambient parent id is deleted from the peer-only child env');
+ assert.equal(process.env.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID,'fixture-ambient-parent','the test process own environment is not modified');
+});
+
+test('the general subagent descriptor still binds ordinary tasks',async t=>{
+ fixture(t);
+ let child;
+ const launch=(command,args,options)=>{child=processMock(({id,method},emit)=>emit(method==='session/setMode'?{id,error:{code:-1,message:'fixture failure'}}:{id,result:{}}));return child;};
+ const ordinary=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),model:'account/GLM-5.3',prompt:'fixture',parentThreadId:'zcode-parent',subagentMcp:true,approve:async()=>true,ask:async()=>null},launch);
+ await ordinary.promptDispatch;await ordinary;
+ const servers=child.requests.find(request=>request.method==='session/create').params.mcpServers;
+ assert.equal(servers.length,1);
+ assert.equal(servers[0].name,'codex-mobile-control-subagents');
+ assert.match(servers[0].args[0],/cross-harness-mcp\.mjs$/);
+ assert.deepEqual(servers[0].env,[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:'zcode-parent'}]);
 });

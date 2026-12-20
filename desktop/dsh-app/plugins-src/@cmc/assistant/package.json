@@ -1,0 +1,31 @@
+{
+  "name": "@cmc/assistant",
+  "version": "0.1.0",
+  "description": "Global coordination assistant (Dot) as a native DSH sidebar plugin: coordinate tasks against the live project/activity snapshot, replacing the outer-coordination overlay entry, plus a native right-dock coordination tab (kind cmcAssistant through sidebarRightTabs, body/title in the sidebar.right.pane.tab seats)",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "external": [
+        "@deepseek-ai/dsh-client-ui-sidebar/client",
+        "@deepseek-ai/dsh-client-ui-sidebar-right/client"
+      ]
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

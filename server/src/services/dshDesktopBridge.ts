@@ -9,6 +9,7 @@ import type {PickerModel} from './modelCatalog.js';
 type Session={turn:number;step:number;cursor:number;touched:number;running:boolean;revision:number;attempt?:{id:string;index:number};ready:Promise<void>;resolve:()=>void;reject:(error:Error)=>void;error?:Error};
 type Link={client:any;sessions:Map<string,Session>;queue:Promise<void>};
 type Interaction={link:Link;request:any;threadId:string;question:boolean};
+const BRIDGE_SNAPSHOT_EVENT_TYPES=new Set(['turn/start','turn/end','user/message','assistant/message','compaction/start','compaction/end','compaction/summary']);
 
 // One transport per host; attached sessions share it. Desktop Agents remain
 // owned by DSH, including while this gateway disconnects or shuts down.
@@ -36,7 +37,9 @@ export class DshDesktopBridge {
   private publish(event:any){
     if(event.type==='user.message'&&event.requestId){
       const receipt=this.uploads.get(event.requestId)||this.store.recentEventsForThread(event.threadId).find(row=>row.type==='user.message'&&row.requestId===event.requestId&&(row.images?.length||row.files?.length));
-      if(receipt?.type==='user.message')event={...event,text:receipt.text,images:receipt.images,files:receipt.files};
+      // The receipt carries the same pictures as gateway uploads; the native
+      // history-image attachments would render each one a second time.
+      if(receipt?.type==='user.message')event={...event,text:receipt.text,images:receipt.images,files:receipt.files,...(receipt.images?.length?{attachments:undefined}:{})};
     }
     this.hub.publish(event,false);
   }
@@ -55,7 +58,20 @@ export class DshDesktopBridge {
       this.hub.publish(accepted,false);
     }finally{this.uploads.delete(requestId);}
   }
-  private enqueue(link:Link,work:()=>Promise<void>|void){link.queue=link.queue.then(()=>this.links.get(link.client.endpoint.pid)===link?work():undefined).catch(error=>console.error('[dsh-bridge]',String(error.message||error)));}
+  private enqueue(link:Link,work:()=>Promise<void>|void){
+    link.queue=link.queue.then(async()=>{
+      if(this.links.get(link.client.endpoint.pid)!==link)return;
+      try{await work();}
+      catch(error){console.error('[dsh-bridge]',String(error instanceof Error?error.message:error));}
+    });
+  }
+  private projectionFailure(link:Link,state:Session,sessionId:string,error:unknown){
+    const failure=error instanceof Error?error:Error(String(error));
+    state.error=failure;state.reject(failure);
+    if(this.links.get(link.client.endpoint.pid)===link)this.publish({type:'error',threadId:this.threadId(sessionId),message:failure.message});
+    return failure;
+  }
+  get hasPendingInteractions(){return this.interactions.size>0;}
   pending(threadId:string){return [...this.interactions.values()].filter(entry=>entry.threadId===threadId).length;}
   attached(sessionId:string){return [...this.links.values()].some(link=>link.sessions.has(sessionId));}
   // A live host can steer any of its own running Agents: the plugin resolves the
@@ -188,37 +204,50 @@ export class DshDesktopBridge {
     await this.attach(link,sessionId);await this.ready(link,sessionId);
     return link.client;
   }
-  private snapshot(link:Link,data:any){
+  private async snapshot(link:Link,data:any){
     const state=link.sessions.get(data.sessionId);if(!state)return;
     state.cursor=data.cursor;
     state.revision=data.assistantStream?.revision??0;state.attempt=undefined;
     const rows=data.records.map((record:any)=>record.event);
     for(const row of rows){if(row.type==='turn/start'){state.turn=row.data.turn;state.running=true;}if(row.type==='turn/end')state.running=false;}
-    this.publish({type:'thread.history.changed',threadId:this.threadId(data.sessionId)});
-    // A reply can commit between disconnect and follow(). Restore its final
-    // text even when no new durable event will arrive on this connection.
-    const restored=projectDeepseekSessionRows([{type:'session',version:4,id:data.sessionId,cwd:'bridge',createdAt:Date.now()},...rows],'bridge','',Date.now());
-    for(const event of restored?.events??[])if(['message.delta','user.message','turn.started','turn.completed','context.compaction'].includes(event.type))this.publish({...event,threadId:this.threadId(data.sessionId),replayed:true});
-    const attempt=data.assistantStream?.activeAttempt;
-    if(attempt){
-      state.turn=attempt.turn;state.step=attempt.step;state.running=true;
-      state.attempt={id:attempt.attemptId,index:attempt.nextIndex};
-      const text=attempt.stream.map((part:any)=>part.type==='text-chunks'?part.texts.join(''):part.type==='chunk'&&part.chunk?.type==='text-delta'?part.chunk.text:'').join('');
-      this.publish({type:'message.delta',threadId:this.threadId(data.sessionId),turnId:`deepseek-turn:${data.sessionId}:${state.turn}`,itemId:deepseekAssistantItemId(data.sessionId,state.turn,state.step),text,textSnapshot:true});
+    try{
+      // A reply can commit between disconnect and follow(). Restore its final
+      // text even when no new durable event will arrive on this connection.
+      // Tool rows are not replayed by the snapshot; keep the projection input
+      // bounded to the rows that can produce restored events.
+      const projected=rows.filter((row:any)=>BRIDGE_SNAPSHOT_EVENT_TYPES.has(row?.type));
+      const restored=await projectDeepseekSessionRows([{type:'session',version:4,id:data.sessionId,cwd:'bridge',createdAt:Date.now()},...projected],'bridge','',Date.now());
+      if(this.links.get(link.client.endpoint.pid)!==link||link.sessions.get(data.sessionId)!==state)return;
+      this.publish({type:'thread.history.changed',threadId:this.threadId(data.sessionId)});
+      for(const event of restored?.events??[])if(['message.delta','user.message','turn.started','turn.completed','context.compaction'].includes(event.type))this.publish({...event,threadId:this.threadId(data.sessionId),replayed:true});
+      const attempt=data.assistantStream?.activeAttempt;
+      if(attempt){
+        state.turn=attempt.turn;state.step=attempt.step;state.running=true;
+        state.attempt={id:attempt.attemptId,index:attempt.nextIndex};
+        const text=attempt.stream.map((part:any)=>part.type==='text-chunks'?part.texts.join(''):part.type==='chunk'&&part.chunk?.type==='text-delta'?part.chunk.text:'').join('');
+        this.publish({type:'message.delta',threadId:this.threadId(data.sessionId),turnId:`deepseek-turn:${data.sessionId}:${state.turn}`,itemId:deepseekAssistantItemId(data.sessionId,state.turn,state.step),text,textSnapshot:true});
+      }
+      state.resolve();
+    }catch(error){
+      throw this.projectionFailure(link,state,data.sessionId,error);
     }
-    state.resolve();
   }
-  private durable(link:Link,data:any){
+  private async durable(link:Link,data:any){
     const state=link.sessions.get(data.sessionId),row=data.event;if(!state||row.seq<=state.cursor)return;
     state.cursor=row.seq;
     if(row.type==='turn/start'){state.turn=row.data.turn;state.running=true;}
     if(row.type==='turn/end')state.running=false;
     const seed={type:'session',version:4,id:data.sessionId,cwd:'bridge',createdAt:row.time};
     const turn={type:'turn/start',seq:-1,time:row.time,data:{turn:Number.isInteger(row.data?.turn)?row.data.turn:state.turn}};
-    const parsed=projectDeepseekSessionRows([seed,turn,row],'bridge','',row.time);
-    for(const event of parsed?.events.slice(1)??[])this.publish({...event,threadId:this.threadId(data.sessionId)});
-    if(row.type==='assistant/message'||row.type==='turn/end'||row.type==='model/selection'||row.type==='compaction/start'||row.type==='compaction/end')this.publish({type:'usage.updated',threadId:this.threadId(data.sessionId)});
-    if(['session/title','model/selection','request/header','goal/change'].includes(row.type))this.publish({type:'thread.history.changed',threadId:this.threadId(data.sessionId)});
+    try{
+      const parsed=await projectDeepseekSessionRows([seed,turn,row],'bridge','',row.time);
+      if(this.links.get(link.client.endpoint.pid)!==link||link.sessions.get(data.sessionId)!==state)return;
+      for(const event of parsed?.events.slice(1)??[])this.publish({...event,threadId:this.threadId(data.sessionId)});
+      if(row.type==='assistant/message'||row.type==='turn/end'||row.type==='model/selection'||row.type==='compaction/start'||row.type==='compaction/end')this.publish({type:'usage.updated',threadId:this.threadId(data.sessionId)});
+      if(['session/title','model/selection','request/header','goal/change'].includes(row.type))this.publish({type:'thread.history.changed',threadId:this.threadId(data.sessionId)});
+    }catch(error){
+      throw this.projectionFailure(link,state,data.sessionId,error);
+    }
   }
   private stream(link:Link,data:any){
     const state=link.sessions.get(data.sessionId),frame=data.frame;if(!state)return;

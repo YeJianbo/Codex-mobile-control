@@ -7,6 +7,7 @@ import {Transform, type Readable} from 'node:stream';
 import type {FastifyInstance} from 'fastify';
 import {appHome} from './paths.js';
 import type {UploadStorage} from './uploadStorage.js';
+import { replyDirectReadPermit } from "../routes/auth.js";
 
 export type FileAttachment={id:string;name:string;mime:string;size:number};
 const maxSize=100*1024*1024;
@@ -53,6 +54,21 @@ export async function uploadedFileFromPath(attachmentPath:string):Promise<FileAt
     return {id:file.id,name:file.name,mime:file.mime,size:file.size};
   }catch{return undefined;}
 }
+async function rejectUploadLink(target:string,directory:boolean,message:string){
+  const stat=await fsp.lstat(target).catch(()=>null);
+  if(!stat)return;
+  if(stat.isSymbolicLink()||(directory?!stat.isDirectory():!stat.isFile()))throw new Error(message);
+}
+async function assertReadableFileUpload(id:string){
+  const message="无效的文件附件";
+  if(!/^[0-9a-f-]{36}$/.test(id))throw new Error(message);
+  const uploads=path.join(appHome(),"uploads");
+  await rejectUploadLink(uploads,true,message);
+  const files=path.join(uploads,"files");await rejectUploadLink(files,true,message);
+  const folder=path.join(files,id);await rejectUploadLink(folder,true,message);
+  await rejectUploadLink(path.join(folder,"content"),false,message);
+  await rejectUploadLink(path.join(folder,"meta.json"),false,message);
+}
 // History readers trim leading/trailing whitespace, including the separator of
 // a file-only prompt. Match the full generated payload before hiding any text.
 export function matchesFilePrompt(historical:string,text:string,files:FileAttachment[]=[]):boolean {
@@ -74,12 +90,15 @@ export function registerFileUploads(app:FastifyInstance,storage?:UploadStorage){
       await pipeline(request.body as Readable,new Transform({transform(chunk:Buffer,_encoding,callback){size+=chunk.length;callback(size>maxSize?new Error('文件不能超过 100 MB'):null,chunk);}}),fs.createWriteStream(path.join(folder,'content'),{flags:'wx'}));
       if(!size)throw new Error('文件不能为空');
       const result={id,name,mime,size};await fsp.writeFile(path.join(folder,'meta.json'),JSON.stringify(result));
-      storage?.pin(request.headers['x-upload-owner'],{kind:'file',id});
+      await storage?.pin(request.headers['x-upload-owner'],{kind:'file',id});
       return reply.code(201).send(result);
     }catch(error){await fsp.rm(folder,{recursive:true,force:true});throw error;}
   });
   app.get('/api/uploads/files/:id',async(request,reply)=>{
-    const file=(await resolveFiles([{id:(request.params as {id:string}).id,name:'',mime:'',size:0}]))[0];
+    if(replyDirectReadPermit(request,reply))return;
+    const id=(request.params as {id:string}).id;
+    await assertReadableFileUpload(id);
+    const file=(await resolveFiles([{id,name:'',mime:'',size:0}]))[0];
     const range=String(request.headers.range||'');let start=0,end=file.size-1,status=200;
     if(range){const match=/^bytes=(\d*)-(\d*)$/.exec(range);if(!match)return reply.code(416).header('Content-Range',`bytes */${file.size}`).send();
       if(match[1])start=Number(match[1]);else start=Math.max(0,file.size-Number(match[2]));

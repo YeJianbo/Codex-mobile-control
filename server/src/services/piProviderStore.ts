@@ -32,6 +32,20 @@ export interface PiProviderInput{
   /** A literal key to store, or undefined to leave the existing credential alone. */
   apiKey?:string;
   /**
+   * Where Pi resolves this provider's credential.
+   *
+   * 'api-key' (default) writes `apiKey` into models.json: a literal, or a
+   * `$ENV_VAR` reference to the gateway credential store.
+   *
+   * 'credential-store' writes no apiKey at all, which is what an official
+   * OAuth authorization needs: Pi then takes the credential from its own
+   * auth.json (where `pi` stores Sign in with ChatGPT tokens and refresh
+   * rotates them). Writing a placeholder key here would make the console ask
+   * for an API key the user does not have and would shadow nothing — Pi's
+   * stored credential still wins — but it would misreport the auth method.
+   */
+  authMode?:PiProviderAuthMode;
+  /**
    * OpenAI/Anthropic wire quirks. Many OpenAI-compatible endpoints need these:
    * a DeepSeek-style endpoint rejects the developer role and expects
    * max_tokens instead of max_completion_tokens, and returns an empty reply
@@ -41,11 +55,15 @@ export interface PiProviderInput{
   models:PiModelInput[];
 }
 
+export type PiProviderAuthMode='api-key'|'credential-store';
+
 export interface PiProviderView{
   id:string;
   name:string;
   baseUrl:string;
   api:string;
+  /** 'credential-store' means models.json carries no key and Pi uses auth.json. */
+  authMode:PiProviderAuthMode;
   /** True when the config references an environment variable instead of a literal. */
   usesCredential:boolean;
   /** The variable name, when the provider references one. */
@@ -66,6 +84,17 @@ export function piConfigStamp(){
   const file=configFile();
   try{const stat=statSync(file);return `${file}:${stat.mtimeMs}:${stat.size}`;}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return file+':missing';throw error;}
+}
+// Thinking defaults also come from the global and project Pi settings.
+// Keep this separate from the RPC pool key: editing a UI preference must
+// not evict the executor of a running turn.
+export function piPickerStamp(){
+  const stamps=[piConfigStamp()];
+  for(const file of [path.join(piHome(),'settings.json'),path.resolve('.pi','settings.json')]){
+    const s=statSync(file,{throwIfNoEntry:false});
+    stamps.push(s?`${file}:${s.mtimeMs}:${s.size}`:'-');
+  }
+  return stamps.join('|');
 }
 
 // Provider ids become part of a model string (pi::<provider>/<model>) and a
@@ -152,23 +181,41 @@ function toProviderEntry(input:PiProviderInput,previous:any,id:string){
   // thinking-level map when saving an existing model from either client.
   const models=(input.models??[]).map(model=>normalizeModel({...previous?.models?.find((entry:PiModelInput)=>entry.id===model.id),...model}));
   if(!models.length)throw Error('至少需要一个模型');
-  const apiKey=typeof input.apiKey==='string'&&input.apiKey.trim()
-    ? input.apiKey.trim()
-    : previous?.apiKey??`$${credentialVar(id)}`;
+  const authMode=providerAuthMode(input,previous);
+  // 'credential-store' must REMOVE the key rather than merely not rewrite it:
+  // a provider id that was saved earlier with a key would otherwise keep
+  // reporting "API key" after the user switched it to OAuth.
+  const apiKey=authMode==='credential-store'
+    ? undefined
+    : typeof input.apiKey==='string'&&input.apiKey.trim()
+      ? input.apiKey.trim()
+      : previous?.apiKey??`$${credentialVar(id)}`;
   const compat=input.compat&&typeof input.compat==='object'&&Object.keys(input.compat).length
     ? input.compat
     // A new provider on a known non-standard endpoint gets its required wire
     // quirks automatically; otherwise it would save fine and then answer nothing.
     : previous?.compat??piCompatPreset(baseUrl)?.compat;
+  const {apiKey:_previousKey,...preserved}=previous??{};
   return {
-    ...(previous??{}),
+    ...preserved,
     ...(String(input.name??'').trim()?{name:String(input.name).trim()}:{}),
     baseUrl,
     api,
-    apiKey,
+    ...(apiKey?{apiKey}:{}),
     ...(compat?{compat}:{}),
     models,
   };
+}
+
+// An unspecified authMode keeps whatever the stored entry already was, so a
+// client that only edits models cannot silently drop a literal key — and a
+// client that supplies a key is switching to an API key, not asking for its
+// key to be discarded.
+function providerAuthMode(input:PiProviderInput,previous:any):PiProviderAuthMode{
+  if(input.authMode==='api-key'||input.authMode==='credential-store')return input.authMode;
+  if(typeof input.apiKey==='string'&&input.apiKey.trim())return 'api-key';
+  if(previous&&!(typeof previous.apiKey==='string'&&previous.apiKey))return 'credential-store';
+  return 'api-key';
 }
 
 export function piProviderStore(){
@@ -183,6 +230,7 @@ export function piProviderStore(){
           name:String(provider?.name??id),
           baseUrl:String(provider?.baseUrl??''),
           api:String(provider?.api??''),
+          authMode:apiKey?'api-key':'credential-store',
           usesCredential:Boolean(ref),
           ...(ref?{credentialRef:ref}:{}),
           ...(provider?.compat&&typeof provider.compat==='object'?{compat:provider.compat}:{}),

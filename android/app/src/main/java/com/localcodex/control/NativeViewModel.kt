@@ -3,6 +3,8 @@ package com.localcodex.control
 import android.app.Application
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.setValue
@@ -25,6 +27,30 @@ internal fun nativeUploadProgress(size:Int,startIndex:Int,completed:Int):NativeU
     val next=(startIndex+completed).coerceAtMost(size)
     return NativeUploadResume(next,next-startIndex)
 }
+internal data class NativePreparedDetailKey(val threadId:String,val entryKey:String,val type:String,val title:String,val fingerprint:Int)
+internal fun nativePreparedDetailKey(threadId:String,entry:NativeActivityItem):NativePreparedDetailKey =
+    NativePreparedDetailKey(threadId,entry.key,entry.type,entry.title,entry.sourceEvents.hashCode())
+/**
+ * Prepared activity bodies are a pure function of their source events, but a
+ * lazy row loses its local prepared state when it leaves the viewport and
+ * used to re-render empty and then pop to full height on return. Caching the
+ * prepared result here lets the row start from the finished body instead.
+ */
+internal class NativePreparedDetailCache(private val limit:Int=256){
+    init{require(limit>0){"limit must be positive"}}
+    private val entries=java.util.concurrent.ConcurrentHashMap<NativePreparedDetailKey,NativePreparedActivityDetail>()
+    fun get(key:NativePreparedDetailKey):NativePreparedActivityDetail?=entries[key]
+    fun put(key:NativePreparedDetailKey,value:NativePreparedActivityDetail){
+        if(entries.size>=limit)entries.clear()
+        entries[key]=value
+    }
+    fun prepare(key:NativePreparedDetailKey,produce:()->NativePreparedActivityDetail):NativePreparedActivityDetail{
+        entries[key]?.let{return it}
+        val prepared=produce()
+        entries.putIfAbsent(key,prepared)
+        return entries[key]?:prepared
+    }
+}
 class NativeViewModel(application:Application):AndroidViewModel(application) {
     /** Coordinator generation this instance acquired; guards releaseForeground
      * against a recreated ViewModel wiping the new owner's foreground claim. */
@@ -33,6 +59,9 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         check(state.connected){"连接电脑后使用侧聊"}
         checkNotNull(client){"尚未连接电脑"}.also{it.uploadOwner=store.uploadOwner()}
     }
+    // ViewModel-level single-flight gate: a configuration change must not reset
+    // the guard and let a second POST /api/desktop/session take the second slot.
+    internal val desktopSessionGate=Mutex()
     internal var threadToolBusy by mutableStateOf(false);private set
     internal var threadToolError by mutableStateOf("");private set
     fun dismissThreadToolError(){threadToolError=""}
@@ -47,7 +76,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         viewModelScope.launch{
             var ok=false
             try{
-                val result=api.nativeJsonAsync("POST","/api/threads/$source/fork",JSONObject().put("ephemeral",false).put("lastTurnId",lastTurnId))
+                val result=api.nativeJsonAsync("POST","/api/threads/${Uri.encode(source)}/fork",JSONObject().put("ephemeral",false).put("lastTurnId",lastTurnId))
                 if(epoch==generation&&client===api&&chosen==selection)openThread(result.getJSONObject("thread").toThreadRecord())
                 ok=true
             }catch(e:CancellationException){throw e}catch(e:Exception){threadToolError=e.message.orEmpty()}
@@ -148,6 +177,13 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             catch(e:Exception){if(epoch==generation&&api===client&&parentId==subagentHistory.parentId)subagentHistory=subagentHistory.copy(loading=false,error="加载子代理历史失败：${nativeError(e)}")}
         }
     }
+    private fun consoleError(e:Exception)=when((e as? LocalConsoleRequestException)?.status){404->"电脑网关需要更新，请运行“更新电脑网关”后重试。";401->"连接鉴权已失效，请重新连接或配对电脑。";else->nativeError(e)}
+    private fun localConsoleConnection():NativeLocalConsoleConnection?{
+        val api=client?:return null
+        if(!state.connected)return null
+        val epoch=generation
+        return NativeLocalConsoleConnection(api){client===api&&generation==epoch}
+    }
     private fun managementConnection():NativeManagementConnection?{
         val api=client?:return null
         if(!state.connected)return null
@@ -160,6 +196,16 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     fun loadAgentHealth(force:Boolean=false):Job?=agentHealthController.load(force)
     fun checkAgentUpdates():Job?=agentHealthController.checkUpdates()
     private val networkController=NativeNetworkController(viewModelScope,::managementConnection,::nativeError){refreshBackends(force=true)}
+    private val localConsole=NativeLocalConsoleController(
+        viewModelScope,
+        state={state},
+        write={transform->state=transform(state)},
+        connection=::localConsoleConnection,
+        selection={selection},
+        modelRevision={modelRevision},
+        errorText=::consoleError,
+        refreshCatalog={defaultModel->refreshModelCatalog(force=true,defaultModel=defaultModel)},
+    )
     internal val networkState:NativeNetworkState get()=networkController.state
     private fun resetNetwork()=networkController.reset()
     fun loadNetwork(provider:String=networkState.provider)=networkController.load(provider)
@@ -173,12 +219,20 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     internal var uploadStorageState by mutableStateOf(NativeUploadStorageState());private set
     private val uploadDraftMutex=Mutex()
     private var uploadDraftJob:Job?=null
-    private fun uploadDraftBody():JSONObject {
+    private suspend fun uploadDraftBody():JSONObject {
+        // Capture the main-confined inputs first; scanning and parsing every
+        // persisted attachment draft (uploadDraftRefs) and assembling the
+        // JSON body then run off the main thread. Callers already run this
+        // under uploadDraftMutex inside a coroutine.
+        val address=state.address;val fingerprint=state.certificateSha256;val owner=store.uploadOwner()
         val records=(failedSends.values.toList()+listOfNotNull(pending)).filter(::sameComputer)
-        val refs=store.uploadDraftRefs(state.address,state.certificateSha256)+sideChat.uploadDraftRefs()+
+        val liveRefs=sideChat.uploadDraftRefs()+
             (state.images+state.messageEditImages+records.flatMap{it.images}).map{JSONObject().put("kind","image").put("id",it.id)}+
             (state.uploads+state.messageEditUploads+records.flatMap{it.uploads}).map{JSONObject().put("kind","file").put("id",it.id)}
-        return JSONObject().put("owner",store.uploadOwner()).put("items",org.json.JSONArray(refs.distinctBy{it.toString()}))
+        return withContext(Dispatchers.Default){
+            val refs=store.uploadDraftRefs(address,fingerprint)+liveRefs
+            JSONObject().put("owner",owner).put("items",org.json.JSONArray(refs.distinctBy{it.toString()}))
+        }
     }
     private fun scheduleUploadDraftSync(){
         if(!state.connected||state.uploading)return
@@ -316,6 +370,11 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         while(timelineDisclosures.size>2000)timelineDisclosures.remove(timelineDisclosures.keys.first())
         return value
     }
+    private val preparedDetailCache=NativePreparedDetailCache()
+    internal fun cachedPreparedActivityDetail(threadId:String,entry:NativeActivityItem):NativePreparedActivityDetail? =
+        preparedDetailCache.get(nativePreparedDetailKey(threadId,entry))
+    internal fun preparedActivityDetail(threadId:String,entry:NativeActivityItem):NativePreparedActivityDetail =
+        preparedDetailCache.prepare(nativePreparedDetailKey(threadId,entry)){prepareNativeActivityDetail(entry)}
     internal fun timelineTurnDisclosure(threadId:String,turnKey:String,childKeys:List<String>):androidx.compose.runtime.MutableState<Boolean>{
         val key=Triple(threadId,"turn",turnKey)
         val existing=timelineDisclosures[key]
@@ -402,27 +461,22 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private var connectionRetry:(()->Unit)?=null
     private var polling:Job?=null
     private val pollingWake=Channel<Unit>(Channel.CONFLATED)
-    private var localRouteProbe:Job?=null
     private var foregroundSocketCheck:Job?=null
     private var preferLocalReconnect=false
-    private var nextLocalRouteProbeAt=0L
-    private var localRouteProbeFailures=0
     internal var uiForeground by mutableStateOf(true)
+        private set
+    internal var threadWorkflowRevision by mutableIntStateOf(0)
         private set
     private val reconnectWake=Channel<Unit>(Channel.CONFLATED)
     private val networkMonitor=NativeNetworkMonitor(application){networkChanged()}
     internal fun networkChanged(){
         foregroundSocketCheck?.cancel()
-        localRouteProbe?.cancel()
-        nextLocalRouteProbeAt=0L
-        localRouteProbeFailures=0
         val previousClient=client
         viewModelScope.launch{previousClient?.discardIdleConnections()}
         if(state.connected){
-            // 网络切换后先探测当前 socket 是否仍可达，健康则不断开；同时立即重探更优路由。
+            // Keep a healthy stream until it fails or the user switches routes.
             if("foreground-websocket-probe" in state.capabilities){
                 verifyActiveConnection(recentTrafficWindowMs=0L,failureCause="network_probe_timeout",restartCause="network_changed")
-                probeLocalRoute()
             }else requestConnectionRestart("network_changed")
         }else if(connection?.isActive==true){
             requestConnectionRestart("network_changed")
@@ -462,15 +516,50 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(readReceiptGeneration!=generation){readReceipts.clear();readReceiptGeneration=generation}
         return if(row.completedAt>0&&row.completedAt<=(readReceipts[row.id]?:0L))row.copy(unread=false) else row
     }
-    private fun listedThread(id:String)=(state.threads.asSequence()+state.unreadThreads.asSequence()+state.projectThreads.values.asSequence().flatMap{it.rows.asSequence()})
-        .filter{it.id==id}.maxWithOrNull(compareBy<ThreadRecord>{it.completedAt}.thenBy{it.unread})
+    // Same winner as maxBy(completedAt, then unread) over the three listed
+    // collections, without building a Sequence chain and comparator per call:
+    // unreadCompletion() runs from composition during streaming recompositions.
+    private fun listedThread(id:String):ThreadRecord?{
+        var best:ThreadRecord?=null
+        fun consider(row:ThreadRecord){
+            if(row.id!=id)return
+            val current=best
+            if(current==null||row.completedAt>current.completedAt||row.completedAt==current.completedAt&&row.unread&&!current.unread)best=row
+        }
+        state.threads.forEach{consider(it)}
+        state.unreadThreads.forEach{consider(it)}
+        state.projectThreads.values.forEach{page->page.rows.forEach{consider(it)}}
+        return best
+    }
     internal fun unreadCompletion(id:String)=listedThread(id)?.takeIf{it.unread}?.completedAt?:0L
     private fun applyThreadRead(id:String,readThrough:Long){
         if(readReceiptGeneration!=generation){readReceipts.clear();readReceiptGeneration=generation}
         if(readThrough<=(readReceipts[id]?:0L))return
         readReceipts[id]=maxOf(readReceipts[id]?:0L,readThrough)
-        state=state.copy(threads=state.threads.map(::knownThreadRead),unreadThreads=state.unreadThreads.map(::knownThreadRead).filter{it.unread},projectThreads=state.projectThreads.mapValues{(_,page)->page.copy(rows=page.rows.map(::knownThreadRead))})
+        // knownThreadRead only flips unread on receipt-covered rows. Rebuild
+        // only a collection holding such a row (or, for unreadThreads, a read
+        // row the filter would drop); a receipt for an unlisted thread, as in
+        // replay bursts, must not remap every sidebar row on the UI thread.
+        fun flips(row:ThreadRecord)=row.unread&&row.completedAt>0&&row.completedAt<=(readReceipts[row.id]?:0L)
+        val threadsChanged=state.threads.any{flips(it)}
+        val unreadChanged=state.unreadThreads.any{flips(it)||!it.unread}
+        val projectChanged=state.projectThreads.values.any{page->page.rows.any{flips(it)}}
+        if(threadsChanged||unreadChanged||projectChanged){
+            state=state.copy(
+                threads=if(threadsChanged)state.threads.map(::knownThreadRead) else state.threads,
+                unreadThreads=if(unreadChanged)state.unreadThreads.map(::knownThreadRead).filter{it.unread} else state.unreadThreads,
+                projectThreads=if(projectChanged)state.projectThreads.mapValues{(_,page)->if(page.rows.any{flips(it)})page.copy(rows=page.rows.map(::knownThreadRead)) else page} else state.projectThreads)
+        }
         if(state.threadFilter==NativeThreadFilter.ALL)rememberSidebar()
+    }
+    /** Apply a single-thread update to the listed rows, reusing the unchanged
+     * list/page instances instead of remapping every sidebar row. */
+    private fun mapListedThread(id:String,transform:(ThreadRecord)->ThreadRecord):Pair<List<ThreadRecord>,Map<String,NativeProjectThreads>>{
+        val threads=if(state.threads.any{it.id==id})state.threads.map{if(it.id==id)transform(it)else it} else state.threads
+        val projectThreads=if(state.projectThreads.values.any{page->page.rows.any{it.id==id}})
+            state.projectThreads.mapValues{(_,page)->if(page.rows.any{it.id==id})page.copy(rows=page.rows.map{if(it.id==id)transform(it)else it}) else page}
+            else state.projectThreads
+        return threads to projectThreads
     }
     internal fun markResultRead(id:String){
         val api=client?:return
@@ -515,36 +604,9 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                 verifyForegroundConnection()
             }
             else if(connection?.isActive==true)requestConnectionRestart("foreground_reconnect")
-            probeLocalRoute();loadFast()
-        }else localRouteProbe?.cancel()
-        if(state.connected&&visible)startPolling()
-    }
-    private fun probeLocalRoute(){
-        localRouteProbe?.cancel()
-        val active=client?:return
-        val local=state.address
-        if(state.route!=ConnectionRoute.AUTO||!uiForeground||!state.connected||local.isBlank()||state.activeAddress==local||state.activeAddress!=state.publicUrl)return
-        val epoch=generation
-        val probe=GatewayClient(local,store.token(),certificateSha256=state.certificateSha256,useDeviceCertificate=true)
-        localRouteProbe=viewModelScope.launch{
-            try{
-                while(isActive&&uiForeground&&generation==epoch&&client===active&&state.connected){
-                    val wait=nextLocalRouteProbeAt-android.os.SystemClock.elapsedRealtime()
-                    if(wait>0)delay(wait)
-                    val available=try{probe.probeHealth().let{GatewayCapabilities.compatible(it)}}
-                        catch(e:CancellationException){throw e}catch(_:Exception){false}
-                    if(available&&isActive&&uiForeground&&generation==epoch&&client===active&&state.connected){
-                        localRouteProbeFailures=0
-                        // Return through the existing socket loop; keep the conversation and caches.
-                        requestConnectionRestart("prefer_local")
-                        return@launch
-                    }
-                    localRouteProbeFailures++
-                    val backoffMs=(30_000L*(1L shl (localRouteProbeFailures-1).coerceIn(0,4))).coerceAtMost(300_000L)
-                    nextLocalRouteProbeAt=android.os.SystemClock.elapsedRealtime()+backoffMs
-                }
-            }finally{probe.discardIdleConnections()}
+            loadFast()
         }
+        if(state.connected&&visible)startPolling()
     }
     private fun startPolling(){
         // Foreground changes adjust cadence without aborting a history/sidebar read.
@@ -557,7 +619,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                 if(uiForeground&&!state.fastBusy&&android.os.SystemClock.elapsedRealtime()-lastFastReadAt>=30000)loadFast()
                 if(listJob?.isActive!=true)launch{refreshLists()}
                 if(pinJob?.isActive!=true)pinJob=launch{refreshPinOrder()}
-                refreshHistory()
+                if(uiForeground)refreshHistory()
                 if(uiForeground&&!state.usageLoading&&System.currentTimeMillis()-lastUsageRefresh>=60000)loadUsage()
                 // A wake received during this read is already satisfied by its result.
                 while(pollingWake.tryReceive().isSuccess){}
@@ -574,6 +636,8 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private var projectLimit=5
     private var sidebarRefreshPending=false
     private var sidebarFilterRevision=0
+    private var sidebarRestoreTicket=0
+    private var listRefreshCompleted=0
     private var unreadJob:Job?=null
     private var unreadRefreshPending=false
     private var unreadRevision=0
@@ -602,6 +666,20 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         return known
     }
     private fun hydratedActivities(events:List<ChatEvent>):List<ChatEvent> = hydrateNativeActivities(events,activityGroups,activityDetails)
+    // 新 groupId 的精确详情到达前，渲染层用旧版真实成员顶住已展开行（见
+    // nativeFallbackActivityGroup）。占位仍留在 state.events 里，展开组照常
+    // 请求新 groupId；这里仅把已加载的单条详情按 hydrate 的规则叠回成员，
+    // 并把占位的服务端摘要写回首条思考，保持回填前后标题一致。
+    internal fun fallbackActivityGroup(placeholder:ChatEvent):List<ChatEvent>?{
+        val members=nativeFallbackActivityGroup(activityGroups,placeholder)?:return null
+        var titled=false
+        return members.map{item->
+            val restored=activityDetails[item.threadId to item.eventId]?.takeIf{it.threadId==item.threadId}?:item
+            if(!titled&&restored.type=="reasoning.summary"&&placeholder.activitySummary.isNotBlank()){
+                titled=true;restored.copy(activitySummary=placeholder.activitySummary)
+            }else restored
+        }
+    }
     fun loadActivityGroups(events:List<ChatEvent>){events.filter{it.activityGroupId.isNotBlank()}.forEach{loadActivity(it.threadId,it.activityGroupId)}}
     fun loadActivityDetails(threadId:String,eventIds:List<String>,retry:Boolean=true){val api=client?:return;eventIds.filter{it.isNotBlank()&&!activityDetails.containsKey(threadId to it)&&Triple(api,threadId,it) !in activityDetailPending&&(retry||it !in state.activityErrors)}.distinct().chunked(100).forEach{loadActivity(threadId,eventIds=it)}}
     private fun loadActivity(threadId:String,groupId:String="",eventIds:List<String> = emptyList()){
@@ -622,7 +700,22 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                     while(activityDetails.size>1000)activityDetails.remove(activityDetails.keys.first())
                     val received=events.map{it.eventId}.toSet()
                     val missing=eventIds.filter{it !in received}.associateWith{"此记录的详情暂不可用"}
-                    state=state.copy(events=preserveNativeEventKeys(state.events,hydratedActivities(state.events)),activityLoading=state.activityLoading-key,activityErrors=state.activityErrors+missing)
+                    // Events keep streaming while the fetch is in flight, so
+                    // the snapshot to hydrate can change under us. Rebase on
+                    // the latest rows and recompute on Default (bounded, like
+                    // the history merge) instead of hydrating on the main
+                    // thread whenever the stream moved during the await.
+                    var captured=state.events;var prepared:List<ChatEvent>?=null;var attempts=0
+                    while(true){
+                        val snapshot=captured;val groups=activityGroups.toMap();val details=activityDetails.toMap()
+                        val hydrated=withContext(Dispatchers.Default){preserveNativeEventKeys(snapshot,hydrateNativeActivities(snapshot,groups,details))}
+                        if(!current())break
+                        val latest=state.events
+                        if(latest===snapshot){prepared=hydrated;break}
+                        if(attempts++>=2){prepared=preserveNativeEventKeys(latest,hydratedActivities(latest));break}
+                        captured=latest
+                    }
+                    if(current())prepared?.let{hydrated->state=state.copy(events=hydrated,activityLoading=state.activityLoading-key,activityErrors=state.activityErrors+missing)}
                 }
             }catch(e:CancellationException){throw e}catch(e:Exception){if(current()){val message=nativeError(e);state=state.copy(activityErrors=state.activityErrors+eventIds.associateWith{message}+(key to message))}}
             finally{
@@ -638,24 +731,39 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private class HistoryRead(val api:GatewayClient,val generation:Int,val selection:Int){
         var pending=false
         var forced=false
+        // An older-page request coalesced into this read: loadingOlderHistory
+        // must stay set until the follow-up reload with the larger window lands,
+        // or the UI restores its anchor against the pre-page rows and drops it.
+        var olderPending=false
     }
     private var historyRead:HistoryRead?=null
     private val historyRetryAfter=mutableMapOf<String,Long>()
     private var listJob:Job?=null
     private var pinJob:Job?=null
     private var lastPinOrder:List<String>?=null
+    private var sendTicket=0L
     private var pending:NativePending?=null
     private var submissionWatch:Job?=null
     private var submissionRetry:Job?=null
     private val failedSends=linkedMapOf<String,NativePending>()
     private fun sameComputer(p:NativePending)=p.address.trimEnd('/')==state.address.trimEnd('/')&&p.certificateSha256?.lowercase()==state.certificateSha256.lowercase()
-    private fun persistSend(p:NativePending){
+    private fun persistedSendValue(p:NativePending):String{
         val value=JSONObject().put("id",p.id).put("threadId",p.threadId).put("text",p.text).put("plan",p.plan).put("restoreDraft",p.restoreDraft)
             .put("address",p.address).put("certificateSha256",p.certificateSha256?:JSONObject.NULL).put("draftKey",p.draftKey).put("projectId",p.projectId).put("model",p.model).put("effort",p.effort).put("permission",p.permission)
             .put("mode",p.mode).put("fast",p.fast?:JSONObject.NULL).put("submittedAt",p.submittedAt).put("uncertain",p.uncertain).put("failure",p.failure).put("wireCommand",p.wireCommand).put("goal",p.goal)
             .put("images",org.json.JSONArray(p.images.map{JSONObject().put("id",it.id).put("name",it.name)}))
             .put("uploads",org.json.JSONArray(p.uploads.map{JSONObject().put("id",it.id).put("name",it.name).put("mime",it.mime).put("size",it.size)}))
-        check(prefs.edit().putString("send:${p.id}",value.toString()).commit()){"无法保存待发送消息，请稍后重试"}
+        return value.toString()
+    }
+    private suspend fun persistSend(p:NativePending){
+        val value=persistedSendValue(p)
+        val saved=withContext(Dispatchers.IO){prefs.edit().putString("send:${p.id}",value).commit()}
+        check(saved){"无法保存待发送消息，请稍后重试"}
+    }
+    private fun persistSendAsync(p:NativePending,onFailure:(Exception)->Unit={}){
+        viewModelScope.launch{
+            try{persistSend(p)}catch(e:CancellationException){throw e}catch(e:Exception){onFailure(e)}
+        }
     }
     private fun forgetSend(id:String){
         failedSends.remove(id);prefs.edit().remove("send:$id").remove("sendNoticeDismissed:$id").apply()
@@ -752,20 +860,37 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(p.goal&&sameComputer(p))viewModelScope.launch{refreshLists(true)}
         forgetSend(id);state=state.copy(submissionNotice="",submissionNoticeRequestId="")
     }
-    private fun watchSubmission(p:NativePending){
+    private fun watchSubmission(p:NativePending,editRejection:String?=null){
         submissionWatch?.cancel();val api=client?:return;val epoch=generation
         submissionWatch=viewModelScope.launch{
-            delay(8000)
+            val startedAt=android.os.SystemClock.elapsedRealtime()
+            if(editRejection==null)delay(1500)
+            if(epoch!=generation||client!==api||pending?.id!=p.id) return@launch
+            try{
+                val receipt=withTimeoutOrNull(6000L){api.nativeJsonAsync("GET","/api/threads/${Uri.encode(pending?.threadId?.ifBlank{"_new"}?:"_new")}/submission?requestId=${Uri.encode(p.id)}")}
+                if(epoch!=generation||client!==api||pending?.id!=p.id)return@launch
+                val value=receipt?.getJSONObject("submission")
+                when(value?.optString("state")){
+                    "accepted"->{confirmSend(p.id,value.optString("threadId"),receipt.optString("status"));refreshHistory(changed=true);return@launch}
+                    "failed"->{recoverPending(value.optString("error").ifBlank{"发送失败"},false,restoreEdit=!value.optBoolean("replacementApplied"));return@launch}
+                    "uncertain"->if(editRejection!=null){recoverPending(value.optString("error").ifBlank{editRejection});return@launch}
+                    "unknown"->if(editRejection!=null){recoverPending(editRejection,false,restoreEdit=true);return@launch}
+                }
+            }catch(e:CancellationException){throw e}catch(e:Exception){
+                if(epoch!=generation||client!==api||pending?.id!=p.id)return@launch
+            }
+            val remaining=8000-(android.os.SystemClock.elapsedRealtime()-startedAt)
+            if(remaining>0)delay(remaining)
             val deadline=System.currentTimeMillis()+90000
             while(pending?.id==p.id&&epoch==generation){
                 state=state.copy(sendingStage="正在确认电脑是否收到消息…")
                 try{
-                    val receipt=withContext(Dispatchers.IO){api.nativeJsonAsync("GET","/api/threads/${pending?.threadId?.ifBlank{"_new"}?:"_new"}/submission?requestId=${p.id}")}
+                    val receipt=withContext(Dispatchers.IO){api.nativeJsonAsync("GET","/api/threads/${Uri.encode(pending?.threadId?.ifBlank{"_new"}?:"_new")}/submission?requestId=${Uri.encode(p.id)}")}
                     if(epoch!=generation||client!==api||pending?.id!=p.id)return@launch
                     val value=receipt.getJSONObject("submission")
                     when(value.optString("state")){
                         "accepted"->{confirmSend(p.id,value.optString("threadId"),receipt.optString("status"));refreshHistory(changed=true);return@launch}
-                        "failed"->{recoverPending(value.optString("error").ifBlank{"发送失败"},false);return@launch}
+                        "failed"->{recoverPending(value.optString("error").ifBlank{"发送失败"},false,restoreEdit=!value.optBoolean("replacementApplied"));return@launch}
                         "unknown","uncertain"->{recoverPending(value.optString("error").ifBlank{"发送状态尚未确认，内容已保留，可重试确认"});return@launch}
                     }
                 }catch(e:CancellationException){throw e}catch(e:Exception){recoverPending("发送确认失败：${nativeError(e)}。内容已保留");return@launch}
@@ -798,12 +923,12 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             var reuseId=current.uncertain
             if(current.uncertain||state.harness=="codex"||"harness-durable-submissions" in state.capabilities){
                 try{
-                    val receipt=withContext(Dispatchers.IO){api.nativeJsonAsync("GET","/api/threads/${current.threadId.ifBlank{"_new"}}/submission?requestId=$id")}
+                    val receipt=withContext(Dispatchers.IO){api.nativeJsonAsync("GET","/api/threads/${Uri.encode(current.threadId.ifBlank{"_new"})}/submission?requestId=${Uri.encode(id)}")}
                     if(epoch!=generation||chosen!=selection||pending?.id!=id)return@launch
                     val value=receipt.getJSONObject("submission")
                     when(value.optString("state")){
                         "accepted"->{confirmSend(id,value.optString("threadId"),receipt.optString("status"));refreshHistory(changed=true);return@launch}
-                        "processing"->{failedSends.remove(id);persistSend(current);state=state.copy(recoveryVersion=state.recoveryVersion+1);watchSubmission(current);return@launch}
+                        "processing"->{persistSend(current);failedSends.remove(id);state=state.copy(recoveryVersion=state.recoveryVersion+1);watchSubmission(current);return@launch}
                         "failed"->{previous=current.copy(uncertain=false);reuseId=value.optBoolean("retryAllowed")}
                         "uncertain"->{recoverPending(value.optString("error").ifBlank{"上次提交结果未知，请先查看会话，系统不会重发"});return@launch}
                     }
@@ -816,9 +941,16 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             if(current.restoreDraft&&state.draft==current.text&&(current.goal||state.images==current.images&&state.uploads==current.uploads)){state=state.copy(draft="",images=if(current.goal)state.images else emptyList(),uploads=if(current.goal)state.uploads else emptyList());store.saveChatDraft(attachmentScope(),"")}
             state=state.copy(sendingStage="",error="")
             if(!api.sendSocketMessage(JSONObject(next.wireCommand)))recoverPending("连接已断开，消息尚未确认") else watchSubmission(next)
+        }catch(e:CancellationException){throw e}
+        catch(e:Exception){
+            if(epoch==generation&&chosen==selection&&pending?.id==id){
+                pending=null
+                state=state.copy(sending=false,sendingStage="",error=nativeError(e).ifBlank{"消息未能保存，请重试"})
+            }
         }finally{if(submissionRetry===currentCoroutineContext()[Job])submissionRetry=null}}
         submissionRetry=retryJob;retryJob.start()
     }
+    internal var sendScrollRequest by mutableIntStateOf(0);private set
     private val outgoingKeys=mutableMapOf<Pair<String,String>,String>()
     internal fun outgoingKey(event:ChatEvent)=outgoingKeys[event.threadId to event.eventId]
     internal fun pendingMessage():ChatEvent?=pending?.takeIf{it.selection==selection&&!it.goal&&
@@ -829,13 +961,6 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private var generation=0
     private var desktopRunningTasks by mutableStateOf<Triple<Int,Int,Int>?>(null)
     internal fun desktopRunningTaskCount():Int?=desktopRunningTasks?.takeIf{state.connected&&it.first==generation&&it.second==selection}?.third
-    private var consoleInfoJob:Job?=null
-    private var consoleStatisticsJob:Job?=null
-    private var consoleActionJob:Job?=null
-    private var consoleInfoTicket=0
-    private var consoleStatisticsTicket=0
-    private var consoleStatisticsRequest:String?=null
-    private val consoleStatisticsCache=linkedMapOf<String,ConsoleStatistics>()
     private var hydration:MutableList<ChatEvent>?=null
     private var searchJob:Job?=null
     private var searchTicket=0
@@ -846,7 +971,9 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private val conversations=NativeConversationCache()
     private fun conversationKey(id:String,harness:String=state.harness)=state.address+"|"+harness+"|"+id
     private fun threadHarness(id:String):String=state.threads.find{it.id==id}?.let(::nativeThreadAgent)?:if(state.threadId==id)state.harness else nativeThreadAgent(id)
-    internal fun readingPositionKey(id:String)=conversationKey(id,threadHarness(id))
+    // Address-free on purpose: LAN/public route switches reconnect to the same
+    // gateway, and losing the saved anchor there reads as a jump to the top.
+    internal fun readingPositionKey(id:String)=threadHarness(id)+"|"+id
     private fun rememberConversation(){if(state.threadId.isNotBlank()&&state.events.isNotEmpty())conversations.put(conversationKey(state.threadId),NativeConversationSnapshot(state.events.toList(),historyTurns,state.hasMoreHistory,state.actualModel))}
     private var usageTicket=0
     private var lastUsageRefresh=0L
@@ -860,8 +987,9 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         recoveryQuery?.cancel();recoveryQuery=null
         submissionRetry?.cancel();submissionRetry=null
         backendStatusTicket++;modelCatalogJob?.cancel();modelCatalogJob=null
-        resetUsageRefresh()
-        state=state.copy(fastBusy=client?.let{fastWrites[it to state.threadId]?.isActive}==true,remoteApprovalBusy=false,capacityRetryBusy=false,backendStatusLoading=false)
+        cancelAgyStartup();resetUsageRefresh()
+        huddleJob?.cancel();huddleJob=null;huddleMembers=emptyList();huddleRevision=-1L;huddleLoadedAt=0L
+        state=state.copy(fastBusy=client?.let{fastWrites[it to state.threadId]?.isActive}==true,remoteApprovalBusy=false,capacityRetryBusy=false,backendStatusLoading=false,agyDesktopStarting=false)
     }
     private fun clearConversationModelServiceNotice(){if(state.modelServiceNotice?.quotaSnapshot!=true)clearModelServiceNotice()}
     private var stopRequestId:String?=null
@@ -899,7 +1027,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(models.isEmpty()&&state.harness in pending)return
         // Same channel rule for existing threads: a catalog refresh never offers
         // the other AGY channel on an open conversation.
-        val candidates=models.filter{it.available&&nativeModelBelongsToHarness(it,state.harness)}
+        val candidates=models.filter{it.available&&nativeModelBelongsToHarness(it,state.harness,if(state.threadId.isBlank())"" else state.model)}
         val model=if(state.harness=="opencode"&&state.harness !in pending)nativeOpenCodeSelection(models,state.model.takeIf{it.startsWith("opencode::")}?:prefs.getString("model:opencode","").orEmpty(),state.models)
             else candidates.firstOrNull{it.id==state.model}?:candidates.firstOrNull{it.id==prefs.getString("model:${state.harness}",prefs.getString("model",""))}?:candidates.firstOrNull{it.id.endsWith("::default")}?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull()
         val keepSelection=model==null&&(state.harness in pending||state.harness=="agy-desktop")
@@ -947,7 +1075,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             val models=nativeModelCatalogOrDefaults(cached).map{if(it.harness=="opencode")it.copy(available=false,unavailableReason="正在确认 OpenCode 模型，请刷新模型目录") else it}
             // Same channel rule for existing threads: reconnect caches never offer
             // the other AGY channel on an open conversation.
-            val candidates=models.filter{it.available&&nativeModelBelongsToHarness(it,state.harness)}
+            val candidates=models.filter{it.available&&nativeModelBelongsToHarness(it,state.harness,if(state.threadId.isBlank())"" else state.model)}
             val current=state.model.takeIf{preserveSelection}
             val model=if(state.harness=="opencode")nativeOpenCodeSelection(models,current?:prefs.getString("model:opencode","").orEmpty()) else candidates.find{it.id==current}?:candidates.find{it.id==prefs.getString("model:${state.harness}","")}?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull()
             val saved=if(model!=null&&model.id==current)state.effort else model?.let{prefs.getString("effort:${it.id}",nativeTaskDefaultEffort(it.id,it.defaultEffort)).orEmpty()}
@@ -955,13 +1083,17 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         }
     }
     private fun restoreSidebar(address:String,harness:String=state.harness,fingerprint:String=state.certificateSha256){
-        val epoch=generation
+        val ticket=++sidebarRestoreTicket;val completed=listRefreshCompleted;val filterRevision=sidebarFilterRevision
         viewModelScope.launch{
             val cached=try{store.sidebarAsync(address,harness,fingerprint)}catch(e:CancellationException){throw e}catch(_:Exception){null}
-            if(epoch!=generation||address!=state.address||harness!=state.harness)return@launch
-            threadLimit=cached?.threadLimit?:10;projectLimit=cached?.projectLimit?:5
-            state=state.copy(threads=cached?.threads.orEmpty(),sidebarProjects=cached?.projects.orEmpty(),projects=cached?.allowedProjects.orEmpty(),
-                moreThreads=cached?.moreThreads?:false,moreProjects=cached?.moreProjects?:false)
+            // A newer restore, or a live refresh that landed meanwhile, owns the
+            // sidebar now; the cache must not paint over it. Generation is not
+            // checked: connect() bumps it synchronously after requesting this,
+            // which made every connect-time restore a no-op.
+            if(cached==null||ticket!=sidebarRestoreTicket||completed!=listRefreshCompleted||filterRevision!=sidebarFilterRevision||address!=state.address||harness!=state.harness||!fingerprint.equals(state.certificateSha256,true))return@launch
+            threadLimit=cached.threadLimit;projectLimit=cached.projectLimit
+            state=state.copy(threads=cached.threads.filter{nativeThreadBelongsToHarness(it,harness)},sidebarProjects=cached.projects,projects=cached.allowedProjects,
+                moreThreads=cached.moreThreads,moreProjects=cached.moreProjects)
         }
     }
     private fun rememberSidebar(){
@@ -993,12 +1125,42 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         sidebarVisible=visible
         if(!visible){unreadRevision++;unreadJob?.cancel();unreadJob=null;unreadRefreshPending=false;state=state.copy(loadingUnreadThreads=false);return}
         if(unreadAddress!=state.activeAddress){unreadAddress=state.activeAddress;unreadLimit=30;state=state.copy(unreadThreads=emptyList(),moreUnreadThreads=false,unreadThreadsError="")}
-        refreshUnreadThreads()
+        refreshUnreadThreads();loadHuddleState()
         // The drawer open is the only visibility trigger; it reuses the shared
         // freshness window instead of forcing a second full page read.
         viewModelScope.launch{refreshLists()}
     }
     fun loadMoreUnreadThreads(){if(state.moreUnreadThreads&&!state.loadingUnreadThreads){unreadLimit+=30;refreshUnreadThreads()}}
+    /**
+     * 项目列表的工作流状态：一次读全部项目，和项目列表本身并行，不挡首屏，
+     * 也不按行发请求。网关只返回在跑的运行；读失败或已断开就清空，
+     * 界面因此不会留下过期的「运行中」。返回本次是否有在跑的项目，
+     * 由调用方决定下一轮间隔；内容未变时不重复写状态。
+     */
+    suspend fun refreshProjectActivity():Boolean{
+        val api=client?:return false
+        if(!state.connected||NATIVE_PROJECT_ACTIVITY_CAPABILITY !in state.capabilities)return false
+        val epoch=generation;val chosen=selection
+        fun current()=epoch==generation&&chosen==selection&&api===client&&state.connected
+        val entries=try{
+            withContext(Dispatchers.IO){nativeProjectActivityEntries(api.nativeJson("GET",NATIVE_PROJECT_ACTIVITY_PATH))}
+        }catch(cancelled:CancellationException){throw cancelled}catch(failure:Exception){emptyList()}
+        if(current()&&entries!=state.projectActivity)state=state.copy(projectActivity=entries)
+        return entries.isNotEmpty()
+    }
+    fun clearProjectActivity(){if(state.projectActivity.isNotEmpty())state=state.copy(projectActivity=emptyList())}
+    /**
+     * 当前会话的工作流卡片。返回 null 表示这一轮没读到（未连接、网关不支持或
+     * 临时失败），调用方保留同一会话已有的卡；返回空列表才是「确实没有工作流」。
+     */
+    internal suspend fun readThreadWorkflowActivity(threadId:String):List<NativeChatWorkflow>?{
+        val api=client?:return null
+        if(threadId.isBlank()||!state.connected||NATIVE_THREAD_ACTIVITY_CAPABILITY !in state.capabilities)return null
+        return try{
+            val json=withContext(Dispatchers.IO){api.nativeJson("GET",NATIVE_THREAD_ACTIVITY_PATH+"?threadId="+Uri.encode(threadId))}
+            nativeChatWorkflows(json)
+        }catch(cancelled:CancellationException){throw cancelled}catch(failure:Exception){null}
+    }
     fun refreshUnreadThreads(){
         val api=client?:return
         if(!sidebarVisible||!state.connected||"thread-sidebar-filters" !in state.capabilities)return
@@ -1023,7 +1185,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         prefs.all.filterKeys{it.startsWith("send:")}.values.forEach{raw->runCatching{
             val j=JSONObject(raw as String);val images=j.optJSONArray("images");val uploads=j.optJSONArray("uploads")
             val p=NativePending(j.getString("id"),j.optString("threadId"),selection,j.optString("text"),(0 until (images?.length()?:0)).map{images!!.getJSONObject(it).let{row->NativeImage(row.getString("id"),row.optString("name"))}},(0 until (uploads?.length()?:0)).map{uploads!!.getJSONObject(it).let{row->NativeUploadedFile(row.getString("id"),row.optString("name"),row.optString("mime"),row.optLong("size"))}},j.optBoolean("plan"),j.optBoolean("restoreDraft",true),j.optString("address").trimEnd('/'),j.optString("draftKey"),j.optString("projectId"),j.optString("model"),j.optString("effort"),j.optString("permission","full"),j.optString("mode"),if(j.isNull("fast"))null else j.optBoolean("fast"),j.optString("submittedAt"),j.optBoolean("uncertain",true),j.optString("failure"),j.optString("wireCommand"),j.optBoolean("goal"),if(j.has("certificateSha256")){if(j.isNull("certificateSha256"))null else j.optString("certificateSha256").lowercase()}else store.certificateSha256().lowercase().takeIf{j.optString("address").trimEnd('/')==store.baseUrl().trimEnd('/')})
-            if(!j.has("certificateSha256"))persistSend(p)
+            if(!j.has("certificateSha256"))prefs.edit().putString("send:${p.id}",persistedSendValue(p)).apply()
             failedSends[p.id]=p
         }}
         restoreModels(store.baseUrl());restoreSidebar(store.baseUrl());state=state.copy(draft=store.chatDraft(attachmentScope()),permission=prefs.getString("permission:"+state.harness,"full")?:"full");restoreAttachmentDraft()}
@@ -1081,7 +1243,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                     else->nativeError(e)
                 }
                 state=state.copy(publicTestMessage="$stage 测试失败：$detail")
-            } finally {state=state.copy(publicTestRunning=false)}
+            } finally {runCatching{probe.close()};state=state.copy(publicTestRunning=false)}
         }
     }
     fun compactContext(){
@@ -1090,7 +1252,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(id.isBlank()||state.running||currentWorkBusy()||!nativeCompactAvailable(state.harness,state.backends)||nativeCompactionRunning(state.events,id))return
         val api=client?:return;val epoch=generation;val chosen=selection
         fun current()=epoch==generation&&api===client&&chosen==selection&&state.threadId==id
-        scopedWork(::current){api.nativeJson("POST","/api/threads/$id/compact",JSONObject());withContext(Dispatchers.Main){if(current())loadUsage()}}
+        scopedWork(::current){api.nativeJson("POST","/api/threads/${Uri.encode(id)}/compact",JSONObject());withContext(Dispatchers.Main){if(current())loadUsage()}}
     }
     fun loadUsage(days:Int=state.usageDays,changed:Boolean=false,refreshQuota:Boolean=false){
         if(nativeReadOnlyThreadId(state.threadId))return
@@ -1124,6 +1286,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                                 put("context",currentContext)
                                 if(agy.has("contextWindow")&&!agy.isNull("contextWindow"))put("contextWindow",agy.optLong("contextWindow"))
                                 if(agy.has("contextState")&&!agy.isNull("contextState"))put("contextState",agy.optString("contextState"))
+                                if(agy.has("contextBreakdown")&&!agy.isNull("contextBreakdown"))put("contextBreakdown",agy.optJSONObject("contextBreakdown"))
                                 if(agy.has("input")&&!agy.isNull("input"))put("input",agy.optLong("input"))
                                 if(agy.has("cached")&&!agy.isNull("cached"))put("cached",agy.optLong("cached"))
                                 if(agy.has("output")&&!agy.isNull("output"))put("output",agy.optLong("output"))
@@ -1138,7 +1301,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                         }
                         base
                     }else{
-                        api.nativeJsonAsync("GET","/api/usage?agent=$harness&days=$days&model=${Uri.encode(model)}"+(if(id.isNotBlank())"&threadId=$id" else "")+(if(refreshQuota&&harness in setOf("zcode","antigravity","agy-desktop","opencode"))"&refreshQuota=1" else ""))
+                        api.nativeJsonAsync("GET","/api/usage?agent=$harness&days=$days&model=${Uri.encode(model)}"+(if(id.isNotBlank())"&threadId=${Uri.encode(id)}" else "")+(if(refreshQuota&&harness in setOf("zcode","antigravity","agy-desktop","opencode"))"&refreshQuota=1" else ""))
                     }
                 }
                 if(matches()){
@@ -1180,6 +1343,37 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         }
     }
     fun draft(text:String){state=state.copy(draft=text);store.saveChatDraft(attachmentScope(),text)}
+    private var contextTicket=0L
+    /** AGY Desktop context panel refresh: reads only the desktop session usage and
+     * replaces the context fields, so account quota and cumulative totals stay put.
+     * Suspends in the caller's scope so closing the panel or leaving the app cancels it. */
+    internal suspend fun refreshAgySessionContext(){
+        val api=client?:return
+        val id=state.threadId.takeIf{it.isNotBlank()}?:return
+        if(state.harness!="agy-desktop"||!uiForeground||state.usageLoading||nativeReadOnlyThreadId(id))return
+        val epoch=generation;val chosen=selection;val ticket=++contextTicket
+        fun current()=epoch==generation&&api===client&&chosen==selection&&ticket==contextTicket&&state.threadId==id&&state.harness=="agy-desktop"&&uiForeground
+        val agy=try{withContext(Dispatchers.IO){api.nativeJsonAsync("GET","/api/threads/${Uri.encode(id)}/usage?contextOnly=1")}}
+            catch(e:CancellationException){throw e}
+            catch(_:Exception){null}
+        if(agy?.optBoolean("available")!=true||!current())return
+        if(!agy.has("context")||agy.isNull("context"))return
+        val usage=state.usage?:return
+        val tokens=usage.optJSONObject("tokens")?:return
+        // Only the live context snapshot replaces context fields; totals and quota stay untouched.
+        val merged=JSONObject(tokens.toString()).apply{
+            put("context",agy.optLong("context"))
+            // The context-only snapshot may explicitly report no window; drop the stale limit then.
+            if(agy.has("contextWindow")){if(agy.isNull("contextWindow"))remove("contextWindow") else put("contextWindow",agy.optLong("contextWindow"))}
+            if(agy.has("contextState")&&!agy.isNull("contextState"))put("contextState",agy.optString("contextState"))
+            else remove("contextState")
+            // A snapshot without a split means the previous split no longer applies.
+            if(agy.has("contextBreakdown")&&!agy.isNull("contextBreakdown"))put("contextBreakdown",agy.optJSONObject("contextBreakdown"))
+            else remove("contextBreakdown")
+        }
+        if(!current()||state.usage!==usage)return
+        state=state.copy(usage=JSONObject(usage.toString()).put("tokens",merged))
+    }
     internal fun messageEditTurn(event:ChatEvent):String {
         if(state.harness!="codex"||isReadOnly()||state.running||state.sending||state.uploading||state.loadingHistory||"last-message-edit" !in state.capabilities)return ""
         if(event.type!="user.message"||event.threadId!=state.threadId||event.status=="send.failed"||event.questionReplies.isNotEmpty())return ""
@@ -1187,7 +1381,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(latest.eventId!=event.eventId||event.eventId.isBlank())return ""
         return event.turnId.ifBlank{state.events.lastOrNull{it.type=="turn.started"}?.turnId.orEmpty()}
     }
-    fun editMessage(event:ChatEvent){if(messageEditTurn(event).isNotBlank())state=state.copy(editingMessage=event,messageEditText=event.text,messageEditImages=event.images,messageEditUploads=event.uploads,messageEditAttachments=event.attachments)}
+    fun editMessage(event:ChatEvent){if(messageEditTurn(event).isNotBlank())state=state.copy(error="",editingMessage=event,messageEditText=event.text,messageEditImages=event.images,messageEditUploads=event.uploads,messageEditAttachments=event.attachments)}
     fun messageEditText(text:String){state=state.copy(messageEditText=text)}
     fun cancelMessageEdit(){if(state.editingMessage!=null&&state.uploading)cancelUpload();state=state.copy(editingMessage=null,messageEditText="",messageEditImages=emptyList(),messageEditUploads=emptyList(),messageEditAttachments=emptyList())}
     fun removeMessageEditAttachment(path:String){state=state.copy(messageEditAttachments=state.messageEditAttachments.filter{it.path!=path})}
@@ -1200,8 +1394,25 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         val thread=state.threads.find{it.id==state.threadId}?:ThreadRecord(state.threadId)
         val record=freezeCommand(sendingRecord(UUID.randomUUID().toString(),text,state.messageEditImages,state.messageEditUploads,false),thread)
             .let{it.copy(wireCommand=JSONObject(it.wireCommand).put("replaceTurnId",turn).put("images",JSONArray(state.messageEditImages.map{JSONObject().put("id",it.id).put("name",it.name)})).put("files",JSONArray(state.messageEditUploads.map{JSONObject().put("id",it.id).put("name",it.name).put("mime",it.mime).put("size",it.size)})).put("keepAttachmentPaths",JSONArray(state.messageEditAttachments.map{it.path})).toString())}
-        persistSend(record);pending=record;cancelMessageEdit();state=state.copy(sending=true,error="")
-        if(!api.sendSocketMessage(JSONObject(record.wireCommand)))recoverPending("连接已断开，编辑尚未提交") else watchSubmission(record)
+        val edit=state
+        state=state.copy(sending=true,error="")
+        viewModelScope.launch{
+            try{withContext(Dispatchers.IO){persistSend(record)}}
+            catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                if(selection==record.selection)state=state.copy(sending=false,error=nativeError(e))
+                return@launch
+            }
+            if(selection!=record.selection||client!==api||state.editingMessage!==event||
+                state.messageEditText!=edit.messageEditText||state.messageEditImages!=record.images||
+                state.messageEditUploads!=record.uploads||state.messageEditAttachments!=edit.messageEditAttachments){
+                forgetSend(record.id)
+                if(selection==record.selection&&pending==null)state=state.copy(sending=false)
+                return@launch
+            }
+            pending=record;cancelMessageEdit()
+            if(!api.sendSocketMessage(JSONObject(record.wireCommand)))recoverPending("连接已断开，编辑尚未提交",false,restoreEdit=true) else watchSubmission(record)
+        }
     }
     fun reuseMessage(event:ChatEvent){
         if(event.threadId.isNotBlank()&&event.threadId!=state.threadId)return
@@ -1217,75 +1428,10 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         store.saveChatDraft(attachmentScope(),text)
     }
 
-    private fun consoleError(e:Exception)=when((e as? LocalConsoleRequestException)?.status){404->"电脑网关需要更新，请运行“更新电脑网关”后重试。";401->"连接鉴权已失效，请重新连接或配对电脑。";else->nativeError(e)}
-    fun loadLocalConsole(source:String=state.localConsole.source,range:String=state.localConsole.range,pricing:String=state.localConsole.pricing,includeInfo:Boolean=true){
-        if(!state.connected)return
-        if(source !in listOf("codex","agy","claude","zcode","grok","hermes","deepseek","opencode")||range !in listOf("today","week","month","year")||pricing !in listOf("codex","api"))return
-        val api=client?:return;val epoch=generation
-        val requestKey="$source:$range:${if(source=="codex")pricing else ""}"
-        if(consoleStatisticsJob?.isActive==true&&consoleStatisticsRequest==requestKey){if(includeInfo)loadConsoleInfo();return}
-        val ticket=++consoleStatisticsTicket
-        consoleStatisticsJob?.cancel()
-        consoleStatisticsRequest=requestKey
-        val previous=state.localConsole
-        // Pricing changes only the amounts; keep the token/chart layout while its first request loads.
-        val retained=consoleStatisticsCache[requestKey]?:previous.statistics?.takeIf{it.source==source&&it.range==range}
-        state=state.copy(localConsole=previous.copy(source=source,range=range,pricing=pricing,statistics=retained,statisticsLoading=true,statisticsError="",actionMessage=if(previous.source==source&&previous.range==range&&previous.pricing==pricing)previous.actionMessage else ""))
-        consoleStatisticsJob=viewModelScope.launch {
-            try{
-                val result=withContext(Dispatchers.IO){api.localConsoleStatisticsAsync(source,range,pricing)}
-                if(generation==epoch&&ticket==consoleStatisticsTicket&&client===api){
-                    consoleStatisticsCache.remove(requestKey);consoleStatisticsCache[requestKey]=result
-                    if(consoleStatisticsCache.size>8)consoleStatisticsCache.remove(consoleStatisticsCache.keys.first())
-                    state=state.copy(localConsole=state.localConsole.copy(statistics=result,statisticsLoading=false))
-                }
-            }catch(e:CancellationException){throw e}
-            catch(e:Exception){if(generation==epoch&&ticket==consoleStatisticsTicket&&client===api)state=state.copy(localConsole=state.localConsole.copy(statisticsLoading=false,statisticsError=consoleError(e)))}
-        }
-        if(includeInfo)loadConsoleInfo()
-    }
-    fun loadConsoleInfo(){
-        if(!state.connected||state.localConsole.busyAction.isNotBlank())return
-        if(consoleInfoJob?.isActive==true)return
-        val api=client?:return;val epoch=generation;val ticket=++consoleInfoTicket
-        consoleInfoJob?.cancel();state=state.copy(localConsole=state.localConsole.copy(infoLoading=true,infoError=""))
-        consoleInfoJob=viewModelScope.launch {
-            try{
-                val info=withContext(Dispatchers.IO){api.localConsoleInfoAsync()}
-                if(generation==epoch&&ticket==consoleInfoTicket&&client===api)state=state.copy(localConsole=state.localConsole.copy(info=info,infoLoading=false))
-            }catch(e:CancellationException){throw e}
-            catch(e:Exception){if(generation==epoch&&ticket==consoleInfoTicket&&client===api)state=state.copy(localConsole=state.localConsole.copy(infoLoading=false,infoError=consoleError(e)))}
-        }
-    }
-    fun localConsoleAction(action:String,id:String?=null,enabled:Boolean?=null){
-        if(!state.connected||state.localConsole.busyAction.isNotBlank())return
-        val api=client?:return;val epoch=generation
-        val chosenSelection=selection;val chosenRevision=modelRevision
-        consoleInfoTicket++;consoleInfoJob?.cancel()
-        state=state.copy(localConsole=state.localConsole.copy(busyAction=action,infoLoading=false,infoError="",actionMessage=""))
-        consoleActionJob=viewModelScope.launch {
-            try{
-                val info=withContext(Dispatchers.IO){api.localConsoleAction(action,id,enabled)}
-                if(generation!=epoch||client!==api)return@launch
-                val message=when(action){"refresh"->if(info.catalog.added.isEmpty())"官方模型已检查，${if(info.catalog.changed)"目录信息已更新" else "暂无新增模型"}" else "已更新模型目录，新增 ${info.catalog.added.size} 个模型";"rebuild"->"模型目录已重建";"toggle"->if(enabled==true)"模型已启用" else "模型已隐藏";"default"->"电脑默认模型已更新";else->"已开始更新统计索引"}
-                state=state.copy(localConsole=state.localConsole.copy(info=info,busyAction="",actionMessage=message))
-                if(action=="index")loadLocalConsole(includeInfo=false)
-                else {
-                    val defaultModel=info.model.takeIf{action=="default"&&selection==chosenSelection&&modelRevision==chosenRevision}
-                    refreshModelCatalog(force=true,defaultModel=defaultModel)?.join()
-                    if(generation==epoch&&client===api&&state.backendStatusError.isNotBlank())
-                        state=state.copy(localConsole=state.localConsole.copy(infoError="操作已完成，模型目录未全部更新，可重新读取。"))
-                }
-            }catch(e:CancellationException){throw e}
-            catch(e:Exception){if(generation==epoch)state=state.copy(localConsole=state.localConsole.copy(busyAction="",infoError=consoleError(e)))}
-        }
-    }
-    private fun resetConsole(){
-        accounts.reset();subagentClose=NativeSubagentCloseState();dismissSubagentHistory()
-        consoleInfoTicket++;consoleStatisticsTicket++;consoleInfoJob?.cancel();consoleStatisticsJob?.cancel();consoleActionJob?.cancel()
-        consoleStatisticsRequest=null;consoleStatisticsCache.clear()
-        state=state.copy(localConsole=LocalConsoleUiState(source=state.localConsole.source,range=state.localConsole.range,pricing=state.localConsole.pricing))
-    }
+    fun loadLocalConsole(source:String=state.localConsole.source,range:String=state.localConsole.range,pricing:String=state.localConsole.pricing,includeInfo:Boolean=true)=localConsole.load(source,range,pricing,includeInfo)
+    fun loadConsoleInfo()=localConsole.loadInfo()
+    fun localConsoleAction(action:String,id:String?=null,enabled:Boolean?=null)=localConsole.action(action,id,enabled)
+    private fun resetConsole(){localConsole.reset();accounts.reset();subagentClose=NativeSubagentCloseState();dismissSubagentHistory()}
     fun autoConnect(){if(store.baseUrl().isNotBlank()&&store.token().isNotBlank())connect(store.baseUrl(),store.token())}
     fun hasSavedPairing():Boolean = store.token().isNotBlank()
     fun connect(address:String,token:String=store.token(),code:String="",publicUrl:String=store.publicUrl(),remotePassword:String=store.remotePassword(),certificateSha256:String=store.certificateSha256(),route:ConnectionRoute=store.route()):Boolean {
@@ -1309,26 +1455,33 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             selection++;historyTicket++;historyJob?.cancel();historyInFlightFor=null;historyTurns=10
         }
         client?.markEventDisconnect("profile_changed")
-        cancelActivityLoads();localRouteProbe?.cancel();foregroundSocketCheck?.cancel();preferLocalReconnect=false;nextLocalRouteProbeAt=0L;localRouteProbeFailures=0
-        if(code.isNotBlank())state=state.copy(threads=emptyList(),projects=emptyList(),sidebarProjects=emptyList())
-        else if(url!=state.address||certificateSha256!=state.certificateSha256||state.threads.isEmpty())restoreSidebar(url,fingerprint=certificateSha256)
+        cancelActivityLoads();foregroundSocketCheck?.cancel();preferLocalReconnect=false
+        if(computerChanged||code.isNotBlank()){
+            sidebarRestoreTicket++
+            notificationThreadId=""
+            state=state.copy(threads=emptyList(),projects=emptyList(),sidebarProjects=emptyList(),remoteSearch=NativeThreadSearch())
+        }
+        if(code.isBlank()&&state.threads.isEmpty())restoreSidebar(url,fingerprint=certificateSha256)
         clearFileContext(preserveImage=code.isBlank()&&(!computerChanged||certificateSha256.isNotBlank()&&certificateSha256.equals(state.certificateSha256,ignoreCase=true)))
         if(computerChanged||code.isNotBlank()){
             outputEventIds.clear()
             conversations.clear()
             timelineDisclosures.clear()
+            // Same-computer reconnects keep expanded project rows; clearing
+            // them here made every project section collapse and reload.
+            state=state.copy(projectThreads=emptyMap())
         }
         clearStop()
         resetStatusReads()
         clearModelServiceNotice()
         resetConsole()
         resetNetwork();resetArchivedThreads()
-        searchJob?.cancel();searchTicket++;state=state.copy(remoteSearch=NativeThreadSearch());queueMutationVersions.clear();connection?.cancel();polling?.cancel();listJob?.cancel();historyJob?.cancel();historyTicket++;historyInFlightFor=null;hydration=null;lastPinOrder=null;clearImageLoads();activityGroups.clear();activityDetails.clear();lastListRefresh=0;nextListRetryAt=0;state=state.copy(projectThreads=emptyMap(),activityLoading=emptySet(),activityErrors=emptyMap());generation++;foregroundTasks=TaskNotificationTracker();taskNoticeWork.clear();taskNoticeTicket++;completedGoalNotices.clear();questionNoticeKeys.clear();state=state.copy(taskNotice=null,automationSaving=false,automationsLoading=false,automationError="");val epoch=generation
+        searchJob?.cancel();searchTicket++;state=state.copy(remoteSearch=NativeThreadSearch());queueMutationVersions.clear();connection?.cancel();polling?.cancel();listJob?.cancel();historyJob?.cancel();historyTicket++;historyInFlightFor=null;hydration=null;lastPinOrder=null;clearImageLoads();activityGroups.clear();activityDetails.clear();lastListRefresh=0;nextListRetryAt=0;state=state.copy(projectActivity=emptyList(),activityLoading=emptySet(),activityErrors=emptyMap());generation++;foregroundTasks=TaskNotificationTracker();taskNoticeWork.clear();taskNoticeTicket++;completedGoalNotices.clear();questionNoticeKeys.clear();state=state.copy(taskNotice=null,automationSaving=false,automationsLoading=false,automationError="");val epoch=generation
         if(computerChanged||code.isNotBlank()||retryToken!=store.token())client=null
         store.saveProfile(url,retryToken,remote,remotePassword,certificateSha256,route)
         refreshCredentialStorageState()
         restoreModels(url,preserveSelection=!computerChanged&&code.isBlank())
-        agentHealthController.reset();state=state.copy(route=route,address=url,publicUrl=remote,remotePassword=remotePassword,certificateSha256=certificateSha256,connecting=true,connected=false,historySyncing=false,error="",codexReady=false,codexStarting=false,codexStatusLoading=false,codexStatusError="",backendRestart=NativeBackendRestart(),backendStatusLoading=false,backendStatusError="")
+        agentHealthController.reset();state=state.copy(route=route,address=url,publicUrl=remote,remotePassword=remotePassword,certificateSha256=certificateSha256,connecting=true,connected=false,historySyncing=false,error="",codexReady=false,codexStarting=false,codexStatusLoading=false,codexStatusError="",backendRestart=NativeBackendRestart(),backendStatusLoading=false,backendStatusError="",agyDesktopStarting=false,agyDesktopStartError="")
             .let{next->if(!computerChanged)next else next.copy(approvals=emptySet(),approvalResults=emptyMap(),threadId="",projectId="",draft="",images=emptyList(),uploads=emptyList(),events=emptyList(),queue=emptyList(),queueDrafts=emptyList(),pendingApprovals=emptyList(),running=false,sending=false,sendingStage="",loadingHistory=false,loadingOlderHistory=false,historySyncing=false,historyErrors=emptyMap(),hasMoreHistory=false,actualModel="",usage=null,usageError="",submissionNotice="",submissionNoticeRequestId="")}
         if(computerChanged){
             if(!firstDraft.isNullOrBlank())store.saveChatDraft(attachmentScope(),firstDraft)
@@ -1404,14 +1557,12 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                             sessionOpened=true
                             openedAt=android.os.SystemClock.elapsedRealtime()
                             preferLocalReconnect=false
-                            localRouteProbeFailures=0
                             nextListRetryAt=0L;lastListRefresh=0L
                             historyRetryAfter.clear();state=state.copy(connected=true,connecting=false,error="",fastBusy=fastWrites[connectedApi to state.threadId]?.isActive==true)
                             ProcessGatewayCoordinator.updateConnection(coordGen,candidate,connected=true,capabilities=activeCapabilities,client=connectedApi)
                             connectedApi.focusEvents(if(uiForeground)state.threadId else "");checkSubmission()
                             modelJob=refreshModelCatalog(attempts=3)
                             appUpdates.check(automatic=true)
-                            probeLocalRoute()
                             startPolling()
                         } else {
                             val accepted=ProcessGatewayCoordinator.publishEvent(coordGen,connectedApi,event)
@@ -1424,7 +1575,6 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                   ProcessGatewayCoordinator.updateConnection(coordGen,"",connected=false,capabilities=activeCapabilities,client=null)
                   api.discardIdleConnections()
                   if(generation==epoch){
-                  localRouteProbe?.cancel()
                   polling?.cancel()
                   listJob?.cancel()
                   resetStatusReads()
@@ -1434,12 +1584,9 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                   recoverPending();state=state.copy(connected=false,connecting=true,historySyncing=false,loadingHistory=false,loadingOlderHistory=false)
                   }}}
                   if(opened&&android.os.SystemClock.elapsedRealtime()-openedAt>=5000L){attempts=0;immediateLocalRetryAvailable=true}
-                  if(opened&&!publicConnection&&!preferLocalReconnect){
-                      // HTTP can remain healthy while this route's WebSocket is
-                      // broken. Try the other route before racing HTTP again,
-                      // and let it settle before attempting to return to LAN.
-                      nextLocalRouteProbeAt=android.os.SystemClock.elapsedRealtime()+30000L
-                      if(candidates.size==1&&uiForeground&&immediateLocalRetryAvailable){preferLocalReconnect=true;immediateLocalRetryAvailable=false}
+                  // Only retry immediately when there is no other route to try.
+                  if(opened&&!publicConnection&&!preferLocalReconnect&&candidates.size==1&&uiForeground&&immediateLocalRetryAvailable){
+                      preferLocalReconnect=true;immediateLocalRetryAvailable=false
                   }
                   if(preferLocalReconnect)break
                 }
@@ -1460,11 +1607,11 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(!hasSavedPairing()){error("请先连接电脑并完成配对");return}
         connect(state.address,publicUrl=state.publicUrl,remotePassword=state.remotePassword,certificateSha256=state.certificateSha256,route=route)
     }
-    fun disconnect(){client?.markEventDisconnect("user_disconnect");ProcessGatewayCoordinator.releaseForeground(explicitDisconnect=true,coordinationGeneration);cancelActivityLoads();agentHealthController.reset();localRouteProbe?.cancel();foregroundSocketCheck?.cancel();preferLocalReconnect=false;clearFileContext();clearStop();resetStatusReads();resetConsole();resetNetwork();resetArchivedThreads();searchJob?.cancel();searchTicket++;state=state.copy(remoteSearch=NativeThreadSearch());queueMutationVersions.clear();generation++;foregroundTasks=TaskNotificationTracker();taskNoticeWork.clear();taskNoticeTicket++;completedGoalNotices.clear();questionNoticeKeys.clear();state=state.copy(taskNotice=null,automationSaving=false,automationsLoading=false,automationError="");connection?.cancel();polling?.cancel();listJob?.cancel();historyJob?.cancel();historyTicket++;historyInFlightFor=null;hydration=null;clearImageLoads();recoverPending();state=state.copy(connected=false,connecting=false,historySyncing=false,loadingHistory=false,loadingOlderHistory=false,codexReady=false,codexStarting=false,codexStatusLoading=false,codexStatusError="",backendRestart=NativeBackendRestart(),backendStatusLoading=false,backendStatusError="")}
+    fun disconnect(){client?.markEventDisconnect("user_disconnect");ProcessGatewayCoordinator.releaseForeground(explicitDisconnect=true,coordinationGeneration);cancelActivityLoads();agentHealthController.reset();foregroundSocketCheck?.cancel();preferLocalReconnect=false;clearFileContext();clearStop();resetStatusReads();resetConsole();resetNetwork();resetArchivedThreads();searchJob?.cancel();searchTicket++;state=state.copy(remoteSearch=NativeThreadSearch());queueMutationVersions.clear();generation++;foregroundTasks=TaskNotificationTracker();taskNoticeWork.clear();taskNoticeTicket++;completedGoalNotices.clear();questionNoticeKeys.clear();state=state.copy(taskNotice=null,automationSaving=false,automationsLoading=false,automationError="");connection?.cancel();polling?.cancel();listJob?.cancel();historyJob?.cancel();historyTicket++;historyInFlightFor=null;hydration=null;clearImageLoads();recoverPending();state=state.copy(connected=false,connecting=false,historySyncing=false,loadingHistory=false,loadingOlderHistory=false,codexReady=false,codexStarting=false,codexStatusLoading=false,codexStatusError="",backendRestart=NativeBackendRestart(),backendStatusLoading=false,backendStatusError="",agyDesktopStarting=false,agyDesktopStartError="")}
     internal fun recentModelIds():List<String>{val saved=prefs.getString("recentModels:${state.harness}",null)?:return emptyList();return saved.split(',').filter{it.isNotEmpty()}}
     private fun recordRecentModel(id:String){val key="recentModels:${state.harness}";val next=(listOf(id)+recentModelIds().filter{it!=id}).take(6);prefs.edit().putString(key,next.joinToString(",")).apply()}
 
-    fun chooseModel(id:String){if(state.models.any{it.id==id&&!it.available}){error(state.models.find{it.id==id}?.unavailableReason.orEmpty());return};modelRevision++;if(nativeAgent(id)!=state.harness){error("请在新会话中切换助手");return};if(state.harness=="antigravity"&&state.threadId.isNotBlank()&&id.startsWith("antigravity::desktop/")!=state.model.startsWith("antigravity::desktop/")){error(if(id.startsWith("antigravity::desktop/"))"桌面模型仅适用于 AGY 桌面会话，请新建桌面会话后选择" else "这个 AGY 会话由桌面端管理，请选择桌面模型");return};val m=state.models.find{it.id==id}?:return;val saved=prefs.getString("effort:$id",nativeTaskDefaultEffort(id,m.defaultEffort)).orEmpty();state=state.copy(model=id,effort=if(saved in m.efforts)saved else m.defaultEffort,modelEffortLoading=false,modelEffortError="");recordRecentModel(id);prefs.edit().putString("model:${state.harness}",id).apply();rememberThreadSettings();if(nativeIsAgy(state.harness)){resetUsageRefresh();state=state.copy(modelServiceNotice=state.modelServiceNotice?.takeUnless{it.quotaSnapshot});if(state.connected)loadUsage()}}
+    fun chooseModel(id:String){if(state.models.any{it.id==id&&!it.available}&&!(state.harness=="agy-desktop"&&nativeBackendCanStart(state.harness,state.backends))){error(state.models.find{it.id==id}?.unavailableReason.orEmpty());return};modelRevision++;if(nativeAgent(id)!=state.harness){error("请在新会话中切换助手");return};if(state.harness=="antigravity"&&state.threadId.isNotBlank()&&id.startsWith("antigravity::desktop/")!=state.model.startsWith("antigravity::desktop/")){error(if(id.startsWith("antigravity::desktop/"))"桌面模型仅适用于 AGY 桌面会话，请新建桌面会话后选择" else "这个 AGY 会话由桌面端管理，请选择桌面模型");return};val m=state.models.find{it.id==id}?:return;val saved=prefs.getString("effort:$id",nativeTaskDefaultEffort(id,m.defaultEffort)).orEmpty();state=state.copy(model=id,effort=if(saved in m.efforts)saved else m.defaultEffort,modelEffortLoading=false,modelEffortError="");recordRecentModel(id);prefs.edit().putString("model:${state.harness}",id).apply();rememberThreadSettings();if(nativeIsAgy(state.harness)){resetUsageRefresh();state=state.copy(modelServiceNotice=state.modelServiceNotice?.takeUnless{it.quotaSnapshot});if(state.connected)loadUsage()}}
     private var modelEffortJob:Job?=null
     private var modelEffortTicket=0L
     private var modelEffortModel=""
@@ -1557,6 +1704,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private fun rememberThreadSettings(){if(state.threadId.isNotBlank())prefs.edit().putString("thread:${state.threadId}:model",state.model).putString("thread:${state.threadId}:effort",state.effort).putString("thread:${state.threadId}:permission",state.permission).apply()}
     fun switchHarness(harness:String):Boolean{
         if(harness==state.harness)return true
+        cancelAgyStartup()
         clearModelServiceNotice()
         searchJob?.cancel();searchTicket++;state=state.copy(remoteSearch=NativeThreadSearch())
         // Recover an unacknowledged submission while its original harness and
@@ -1566,20 +1714,15 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         store.saveChatDraft(attachmentScope(),state.draft)
         prefs.edit().putString("workspace:"+state.harness+":thread",state.threadId).putString("workspace:"+state.harness+":project",state.projectId).apply()
         // A new harness must not queue behind the previous harness's list read.
-        listJob?.cancel();listJob=null;listTicket++;sidebarRefreshPending=false
-        state=state.copy(harness=harness,draft="",images=emptyList(),uploads=emptyList(),loadingSidebar=false,projectThreads=emptyMap(),codexStarting=false,codexStatusLoading=false,codexStatusError="");prefs.edit().putString("harness",harness).apply()
-        restoreSidebar(state.address,harness)
-        val project=state.projects.find{it.id==prefs.getString("workspace:"+harness+":project","")}
+        listJob?.cancel();listJob=null;listTicket++;sidebarRefreshPending=false;sidebarFilterRevision++
+        state=state.copy(harness=harness,draft="",images=emptyList(),uploads=emptyList(),loadingSidebar=false,threads=emptyList(),projectThreads=emptyMap(),codexStarting=false,codexStatusLoading=false,codexStatusError="",agyDesktopStarting=false,agyDesktopStartError="");prefs.edit().putString("harness",harness).apply()
+        val project=(state.projects+state.sidebarProjects).find{it.id==prefs.getString("workspace:"+harness+":project","")}
         newThread(project,false)
         val savedThreadId=prefs.getString("workspace:"+harness+":thread","").orEmpty()
-        val thread=state.threads.find{it.id==savedThreadId&&nativeThreadBelongsToHarness(it,harness)}
-        if(thread!=null)openThread(thread)
-        else{
-            if(nativeIsAgy(harness)&&savedThreadId.isNotBlank())prefs.edit().remove("workspace:"+harness+":thread").apply()
-            viewModelScope.launch{refreshLists(true)}
-        }
         lastListRefresh=0
-        notificationThreadId=if(thread==null)nativePendingWorkspaceThreadId(harness,savedThreadId) else ""
+        notificationThreadId=nativePendingWorkspaceThreadId(harness,savedThreadId)
+        restoreSidebar(state.address,harness)
+        viewModelScope.launch{refreshLists(true)}
         state=state.copy(error="",usage=null,usageError="",files=emptyList(),file=null,fileDraft="",terminal="",terminalSession="",diff="",remoteSearch=NativeThreadSearch())
         return true
     }
@@ -1646,7 +1789,8 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             api.renameThread(thread.id,title.trim())
             withContext(Dispatchers.Main){if(current()){
                 fun updated(row:ThreadRecord)=if(row.id==thread.id)row.copy(title=title.trim())else row
-                state=state.copy(threads=state.threads.map(::updated),projectThreads=state.projectThreads.mapValues{(_,page)->page.copy(rows=page.rows.map(::updated))})
+                val (threads,projectThreads)=mapListedThread(thread.id,::updated)
+                state=state.copy(threads=threads,projectThreads=projectThreads)
                 refreshLists(true)
             }}
         }
@@ -1656,10 +1800,11 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         val api=client?:return;val epoch=generation
         fun current()=epoch==generation&&api===client
         scopedWork(::current){
-            api.nativeJson("POST","/api/threads/${thread.id}/pin",JSONObject().put("pinned",pinned))
+            api.nativeJson("POST","/api/threads/${Uri.encode(thread.id)}/pin",JSONObject().put("pinned",pinned))
             withContext(Dispatchers.Main){if(current()){
                 fun updated(row:ThreadRecord)=if(row.id==thread.id)row.copy(pinnedIndex=if(pinned)0 else -1)else row
-                state=state.copy(threads=state.threads.map(::updated),projectThreads=state.projectThreads.mapValues{(_,page)->page.copy(rows=page.rows.map(::updated))})
+                val (threads,projectThreads)=mapListedThread(thread.id,::updated)
+                state=state.copy(threads=threads,projectThreads=projectThreads)
                 refreshLists(true)
             }}
         }
@@ -1706,7 +1851,8 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             withContext(Dispatchers.Main){if(current()){
                 listJob?.cancel();listTicket++
                 fun updated(row:ThreadRecord)=if(row.id==thread.id)row.copy(unread=true,completedAt=completedAt.takeIf{it>0}?:row.completedAt)else row
-                state=state.copy(threads=state.threads.map(::updated),projectThreads=state.projectThreads.mapValues{(_,page)->page.copy(rows=page.rows.map(::updated))})
+                val (threads,projectThreads)=mapListedThread(thread.id,::updated)
+                state=state.copy(threads=threads,projectThreads=projectThreads)
                 rememberSidebar();refreshSidebar()
             }}
         }
@@ -1736,16 +1882,17 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             finally{withContext(NonCancellable+Dispatchers.Main){if(goalOperations[key]===token)goalOperations.remove(key)}}
         }
     }
-    fun updateGoal(threadId:String,objective:String?=null,status:String?=null,draftToClear:String?=null,onSaved:(()->Unit)?=null,onFailed:((String)->Unit)?=null){
+    fun updateGoal(threadId:String,objective:String?=null,status:String?=null,draftToClear:String?=null,expectedObjective:String?=null,onSaved:(()->Unit)?=null,onFailed:((String)->Unit)?=null){
         if(goalWorkBusy(threadId)){onFailed?.invoke("目标操作正在处理中，请稍后重试");return}
         val body=JSONObject();if(objective!=null)body.put("objective",objective);if(status!=null)body.put("status",status)
+        if(expectedObjective!=null)body.put("expectedObjective",expectedObjective)
         val api=client?:run{val message="尚未连接电脑，请先连接后保存";onFailed?.invoke(message);error(message);return};val epoch=generation;val chosen=selection;val draftKey=attachmentScope()
         fun current()=epoch==generation&&client===api&&chosen==selection&&state.threadId==threadId
         val requestId=if(draftToClear!=null)UUID.randomUUID().toString() else null
         if(requestId!=null){activeComposerSubmission=requestId;state=state.copy(sending=true,error="")}
         goalWork(threadId,{epoch==generation&&client===api&&chosen==selection}){
             try{
-                val result=api.nativeJson("PATCH","/api/threads/$threadId/goal",body);val goal=result.optJSONObject("goal")
+                val result=api.nativeJson("PATCH","/api/threads/${Uri.encode(threadId)}/goal",body);val goal=result.optJSONObject("goal")
                 if(draftToClear!=null||objective!=null)check(goal!=null){"电脑未返回目标状态，输入已保留"}
                 withContext(Dispatchers.Main){if(epoch==generation&&client===api)state=state.copy(threads=state.threads.map{if(it.id==threadId)it.copy(goal=if(status=="complete"||goal==null)null else goal.toNativeGoal().let{updated->updated.copy(id=updated.id.ifBlank{it.goal?.id.orEmpty()},timeUsedSeconds=updated.timeUsedSeconds?:it.goal?.timeUsedSeconds)})else it})}
                 withContext(Dispatchers.Main){if(draftToClear!=null){
@@ -1770,7 +1917,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         state.fastMode?.let{body.put("fast",it)}
         goalWork(threadId,{epoch==generation&&client===api&&chosen==selection&&state.threadId==threadId}){
             try{
-                val result=api.nativeJson("POST","/api/threads/$threadId/goal/continue",body)
+                val result=api.nativeJson("POST","/api/threads/${Uri.encode(threadId)}/goal/continue",body)
                 withContext(Dispatchers.Main){if(epoch==generation&&client===api){
                     result.optJSONObject("goal")?.let{goal->state=state.copy(threads=state.threads.map{if(it.id==threadId)it.copy(goal=goal.toNativeGoal().let{updated->updated.copy(id=updated.id.ifBlank{it.goal?.id.orEmpty()},timeUsedSeconds=updated.timeUsedSeconds?:it.goal?.timeUsedSeconds)})else it})}
                     if(chosen==selection&&state.threadId==threadId)state=state.copy(running=true)
@@ -1891,18 +2038,25 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(local!=null){openThread(local);return}
         val api=client?:return
         if(!state.connected)return
-        val epoch=generation
+        val epoch=generation;val chosen=selection
         viewModelScope.launch{
             try{
                 val found=withContext(Dispatchers.IO){api.sidebarThreads(1,threadHarness(id),id).first.find{it.id==id}}
-                if(epoch!=generation||api!==client)return@launch
+                // A manual switch during the fetch wins over this late response.
+                if(epoch!=generation||api!==client||chosen!=selection)return@launch
                 if(found!=null)openThread(found) else error("子会话暂不可用")
             }catch(e:CancellationException){throw e}
-            catch(e:Exception){if(epoch==generation&&api===client)error(nativeError(e))}
+            catch(e:Exception){if(epoch==generation&&api===client&&chosen==selection)error(nativeError(e))}
         }
     }
-    fun openThread(thread:ThreadRecord){sideChat.minimize();notificationThreadId="";cancelActivityLoads();if(state.taskNotice?.threadId==thread.id)state=state.copy(taskNotice=null);clearFileContext();rememberConversation();val cached=conversations.get(conversationKey(thread.id,nativeThreadAgent(thread)));recoverPending();clearStop();resetUsageRefresh();if(nativeThreadAgent(thread)!=state.harness)clearModelServiceNotice() else clearConversationModelServiceNotice();state=state.copy(threads=(state.threads+thread).distinctBy{it.id});desktopModels.remove(thread.id);store.saveChatDraft(attachmentScope(),state.draft);state=state.copy(harness=nativeThreadAgent(thread));prefs.edit().putString("harness",state.harness).apply();selection++;historyTicket++;historyInFlightFor=null;historyJob?.cancel();historyTurns=(cached?.turns?:readingPositions.get(readingPositionKey(thread.id))?.historyTurns?:10).coerceIn(10,2000);val chosenModel=prefs.getString("thread:${thread.id}:model",state.model).orEmpty();val candidates=state.models.filter{it.harness==nativeThreadAgent(thread)};val model=if(state.harness=="opencode")nativeOpenCodeSelection(state.models,chosenModel) else candidates.find{it.id==chosenModel}?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull();val chosenEffort=prefs.getString("thread:${thread.id}:effort",model?.let{nativeTaskDefaultEffort(it.id,it.defaultEffort)}).orEmpty();state=state.copy(models=nativeModelsWithSelection(state.models,model),threadId=thread.id,submissionNotice="",submissionNoticeRequestId="",actualModel=cached?.actualModel.orEmpty(),nextMode="default",fastMode=null,sessionFast=null,projectId=state.projects.find{nativePath(it.path)==nativePath(thread.projectPath)}?.id.orEmpty(),model=model?.id.orEmpty(),effort=if(chosenEffort in model?.efforts.orEmpty())chosenEffort else model?.defaultEffort.orEmpty(),permission=prefs.getString("thread:${thread.id}:permission",prefs.getString("permission:${state.harness}","full"))?:"full",events=cached?.events.orEmpty(),queue=emptyList(),queueDrafts=emptyList(),canSteer=false,extUi=extUiByThread[thread.id]?:NativeExtUi(),running=thread.status=="running",sending=false,loadingHistory=cached==null,loadingOlderHistory=false,historySyncing=false,historyErrors=emptyMap(),hasMoreHistory=cached?.hasMore?:false,activityLoading=emptySet(),activityErrors=emptyMap(),usage=null,usageError="");state=state.copy(draft=store.chatDraft(attachmentScope()));restoreAttachmentDraft();viewModelScope.launch{refreshLists(true)};viewModelScope.launch{refreshHistory(force=true)}}
-    fun loadOlderHistory(){if(state.threadId.isBlank()||!state.hasMoreHistory||state.loadingOlderHistory||historyInFlightFor!=null)return;historyTurns=(historyTurns+10).coerceAtMost(2000);state=state.copy(loadingOlderHistory=true);viewModelScope.launch{refreshHistory(force=true)}}
+    fun openThread(thread:ThreadRecord){sideChat.minimize();notificationThreadId="";cancelActivityLoads();if(state.taskNotice?.threadId==thread.id)state=state.copy(taskNotice=null);clearFileContext();rememberConversation();val cached=conversations.get(conversationKey(thread.id,nativeThreadAgent(thread)));recoverPending();clearStop();resetUsageRefresh();if(nativeThreadAgent(thread)!=state.harness)clearModelServiceNotice() else clearConversationModelServiceNotice();state=state.copy(threads=(state.threads+thread).distinctBy{it.id});desktopModels.remove(thread.id);store.saveChatDraft(attachmentScope(),state.draft);state=state.copy(harness=nativeThreadAgent(thread));prefs.edit().putString("harness",state.harness).apply();selection++;historyTicket++;historyInFlightFor=null;historyJob?.cancel();historyTurns=(cached?.turns?:readingPositions.get(readingPositionKey(thread.id))?.historyTurns?:10).coerceIn(10,2000);val chosenModel=prefs.getString("thread:${thread.id}:model",state.model).orEmpty();val candidates=state.models.filter{it.harness==nativeThreadAgent(thread)};val model=if(state.harness=="opencode")nativeOpenCodeSelection(state.models,chosenModel) else candidates.find{it.id==chosenModel}?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull();val chosenEffort=prefs.getString("thread:${thread.id}:effort",model?.let{nativeTaskDefaultEffort(it.id,it.defaultEffort)}).orEmpty();state=state.copy(models=nativeModelsWithSelection(state.models,model),threadId=thread.id,submissionNotice="",submissionNoticeRequestId="",actualModel=cached?.actualModel.orEmpty(),nextMode="default",fastMode=null,sessionFast=null,projectId=(state.projects+state.sidebarProjects).find{nativePath(it.path)==nativePath(thread.projectPath)}?.id.orEmpty(),model=model?.id.orEmpty(),effort=if(chosenEffort in model?.efforts.orEmpty())chosenEffort else model?.defaultEffort.orEmpty(),permission=prefs.getString("thread:${thread.id}:permission",prefs.getString("permission:${state.harness}","full"))?:"full",events=cached?.events.orEmpty(),queue=emptyList(),queueDrafts=emptyList(),canSteer=false,extUi=extUiByThread[thread.id]?:NativeExtUi(),running=thread.status=="running",sending=false,loadingHistory=cached==null,loadingOlderHistory=false,historySyncing=false,historyErrors=emptyMap(),hasMoreHistory=cached?.hasMore?:false,activityLoading=emptySet(),activityErrors=emptyMap(),usage=null,usageError="");state=state.copy(draft=store.chatDraft(attachmentScope()));restoreAttachmentDraft();viewModelScope.launch{refreshLists(true)};viewModelScope.launch{refreshHistory(force=true)}}
+    fun loadOlderHistory(){
+        if(state.threadId.isBlank()||!state.hasMoreHistory||state.loadingOlderHistory)return
+        historyTurns=(historyTurns+10).coerceAtMost(2000);state=state.copy(loadingOlderHistory=true)
+        // Coalesces into any in-flight read as a pending follow-up with the
+        // larger window instead of being swallowed while polling holds a read.
+        viewModelScope.launch{refreshHistory(force=true,older=true)}
+    }
     suspend fun refresh(){refreshLists();refreshHistory()}
     private var lastListRefresh=0L
     private var nextListRetryAt=0L
@@ -1913,7 +2067,37 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     var archivedThreadsLoading by mutableStateOf(false);private set
     var archivedThreadsError by mutableStateOf("");private set
     private var archivedThreadsJob:Job?=null
-    private fun resetArchivedThreads(){archivedThreadsJob?.cancel();archivedThreads=emptyList();archivedThreadsLoading=false;archivedThreadsError="";threadSectionsJob?.cancel();threadSections=emptyList()}
+    var archivedThreadsBusy by mutableStateOf<Set<String>>(emptySet());private set
+    var archivedThreadsMessage by mutableStateOf("");private set
+    private fun resetArchivedThreads(){archivedThreadsJob?.cancel();archivedThreads=emptyList();archivedThreadsLoading=false;archivedThreadsError="";archivedThreadsBusy=emptySet();archivedThreadsMessage="";threadSectionsJob?.cancel();threadSections=emptyList()}
+    var huddleMembers by mutableStateOf<List<NativeHuddleMember>>(emptyList());private set
+    private var huddleJob:Job?=null
+    private var huddleRevision=-1L
+    private var huddleLoadedAt=0L
+    internal suspend fun watchHuddleWork(threadId:String?=null){
+        while(uiForeground && state.connected){
+            loadHuddleState()
+            huddleJob?.join()
+            if(threadId!=null && huddleMemberFor(threadId)?.let{it.terminalState.isNotBlank() || it.status=="idle"}==true)return
+            delay(8000)
+        }
+    }
+    fun loadHuddleState(){
+        if(!state.connected||huddleJob?.isActive==true)return
+        val now=android.os.SystemClock.elapsedRealtime()
+        if(huddleLoadedAt!=0L && now-huddleLoadedAt<8000)return
+        val api=client?:return;val epoch=generation
+        huddleJob=viewModelScope.launch{
+            try{
+                val (revision,members)=api.huddleState()
+                if(epoch!=generation || api!==client)return@launch
+                huddleLoadedAt=android.os.SystemClock.elapsedRealtime()
+                if(revision!=huddleRevision){huddleRevision=revision;huddleMembers=members}
+            }catch(e:CancellationException){throw e}catch(_:Exception){}
+        }
+    }
+    internal fun huddleMemberFor(threadId:String):NativeHuddleMember?=
+        huddleMembers.firstOrNull{it.sessionId==threadId}?:huddleMembers.firstOrNull{it.taskId==threadId}?:huddleMembers.firstOrNull{it.agentId==threadId}
     fun loadArchivedThreads(){
         val api=client?:return;if(!state.connected||archivedThreadsLoading)return
         val epoch=generation;val harness=state.harness
@@ -1937,6 +2121,26 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                 refreshSidebar()
             }}
         }finally{withContext(NonCancellable+Dispatchers.Main){closingSubagents.remove(key)}}}
+    }
+    fun archiveClosedThread(thread:ThreadRecord){
+        val api=client?:return
+        if(!state.connected||thread.closureKind!="gatewayClosed"||thread.subagent!=null||nativeThreadAgent(thread)!="codex"||thread.readOnly||nativeReadOnlyThreadId(thread.id))return
+        val epoch=generation;val key=api to thread.id;if(!closingSubagents.add(key))return
+        fun current()=epoch==generation&&api===client
+        archivedThreadsBusy=archivedThreadsBusy+thread.id;archivedThreadsMessage=""
+        scopedWork(::current){try{
+            val result=api.archiveThread(thread.id)
+            withContext(Dispatchers.Main){if(current()){
+                if(result.optBoolean("archived")){
+                    archivedThreads=archivedThreads.map{if(it.id==thread.id)it.copy(closureKind=null)else it}
+                }else{
+                    val closure=result.optString("closureKind").takeIf{it.isNotBlank()}?:"gatewayClosed"
+                    archivedThreads=archivedThreads.map{if(it.id==thread.id)it.copy(closureKind=closure)else it}
+                    archivedThreadsMessage="未能归档，已保留在收起列表"
+                }
+            }}
+        }catch(e:CancellationException){throw e}catch(e:Exception){withContext(Dispatchers.Main){if(current()){val detail=nativeError(e);archivedThreadsMessage=if(detail.isBlank())"未能归档，已保留在收起列表" else "未能归档，已保留在收起列表：$detail"}}}
+        finally{withContext(NonCancellable+Dispatchers.Main){closingSubagents.remove(key);archivedThreadsBusy=archivedThreadsBusy-thread.id}}}
     }
     fun closeSubagent(thread:ThreadRecord){
         val api=client?:return;if(!state.connected||thread.subagent==null||thread.readOnly||subagentClose.busy)return
@@ -1982,10 +2186,10 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                 }
                 val closure=result.optString("closureKind").takeIf{it.isNotBlank()}
                 archivedThreads=(listOf(thread.copy(closureKind=closure))+archivedThreads).distinctBy{it.id}
-                if(closure=="gatewayClosed")threadToolError="会话已从控制台关闭，可在设置中恢复；电脑端因跨磁盘未能归档。"
+                if(closure=="gatewayClosed")threadToolError="会话已从列表收起，可在设置中恢复。"
                 rememberSidebar();refreshSidebar()
             }}
-        }catch(e:CancellationException){throw e}catch(e:Exception){withContext(Dispatchers.Main){if(current())threadToolError="归档失败：${nativeError(e)}"}}
+        }catch(e:CancellationException){throw e}catch(e:Exception){withContext(Dispatchers.Main){if(current()){val detail=nativeError(e);threadToolError=if(detail.contains("thread not loaded",ignoreCase=true))"会话尚未加载，请稍后重试归档" else "归档失败：$detail"}}}
         finally{withContext(NonCancellable+Dispatchers.Main){closingSubagents.remove(key)}}}
     }
     fun loadMoreProjects(){if(state.loadingSidebar||!state.moreProjects)return;projectLimit+=5;viewModelScope.launch{refreshLists(true)}}
@@ -2044,7 +2248,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         val selectedProject=state.projectId;val selectedThread=state.threadId
         val expanded=expandedSidebarProjects()
         fun current()=generation==epoch&&ticket==listTicket&&harness==state.harness&&filter==state.threadFilter&&client===api
-        fun updateSelectedProject(){state=state.copy(projectId=state.projects.find{nativePath(it.path)==nativePath(state.threads.find{t->t.id==state.threadId}?.projectPath.orEmpty())}?.id?:state.projectId)}
+        fun updateSelectedProject(){state=state.copy(projectId=(state.projects+state.sidebarProjects).find{nativePath(it.path)==nativePath(state.threads.find{t->t.id==state.threadId}?.projectPath.orEmpty())}?.id?:state.projectId)}
         state=state.copy(loadingSidebar=true)
         var complete=true;var changed=false
         try {
@@ -2056,6 +2260,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                         // The live page plus the open conversation's ancestor chain.
                         // Finished-agent history lives in its own paged list and is
                         // never reintroduced here.
+                        listRefreshCompleted++
                         val threads=(page.first+conversationLineage(state.threads+state.projectThreads.values.flatMap{it.rows},state.threadId)).distinctBy{it.id}.map(::knownThreadRead)
                         val listed=threads.associateBy{it.id}
                         state=state.copy(threads=threads,moreThreads=page.second,cloudListError=api.cloudListError,
@@ -2072,6 +2277,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                         if(!current())return@launch
                         // Retain only selections/expansions made after this request. The next
                         // request includes them; an already-included missing project is removed.
+                        listRefreshCompleted++
                         val newlyExpanded=expandedSidebarProjects()-expanded
                         val retained=state.sidebarProjects.filter{it.id in newlyExpanded||it.id==state.projectId&&state.projectId!=selectedProject}
                         val allowed=state.projects.filter{it.id in newlyExpanded||it.id==state.projectId&&state.projectId!=selectedProject}
@@ -2103,12 +2309,15 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             if(epoch==generation&&chosen==selection&&api===client&&threadId==state.threadId)refreshHistory(changed=true)
         }
     }
-    private suspend fun refreshHistory(force:Boolean=false,changed:Boolean=false){
+    private suspend fun refreshHistory(force:Boolean=false,changed:Boolean=false,older:Boolean=false){
+        // Background clears the thread focus; history reads wait for focus so they
+        // must not run there or their timeout cancels sibling approval/queue sync.
+        if(!uiForeground)return
         val api=client?:return;val epoch=generation;val id=state.threadId;val chosen=selection
         if(id.isBlank())return
         val active=historyRead
         if(historyInFlightFor==id&&active!=null&&active.api===api&&active.generation==epoch&&active.selection==chosen){
-            if(force||changed){active.pending=true;active.forced=active.forced||force}
+            if(force||changed){active.pending=true;active.forced=active.forced||force;if(older)active.olderPending=true}
             return
         }
         if(historyInFlightFor!=null){historyTicket++;historyInFlightFor=null;historyRead=null;historyJob?.cancel()}
@@ -2124,11 +2333,12 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         val buffer=mutableListOf<ChatEvent>();hydration=buffer
         fun current()=chosen==selection&&generation==epoch&&historyTicket==ticket&&api===client&&state.threadId==id
         state=state.copy(historySyncing=true)
-        suspend fun <T> read(part:String,fetch:suspend ()->T,valid:()->Boolean={true},apply:(T)->Unit){
+        suspend fun <T> read(part:String,fetch:suspend ()->T,valid:()->Boolean={true},apply:suspend (T)->Unit){
             try{
                 val result=withContext(Dispatchers.IO){fetch()}
                 if(current()&&valid()){
                     apply(result)
+                    if(!current())return
                     state=state.copy(historyErrors=state.historyErrors-part)
                     if(part=="history")historyRetryAfter.remove(id)
                 }
@@ -2138,20 +2348,64 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                 state=state.copy(historyErrors=state.historyErrors+(part to message))
                 if(part=="history")historyRetryAfter[id]=android.os.SystemClock.elapsedRealtime()+30000
             }}
-            finally{extHydrating.remove(id);extDuringHydration.remove(id);if(part=="history"&&current())state=state.copy(loadingHistory=false,loadingOlderHistory=false)}
+            finally{
+                if(part=="history"&&(historyRead===owner||historyInFlightFor!=id)){
+                    extHydrating.remove(id);extDuringHydration.remove(id)
+                    if(current()&&!owner.pending)state=state.copy(loadingHistory=false,loadingOlderHistory=false)
+                }
+            }
         }
         try{coroutineScope{
+            extDuringHydration.remove(id)
             extHydrating.add(id)
-            launch{read("history",{api.nativeConversationHistoryAsync(id,turns)}){result->
-                desktopRunningTasks=result.runningTasks?.let{Triple(epoch,chosen,it)}
-                val events=hydratedActivities(result.first)
+            launch{read("history",{
+                val fetched=api.nativeConversationHistoryAsync(id,turns)
+                val (groups,details)=withContext(Dispatchers.Main.immediate){activityGroups.toMap() to activityDetails.toMap()}
+                fetched.copy(first=withContext(Dispatchers.Default){hydrateNativeActivities(fetched.first,groups,details)})
+            }) history@{result->
+                    val events=result.first
+                    val (resolved,approvalResults,messages)=withContext(Dispatchers.Default){
+                        val answered=events.mapNotNull(::nativeAnsweredApproval).toSet()
+                        val decisions=events.filter{it.type=="approval.resolved"}
+                        val results=decisions.filter{nativeApprovalResult(it.decision).isNotEmpty()}.associate{nativeApprovalKey(it.threadId,it.approvalId) to nativeApprovalResult(it.decision)}+answered.associate{nativeApprovalKey(id,it) to "answered"}
+                        Triple(decisions.map{it.approvalId}.toSet()+answered,results,events.filter{it.type=="user.message"})
+                    }
+                    if(!current())return@history
+                    // NativeEventBuffer publishes immutable snapshots. Capture the UI-dependent
+                    // merge policy here; the worker never reads the live buffer or caches.
+                    class Page(val rows:List<ChatEvent>,val preview:Boolean,val retainLive:Boolean)
+                    fun page():Page{
+                        val thread=state.threads.find{it.id==id}
+                        val rows=state.events
+                        val preview=result.second.ifBlank{thread?.status.orEmpty()}=="completed"&&!result.third&&
+                            rows===conversations.get(conversationKey(id))?.events
+                        return Page(rows,preview,thread?.readOnly!=true&&!id.startsWith("cloud-snapshot:")&&!id.startsWith("cloud:"))
+                    }
+                    fun merge(source:Page):Pair<List<ChatEvent>,List<ChatEvent>>{
+                        val previousPage=if(source.preview&&events.any{it.type=="message.delta"})source.rows.filterNot{it.type=="message.delta"} else source.rows
+                        val merged=reconcileNativeHistory(previousPage,events,result.third,retainLive=source.retainLive)
+                        val outputs=(source.rows.asSequence()+events.asSequence()).filter{it.type=="message.delta"||it.type=="reasoning.summary"}.toList()
+                        return preserveNativeEventKeys(source.rows,merged) to outputs
+                    }
+                    // The hydration buffer includes duplicates rejected by the live index.
+                    // Rebase on the published rows instead. Bound retries so a busy stream
+                    // cannot starve history or commit a stale page over a newer delta.
+                    var source=page()
+                    var attempts=0
+                    var prepared:Pair<List<ChatEvent>,List<ChatEvent>>
+                    while(true){
+                        if(attempts++==2){prepared=merge(source);break}
+                        prepared=withContext(Dispatchers.Default){merge(source)}
+                        if(!current())return@history
+                        val latest=page()
+                        if(source.rows===latest.rows&&source.preview==latest.preview&&source.retainLive==latest.retainLive)break
+                        source=latest
+                    }
+                    desktopRunningTasks=result.runningTasks?.let{Triple(epoch,chosen,it)}
                     val previous=readableHistory?.takeIf{it.first==epoch&&it.second==chosen}?.third?:0L
                     readableHistory=Triple(epoch,chosen,maxOf(previous,completionBeforeRead))
                     NativePerformanceRecorder.session.mark(NativePerformanceStage.HISTORY_READY)
-                    val answered=events.mapNotNull(::nativeAnsweredApproval).toSet()
-                    val resolved=events.filter{it.type=="approval.resolved"}.map{it.approvalId}.toSet()+answered
                     resolved.forEach{questionDrafts.remove(questionDraftKey(id,it))}
-                    val approvalResults=events.filter{it.type=="approval.resolved"&&nativeApprovalResult(it.decision).isNotEmpty()}.associate{nativeApprovalKey(it.threadId,it.approvalId) to nativeApprovalResult(it.decision)}+answered.associate{nativeApprovalKey(id,it) to "answered"}
                     state=state.copy(actualModel=result.actualModel)
                     syncDesktopModel(id,result.model,result.effort,modelVersion)
                     // Thread settings carry the authoritative extension state (even
@@ -2162,14 +2416,12 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                     extHydrating.remove(id)
                     for(buffered in extDuringHydration.remove(id).orEmpty())applyExtEvent(buffered)
                     val status=result.second.ifBlank{state.threads.find{it.id==id}?.status.orEmpty()}
-                    state.events.forEach{rememberOutputEvent(it)}
-                    events.forEach{rememberOutputEvent(it)}
-                    val merged=reconcileNativeHistory(state.events,events,result.third,retainLive=state.threads.find{it.id==id}?.readOnly!=true&&!id.startsWith("cloud-snapshot:")&&!id.startsWith("cloud:"))
-                    state=state.copy(approvalResults=approvalResults+state.approvalResults+approvalResults.filterValues{it=="resolved"},approvals=state.approvals+resolved,pendingApprovals=state.pendingApprovals.filter{it.approvalId !in resolved},events=preserveNativeEventKeys(state.events,merged),hasMoreHistory=result.third&&turns<2000,
+                    prepared.second.forEach{rememberOutputEvent(it)}
+                    state=state.copy(approvalResults=approvalResults+state.approvalResults+approvalResults.filterValues{it=="resolved"},approvals=state.approvals+resolved,pendingApprovals=state.pendingApprovals.filter{it.approvalId !in resolved},events=prepared.first,hasMoreHistory=result.third&&turns<2000,
                         running=buffer.lastOrNull{it.type=="turn.completed"||it.type=="turn.started"}?.let{it.type=="turn.started"}?: (status=="running"))
                     val p=pending
-                    events.firstOrNull{event->event.type=="user.message"&&p!=null&&(event.requestId==p.id||event.requestId.isBlank()&&event.createdAt>=p.submittedAt&&event.text==p.text&&event.images==p.images&&event.uploads==p.uploads)}?.let{event->outgoingKeys[event.threadId to event.eventId]="outgoing:${p!!.id}";confirmSend(p.id,event.threadId,status)}
-                    events.filter{it.type=="user.message"&&it.requestId in failedSends}.forEach{confirmSend(it.requestId,it.threadId,status)}
+                    messages.firstOrNull{event->p!=null&&(event.requestId==p.id||event.requestId.isBlank()&&event.createdAt>=p.submittedAt&&event.text==p.text&&event.images==p.images&&event.uploads==p.uploads)}?.let{event->outgoingKeys[event.threadId to event.eventId]="outgoing:${p!!.id}";confirmSend(p.id,event.threadId,status)}
+                    messages.filter{it.requestId in failedSends}.forEach{confirmSend(it.requestId,it.threadId,status)}
                     if(!state.running&&(state.stopping||state.stopError.isNotBlank()))clearStop()
             }}
             launch{read("approvals",{api.nativeJsonAsync("GET","/api/approvals?threadId=${java.net.URLEncoder.encode(id,"UTF-8")}").getJSONArray("approvals")}){rows->
@@ -2195,7 +2447,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
                 resolved.forEach{questionDrafts.remove(questionDraftKey(id,it))}
                 state=state.copy(approvalResults=results+state.approvalResults,approvals=(state.approvals+resolved)-pendingForThread.map{it.approvalId}.toSet(),pendingApprovals=pendingForThread)
             }}
-            launch{read("queue",{api.nativeJsonAsync("GET","/api/threads/$id/queue")},{queueVersion==queueRevision(api,id)}){queued->
+            launch{read("queue",{api.nativeJsonAsync("GET","/api/threads/${Uri.encode(id)}/queue")},{queueVersion==queueRevision(api,id)}){queued->
                     val rows=queued.getJSONArray("messages")
                     val drafts=queued.optJSONArray("drafts")?:org.json.JSONArray()
                     state=state.copy(canSteer=queued.optBoolean("canSteer"),queue=rows.toNativeQueueList(),queueDrafts=drafts.toNativeQueueList())
@@ -2206,9 +2458,10 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             if(hydration===buffer)hydration=null
             if(historyRead===owner)historyRead=null
             if(historyTicket==ticket)historyInFlightFor=null
-            if(current())state=state.copy(historySyncing=false,loadingHistory=false,loadingOlderHistory=false)
+            if(current()&&!(followUp&&owner.olderPending))state=state.copy(historySyncing=false,loadingHistory=false,loadingOlderHistory=false)
+            else if(current())state=state.copy(historySyncing=false)
             if(followUp)viewModelScope.launch{
-                if(current())refreshHistory(force=owner.forced)
+                if(current())refreshHistory(force=owner.forced||owner.olderPending,older=owner.olderPending)
             }
         }
         }
@@ -2259,7 +2512,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(!resolved.isNullOrBlank())state=state.copy(approvalResults=state.approvalResults+(nativeApprovalKey(event.threadId,resolved) to if(answered!=null)"answered" else "resolved"))
         if(!resolved.isNullOrBlank()&&state.taskNotice?.let{it.threadId==event.threadId&&it.questionId==resolved}==true)
             state=state.copy(taskNotice=null)
-        if(event.type!="approval.requested"||event.approvalType!="question"||event.threadId.isBlank()||event.approvalId.isBlank())return
+        if(event.type!="approval.requested"||event.approvalType!="question"||event.threadId.isBlank()||event.approvalId.isBlank()||nativeParentQuestion(event))return
         if(!state.approvalResults[nativeApprovalKey(event.threadId,event.approvalId)].isNullOrEmpty())return
         if(event.threadId==state.threadId&&event.approvalId in state.approvals)return
         if(event.threadId==state.threadId&&state.pendingApprovals.none{it.approvalId==event.approvalId})
@@ -2267,7 +2520,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(!uiForeground)return
         ProcessGatewayCoordinator.markForegroundNotified("approval:${event.approvalId}")
         val key=questionDraftKey(event.threadId,event.approvalId)
-        if(!questionNoticeKeys.add(key))return
+        if(prefs.contains("ignoredQuestion:$key")||!questionNoticeKeys.add(key))return
         if(questionNoticeKeys.size>200)questionNoticeKeys.remove(questionNoticeKeys.first())
         val question=runCatching{val rows=org.json.JSONObject(event.detail).getJSONArray("questions")
             (0 until rows.length()).asSequence().map{rows.getJSONObject(it).optString("question")}.firstOrNull{it.isNotBlank()}
@@ -2344,6 +2597,34 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             finally{if(current())state=state.copy(codexStarting=false)}
         }
     }
+    private var agyDesktopTicket=0L
+    private var agyDesktopActiveTicket=0L
+    private var agyDesktopStartJob:Job?=null
+    private fun cancelAgyStartup(){
+        agyDesktopTicket++
+        agyDesktopStartJob?.cancel()
+        agyDesktopStartJob=null
+        if(agyDesktopActiveTicket!=0L){
+            agyDesktopActiveTicket=0L
+            state=state.copy(sending=false)
+        }
+    }
+    fun startAgyDesktop():Job?{
+        if(state.harness!="agy-desktop"||state.agyDesktopStarting||!state.connected)return null
+        val api=client?:return null;val epoch=generation;val ticket=++agyDesktopTicket
+        fun current()=epoch==generation&&api===client&&ticket==agyDesktopTicket&&state.harness=="agy-desktop"&&state.connected
+        state=state.copy(agyDesktopStarting=true,agyDesktopStartError="")
+        return viewModelScope.launch{
+            try{
+                val ready=withContext(Dispatchers.IO){api.startAgyDesktop()}
+                if(current()){
+                    if(ready)refreshBackends(force=true) else state=state.copy(agyDesktopStartError="Antigravity 未就绪，请重试")
+                }
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){if(current())state=state.copy(agyDesktopStartError=nativeError(e).ifBlank{"Antigravity 启动失败，请重试"})}
+            finally{if(ticket==agyDesktopTicket)state=state.copy(agyDesktopStarting=false)}
+        }.also{agyDesktopStartJob=it}
+    }
     fun dismissBackendRestart(){if(!state.backendRestart.busy)state=state.copy(backendRestart=NativeBackendRestart())}
     fun sharedBackendRestart(confirm:Boolean=false):Job?{
         if(!state.connected||state.backendRestart.busy)return null
@@ -2401,15 +2682,30 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             if(buffered.size<100)buffered.add(event)
         }
     }
-    private fun receive(event:ChatEvent){
+    private suspend fun receive(event:ChatEvent){
         if(event.type=="thread.read"){applyThreadRead(event.threadId,event.readThrough);if(state.threadFilter==NativeThreadFilter.UNREAD&&!event.replayed)refreshSidebar();return}
         // Extension status/widget/editor are state channels by the composer,
         // not timeline rows; consume them here so they never reach the buffer.
         if(event.type=="ext.status"||event.type=="ext.widget"||event.type=="ext.editor"){applyExtEvent(event);return}
         if(event.type=="thread.title.updated"){
-            fun renamed(thread:ThreadRecord)=if(thread.id==event.threadId)thread.copy(title=event.title,updatedAt=event.updatedAt.ifBlank{thread.updatedAt})else thread
-            state=state.copy(threads=state.threads.map(::renamed),projectThreads=state.projectThreads.mapValues{(_,page)->page.copy(rows=page.rows.map(::renamed))})
-            viewModelScope.launch{refreshLists(true,reportErrors=false)}
+            // This branch runs before the replayed guard, so a resume replay
+            // can deliver the same title repeatedly. Skip the row remap and
+            // the forced sidebar reload when the listed rows already carry
+            // this title/timestamp; an unlisted thread still forces a reload
+            // so the sidebar can learn it, exactly as before.
+            var exists=false;var changed=false
+            fun visit(row:ThreadRecord){
+                if(row.id!=event.threadId)return
+                exists=true
+                if(row.title!=event.title||event.updatedAt.isNotBlank()&&row.updatedAt!=event.updatedAt)changed=true
+            }
+            state.threads.forEach{visit(it)}
+            state.projectThreads.values.forEach{page->page.rows.forEach{visit(it)}}
+            if(changed){
+                val (threads,projectThreads)=mapListedThread(event.threadId){row->row.copy(title=event.title,updatedAt=event.updatedAt.ifBlank{row.updatedAt})}
+                state=state.copy(threads=threads,projectThreads=projectThreads)
+            }
+            if(changed||!exists)viewModelScope.launch{refreshLists(true,reportErrors=false)}
             return
         }
         if(event.replayed)return
@@ -2439,6 +2735,10 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             ProcessGatewayCoordinator.markForegroundNotified("approval:${event.approvalId}")
         }
         if(event.type=="thread.read-state.changed"){refreshSidebar();return}
+        if(event.type=="workflow.thread.changed"){
+            if(event.threadId==state.threadId)threadWorkflowRevision++
+            return
+        }
         if(event.type=="thread.started"||event.type=="turn.started"||event.type=="turn.completed")refreshSidebar()
         if(event.type=="usage.updated"){
             if(event.threadId==state.threadId){lastUsageRefresh=0;loadUsage(changed=true)}
@@ -2499,7 +2799,12 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             val starting=terminalOperations.any{it.first==state.address&&it.second==state.certificateSha256&&workspaceTerminals[it]?.active!=true}
             if(!known&&!starting)return
             val outputKey=Triple(state.address,state.certificateSha256,event.commandId)
-            terminalOutput.put(outputKey,(terminalOutput.get(outputKey).orEmpty()+event.text).takeLast(60000))
+            // Append into a builder instead of concatenating a fresh string
+            // per output chunk; the bounded tail is materialised only when
+            // the terminal view reads it. Same 60000-char retention.
+            val output=terminalOutput.get(outputKey)?:StringBuilder().also{terminalOutput.put(outputKey,it)}
+            output.append(event.text)
+            if(output.length>60000)output.delete(0,output.length-60000)
             if(event.status in listOf("completed","stopped","error")){
                 workspaceTerminals.entries.filter{it.key.first==state.address&&it.key.second==state.certificateSha256&&it.value.session==event.commandId}
                     .forEach{it.setValue(it.value.copy(active=false))}
@@ -2515,6 +2820,13 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         }
         val writerConflict=event.type=="error"&&detail.contains("active writer",true)
         val visibleEvent=if(writerConflict)event.copy(text="此会话正由其他客户端占用。消息未发送，已保留在输入框。",detail=event.detail.ifBlank{event.text}) else event
+        if(event.type=="error"&&!event.willRetry&&p!=null&&event.requestId==p.id&&
+            runCatching{JSONObject(p.wireCommand).has("replaceTurnId")}.getOrDefault(false)){
+            // The receipt distinguishes a rejected edit from a failed start
+            // after revert. Neither is an execution event in the old turn.
+            watchSubmission(p,visibleEvent.text.ifBlank{detail})
+            return
+        }
         if(event.type=="error"&&!event.willRetry&&(event.requestId==p?.id||event.requestId.isBlank()&&(event.threadId==state.threadId||event.threadId.isBlank()))){recoverPending(if(writerConflict)visibleEvent.text else detail,false);state=state.copy(error=if(writerConflict)visibleEvent.text else detail)}
         // An accepted submission must clear its recovered draft even while a
         // different conversation is visible. Rendering remains selection scoped.
@@ -2570,7 +2882,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         recoveryQuery=viewModelScope.launch{
             for(saved in records){
                 try{
-                    val response=withContext(Dispatchers.IO){api.nativeJsonAsync("GET","/api/threads/${saved.threadId.ifBlank{"_new"}}/submission?requestId=${saved.id}")}
+                    val response=withContext(Dispatchers.IO){api.nativeJsonAsync("GET","/api/threads/${Uri.encode(saved.threadId.ifBlank{"_new"})}/submission?requestId=${Uri.encode(saved.id)}")}
                     if(epoch!=generation||client!==api)return@launch
                     if(saved.id !in failedSends)continue
                     val receipt=response.getJSONObject("submission")
@@ -2609,9 +2921,58 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     }
     fun send(){
         nativeModelSelectionError(state.harness,state.model,state.models).takeIf{it.isNotBlank()}?.let{error(it);return}
-        state.backends.find{it.agent==state.harness&&!it.available}?.let{error(it.reason);return}
         if(isReadOnly()){error("云端快照仅供查看");return}
-        val api=client?:return;if(!state.connected||state.sending||state.uploading)return
+        val api=client?:return;if(!state.connected||state.sending||state.uploading||state.agyDesktopStarting)return
+        val backend=state.backends.find{it.agent==state.harness}
+        if(backend!=null&&!backend.available){
+            if(state.harness=="agy-desktop"&&backend.canStart){startAgyDesktopThenSend(api);return}
+            error(backend.reason);return
+        }
+        performSend(api)
+    }
+    private fun startAgyDesktopThenSend(api:GatewayClient){
+        val original=state
+        if(original.draft.isBlank()&&original.images.isEmpty()&&original.uploads.isEmpty())return
+        val epoch=generation;val chosen=selection;val threadId=state.threadId;val harness=state.harness
+        val ticket=++agyDesktopTicket;agyDesktopActiveTicket=ticket
+        fun current()=epoch==generation&&api===client&&chosen==selection&&threadId==state.threadId&&harness==state.harness&&state.harness=="agy-desktop"&&state.connected
+        state=state.copy(sending=true,agyDesktopStarting=true,agyDesktopStartError="",error="")
+        var dispatched=false
+        agyDesktopStartJob=viewModelScope.launch{
+            try{
+                val ready=withContext(Dispatchers.IO){api.startAgyDesktop()}
+                if(!current()||ticket!=agyDesktopTicket)return@launch
+                if(!ready){error("Antigravity 未就绪，消息未发送");return@launch}
+                refreshBackends(force=true)
+                // A slow unrelated harness must not hold up an AGY message.
+                withTimeoutOrNull(15000L){
+                    snapshotFlow { !state.backendStatusLoading || nativeBackendAvailable(harness,state.models,state.backends) || !current() }.first{it}
+                }
+                if(!current()||ticket!=agyDesktopTicket)return@launch
+                if(!nativeBackendAvailable(harness,state.models,state.backends)){error("Antigravity 模型尚未就绪，消息未发送");return@launch}
+                if(state.draft!=original.draft||state.images!=original.images||state.uploads!=original.uploads||state.uploading||
+                    state.projectId!=original.projectId||original.model.isNotBlank()&&state.model!=original.model){
+                    error("启动期间内容或发送目标已更改，请确认后重新发送");return@launch
+                }
+                state=state.copy(sending=false)
+                dispatched=true
+                performSend(api)
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                if(current()&&ticket==agyDesktopTicket){
+                    val message=nativeError(e).ifBlank{"Antigravity 启动失败，消息未发送"}
+                    state=state.copy(agyDesktopStartError=message);error(message)
+                }
+            }finally{
+                if(agyDesktopActiveTicket==ticket){
+                    agyDesktopActiveTicket=0L
+                    state=state.copy(agyDesktopStarting=false)
+                    if(!dispatched)state=state.copy(sending=false)
+                }
+            }
+        }
+    }
+    private fun performSend(api:GatewayClient){
         val text=state.draft.trim();val images=state.images;val uploads=state.uploads;if(text.isBlank()&&images.isEmpty()&&uploads.isEmpty())return
         val objective=if(nativeGoalAvailable(state.harness,state.backends))nativeGoalObjective(state.draft) else null
         if(objective!=null&&state.harness!="codex"&&state.threadId.isBlank()){error("请先建立会话，再设置目标");return}
@@ -2627,30 +2988,67 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         }
         if(newGoal&&"new-thread-goals" !in state.capabilities){error("请更新电脑网关后直接创建目标；当前可先建立会话再设置目标");return}
         if(state.running){queueMessage();return}
-        // 发出去就是要引导：运行中也直接走 turn.start，由网关并入当前回复；
-        // 只有网关侧引导实在进不去时才由它落队。手机不再自行排队。
+        // Running turns have already queued the draft above.
         val old=failedEquivalent(text,images,uploads,newGoal)
         if(old!=null){retryFailedMessage(old.id);return}
         val thread=state.threads.find{it.id==state.threadId};val id=UUID.randomUUID().toString()
-        val record=freezeCommand(sendingRecord(id,text,images,uploads).copy(goal=newGoal),thread);persistSend(record);pending=record
-        state=state.copy(draft="",images=if(newGoal)images else emptyList(),uploads=if(newGoal)uploads else emptyList(),sending=true,error="");store.saveChatDraft(attachmentScope(),"")
-        if(!api.sendSocketMessage(JSONObject(record.wireCommand))) {recoverPending("连接已断开，消息尚未发送")} else watchSubmission(record)
+        val record=freezeCommand(sendingRecord(id,text,images,uploads).copy(goal=newGoal),thread)
+        // persistSend commits synchronously to disk; keep that off the main thread
+        // and dispatch only after the record is durable, as before.
+        val epoch=generation;val chosen=selection;val tid=state.threadId;val ticket=++sendTicket
+        state=state.copy(sending=true,error="")
+        viewModelScope.launch{
+            try{withContext(Dispatchers.IO){persistSend(record)}}
+            catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                if(ticket==sendTicket&&epoch==generation&&client===api&&chosen==selection&&state.threadId==tid){state=state.copy(sending=false);error(nativeError(e).ifBlank{"消息未能保存，请重试"})}
+                else if(ticket==sendTicket)state=state.copy(sending=false)
+                return@launch
+            }
+            if(ticket!=sendTicket||epoch!=generation||client!==api||chosen!=selection||state.threadId!=tid||
+                state.draft.trim()!=text||state.images!=images||state.uploads!=uploads){
+                forgetSend(record.id)
+                if(ticket==sendTicket)state=state.copy(sending=false)
+                return@launch
+            }
+            pending=record
+            if(!newGoal)sendScrollRequest++
+            state=state.copy(draft="",images=if(newGoal)images else emptyList(),uploads=if(newGoal)uploads else emptyList(),sending=true,error="");store.saveChatDraft(attachmentScope(),"")
+            if(!api.sendSocketMessage(JSONObject(record.wireCommand))) {recoverPending("连接已断开，消息尚未发送")} else watchSubmission(record)
+        }
     }
     fun retryAnswer(answer:NativeBlock){
         if(isReadOnly()){error("云端快照仅供查看");return}
         val api=client?:return
         if(!state.connected||state.sending||state.running||state.uploading||state.harness!="codex"||state.threadId.isBlank())return
-        val latest=nativeTimeline(state.events,state.threadId,running=state.running).lastOrNull{it.retryPrompt!=null||it.retryFailure}
-        val prompt=latest?.retryPrompt
-        if(latest==null||latest.key!=answer.key){error("这条回答已不是最新回复，请刷新后重试");return}
-        if(prompt==null){if(latest.retryFailure&&state.threads.find{it.id==state.threadId}?.goal?.status in setOf("active","paused","blocked"))continueGoal(state.threadId);return}
-        val thread=state.threads.find{it.id==state.threadId}?:ThreadRecord(state.threadId,prompt.projectPath)
-        val id=UUID.randomUUID().toString()
-        val record=freezeCommand(sendingRecord(id,prompt.text,prompt.images,prompt.uploads,false).copy(mode="",plan=false),thread);persistSend(record);pending=record
+        // Building the whole timeline and committing the pending record both
+        // blocked the tap on the main thread; do them off-main, then re-check
+        // the context before dispatching so a late result cannot send elsewhere.
+        val epoch=generation;val chosen=selection;val tid=state.threadId;val events=state.events
+        val ticket=++sendTicket
         state=state.copy(sending=true,error="")
-        if(!api.sendSocketMessage(JSONObject(record.wireCommand))){
-            recoverPending("连接已断开，重试请求尚未确认")
-        }else watchSubmission(record)
+        viewModelScope.launch{
+            fun fail(message:String?){if(ticket==sendTicket)state=state.copy(sending=false);if(message!=null&&epoch==generation&&client===api&&chosen==selection&&state.threadId==tid)error(message)}
+            try{
+                val latest=withContext(Dispatchers.Default){nativeTimeline(events,tid,running=false).lastOrNull{it.retryPrompt!=null||it.retryFailure}}
+                if(epoch!=generation||client!==api||chosen!=selection||state.threadId!=tid){fail(null);return@launch}
+                val prompt=latest?.retryPrompt
+                if(latest==null||latest.key!=answer.key){fail("这条回答已不是最新回复，请刷新后重试");return@launch}
+                if(prompt==null){fail(null);if(latest.retryFailure&&state.threads.find{it.id==tid}?.goal?.status in setOf("active","paused","blocked"))continueGoal(tid);return@launch}
+                val thread=state.threads.find{it.id==tid}?:ThreadRecord(tid,prompt.projectPath)
+                val id=UUID.randomUUID().toString()
+                val record=freezeCommand(sendingRecord(id,prompt.text,prompt.images,prompt.uploads,false).copy(mode="",plan=false),thread)
+                withContext(Dispatchers.IO){persistSend(record)}
+                if(ticket!=sendTicket||epoch!=generation||client!==api||chosen!=selection||state.threadId!=tid||state.running){
+                    forgetSend(record.id);fail(null);return@launch
+                }
+                pending=record
+                if(!api.sendSocketMessage(JSONObject(record.wireCommand))){
+                    recoverPending("连接已断开，重试请求尚未确认")
+                }else watchSubmission(record)
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){fail(nativeError(e).ifBlank{"重试失败，请重试"})}
+        }
     }
     fun pendingText():String=if(pending?.selection==selection)pending?.text.orEmpty() else ""
     fun togglePlan(){if(!nativePlanAvailable(state.harness,state.backends)){error("当前 "+nativeAgentName(state.harness)+" ACP 接口未提供计划模式切换");return};state=state.copy(nextMode=if(state.nextMode=="plan")"default" else "plan")}
@@ -2714,9 +3112,24 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         }
         fastWrites[key]=save;save.start()
     }
-    private fun recoverPending(message:String="发送状态尚未确认，内容已保留",uncertain:Boolean=true){
+    private fun recoverPending(message:String="发送状态尚未确认，内容已保留",uncertain:Boolean=true,restoreEdit:Boolean=false){
         val p=pending?:return;submissionWatch?.cancel();submissionWatch=null;submissionRetry?.cancel();submissionRetry=null
-        val saved=p.copy(uncertain=uncertain,failure=message);persistSend(saved);failedSends[p.id]=saved
+        if(restoreEdit&&p.threadId==state.threadId&&p.selection==selection){
+            val command=runCatching{JSONObject(p.wireCommand)}.getOrNull()
+            val turn=command?.optString("replaceTurnId").orEmpty()
+            val original=if(turn.isBlank())null else state.events.lastOrNull{it.type=="user.message"}?.takeIf{
+                it.turnId.ifBlank{state.events.lastOrNull{row->row.type=="turn.started"}?.turnId.orEmpty()}==turn
+            }
+            if(original!=null){
+                val keep=command?.optJSONArray("keepAttachmentPaths")?.let{paths->(0 until paths.length()).map{paths.optString(it)}.toSet()}
+                pending=null;forgetSend(p.id)
+                state=state.copy(sending=false,sendingStage="",error=message,editingMessage=original,
+                    messageEditText=p.text,messageEditImages=p.images,messageEditUploads=p.uploads,
+                    messageEditAttachments=original.attachments.filter{keep==null||it.path in keep})
+                return
+            }
+        }
+        val saved=p.copy(uncertain=uncertain,failure=message);failedSends[p.id]=saved;persistSendAsync(saved){state=state.copy(error="无法保存待发送消息：${it.message.orEmpty().ifBlank{"请稍后重试"}}")}
         val composerEmpty=state.draft.isBlank()&&(p.goal||state.images.isEmpty()&&state.uploads.isEmpty())
         // A later attachment-only message remains editable; the failed message has its own retry card.
         if(p.restoreDraft&&p.selection==selection&&composerEmpty){state=state.copy(draft=p.text,images=if(p.goal)state.images else p.images,uploads=if(p.goal)state.uploads else p.uploads);store.saveChatDraft(attachmentScope(),p.text)}
@@ -2753,7 +3166,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         val requestId=payload.getString("id");activeComposerSubmission=requestId
         state=state.copy(sending=true);scopedWork(::current){
             try {
-                val result=api.nativeJson("POST","/api/threads/$id/queue",payload)
+                val result=api.nativeJson("POST","/api/threads/${Uri.encode(id)}/queue",payload)
                 val acknowledged=result.optJSONObject("message")?.toNativeQueued()
                     ?:NativeQueued(payload.getString("id"),text,"queued",error="",canSteer=false,images=images,uploads=uploads)
                 withContext(Dispatchers.Main){
@@ -3131,28 +3544,28 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             }}
         }finally{if(!retained)localStorage.release(file.absolutePath);localStorage.trim()}
     }
-    private suspend fun outputFileEndpoint(api:GatewayClient,snapshot:NativeState,href:String,eventId:String,threadId:String,current:()->Boolean):String {
+    private suspend fun outputFileEndpoint(api:GatewayClient,snapshot:NativeState,href:String,eventId:String,threadId:String,itemId:String,current:()->Boolean):String {
         try{return nativeFileEndpoint(snapshot,href)}catch(_:IllegalArgumentException){
-            if(!state.connected&&eventId.isNotBlank()&&threadId.isNotBlank()&&"local-thread-output-files" in snapshot.capabilities)return nativeThreadOutputEndpoint(threadId,eventId,href)
+            if(!state.connected&&eventId.isNotBlank()&&threadId.isNotBlank()&&"local-thread-output-files" in snapshot.capabilities)return nativeThreadOutputEndpoint(threadId,eventId,href,itemId=itemId)
             val projects=api.listProjects()
             withContext(Dispatchers.Main){if(current())state=state.copy(projects=projects)}
             check(current()){"连接已改变，请重新打开文件"}
             return try{nativeFileEndpoint(snapshot.copy(projects=projects),href)}catch(error:IllegalArgumentException){
                 if(eventId.isBlank()||threadId.isBlank())throw error
                 check("local-thread-output-files" in state.capabilities){"请更新电脑网关后查看会话文件"}
-                nativeThreadOutputEndpoint(threadId,eventId,href)
+                nativeThreadOutputEndpoint(threadId,eventId,href,itemId=itemId)
             }
         }
     }
     fun openOutput(href:String){openOutput(href,"",state.threadId)}
-    fun openOutput(href:String,eventId:String,threadId:String){openOutputLink(href,eventId,threadId,null)}
-    private fun openOutputLink(href:String,eventId:String,threadId:String,directory:NativeOutputDirectory?){
+    fun openOutput(href:String,eventId:String,threadId:String,itemId:String=""){openOutputLink(href,eventId,threadId,null,itemId)}
+    private fun openOutputLink(href:String,eventId:String,threadId:String,directory:NativeOutputDirectory?,itemId:String=""){
         val snapshot=state
         val downloadEndpoint=nativeGatewayDownloadEndpoint(href,listOf(snapshot.address,snapshot.publicUrl,snapshot.activeAddress))
         if(downloadEndpoint==null&&(href.startsWith("https://",true)||href.startsWith("http://",true))){nativeOpenBrowser(getApplication<Application>(),href);return}
         val outputName=if(downloadEndpoint!=null)"Codex-Control.apk" else if(directory!=null)nativeOutputName(href) else nativeOutputLinkName(href)
         suspend fun endpoint(api:GatewayClient,current:()->Boolean)=directory?.let{nativeThreadDirectoryEndpoint(it,href)}
-            ?:outputFileEndpoint(api,snapshot,href,eventId,threadId,current)
+            ?:outputFileEndpoint(api,snapshot,href,eventId,threadId,itemId,current)
         fun outputWork(label:String,action:suspend (GatewayClient,()->Boolean)->Unit){
             fileWork(label){api,current->
                 try{action(api,current)}catch(error:NativeFileReadException){
@@ -3234,18 +3647,34 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         state=state.copy(openedImage=NativeOpenedImage(endpoint,bitmap,endpoints.toList(),thumbnails.toMap()))
     }
     private val questionDrafts=mutableStateMapOf<String,Map<String,String>>()
-    internal fun questionDraftKey(threadId:String,id:String)=org.json.JSONArray(listOf(state.address.trimEnd('/'),state.certificateSha256.lowercase(),threadId,id)).toString()
+    internal fun questionDraftKey(threadId:String,id:String)=nativeQuestionKey(state.address,state.certificateSha256,threadId,id)
+    internal fun questionIgnored(event:ChatEvent)=prefs.contains("ignoredQuestion:"+questionDraftKey(event.threadId,event.approvalId))
+    internal fun ignoreQuestion(event:ChatEvent){
+        prefs.edit().putBoolean("ignoredQuestion:"+questionDraftKey(event.threadId,event.approvalId),true).apply()
+        state.taskNotice?.takeIf{it.threadId==event.threadId&&it.questionId==event.approvalId}?.let{dismissTaskNotice(it.key)}
+        NotificationHelper.cancelApproval(getApplication(),event.approvalId)
+    }
     internal fun questionDraft(key:String):Map<String,String> = questionDrafts[key].orEmpty()
     internal fun editQuestionDraft(key:String,id:String,value:String){questionDrafts[key]=questionDraft(key)+(id to value)}
+    // Per-question submit state: only this question's button shows progress and
+    // blocks re-taps; other work keeps running (no global workBusy).
+    private val questionSubmits=mutableStateMapOf<String,Boolean>()
+    internal fun questionSubmitting(draftKey:String):Boolean=questionSubmits[draftKey]==true
     fun answerQuestions(id:String,answers:Map<String,String>){
         val api=client?:return;val epoch=generation;val chosen=selection;val threadId=state.threadId
+        val draftKey=questionDraftKey(threadId,id)
+        if(questionSubmits[draftKey]==true)return
         val values=JSONObject();answers.forEach{(key,value)->values.put(key,JSONObject().put("answers",org.json.JSONArray().put(value)))}
         val body=JSONObject().put("threadId",threadId).put("answers",values)
-        val draftKey=questionDraftKey(threadId,id)
         fun current()=epoch==generation&&api===client
-        scopedWork({current()&&chosen==selection}){
-            api.nativeJson("POST","/api/approvals/$id/answer",body)
-            withContext(Dispatchers.Main){questionDrafts.remove(draftKey);if(current())finishApproval(id,threadId,"answered",chosen)}
+        questionSubmits[draftKey]=true
+        viewModelScope.launch{
+            try{
+                api.nativeJsonAsync("POST","/api/approvals/${Uri.encode(id)}/answer",body,timeoutSeconds=65)
+                questionDrafts.remove(draftKey);if(current())finishApproval(id,threadId,"answered",chosen)
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){if(current()&&chosen==selection)error(nativeError(e).ifBlank{"提交回答失败，请重试"})}
+            finally{questionSubmits.remove(draftKey)}
         }
     }
     fun approve(id:String,accept:Boolean):Job?{
@@ -3363,11 +3792,11 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private data class WorkspaceTerminal(val session:String="",val active:Boolean=false,val draft:String="",val error:String="")
     private val workspaceTerminals=mutableMapOf<Triple<String,String,String>,WorkspaceTerminal>()
     private val terminalOperations=mutableSetOf<Triple<String,String,String>>()
-    private val terminalOutput=android.util.LruCache<Triple<String,String,String>,String>(64)
+    private val terminalOutput=android.util.LruCache<Triple<String,String,String>,StringBuilder>(64)
     private fun terminalScope()=Triple(state.address,state.certificateSha256,state.projectId)
     fun openTerminal(){
         val key=terminalScope();val terminal=workspaceTerminals[key]?:WorkspaceTerminal()
-        state=state.copy(terminal=terminalOutput.get(Triple(key.first,key.second,terminal.session)).orEmpty(),
+        state=state.copy(terminal=terminalOutput.get(Triple(key.first,key.second,terminal.session))?.toString().orEmpty(),
             terminalSession=terminal.session.takeIf{terminal.active}.orEmpty(),terminalDraft=terminal.draft,terminalError=terminal.error,terminalBusy=key in terminalOperations)
     }
     fun editTerminal(text:String){
@@ -3494,7 +3923,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             finally{withContext(NonCancellable+Dispatchers.Main){activeWork.remove(token);state=state.copy(workBusy=activeWork.isNotEmpty())}}
         }
     }
-    override fun onCleared(){client?.markEventDisconnect("owner_cleared");ProcessGatewayCoordinator.releaseForeground(explicitDisconnect=false,coordinationGeneration);networkMonitor.close();state.pdf?.let{localStorage.release(it.path)};state.markdown?.originalPath?.takeIf{it.isNotEmpty()}?.let(localStorage::release);localRouteProbe?.cancel();connection?.cancel();polling?.cancel();clearImageLoads();super.onCleared()}
+    override fun onCleared(){client?.markEventDisconnect("owner_cleared");ProcessGatewayCoordinator.releaseForeground(explicitDisconnect=false,coordinationGeneration);networkMonitor.close();state.pdf?.let{localStorage.release(it.path)};state.markdown?.originalPath?.takeIf{it.isNotEmpty()}?.let(localStorage::release);connection?.cancel();polling?.cancel();clearImageLoads();super.onCleared()}
 }
 
 private fun nativeError(error:Exception):String=when(error){

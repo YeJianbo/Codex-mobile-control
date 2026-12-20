@@ -34,6 +34,7 @@ data class NativeState(
     val harness:String="codex",
     val backends:List<NativeBackend> = emptyList(),val actualModel:String="",
     val backendStatusLoading:Boolean=false,val backendStatusError:String="",
+    val agyDesktopStarting:Boolean=false,val agyDesktopStartError:String="",
     val modelEffortLoading:Boolean=false,val modelEffortError:String="",
     val route:ConnectionRoute=ConnectionRoute.AUTO,val connected:Boolean=false,val connecting:Boolean=false,val error:String="",val address:String="",val publicUrl:String="",val remotePassword:String="",val certificateSha256:String="",val activeAddress:String="",
     val credentialStorageStatus:CredentialStorageStatus=CredentialStorageStatus.ENCRYPTED,val credentialStorageWarning:String="",
@@ -41,6 +42,8 @@ data class NativeState(
     val projects:List<Project> = emptyList(),val sidebarProjects:List<Project> = emptyList(),val threads:List<ThreadRecord> = emptyList(),
     val unreadThreads:List<ThreadRecord> = emptyList(),val moreUnreadThreads:Boolean=false,val loadingUnreadThreads:Boolean=false,val unreadThreadsError:String="",
     val projectThreads:Map<String,NativeProjectThreads> = emptyMap(),
+    // 项目列表里的工作流运行状态：只来自最近一次成功读取，断开或不支持时为空。
+    val projectActivity:List<NativeProjectActivity> = emptyList(),
     val subagentHistoryByParent:Map<String,Int> = emptyMap(),
     val subagentHistoryCount:Int=0,
     val threadFilter:NativeThreadFilter=NativeThreadFilter.ALL,

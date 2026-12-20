@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {AssistantModelCatalog} from '../src/services/assistantModelCatalog.ts';
+import {buildConcurrencyStatus,normalizeConcurrencyPolicy,setConcurrencyStatusProvider} from '../src/services/concurrencyScheduler.ts';
 
 const model=id=>({model:id,displayName:id,supportedReasoningEfforts:[]});
 const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
@@ -64,4 +65,27 @@ test('refresh retains usable results, publishes each source separately and never
   const completed=await catalog.read();assert.equal(completed.loading,false);
   assert(completed.models.some(row=>row.model==='antigravity::new'));assert(!completed.models.some(row=>row.model==='antigravity::old'));
   assert.equal(calls.codex,2);assert.equal(calls.antigravity,2);
+});
+
+test('concurrency pool status and per-model slice are published in the snapshot',async()=>{
+  const status=buildConcurrencyStatus(
+    normalizeConcurrencyPolicy({globalMax:3,sharedGroups:[{name:'upstream-sonnet',max:1,models:['sonnet']}]},{}),
+    [{parentId:'p',model:'claude::sonnet'}],
+    [{parentId:'p2',model:'pi::sonnet',roundId:'rq',queueReason:'blocked'}],
+  );
+  setConcurrencyStatusProvider(()=>status);
+  try{
+    const {catalog}=fixture();
+    const snapshot=await catalog.read();
+    assert.equal(snapshot.concurrency.activeCount,1);
+    assert.equal(snapshot.concurrency.queuedCount,1);
+    assert.equal(snapshot.concurrency.policy.globalMax,3);
+    const row=snapshot.models.find(entry=>entry.model==='claude::sonnet');
+    assert.ok(row.dispatch.concurrency,'claude row carries its concurrency slice');
+    assert.equal(row.dispatch.concurrency.globalMax,3);
+    assert.equal(row.dispatch.concurrency.activeByHarness,1);
+    assert.equal(row.dispatch.concurrency.sharedGroups[0].name,'upstream-sonnet');
+    assert.equal(row.dispatch.concurrency.sharedGroups[0].active,1);
+    assert.equal(row.dispatch.concurrency.sharedGroups[0].queued,1);
+  }finally{setConcurrencyStatusProvider(undefined);}
 });

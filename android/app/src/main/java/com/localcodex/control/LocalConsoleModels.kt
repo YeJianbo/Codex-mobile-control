@@ -21,7 +21,8 @@ data class LocalConsoleUiState(
     val source:String="codex",val range:String="week",val pricing:String="codex",
     val info:ConsoleInfo?=null,val statistics:ConsoleStatistics?=null,
     val infoLoading:Boolean=false,val statisticsLoading:Boolean=false,
-    val infoError:String="",val statisticsError:String="",val busyAction:String="",val actionMessage:String=""
+    val infoError:String="",val statisticsError:String="",val busyAction:String="",val actionMessage:String="",
+    val pendingModelId:String="",val feedbackModelId:String="",val feedbackText:String="",val feedbackError:Boolean=false
 )
 
 private fun JSONObject.consoleText(key:String)=if(isNull(key))"" else optString(key)

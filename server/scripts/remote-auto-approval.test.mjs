@@ -15,7 +15,7 @@ test('background gateway approves public-thread operations without a phone conne
     const codex=new EventEmitter();
     codex.request=async(method,p)=>({thread:{id:p.threadId,status:{type:'idle'}}});
     codex.respond=async(id,result)=>{replies.push({id,result});codex.emit("notification",{method:"serverRequest/resolved",params:{requestId:id,threadId:"public-thread"}});};
-    const store={threads:[],approvals,
+    const store={threads:[],approvals,isThreadHidden:()=>false,
       upsertThread:async value=>value,
       addApproval:async value=>{const row={...value,status:'pending'};approvals.push(row);return row;},
       resolveApproval:async(id,decision)=>{approvals.find(a=>a.id===id).status=decision==='accept'?'accepted':'declined';},
@@ -107,4 +107,55 @@ test('distinct desktop contexts remain independent and questions still require u
   await manager.handleServerRequest({id:52,method:'item/tool/requestUserInput',params:{threadId:'mirror-thread',questions:[{id:'q',question:'Choose'}]}});
   assert.equal(events.at(-1).approvalType,'question');assert.equal(approvals.at(-1).status,'pending');
  }finally{if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
+});
+
+test('native approval wait replays a missing request without restarting the turn',async context=>{
+ const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-approval-replay-'));
+ const previous=process.env.CODEX_MOBILE_CONTROL_HOME;
+ process.env.CODEX_MOBILE_CONTROL_HOME=home;
+ context.mock.timers.enable({apis:['setTimeout']});
+ try{
+  await writeRemoteAutoApproval(false);
+  const codex=new EventEmitter(),approvals=[],calls=[],events=[];
+  const waiting={type:'active',activeFlags:['waitingOnApproval']};
+  const active={type:'active',activeFlags:[]};
+  const nativeStatus=new Map([['missing',waiting],['visible',waiting],['finished',active],['unanswered',waiting]]);
+  const store={threads:[{id:'unanswered',status:'running'}],approvals,recentEventsForThread:()=>[],upsertThread:async input=>input,
+   addApproval:async input=>{const row={...input,status:'pending'};approvals.push(row);return row;}};
+  const sessions=new SessionManager(codex,{publish:event=>events.push(event)},store);
+  const prompt=threadId=>({id:42,method:'mcpServer/elicitation/request',params:{
+   threadId,turnId:'turn-1',serverName:'subagents',mode:'form',message:'Confirm action?',requestedSchema:{type:'object',properties:{}},
+  }});
+  let delivery;
+  codex.request=async(method,params)=>{
+   calls.push({method,params});
+   if(method==='thread/read')return {thread:{status:nativeStatus.get(params.threadId)}};
+   if(method==='thread/resume'&&params.threadId==='missing')delivery=sessions.handleServerRequest(prompt('missing'));
+  };
+  codex.respond=async()=>assert.fail('recovery must honor the manual approval setting');
+  const notify=(threadId,status)=>codex.emit('notification',{method:'thread/status/changed',params:{threadId,status}});
+
+  notify('missing',waiting);
+  notify('missing',waiting);
+  notify('visible',waiting);
+  await sessions.handleServerRequest({...prompt('visible'),id:43});
+  notify('finished',waiting);
+  assert.equal(await sessions.currentThreadStatus('unanswered',[]),'running');
+  context.mock.timers.tick(1000);
+  await new Promise(resolve=>setImmediate(resolve));
+  await delivery;
+  const replays=()=>calls.filter(call=>call.method==='thread/resume').map(call=>call.params);
+  assert.deepEqual(replays(),[{threadId:'missing',excludeTurns:true},{threadId:'unanswered',excludeTurns:true}]);
+  assert.equal(approvals.find(row=>row.threadId==='missing')?.status,'pending');
+  assert.ok(events.some(event=>event.type==='approval.requested'&&event.threadId==='missing'));
+  assert.ok(!events.some(event=>event.type==='turn.completed'));
+
+  notify('unanswered',waiting);
+  context.mock.timers.tick(1000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(replays().length,2,'persistent wait does not repeatedly resume the thread');
+ }finally{
+  if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;
+  await fs.rm(home,{recursive:true,force:true});
+ }
 });

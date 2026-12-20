@@ -3,6 +3,7 @@ import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {classifyTool} from './analytics-core.mjs';
 import {localDate} from './usage-dates.mjs';
+import {readUsageProjection,usageReaderInstalled} from './usage-reader.mjs';
 
 const count=value=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?value:0;
 const validCount=value=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
@@ -25,27 +26,59 @@ function toolCategory(name){
   return classifyTool(name);
 }
 
+// Match cmc-read: old ACP probes created sessions containing only model switches.
+function meteredSessions(tables){
+  return `SELECT DISTINCT session_id FROM session_message WHERE type IS NOT 'model-switched'${
+    tables.has('session_part')?' UNION SELECT session_id FROM session_part':''}`;
+}
+
 // V2 keeps content in the message, or in session_part after content extraction.
 // Callers project only the metering/tool fields they need from this relation.
 export function openCodeV2ContentSql(tables){
   const inline=`SELECT m.id message_id,m.session_id,m.time_created,m.time_updated,p.key ordinal,p.value data
-    FROM session_message m,json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,'$.content') p`;
+    FROM session_message m,json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,'$.content') p
+    WHERE m.rowid IN (SELECT rowid FROM session_message WHERE session_id IN (${meteredSessions(tables)}))`;
   return tables.has('session_part')?inline+` UNION ALL SELECT message_id,session_id,time_created,time_updated,ordinal,data FROM session_part WHERE json_valid(data)`:inline;
 }
 
-export function readOpenCodeUsage(home){
+export async function projectOpenCodeV2(home){
+  const file=path.join(home,'opencode.db');
+  // A missing database is a legitimate empty result (coverage.available
+  // stays false downstream), not a failed read.
+  if(!fs.existsSync(file))return;
+  if(!usageReaderInstalled)return;
+  const collected={sessions:[],messages:[],parts:[],current:[],content:[]};
+  let streamed=false,invalid=false,total=0;
+  const page=await readUsageProjection('opencode',{file},chunk=>{
+    streamed=true;
+    for(const [key,row] of chunk){
+      if(!Object.hasOwn(collected,key)){invalid=true;continue;}
+      collected[key].push(row);total++;
+    }
+  }).catch(()=>undefined);
+  if(streamed&&!invalid&&Number.isSafeInteger(page?.rows)&&page.rows===total)return collected;
+  if(!streamed&&Number.isSafeInteger(page?.rows)&&page.rows===0)return collected;
+  if(!streamed&&['sessions','messages','parts','current','content'].every(key=>Array.isArray(page?.[key])))return page;
+  // Failure: discard any partial shards and fail loudly. The native
+  // reader serves legacy and v2 databases from one transaction, so an
+  // installed gateway has no shape that needs the JS full re-read; the
+  // caller keeps its previous snapshot instead of an empty result.
+  throw new Error('OpenCode 统计投影不可用');
+}
+
+export function readOpenCodeUsage(home,projection){
   const file=path.join(home,'opencode.db');
   const coverage={kind:'tokens',available:false,periodBasis:'native_calls',recordBasis:'step_finish_or_message',inputIncludesCache:true,reasoningIncludedInOutput:true,nativeCost:true};
   if(!fs.existsSync(file))return {rows:[],events:[],coverage};
-  const db=new DatabaseSync(file,{readOnly:true});
+  const db=projection?null:new DatabaseSync(file,{readOnly:true});
   try{
-    db.exec('PRAGMA query_only=ON;PRAGMA busy_timeout=1000;BEGIN');
-    const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
-    const legacy=['session','message','part'].every(name=>tables.has(name)),v2=['session_v2','session_message'].every(name=>tables.has(name));
+    db?.exec('PRAGMA query_only=ON;PRAGMA mmap_size=536870912;PRAGMA busy_timeout=1000;BEGIN');
+    const tables=projection?null:new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
+    const legacy=!projection&&['session','message','part'].every(name=>tables.has(name)),v2=!!projection||['session_v2','session_message'].every(name=>tables.has(name));
     if(!legacy&&!v2)throw new Error('OpenCode 统计数据库格式不受支持');
-    const sessions=new Map([...(legacy?db.prepare('SELECT id,time_created FROM session').all():[]),...(v2?db.prepare('SELECT id,time_created FROM session_v2').all():[])].map(row=>[row.id,row]));
+    const sessions=new Map((projection?.sessions??[...(legacy?db.prepare('SELECT id,time_created FROM session').all():[]),...(v2?db.prepare('SELECT id,time_created FROM session_v2').all():[])]).map(row=>[row.id,row]));
     // Project only metering fields; prompt bodies, tool input and tool output never leave SQLite.
-    const messages=legacy?db.prepare(`SELECT id,session_id,time_created,
+    const messages=projection?projection.messages:legacy?db.prepare(`SELECT id,session_id,time_created,
       json_extract(data,'$.role') role,json_extract(data,'$.parentID') parent_id,
       json_extract(data,'$.time.created') created,json_extract(data,'$.time.completed') completed,
       json_extract(data,'$.modelID') model,json_extract(data,'$.providerID') provider,
@@ -53,7 +86,7 @@ export function readOpenCodeUsage(home){
       json_extract(data,'$.finish') finish,json_type(data,'$.error') error
       FROM message WHERE json_valid(data) ORDER BY time_created,id`).all():[];
     const byMessage=new Map(messages.map(row=>[row.id,row]));
-    const parts=legacy?db.prepare(`SELECT id,message_id,session_id,time_created,time_updated,
+    const parts=projection?projection.parts:legacy?db.prepare(`SELECT id,message_id,session_id,time_created,time_updated,
       json_extract(data,'$.type') type,json_extract(data,'$.tokens') tokens,
       json_extract(data,'$.cost') cost,json_extract(data,'$.tool') tool,
       json_extract(data,'$.time.start') start,json_extract(data,'$.time.end') end,
@@ -131,12 +164,12 @@ export function readOpenCodeUsage(home){
     let v2Records=0;
     if(v2){
       const metered=new Set(rows.map(row=>row.nativeMessageId)),v2Messages=new Map(),lastUsers=new Map(),seenTurns=new Set(),responseTimes=new Map();
-      const current=db.prepare(`SELECT id,session_id,type,seq,time_created,
+      const current=projection?.current??db.prepare(`SELECT id,session_id,type,seq,time_created,
         json_extract(data,'$.time.created') created,json_extract(data,'$.time.completed') completed,json_extract(data,'$.time.streamed') streamed,
         json_extract(data,'$.model.id') model,json_extract(data,'$.model.providerID') provider,json_extract(data,'$.model.variant') effort,
         json_extract(data,'$.tokens') tokens,json_extract(data,'$.cost') cost,json_extract(data,'$.finish') finish,
         json_extract(data,'$.error.type') error_code,json_extract(data,'$.error.status') status
-        FROM session_message WHERE json_valid(data) ORDER BY session_id,seq`).all();
+        FROM session_message WHERE session_id IN (${meteredSessions(tables)}) AND json_valid(data) ORDER BY session_id,seq`).all();
       for(const message of current){
         message.created=time(message.created)||time(message.time_created);
         message.inherited=message.created<sessions.get(message.session_id)?.time_created;
@@ -146,7 +179,7 @@ export function readOpenCodeUsage(home){
         if(message.type==='user')lastUsers.set(message.session_id,message.id);
         message.parent=lastUsers.get(message.session_id);
       }
-      const content=db.prepare(`SELECT message_id,session_id,ordinal,time_created,time_updated,
+      const content=projection?.content??db.prepare(`SELECT message_id,session_id,ordinal,time_created,time_updated,
         json_extract(data,'$.type') type,json_extract(data,'$.id') call_id,json_extract(data,'$.name') tool,
         json_extract(data,'$.time.created') start,json_extract(data,'$.time.completed') end,
         json_extract(data,'$.state.time.start') old_start,json_extract(data,'$.state.time.end') old_end
@@ -189,12 +222,16 @@ export function readOpenCodeUsage(home){
     }
     rows.sort((a,b)=>a.time-b.time||a.usageId.localeCompare(b.usageId));
     return {rows,events:[...events.values()],coverage:{...coverage,available:true,stepRecords,messageFallbacks,v2Records,skippedInheritedMessages,failedMessages}};
-  }finally{db.close();}
+  }finally{db?.close();}
 }
 
 const emptyActivity=()=>({activeMinutes:0,activeSessions:0,newSessions:0,input:0,cached:0,output:0,reasoning:0,reads:0,writes:0,commands:0,other:0});
 
 export function collectOpenCodeActivity(events){
+  if(events[0]?.daily){
+    const {time,metrics,tools}=events[0];
+    return {date:localDate(time),metrics,sessions:new Set(),tools:new Map(tools),daily:true};
+  }
   const metrics=emptyActivity(),minutes=new Set(),sessions=new Set(),tools=new Map();
   for(const event of events){
     if(event.kind==='session')metrics.newSessions++;
@@ -212,7 +249,9 @@ export function collectOpenCodeActivity(events){
 
 export function openCodeActivitySummary(activityDays,modelSeries,{since,until},coverage,scope){
   const days=new Map(),sessions=new Set(),tools=new Map();
+  let archivedSessions=0;
   for(const item of activityDays){
+    if(item.daily)archivedSessions+=item.metrics.activeSessions;
     if(!item.date)continue;
     days.set(item.date,{date:item.date,...item.metrics});
     for(const session of item.sessions)sessions.add(session);
@@ -233,7 +272,7 @@ export function openCodeActivitySummary(activityDays,modelSeries,{since,until},c
   }
   const totals=emptyActivity();
   for(const day of series)for(const field of Object.keys(totals))totals[field]+=day[field];
-  Object.assign(totals,{activeSessions:sessions.size,activeDays:series.filter(row=>row.activeMinutes>0).length});
+  Object.assign(totals,{activeSessions:sessions.size+archivedSessions,activeDays:series.filter(row=>row.activeMinutes>0).length});
   totals.toolCalls=totals.reads+totals.writes+totals.commands+totals.other;totals.totalTokens=totals.input+totals.output;
   return {source:'opencode',since,until,totals,series,tools:[...tools.values()].sort((a,b)=>b.count-a.count).slice(0,30),
     scope,coverage,

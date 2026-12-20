@@ -1686,5 +1686,5 @@ async function auditTheme(page){
     await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark');
     await page.locator('[data-theme-choice="light"]').click();
     assert.equal(await page.locator('html').getAttribute('data-theme'),'light');
-
+  
 }

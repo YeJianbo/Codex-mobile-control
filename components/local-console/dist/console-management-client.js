@@ -216,8 +216,13 @@ export function quotaTone(percent) {
   return 'ok';
 }
 
-export function quotaToneLabel(tone) {
-  return tone === 'danger' ? '即将耗尽' : tone === 'warn' ? '偏低' : tone === 'ok' ? '充足' : '未知';
+export function quotaToneLabel(tone, percent) {
+  // danger 只表示「不多了」，0 才是真的用完。原来两者共用「即将耗尽」，
+  // 0% 的额度条于是显示成一件还没发生的事。
+  if (tone === 'muted') return '未知';
+  const n = Number(percent);
+  if (Number.isFinite(n) && n <= 0) return '已耗尽';
+  return tone === 'danger' ? '即将耗尽' : tone === 'warn' ? '偏低' : '充足';
 }
 
 export function windowLabel(name, durationMins) {
@@ -438,3 +443,4 @@ export function attachFormValidation(form) {
 }
 
 if (typeof document !== 'undefined') installDialogDismissGuard();
+

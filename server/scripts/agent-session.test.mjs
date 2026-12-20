@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {AgentSessions} from '../src/services/agentSessions.ts';
 import {channelAssistantCommand} from '../src/channels/model.ts';
@@ -43,7 +46,7 @@ test('AGY submission validation does not wait for unrelated cold CLI discovery',
 
 test('Pi extension status/widget state reaches the hub and thread settings',async()=>{
  const events=[],meta=new Map();
- const store={threads:[{id:'pi-ext'}],readAgentMeta:id=>meta.get(id),writeAgentMeta:(id,v)=>meta.set(id,v),async upsertThread(){}};
+ const store={threads:[{id:'pi-ext'}],readAgentMeta:id=>meta.get(id),readAgentMetaBatch:async ids=>new Map(ids.filter(id=>meta.has(id)).map(id=>[id,meta.get(id)])),writeAgentMeta:(id,v)=>meta.set(id,v),async upsertThread(){}};
  const stdout=new PassThrough(),stderr=new PassThrough(),child={stdout,stderr,then:Promise.resolve({exitCode:0}).then.bind(Promise.resolve({exitCode:0}))};
  const manager=new AgentSessions(store,{publish:event=>events.push(event)});
  const done=manager.consume('pi-ext','pi',child,{stopped:false},{},'pi::ecnu/ecnu-plus','turn');
@@ -68,7 +71,7 @@ test('Pi extension status/widget state reaches the hub and thread settings',asyn
  // settings() restores the (now empty) status/widget surfaces for a cold open,
  // and never carries editorText: that one-shot composer write must not clobber
  // a draft the user typed since.
- const settings=manager.settings('pi-ext');
+ const settings=await manager.settings('pi-ext');
  assert.deepEqual(settings.extUi,{statuses:{},widgets:{}});
  assert.equal(settings.extUi.editorText,undefined);
  await manager.close();
@@ -107,18 +110,28 @@ test('model discovery coalesces callers, collapses AGY efforts and never prompts
   const calls=[];
   const discover=async(command,args)=>{calls.push([command,args]);await new Promise(r=>setTimeout(r,5));return {exitCode:0,stdout:command==='agy'?'gemini-test-max\tGemini Test (Max)\ngemini-test-xhigh\tGemini Test (XHigh)\ngemini-test-high\tGemini Test (High)\ngemini-test-medium\tGemini Test (Medium)\ngemini-test-low\tGemini Test (Low)\ngemini-pro-high\tGemini Pro (High)\ngemini-pro-low\tGemini Pro (Low)\n':command==='grok'?'- grok-model\n':''};};
   const previous=process.env.CODEX_MOBILE_CONTROL_AGENTS;process.env.CODEX_MOBILE_CONTROL_AGENTS='claude,antigravity,grok';
+  const previousHome=process.env.CODEX_MOBILE_CONTROL_HOME,previousProfile=process.env.USERPROFILE;
+  const isoHome=fs.mkdtempSync(path.join(os.tmpdir(),'agy-discovery-'));
+  process.env.CODEX_MOBILE_CONTROL_HOME=isoHome;process.env.USERPROFILE=isoHome;
+  // Pin the isolation domain deterministically: production probes a second
+  // AGY catalog only for the first systemModels entry, and the profile only
+  // retains systemModels when the credential file exists. Without this
+  // fixture the probe count depends on the ambient user profile.
+  fs.writeFileSync(path.join(isoHome,'agy-cli-profile.json'),JSON.stringify({enabled:true,systemModels:['gemini-pro']}));
+  fs.mkdirSync(path.join(isoHome,'.gemini','antigravity-cli'),{recursive:true});
+  fs.writeFileSync(path.join(isoHome,'.gemini','antigravity-cli','antigravity-oauth-token'),'fixture-token');
   try{
     const manager=new AgentSessions({}, {}, undefined, discover,undefined,fixtureExecutable);
     const [a,b]=await Promise.all([manager.models(),manager.models()]);assert.deepEqual(a,b);
-    // AGY has two account domains: the SSH-isolated CLI catalog and the
-    // desktop catalog. They are probed separately and merged for the picker.
+    // AGY has two account domains: the default CLI catalog and the isolated
+    // system-models catalog. They are probed separately and merged.
     assert.equal(calls.filter(([command,args])=>command==='agy'&&args[0]==='models').length,2);
     assert(!calls.some(([command,args])=>command==='claude'&&args.includes('models')));
     const model=a.find(m=>m.model==='antigravity::gemini-test');assert.equal(model.defaultReasoningEffort,'medium');assert.deepEqual(model.supportedReasoningEfforts.map(e=>e.reasoningEffort),['low','medium','high','xhigh','max']);
     const pro=a.find(m=>m.model==='antigravity::gemini-pro');assert.equal(pro.defaultReasoningEffort,'low');assert.deepEqual(pro.supportedReasoningEfforts.map(e=>e.reasoningEffort),['low','high']);
     assert(a.some(m=>m.model==='claude::default'));assert(a.some(m=>m.model==='grok::grok-model'));
     const count=calls.length;await manager.models();assert.equal(calls.length,count);
-  }finally{if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_AGENTS;else process.env.CODEX_MOBILE_CONTROL_AGENTS=previous;}
+  }finally{if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_AGENTS;else process.env.CODEX_MOBILE_CONTROL_AGENTS=previous;if(previousHome===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previousHome;if(previousProfile===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=previousProfile;fs.rmSync(isoHome,{recursive:true,force:true});}
 });
 
 test('expired model catalog stays visible during a slow background refresh',async()=>{
@@ -146,7 +159,7 @@ test('AGY transient catalog errors preserve loaded models and recover on refresh
 
 function agyFixture(){
   const threads=[],events=[],metadata=new Map(),runs=[];
-  const store={threads,readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,v)=>metadata.set(id,structuredClone(v)),async upsertThread(value){let t=threads.find(t=>t.id===value.id);if(t)Object.assign(t,value);else threads.push(t={...value});return t;}};
+  const store={threads,readAgentMeta:id=>metadata.get(id),readAgentMetaBatch:async ids=>new Map(ids.filter(id=>metadata.has(id)).map(id=>[id,metadata.get(id)])),writeAgentMeta:(id,v)=>metadata.set(id,structuredClone(v)),async upsertThread(value){let t=threads.find(t=>t.id===value.id);if(t)Object.assign(t,value);else threads.push(t={...value});return t;}};
   const launch=(_command,args,options)=>{
     let resolve;const done=new Promise(r=>resolve=r),stdout=new PassThrough(),stderr=new PassThrough();
     const child={stdin:new PassThrough(),stdout,stderr,then:done.then.bind(done),kill(){stdout.end();resolve({exitCode:1})},line(value){stdout.write(JSON.stringify(value)+'\n')},finish(exitCode=0){stdout.end();resolve({exitCode})}};
@@ -185,14 +198,51 @@ test('AGY validates model, effort and attachments before creating a thread',asyn
   await assert.rejects(f.manager.handle({type:'turn.start',threadId:'antigravity-missing',text:'next'}),/不存在/);
 });
 
-test('AGY steer appends a stream-json user event to the active CLI process',async()=>{
+test('AGY CLI cannot consume a live steer and never acknowledges one',async()=>{
   const f=agyFixture();await f.start();const id=f.threads[0].id,chunks=[];
   f.runs[0].child.stdin.on('data',chunk=>chunks.push(chunk.toString()));
-  await f.manager.steer(id,'继续检查');await new Promise(resolve=>setImmediate(resolve));
-  assert(chunks.some(chunk=>JSON.stringify(JSON.parse(chunk))===JSON.stringify({event:'user',message:{content:'继续检查'}})));
-  assert.equal(f.events.at(-1).type,'user.message');
-  f.runs[0].child.line({event:'result',result:{status:'SUCCESS',response:'已完成'}});f.runs[0].child.finish();await f.settle();
+  assert.equal((await f.manager.settings(id)).canSteer,false);
+  await assert.rejects(f.manager.steer(id,'继续检查'),{name:'SubmissionNotStartedError'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert(!chunks.some(chunk=>chunk.includes('继续检查')));
+  assert(!f.events.some(event=>event.type==='user.message'&&event.steer));
+  f.runs[0].child.line({event:'result',result:{status:'SUCCESS',response:'ok'}});f.runs[0].child.finish();await f.settle();
   await assert.rejects(f.manager.steer(id,'too late'),/不可引导/);
+});
+
+test('AGY rejected steering preserves the active tool and reasoning stream',async()=>{
+  const f=agyFixture();await f.start();const id=f.threads[0].id,child=f.runs[0].child;
+  const turnId=f.events.find(event=>event.type==='turn.started').turnId;
+  const writes=[];child.stdin.on('data',chunk=>writes.push(chunk.toString()));
+  // A turn already streaming: thinking, a finished tool, and partial commentary.
+  child.line({event:'step_update',step_update:{step_type:'thinking',step_index:5,thinking_delta:'先看构建日志'}});
+  child.line({event:'step_update',step_update:{step_type:'tool',step_index:6,tool_name:'run_command',state:'DONE',tool_info:{output:'build cache miss'}}});
+  child.line({event:'step_update',step_update:{step_type:'agent_response',step_index:7,text_delta:'构建还在跑'}});
+  await assert.rejects(f.manager.steer(id,'改成增量构建',[],[],'guide-request'),{name:'SubmissionNotStartedError'});
+  child.line({event:'step_update',step_update:{step_type:'tool',step_index:8,tool_name:'run_command',state:'DONE',tool_info:{output:'incremental ok'}}});
+  child.line({event:'step_update',step_update:{step_type:'thinking',step_index:9,thinking_delta:'缓存命中后只重建变更'}});
+  child.line({event:'step_update',step_update:{step_type:'agent_response',step_index:10,text_delta:'已改为增量构建'}});
+  child.line({event:'result',result:{status:'SUCCESS',response:'已改为增量构建并通过'}});
+  child.finish();await f.settle();
+  assert(!f.events.some(event=>event.requestId==='guide-request'));
+  assert(!writes.some(chunk=>chunk.includes('改成增量构建')));
+  assert.equal(f.events.filter(event=>event.type==='turn.started').length,1);
+  const streamed=f.events.filter(event=>['reasoning.summary','tool.started','tool.completed','tool.output','message.delta'].includes(event.type));
+  assert(streamed.length>=8,'the fixture streams process rows on both sides of the guidance');
+  assert(streamed.every(event=>event.turnId===turnId),'every process row keeps the original turn');
+  const at=predicate=>f.events.findIndex(predicate);
+  const preThinking=at(event=>event.type==='reasoning.summary'&&event.text==='先看构建日志');
+  const preTool=at(event=>event.type==='tool.started'&&event.itemId===turnId+':6');
+  const preText=at(event=>event.type==='message.delta'&&event.phase==='commentary'&&event.text==='构建还在跑');
+  const postTool=at(event=>event.type==='tool.started'&&event.itemId===turnId+':8');
+  const postThinking=at(event=>event.type==='reasoning.summary'&&event.text==='缓存命中后只重建变更');
+  const postText=at(event=>event.type==='message.delta'&&event.phase==='commentary'&&event.text==='已改为增量构建');
+  const final=at(event=>event.type==='message.delta'&&event.phase==='final_answer');
+  assert(preThinking>=0&&preTool>preThinking&&preText>preTool,'pre-guidance rows keep their order');
+  assert(postTool>preText&&postThinking>postTool&&postText>postThinking&&final>postText);
+  assert.deepEqual(f.events.filter(event=>event.type==='message.delta'&&event.phase==='final_answer').map(event=>event.text),['已改为增量构建并通过']);
+  assert.equal(f.events.filter(event=>event.type==='reasoning.summary').length,2,'thinking is neither dropped nor duplicated');
+  assert.equal(f.events.at(-1).type,'turn.completed');
 });
 
 test('AGY resumes conversation and effort across turns; model change clears old effort',async()=>{
@@ -202,7 +252,7 @@ test('AGY resumes conversation and effort across turns; model change clears old 
   f.runs[0].child.line({event:'result',result:{status:'SUCCESS',conversation_id:'conversation-1',response:'ok'}});f.runs[0].child.finish();await f.settle();
   await f.manager.handle({type:'turn.start',threadId:id,text:'next',permission:'auto'});
   const args=f.runs[1].args;assert.equal(args[args.indexOf('--conversation')+1],'conversation-1');assert.equal(args[args.indexOf('--effort')+1],'low');
-  assert.deepEqual(f.manager.settings(id),{model:'antigravity::gemini-3.8-flash',effort:'low',canSteer:true,permission:'auto'});
+  assert.deepEqual((await f.manager.settings(id)),{model:'antigravity::gemini-3.8-flash',effort:'low',canSteer:false,permission:'auto'});
   f.runs[1].child.line({event:'result',result:{status:'SUCCESS',response:'ok'}});f.runs[1].child.finish();await f.settle();
   await f.manager.handle({type:'turn.start',threadId:id,text:'different',model:'antigravity::claude-opus',permission:'auto'});
   assert(!f.runs[2].args.includes('--effort'));f.runs[2].child.line({event:'result',result:{status:'SUCCESS',response:'ok'}});f.runs[2].child.finish();await f.settle();
@@ -260,7 +310,7 @@ test('Pi cumulative usage replaces the snapshot and folds cache into input',asyn
 
 test('a legacy Pi snapshot is normalized before it is shown',async()=>{
   const meta={tokens:{input:44240,cached:540288,output:7098,reasoning:null,total:51338,last:591626,contextWindow:512000,context:43413}};
-  const store={threads:[],readAgentMeta:()=>({...meta,tokens:{...meta.tokens}})};
+  const store={threads:[],readUsageMeta:async()=>({...meta,tokens:{...meta.tokens}})};
   const manager=new AgentSessions(store,{publish(){}});
   const {tokens}=await manager.usage('pi-fixture','pi');
   assert.equal(tokens.input,584528);
@@ -295,31 +345,29 @@ test('AGY simultaneous sends cannot launch two processes for the same conversati
 test('AGY old persisted variant restores the current picker and conversation',async()=>{
   const f=agyFixture();await f.start({initialText:''});const id=f.threads[0].id;
   f.metadata.set(id,{model:'antigravity::gemini-3.8-flash-high',session:'old-conversation'});
-  assert.deepEqual(f.manager.settings(id),{model:'antigravity::gemini-3.8-flash',effort:'high',canSteer:false,permission:undefined});
+  assert.deepEqual((await f.manager.settings(id)),{model:'antigravity::gemini-3.8-flash',effort:'high',canSteer:false,permission:undefined});
   await f.manager.handle({type:'turn.start',threadId:id,text:'resume',permission:'auto'});
-  assert.equal(f.manager.settings(id).canSteer,true);
+  assert.equal((await f.manager.settings(id)).canSteer,false);
   const args=f.runs[0].args;assert.equal(args[args.indexOf('--model')+1],'gemini-3.8-flash');assert.equal(args[args.indexOf('--effort')+1],'high');assert.equal(args[args.indexOf('--conversation')+1],'old-conversation');
   f.runs[0].child.line({event:'result',result:{status:'SUCCESS',response:'ok'}});f.runs[0].child.finish();await f.settle();
 });
 
 test('AGY desktop send never rewrites a native desktop conversation into the CLI namespace',async()=>{
   const threads=[{id:'antigravity-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',title:'desktop',status:'idle'}],metadata=new Map();
-  const store={threads,readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,value)=>metadata.set(id,structuredClone(value)),async upsertThread(value){Object.assign(threads[0],value);return threads[0];}};
+  const store={threads,readAgentMeta:id=>metadata.get(id),readAgentMetaBatch:async ids=>new Map(ids.filter(id=>metadata.has(id)).map(id=>[id,metadata.get(id)])),writeAgentMeta:(id,value)=>metadata.set(id,structuredClone(value)),async upsertThread(value){Object.assign(threads[0],value);return threads[0];}};
   const manager=new AgentSessions(store,{publish:event=>events.push(event)});
-  const previous=manager.agyDesktopSessions;
-  manager.agyDesktopSessions={isDesktopSession:()=>false,summary:()=>({model:'gemini-4-hydrogen'})};
   try{
-    // The ownership decision itself is covered by native session routing; this
-    // regression pins the stored namespace used by the mobile history response.
-    const desktopOwned=manager.agyDesktopThread(threads[0].id,metadata.get(threads[0].id))||'antigravity::desktop/gemini-4-hydrogen'.startsWith('antigravity::desktop/');
-    metadata.set(threads[0].id,{model:`antigravity::${desktopOwned?'desktop/':''}gemini-4-hydrogen`});
-    assert.equal(manager.settings(threads[0].id).model,'antigravity::desktop/gemini-4-hydrogen');
-  }finally{manager.agyDesktopSessions=previous;await manager.close();}
+    const id=threads[0].id;
+    metadata.set(id,{model:'antigravity::desktop/gemini-4-hydrogen'});
+    assert.equal(await manager.agyDesktopThreadAsync(id,metadata.get(id)),true);
+    assert.equal((await manager.settings(id)).model,'antigravity::desktop/gemini-4-hydrogen');
+    assert.equal(metadata.get(id).model,'antigravity::desktop/gemini-4-hydrogen');
+  }finally{await manager.close();}
 });
 
 test('external sessions retain identity, queue in order, stop and reject cross-agent sends',async()=>{
   const threads=[],events=[],metadata=new Map(),followups=new Map(),runs=[];
-  const store={threads,readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,v)=>metadata.set(id,structuredClone(v)),readFollowups:()=>[],writeFollowup:(id,v)=>followups.set(id,v),removeFollowup:id=>followups.delete(id),async upsertThread(value){let t=threads.find(t=>t.id===value.id);if(t)Object.assign(t,value);else threads.push(t={...value});return t;}};
+  const store={threads,readAgentMeta:id=>metadata.get(id),readAgentMetaBatch:async ids=>new Map(ids.filter(id=>metadata.has(id)).map(id=>[id,metadata.get(id)])),writeAgentMeta:(id,v)=>metadata.set(id,structuredClone(v)),readFollowups:()=>[],readActiveFollowups:()=>[],readFollowup:id=>followups.get(id)?{...followups.get(id)}:undefined,writeFollowup:(id,v,onlyIfAbsent)=>{if(onlyIfAbsent&&followups.has(id))return{...followups.get(id)};followups.set(id,v);},writeFollowupOrder:()=>{},removeFollowup:id=>followups.delete(id),async upsertThread(value){let t=threads.find(t=>t.id===value.id);if(t)Object.assign(t,value);else threads.push(t={...value});return t;}};
   const launch=(_command,args)=>{
     let resolve;const done=new Promise(r=>resolve=r),stdout=new PassThrough(),stderr=new PassThrough();
     const child={stdin:new PassThrough(),stdout,stderr,then:done.then.bind(done),kill(){stdout.end();resolve({exitCode:1})},line(value){stdout.write(JSON.stringify(value)+'\n')},finish(){stdout.end();resolve({exitCode:0})}};runs.push({child,args});return child;
@@ -331,14 +379,18 @@ test('external sessions retain identity, queue in order, stop and reject cross-a
   await manager.handle({type:'thread.start',model:'claude::default',initialText:'first'});
   const id=threads[0].id;assert(manager.owns(id));
   const sessions={canSteer:()=>false,steer:()=>{throw Error('not supported')}};
-  const queue=new FollowupQueue(store,sessions,async()=>threads[0].status,e=>manager.handle({type:'turn.start',...e}));
-  queue.add({id:'q',threadId:id,text:'next',images:[],model:'claude::default'});
+  const queue=await FollowupQueue.open(store,sessions,async()=>threads[0].status,e=>manager.handle({type:'turn.start',...e}));
+  await queue.add({id:'q',threadId:id,text:'next',images:[],model:'claude::default'});
   assert.equal(queue.list(id)[0].status,'queued');
   await assert.rejects(manager.validate('grok::default',id),/属于/);
   runs[0].child.line({type:'system',session_id:'original-session'});
   runs[0].child.line({type:'assistant',message:{content:[{type:'text',text:'hello'}]}});
   runs[0].child.line({type:'result',usage:{input_tokens:10,cache_read_input_tokens:5,output_tokens:2}});runs[0].child.finish();
-  await tick();assert.equal(threads[0].status,'completed');
+  // The first turn settles and the queued entry drains into the resumed
+  // second turn in the same beat, so thread status cannot be sampled in
+  // between; turn.completed is published only after the completed upsert.
+  const completeDeadline=Date.now()+2500;while(!events.some(e=>e.type==='turn.completed'&&e.status==='completed')&&Date.now()<completeDeadline)await tick();
+  assert(events.some(e=>e.type==='turn.completed'&&e.status==='completed'),'first turn must complete before the queued resume');
   const deadline=Date.now()+2500;while(runs.length<2&&Date.now()<deadline)await tick();
   assert.equal(runs.length,2);assert(runs[1].args.includes('original-session'));
   await manager.handle({type:'turn.interrupt',threadId:id});await tick();
@@ -363,4 +415,33 @@ test('AGY live thinking deduplicates snapshots, keeps status-only real state, an
   assert(reasonings.every(e=>e.itemId.endsWith(':reasoning:5')));
   const finals=f.events.filter(e=>e.type==='message.delta');
   assert.deepEqual(finals.map(e=>e.text),['final answer']);
+});
+
+test('Gemini-scoped tasks bind peer MCP only for the direct ZCode child',async()=>{
+ const {managedMcpBinding}=await import('../src/services/agentSessions.ts');
+ // Ordinary tasks keep the historical single parent-thread binding.
+ assert.deepEqual(managedMcpBinding('zcode',undefined,'thread-1','direct'),{geminiScoped:false,parentThreadId:'thread-1',peerOnlyMcpThreadId:undefined});
+ assert.deepEqual(managedMcpBinding('zcode',{version:1,approval:'full',source:'delegation-default',readOnly:false,writablePaths:null},'thread-2','direct'),{geminiScoped:false,parentThreadId:'thread-2',peerOnlyMcpThreadId:undefined});
+ // Gemini workspace policy: no global parent id for anyone; the direct ZCode
+ // child gets its own id for the peer-only descriptor.
+ const gemini={version:1,approval:'auto',source:'gemini-remote',readOnly:false,writablePaths:null,geminiWorkspace:'F:/demo'};
+ assert.deepEqual(managedMcpBinding('zcode',gemini,'thread-3','direct'),{geminiScoped:true,parentThreadId:undefined,peerOnlyMcpThreadId:'thread-3'});
+ // Other harnesses and the native-schedule path never gain the peer descriptor.
+ assert.deepEqual(managedMcpBinding('claude',gemini,'thread-4','direct'),{geminiScoped:true,parentThreadId:undefined,peerOnlyMcpThreadId:undefined});
+ assert.deepEqual(managedMcpBinding('zcode',gemini,'thread-5','native-schedule'),{geminiScoped:true,parentThreadId:undefined,peerOnlyMcpThreadId:undefined});
+ // A workspace binding without the remote source is equally scoped.
+ assert.equal(managedMcpBinding('zcode',{version:1,approval:'auto',source:'custom',readOnly:false,writablePaths:null,geminiWorkspace:'F:/demo'},'thread-6').peerOnlyMcpThreadId,'thread-6');
+});
+
+test('peer-only MCP fails closed when its dedicated script is missing',async()=>{
+ const {peerOnlyMcpServers,subagentMcpServers}=await import('../src/services/harnessAcp.ts');
+ // No child id: nothing to bind.
+ assert.deepEqual(peerOnlyMcpServers(''),[]);
+ // Missing script: the delegation must not fall back to the general control
+ // server; the caller gets no MCP server at all.
+ assert.deepEqual(peerOnlyMcpServers('child-1','F:/definitely-missing/cross-harness-peer-mcp.mjs'),[]);
+ // The general descriptor is a different server and is unaffected.
+ const general=subagentMcpServers('parent-1',true);
+ assert.equal(general.length,1);
+ assert.equal(general[0].name,'codex-mobile-control-subagents');
 });

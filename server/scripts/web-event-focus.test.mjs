@@ -53,12 +53,13 @@ function browserFixture(capabilities=['focused-thread-stream']){
   }
   const state={generation:1,selection:0,token:'fixture',threadId:'A',capabilities,connected:false,pending:null,threads:[],projects:[]};
   const context=vm.createContext({state,eventFocus:focus,WebSocket,URL,location:{href:'https://fixture.test/console'},setTimeout,clearTimeout,
-    queueThreadMatches(){},scheduleDesktopRefresh(){},updateConnection(){},cancelActivityReads(){},cancelHistoryReads(){},
-    scheduleReconnect(){},toast(){},receiveEvent:event=>received.push(event),
+    queueThreadMatches(){},scheduleDesktopRefresh(){},updateConnection(){},cancelActivityReads(){},cancelHistoryReads(){},renderExtUi(){},syncConversationAddress(){},
+    scheduleReconnect(){},clearProjectRuns(){},toast(){},receiveEvent:event=>received.push(event),
     moveNewConversationDraft(){},moveGoalAttachments(){},queueThreadRefresh(){},safeWrite(){},$:()=>({value:'model'}),
     fillModelChoices(){},comparablePath:value=>value,renderImageDrafts(){},renderFileDrafts(){},renderThreads(){},queueRender(){}});
-  vm.runInContext(section('function connectSocket(', 'function scheduleReconnect(')+
-    section('function focusEventStream(', 'async function selectProject(')+section('function bindSubmissionThread(', 'function moveNewConversationDraft('),context);
+  vm.runInContext(section('async function connectSocket(', 'function scheduleReconnect(')+
+    section('function focusEventStream(', 'function readConversationAddress(')+
+    section('function setConversationSelection(', 'async function selectProject(')+section('function bindSubmissionThread(', 'function moveNewConversationDraft('),context);
   return {context,state,focus,sockets,received};
 }
 function emitAcknowledgement(ws){const request=ws.sent.at(-1);ws.emit({type:'thread.focused',threadId:request.threadId,requestId:request.requestId});}

@@ -1,6 +1,6 @@
 // ECNU / DeepSeek reference pricing.
 // ECNU publishes credits per million tokens on the developer platform; peak
-// (weekday 08:00–18:00 Beijing) costs twice the off-peak rate, and a cache hit
+// (weekday 08:00–22:00 Beijing since 2026-11-30) costs twice the off-peak rate, and a cache hit
 // costs one tenth of a miss. DeepSeek charges USD with a 50% off-peak window.
 // Both are used only to estimate local usage; the provider's own quota/billing
 // stays authoritative.
@@ -8,39 +8,24 @@ import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import {Worker,parentPort,workerData} from 'node:worker_threads';
+import {ECNU_CREDIT_RATES, PRICE_DATE, PRICE_SOURCES, TOKEN_RATES, ecnuPeak, isChinaHoliday} from './model-prices.mjs';
+export {ecnuPeak};
 
-export const ECNU_PRICE_DATE='2026-11-10';
-export const ECNU_PRICE_SOURCE='https://developer.ecnu.edu.cn/vitepress/llm/limit.html';
-export const DEEPSEEK_PRICE_DATE='2026-11-10';
-export const DEEPSEEK_PRICE_SOURCE='https://api-docs.deepseek.com/quick_start/pricing/';
+export const ECNU_PRICE_DATE=PRICE_DATE;
+export const ECNU_PRICE_SOURCE=PRICE_SOURCES.ecnu;
+export const DEEPSEEK_PRICE_DATE=PRICE_DATE;
+export const DEEPSEEK_PRICE_SOURCE=PRICE_SOURCES.deepseek;
 
-// credits / 1M tokens
-const ecnuRates={
-  'ecnu-max':{miss:300,hit:30,output:1200},
-  'ecnu-plus':{miss:100,hit:10,output:400},
-};
-// USD / 1M tokens, peak values; off-peak is half.
-const deepseekRates={
-  'deepseek-flash':{miss:.30,hit:.006,output:1.20},
-  'deepseek-v4.1-flash':{miss:.30,hit:.006,output:1.20},
-  'deepseek-v4-flash':{miss:.30,hit:.006,output:1.20},
-  'deepseek-v4-pro':{miss:1.32,hit:.044,output:3.96},
-};
-const holidays2026=[['01-01','01-03'],['02-15','02-23'],['04-04','04-06'],['05-01','05-05'],['06-19','06-21'],['09-25','09-27'],['10-01','10-07']];
+// 费率在 model-prices.mjs 统一定义；这里只保留本模块的峰谷时段规则。
+export const ECNU_RATES=ECNU_CREDIT_RATES;
+// 本模块的 DeepSeek 计算用 miss/hit/output 命名，与 TOKEN_RATES 的 input/cached 是同一组数。
+const deepseekRates=Object.fromEntries(Object.entries(TOKEN_RATES).filter(([model])=>/^deepseek-/.test(model)).map(([model,rate])=>[model,{miss:rate.input,hit:rate.cached,output:rate.output}]));
 const modelKey=value=>String(value||'').split('::').at(-1).split('/').at(-1).toLowerCase().replace(/-\d{4,8}$/,'');
-const isHoliday=chinaDate=>holidays2026.some(([from,to])=>chinaDate.slice(5)>=from&&chinaDate.slice(5)<=to);
 
-/** Peak windows differ: ECNU 08–18 Beijing weekdays, DeepSeek 09–12 and 14–18. */
-export function ecnuPeak(time){
-  const beijing=new Date(time+8*3600000);
-  const day=beijing.getUTCDay(),hour=beijing.getUTCHours()+beijing.getUTCMinutes()/60;
-  const date=beijing.toISOString().slice(0,10);
-  return day>=1&&day<=5&&!isHoliday(date)&&hour>=8&&hour<18;
-}
 export function deepseekPeak(time){
   const date=new Date(time+8*3600000).toISOString().slice(0,10);
   const utc=new Date(time),day=utc.getUTCDay(),hour=utc.getUTCHours()+utc.getUTCMinutes()/60;
-  return day>=1&&day<=5&&!isHoliday(date)&&(hour>=1&&hour<4||hour>=6&&hour<10);
+  return day>=1&&day<=5&&!isChinaHoliday(date)&&(hour>=1&&hour<4||hour>=6&&hour<10);
 }
 
 /**
@@ -51,7 +36,7 @@ export function deepseekPeak(time){
  * per-call window.
  */
 export function ecnuCreditsFor(row,scenario){
-  const model=modelKey(row.model),rate=ecnuRates[model];
+  const model=modelKey(row.model),rate=ECNU_CREDIT_RATES[model];
   if(!rate||!Number.isFinite(row.time)||row.partialUsage)return null;
   const input=Math.max(0,Number(row.input)||0),hit=Math.min(input,Math.max(0,Number(row.cacheRead)||0)+Math.max(0,Number(row.cacheWrite)||0));
   const output=Math.max(0,Number(row.output)||0);
@@ -122,12 +107,12 @@ export function ecnuWindowEstimate(home,since,{until=Date.now(),sources=ECNU_WIN
   let sampleTokens=0,peakTokens=0,peakRequests=0,inputTokens=0,cacheTokens=0,outputTokens=0;
   let scenarioOffPeakCredits=0,scenarioPeakCredits=0;
   const models=new Map();
-  const add=(group,time,model,input,cached,output,partial)=>{
+  const add=(group,time,model,input,cached,output,partial,samples=1)=>{
     const call={time,model,input,cacheRead:cached,output,partialUsage:partial};
     const quote=ecnuCreditsFor(call);
     // A published-rate miss (another ECNU model) or a partial token record
     // makes the sum a lower bound, so it is reported instead of hidden.
-    if(!quote){unpriced++;return;}
+    if(!quote){unpriced+=samples;return;}
     // The same priced rows re-quoted under one fixed billing window give the
     // all-off-peak and all-peak budgets; the timestamps themselves never move,
     // so the model, cache and input/output mix stay identical throughout.
@@ -136,22 +121,23 @@ export function ecnuWindowEstimate(home,since,{until=Date.now(),sources=ECNU_WIN
     // Token capacity compares like with like: total input (cache included)
     // plus output. Reasoning already rides inside output, never added twice.
     const tokens=input+output;
-    requests++;
+    requests+=samples;
     credits+=quote.credits;
     sampleTokens+=tokens;
     inputTokens+=input;cacheTokens+=Math.min(cached,input);outputTokens+=output;
-    if(quote.peak){peakCredits+=quote.credits;peakTokens+=tokens;peakRequests++;}
+    if(quote.peak){peakCredits+=quote.credits;peakTokens+=tokens;peakRequests+=samples;}
     const own=bySource[group]||{credits:0,requests:0,tokens:0};
-    own.credits+=quote.credits;own.requests++;own.tokens+=tokens;
+    own.credits+=quote.credits;own.requests+=samples;own.tokens+=tokens;
     bySource[group]=own;
     const priced=models.get(quote.priceModel)||{tokens:0,requests:0,credits:0};
-    priced.tokens+=tokens;priced.requests++;priced.credits+=quote.credits;
+    priced.tokens+=tokens;priced.requests+=samples;priced.credits+=quote.credits;
     models.set(quote.priceModel,priced);
   };
   // Retained harness calls.
   const history=openRead(path.join(dir,'external-history.sqlite'));
   if(history){
     try{
+      history.exec('BEGIN');
       try{for(const row of history.prepare('SELECT source FROM usage_source_state').all())indexed.add(row.source);}catch{/* older database without the markers */}
       for(const row of history.prepare('SELECT DISTINCT source FROM usage').all())indexed.add(row.source);
       readable=true;
@@ -164,6 +150,14 @@ export function ecnuWindowEstimate(home,since,{until=Date.now(),sources=ECNU_WIN
         const cached=count(row.cacheRead)+count(row.cacheWrite);
         add(row.source,row.time,row.model,totalInput(row.source,count(row.input),cached),cached,count(row.output),!!row.partial);
       }
+      if(history.prepare("SELECT 1 FROM sqlite_master WHERE name='usage_daily'").get()){
+        const midnight=new Date(start).setHours(0,0,0,0);
+        for(const row of history.prepare(`SELECT source,model,data FROM usage_daily WHERE time>=? AND time<=? AND source IN (${placeholders}) AND json_type(data,'$.ecnu') IS NOT NULL`).iterate(midnight,end,...sources)){
+          for(const item of JSON.parse(row.data).ecnu){
+            if(item.time>=start&&item.time<=end)add(row.source,item.time,row.model,totalInput(row.source,item.input,item.cached),item.cached,item.output,item.partial,item.samples);
+          }
+        }
+      }
     }catch{readable=false;}
     finally{try{history.close();}catch{}}
   }
@@ -172,9 +166,12 @@ export function ecnuWindowEstimate(home,since,{until=Date.now(),sources=ECNU_WIN
   const activity=openRead(path.join(dir,'activity.sqlite'));
   if(activity){
     try{
-      for(const row of activity.prepare("SELECT time,model,input,cached,output FROM events WHERE kind='token' AND time>=? AND time<=?").iterate(start,end)){
+      const tokens=activity.prepare("SELECT 1 FROM sqlite_master WHERE name='token_usage'").get()
+        ? "SELECT time,model,input,cached,output,samples FROM token_usage WHERE time>=? AND time<=?"
+        : "SELECT time,model,input,cached,output,1 samples FROM events WHERE kind='token' AND time>=? AND time<=?";
+      for(const row of activity.prepare(tokens).iterate(start,end)){
         if(!modelKey(row.model).startsWith('ecnu'))continue;
-        add(ECNU_ACTIVITY_SOURCE,row.time,row.model,count(row.input),count(row.cached),count(row.output),false);
+        add(ECNU_ACTIVITY_SOURCE,row.time,row.model,count(row.input),count(row.cached),count(row.output),false,row.samples);
       }
       indexed.add(ECNU_ACTIVITY_SOURCE);readable=true;
     }catch{/* an unreadable analytics database only costs this one source */}

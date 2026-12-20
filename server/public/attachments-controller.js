@@ -301,7 +301,7 @@ export function createAttachmentsController({
       const finish=(error,value)=>{if(settled)return;settled=true;if(owner.abort===abort)owner.abort=null;error?reject(error):resolve(value);};
       const abort=()=>{finish(uploadCancelled());request.abort();};owner.abort=abort;
       request.open('POST',image?'/api/uploads/images':'/api/uploads/files');request.timeout=image?20000:300000;
-      request.setRequestHeader('Authorization',`Bearer ${owner.token}`);request.setRequestHeader('Content-Type',image?'application/json':'application/octet-stream');
+      if(owner.token)request.setRequestHeader('Authorization',`Bearer ${owner.token}`);request.setRequestHeader('Content-Type',image?'application/json':'application/octet-stream');
       request.setRequestHeader('X-Upload-Owner',uploadStorageOwner());
       if(!image){request.setRequestHeader('X-File-Name',encodeURIComponent(file.name));request.setRequestHeader('X-File-Type',file.type||'application/octet-stream');}
       request.upload.onprogress=event=>{

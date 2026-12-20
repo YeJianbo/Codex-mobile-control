@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 // Source-level guards only: these do not measure rendered frames or browser support.
-const css = readFileSync(new URL('../public/console.css', import.meta.url), 'utf8');
+const css = ['console.css', 'console-dsh-process.css']
+  .map(name => readFileSync(new URL('../public/' + name, import.meta.url), 'utf8'))
+  .join('\n');
 const targets = ['.activity-block', '.tool-group', '.completed-process'];
 const compact = value => value.replace(/\s+/g, '');
 

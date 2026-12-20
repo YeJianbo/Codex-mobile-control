@@ -1,0 +1,29 @@
+{
+  "name": "@cmc/brand",
+  "version": "0.1.0",
+  "description": "CMC harness switcher for the DSH sidebar brand slots.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ],
+      "external": [
+        "@deepseek-ai/dsh-client-ui-primitives/client"
+      ]
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

@@ -84,15 +84,14 @@ internal fun nativeGlassPolicy(mode:NativeGlassMode,supported:Boolean=Build.VERS
     val samples=kind==NativeGlassKind.PANEL||kind==NativeGlassKind.DOCK||frosted
     val backdrop=LocalNativeGlassBackdrop.current.takeIf{mode.samplesBackdrop&&samples}
     val nestedBackdrop=rememberNativeGlassBackdrop(if(samples)mode else NativeGlassMode.OFF)
-    val tint=material.opacity(kind,light)
+    val tint=material.opacity(kind,light).let{if(kind==NativeGlassKind.MENU)it.coerceAtLeast(.84f) else it}
     // Surface's opaque backing would cover the sampled scene, so tint is drawn inside its clip.
     CompositionLocalProvider(LocalNativeGlassBackdrop provides (nestedBackdrop?:LocalNativeGlassBackdrop.current)){
-    // Keep the shadow faint and outside the material layer: the default opaque
-    // elevation shadow would gray the whole transparent panel interior.
-    val overlayShadow=if(frosted)Modifier.shadow(material.shadowDp.dp,shape,clip=false,
+    // The menu edge separates it from the chat without a shadow inside the blur.
+    val overlayShadow=if(kind==NativeGlassKind.SHEET)Modifier.shadow(material.shadowDp.dp,shape,clip=false,
         ambientColor=Color.Black.copy(alpha=if(light).08f else .20f),
         spotColor=Color.Black.copy(alpha=if(light).10f else .26f)) else Modifier
-    Surface(modifier.then(overlayShadow),shape,Color.Transparent,border=edge,elevation=0.dp){
+    Surface(modifier.then(overlayShadow),shape,Color.Transparent,border=if(kind==NativeGlassKind.MENU)border?:edge else edge,elevation=0.dp){
         Box(propagateMinConstraints=true) {
             // Children may sample this material, but must never be recorded in
             // their own source. Capturing the whole Surface creates a RenderNode
@@ -100,7 +99,7 @@ internal fun nativeGlassPolicy(mode:NativeGlassMode,supported:Boolean=Build.VERS
             Box(Modifier.matchParentSize().clipToBounds().nativeGlassSource(nestedBackdrop)){
                 Box(Modifier.matchParentSize().nativeGaussianBackdrop(backdrop,shape,liquid=true,frosted=frosted))
                 Box(Modifier.matchParentSize().background(color.copy(alpha=tint))){
-                Box(Modifier.matchParentSize()
+                if(kind!=NativeGlassKind.MENU)Box(Modifier.matchParentSize()
                     .drawWithCache{
                         val sheen=Brush.verticalGradient(listOf(Color.White.copy(alpha=.045f),Color.Transparent),
                             endY=size.minDimension.coerceAtLeast(1f))

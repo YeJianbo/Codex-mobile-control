@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {agyCliIsolation} from './agyCliProfile.js';
 // Credential-shaped variables from the gateway/host environment must not leak
 // into a different product's CLI: each harness keeps its native login and its
@@ -45,6 +46,16 @@ export function agentChildEnvironment(agent:string,extra:Record<string,string|un
     environment[key]=value;
   }
   for(const [key,value] of Object.entries(merged))if(value!==undefined)environment[key]=value;
+  if(process.platform==='win32'&&agent==='antigravity'){
+    // Managed hosts can start with a minimal PATH. AGY resolves its shell by
+    // name, so make Windows PowerShell available to its command tools.
+    const pathKey=Object.keys(environment).find(key=>key.toLowerCase()==='path')??'Path';
+    const shellDirectory=path.join(process.env.SystemRoot!,'System32','WindowsPowerShell','v1.0');
+    const entries=environment[pathKey]?.split(path.delimiter).filter(Boolean)??[];
+    if(!entries.some(entry=>path.normalize(entry).replace(/\\+$/,'').toLowerCase()===shellDirectory.toLowerCase())){
+      environment[pathKey]=[...entries,shellDirectory].join(path.delimiter);
+    }
+  }
   // AGY's background version check can open a Terminal window, including when launched by ZCode.
   if(process.platform==='win32'&&(agent==='antigravity'||agent==='zcode'))environment.AGY_CLI_DISABLE_AUTO_UPDATE='true';
   return environment;

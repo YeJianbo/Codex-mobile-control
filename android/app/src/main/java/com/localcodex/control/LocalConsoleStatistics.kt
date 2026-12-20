@@ -18,6 +18,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -39,6 +40,29 @@ private fun periodDate(value:Long?)=value?.let{
     DashboardCard(modifier){Column(content=content)}
 }
 
+/** Local filter row: the shared picker button can fall below a comfortable
+ * touch height and truncates the value when two pickers share a narrow
+ * screen, so statistics filters render their own full-height row. */
+@Composable internal fun ConsoleFilterPicker(label:String,value:String,options:List<Pair<String,String>>,onSelect:(String)->Unit,modifier:Modifier=Modifier,enabled:Boolean=true){
+    var expanded by remember{mutableStateOf(false)}
+    val entries=if(options.any{it.first==value})options else options+(value to when(value){"all"->"全部";"missing"->"无等级";"pending"->"待回填";else->value.removePrefix("v:")})
+    val current=entries.find{it.first==value}?.second.orEmpty()
+    Box(modifier){
+        Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(Radius.Control)
+            .background(MaterialTheme.colors.onSurface.copy(alpha=0.055f))
+            .clickable(enabled=enabled,role=Role.Button){expanded=true}
+            .semantics(mergeDescendants=true){}
+            .padding(horizontal=12.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
+            Text(label,fontSize=12.sp,color=secondary,maxLines=1)
+            Text(current,Modifier.weight(1f).padding(start=8.dp),fontSize=13.sp,fontWeight=FontWeight.Medium,color=MaterialTheme.colors.onSurface.copy(alpha=if(enabled)1f else .45f),maxLines=1,overflow=TextOverflow.Ellipsis)
+            ModernIcon(R.drawable.ic_lucide_chevron_down,"选择$label",Modifier.padding(start=8.dp).size(14.dp),secondary)
+        }
+        NativeDropdownMenu(expanded,{expanded=false},Modifier.heightIn(max=340.dp)){
+            entries.forEach{(id,title)->DropdownMenuItem(onClick={expanded=false;onSelect(id)}){Text(title,fontSize=13.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}}
+        }
+    }
+}
+
 @Composable private fun StatisticsMetric(label:String,value:String,modifier:Modifier=Modifier,color:Color=MaterialTheme.colors.onSurface){
     Column(modifier){
         Text(label,fontSize=11.sp,color=secondary)
@@ -47,9 +71,18 @@ private fun periodDate(value:Long?)=value?.let{
 }
 
 @Composable internal fun ConsoleStatisticsContent(state:LocalConsoleUiState,connected:Boolean,onFilter:(String,String,String)->Unit,onAction:(String,String?,Boolean?)->Unit){
-    Row(Modifier.fillMaxWidth().padding(bottom=12.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-        StatisticsPicker("来源",state.source,sources,{onFilter(it,state.range,state.pricing)},Modifier.weight(1f),connected)
-        StatisticsPicker("时间",state.range,ranges,{onFilter(state.source,it,state.pricing)},Modifier.weight(1f),connected)
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom=12.dp)){
+        if(maxWidth<360.dp){
+            Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+                ConsoleFilterPicker("来源",state.source,sources,{onFilter(it,state.range,state.pricing)},Modifier.fillMaxWidth(),connected)
+                ConsoleFilterPicker("时间",state.range,ranges,{onFilter(state.source,it,state.pricing)},Modifier.fillMaxWidth(),connected)
+            }
+        }else{
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                ConsoleFilterPicker("来源",state.source,sources,{onFilter(it,state.range,state.pricing)},Modifier.weight(1f),connected)
+                ConsoleFilterPicker("时间",state.range,ranges,{onFilter(state.source,it,state.pricing)},Modifier.weight(1f),connected)
+            }
+        }
     }
     val snapshot=state.statistics?.takeIf{it.source==state.source&&it.range==state.range}
     val pricingPending=state.source=="codex"&&snapshot!=null&&snapshot.cost.basis!=state.pricing
@@ -57,17 +90,18 @@ private fun periodDate(value:Long?)=value?.let{
     Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
         StatisticsCard(Modifier.testTag("consoleOverview")){
             Row(Modifier.fillMaxWidth().heightIn(min=20.dp),verticalAlignment=Alignment.CenterVertically){
-                Text("Token 总量",Modifier.weight(1f),fontSize=13.sp,fontWeight=FontWeight.Medium,color=secondary)
+                ModernIcon(R.drawable.ic_lucide_chart_spline,null,Modifier.size(16.dp),MaterialTheme.colors.primary)
+                Text("Token 总量",Modifier.weight(1f).padding(start=6.dp),fontSize=13.sp,fontWeight=FontWeight.Medium,color=secondary)
                 if(state.statisticsLoading)NativeRunningTitle("正在读取…",rememberNativeRunningPulse(true),Modifier.padding(start=8.dp),fontSize=11.sp)
             }
             Row(Modifier.fillMaxWidth().padding(top=6.dp,bottom=8.dp),verticalAlignment=Alignment.Bottom){
-                Text(consoleCount(data?.tokens?.total),Modifier.weight(1f),fontSize=30.sp,lineHeight=38.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-0.5).sp)
+                Text(consoleCount(data?.tokens?.total),Modifier.weight(1f),fontSize=30.sp,lineHeight=38.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-0.5).sp,maxLines=1,overflow=TextOverflow.Ellipsis)
                 Column(horizontalAlignment=Alignment.End){
-                    Text(nativeCacheHitRate(data?.tokens?.input?.toDouble(),data?.tokens?.cached?.toDouble()),fontSize=23.sp,fontWeight=FontWeight.Medium,color=AppColor.ChartPurple)
+                    Text(nativeCacheHitRate(data?.tokens?.input?.toDouble(),data?.tokens?.cached?.toDouble()),fontSize=23.sp,fontWeight=FontWeight.Medium,color=AppColor.ChartPurple,maxLines=1,overflow=TextOverflow.Ellipsis)
                     Text("缓存命中率",fontSize=11.sp,color=secondary)
                 }
             }
-            Text("${periodDate(snapshot?.since)} — ${periodDate(snapshot?.until)}",fontSize=12.sp,color=secondary)
+            Text("${periodDate(snapshot?.since)} — ${periodDate(snapshot?.until)}",fontSize=12.sp,color=secondary,maxLines=1,overflow=TextOverflow.Ellipsis)
             Divider(Modifier.padding(vertical=10.dp),color=hairline)
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
                 StatisticsMetric("输入",consoleCount(data?.tokens?.input),Modifier.weight(1f))
@@ -87,7 +121,7 @@ private fun periodDate(value:Long?)=value?.let{
                 Text(if(state.source=="opencode")"原生记录金额" else if(state.source=="hermes")"原生费用与估算" else "参考金额",Modifier.weight(1f),fontSize=13.sp,fontWeight=FontWeight.SemiBold)
                 Text("USD",fontSize=11.sp,color=secondary)
             }
-            Text(if(pricingPending)"—" else if(data.cost.usd==null&&(data.cost.includedRecords?:0)>0)"订阅已包含" else consoleMoney(data.cost.usd),Modifier.padding(top=8.dp),fontSize=28.sp,fontWeight=FontWeight.Medium,letterSpacing=(-0.4).sp)
+            Text(if(pricingPending)"—" else if(data.cost.usd==null&&(data.cost.includedRecords?:0)>0)"订阅已包含" else consoleMoney(data.cost.usd),Modifier.padding(top=8.dp),fontSize=28.sp,fontWeight=FontWeight.Medium,letterSpacing=(-0.4).sp,maxLines=1,overflow=TextOverflow.Ellipsis)
             if(state.source=="codex")DashboardTabs(listOf("codex" to "Codex 计价","api" to "API 计价"),state.pricing,{onFilter(state.source,state.range,it)},Modifier.padding(top=10.dp),enabled=connected)
             if(state.source=="hermes"||state.source=="deepseek"||state.source=="opencode"){
                 val parts=listOfNotNull(data.cost.actualUsd?.let{"原生报告金额 ${consoleMoney(it)}"},data.cost.estimatedUsd?.let{"参考估算 ${consoleMoney(it)}"},data.cost.includedRecords?.takeIf{it>0}?.let{"${consoleCount(it)} 次订阅已包含"})
@@ -125,10 +159,10 @@ private fun periodDate(value:Long?)=value?.let{
                     val fraction=((model.tokens.total?:0).toDouble()/total).coerceIn(0.0,1.0).toFloat()
                     LinearProgressIndicator(fraction,Modifier.fillMaxWidth().padding(top=9.dp,bottom=7.dp).height(3.dp).clip(RoundedCornerShape(2.dp)),color=AppColor.ChartPurple,backgroundColor=hairline)
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                        Text("输入 ${consoleCount(model.tokens.input)} · 输出 ${consoleCount(model.tokens.output)}",Modifier.weight(1f),fontSize=12.sp,color=secondary)
-                        Text("命中 "+nativeCacheHitRate(model.tokens.input?.toDouble(),model.tokens.cached?.toDouble()),fontSize=12.sp,color=secondary)
+                        Text("输入 ${consoleCount(model.tokens.input)} · 输出 ${consoleCount(model.tokens.output)}",Modifier.weight(1f),fontSize=12.sp,color=secondary,maxLines=2,overflow=TextOverflow.Ellipsis)
+                        Text("命中 "+nativeCacheHitRate(model.tokens.input?.toDouble(),model.tokens.cached?.toDouble()),fontSize=12.sp,color=secondary,maxLines=1,overflow=TextOverflow.Ellipsis)
                     }
-                    Text(listOfNotNull("${consoleCount(model.tokens.records)} 条记录",if(pricingPending)"金额待读取" else model.usd?.let{consoleMoney(it)},model.includedRecords?.takeIf{it>0&&!pricingPending}?.let{"订阅已包含"},model.unpricedRecords?.takeIf{it>0&&!pricingPending}?.let{"${consoleCount(it)} 条未计价"},model.provider.takeIf{it.isNotBlank()}).joinToString(" · "),Modifier.padding(top=3.dp),fontSize=12.sp,color=secondary)
+                    Text(listOfNotNull("${consoleCount(model.tokens.records)} 条记录",if(pricingPending)"金额待读取" else model.usd?.let{consoleMoney(it)},model.includedRecords?.takeIf{it>0&&!pricingPending}?.let{"订阅已包含"},model.unpricedRecords?.takeIf{it>0&&!pricingPending}?.let{"${consoleCount(it)} 条未计价"},model.provider.takeIf{it.isNotBlank()}).joinToString(" · "),Modifier.padding(top=3.dp),fontSize=12.sp,color=secondary,maxLines=2,overflow=TextOverflow.Ellipsis)
                 }
             }
         }
@@ -147,7 +181,7 @@ private fun periodDate(value:Long?)=value?.let{
             if(data.indexError.isNotBlank())ConsoleErrorText(data.indexError)
             val updated=runCatching{DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT).format(Date.from(java.time.Instant.parse(data.updatedAt)))}.getOrDefault("—")
             Text(if(data.indexing)"统计索引正在更新…" else "更新于 $updated",fontSize=12.sp,color=secondary)
-            if(state.source=="codex")TextButton(onClick={onAction("index",null,null)},enabled=connected&&!data.indexing&&state.busyAction.isBlank(),modifier=Modifier.testTag("consoleIndex"),contentPadding=PaddingValues(0.dp)){Text(if(state.busyAction=="index")"正在启动…" else "更新统计索引",fontSize=12.sp)}
+            if(state.source=="codex")TextButton(onClick={onAction("index",null,null)},enabled=connected&&!data.indexing&&state.busyAction.isBlank(),modifier=Modifier.testTag("consoleIndex").heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){Text(if(state.busyAction=="index")"正在启动…" else "更新统计索引",fontSize=12.sp)}
         }
     }
 }

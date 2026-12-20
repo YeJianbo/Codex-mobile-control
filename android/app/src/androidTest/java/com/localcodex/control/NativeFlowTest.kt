@@ -24,6 +24,54 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 @RunWith(AndroidJUnit4::class)
 class NativeFlowTest {
+    @Test fun workflowScreenKeepsItsTitleBelowTheStatusBarAndExpandsNamedPhases(){
+        ui.onNodeWithContentDescription("展开侧栏").performClick()
+        ui.onNodeWithText("工作流").performClick()
+        ui.waitUntil(10000){ui.onAllNodesWithText("夜间界面优化").fetchSemanticsNodes().isNotEmpty()}
+        val toolbarTitle=ui.onNodeWithText("工作流").fetchSemanticsNode().boundsInWindow
+        ui.runOnUiThread {
+            val statusBar=androidx.core.view.ViewCompat.getRootWindowInsets(ui.activity.window.decorView)
+                ?.getInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars())?.top ?: 0
+            Assert.assertTrue("标题遮挡状态栏: title=$toolbarTitle, inset=$statusBar",toolbarTitle.top>=statusBar)
+        }
+        screenshot("workflow-redesign-list.png")
+        ui.onNodeWithText("夜间界面优化").performClick()
+        ui.waitUntil(10000){ui.onAllNodesWithText("双端验证").fetchSemanticsNodes().isNotEmpty()}
+        ui.onNodeWithText("双端验证").performClick()
+        ui.onNodeWithText("Android 验证").assertIsDisplayed()
+        ui.onNodeWithText("Web 验证").assertIsDisplayed()
+        screenshot("workflow-redesign-graph.png")
+        ui.onNodeWithContentDescription("返回").performClick()
+        ui.onNodeWithText("夜间界面优化").assertIsDisplayed()
+        ui.onNodeWithContentDescription("返回").performClick()
+        ui.onNodeWithTag("settings:appearance").performScrollTo().performClick()
+        ui.onNodeWithText("显示模式").assertIsDisplayed()
+        ui.onNodeWithText("跟随系统").assertIsDisplayed()
+        screenshot("settings-redesign-appearance.png")
+    }
+
+    @Test fun projectActivityBadgeOnlyMarksTheRunningProjectAndOpensItsRun(){
+        ui.waitUntil(10000){"workflow-project-activity" in vm.state.capabilities&&vm.state.sidebarProjects.size==2}
+        ui.onNodeWithContentDescription("展开侧栏").performClick()
+        // 项目区可见后才读整表状态；等到第一次读回来再断言，不靠等待时长。
+        ui.mainClock.advanceTimeBy(350);ui.waitForIdle()
+        ui.waitUntil(10000){vm.state.projectActivity.size==1}
+        ui.runOnIdle{Assert.assertEquals("F:/work/app",vm.state.projectActivity.single().projectPath)}
+        // 项目行在 LazyColumn 里，未滚动前可能没组合：先把容器滚到标识本身。
+        ui.onNodeWithTag("sidebarList").performScrollToNode(hasTestTag("projectWorkflowActivity"))
+        ui.waitForIdle()
+        Assert.assertEquals("同一时间只有一个项目带运行标识",1,ui.onAllNodesWithTag("projectWorkflowActivity").fetchSemanticsNodes().size)
+        val row=ui.onNodeWithText("app").fetchSemanticsNode().boundsInRoot
+        val badge=ui.onNodeWithTag("projectWorkflowActivity").fetchSemanticsNode().boundsInRoot
+        Assert.assertTrue("标识只挂在运行中的项目行",badge.top>=row.top&&badge.bottom<=row.bottom)
+        ui.onNodeWithText("其他项目").assertExists()
+        ui.onNodeWithTag("projectWorkflowActivity").performClick()
+        // 跳到固定 workflowId/runId 的运行：节点来自 runs/detail 的响应。
+        ui.waitUntil(15000){ui.onAllNodesWithText("定位入口",substring=true).fetchSemanticsNodes().isNotEmpty()}
+        ui.onNodeWithText("登录页改分步引导").assertExists()
+        Assert.assertTrue("应展示该运行的节点",ui.onAllNodesWithText("改文案",substring=true).fetchSemanticsNodes().isNotEmpty())
+    }
+
     @Test fun screenCornerGeometryKeepsInsetsAndDensity(){
         val density=Density(2f)
         Assert.assertEquals(28.dp,nativeAdoptedCornerRadius(0,16f,16f,28.dp,density))
@@ -267,7 +315,7 @@ class NativeFlowTest {
         ui.runOnUiThread{vm.openThread(ThreadRecord("t",title="预览中的提问"));vm.draft("保留这段未发送的草稿")}
         ui.waitUntil(10000){!vm.state.loadingHistory&&chatSockets.isNotEmpty()}
         for((index,file) in listOf("guide.md","report.pdf","photo.png").withIndex()){
-            ui.runOnUiThread{vm.openOutput("C:/TestWorkspaces/Codex-mobile-control/$file")}
+            ui.runOnUiThread{vm.openOutput("F:/Code/Codex-mobile-control/$file")}
             ui.waitUntil(10000){!vm.state.fileBusy&&when(index){0->vm.state.markdown!=null;1->vm.state.pdf!=null;else->vm.state.openedImage!=null}}
             val id="desktop-question:preview-$index"
             val detail=JSONObject().put("questions",org.json.JSONArray().put(JSONObject().put("id","0").put("question","阅读后如何继续"))).toString()
@@ -414,9 +462,9 @@ class NativeFlowTest {
         ui.onNodeWithTag("sessionContextSection").assertDoesNotExist()
         ui.onNodeWithContentDescription("关闭").performTouchInput{click()}
 
-        val id="018f0000-0001-7001-8000-000000000001"
+        val id="01a07e7c-8f28-7a53-9825-0152b461a685"
         usageDelayMs=1500
-        ui.runOnUiThread{vm.openThread(ThreadRecord(id,title="Codex控制台",projectPath="C:/TestWorkspaces/Codex-mobile-control"))}
+        ui.runOnUiThread{vm.openThread(ThreadRecord(id,title="Codex控制台",projectPath="F:/Code/Codex-mobile-control"))}
         ui.waitUntil(10000){vm.state.usageLoading}
         ui.onNodeWithTag("statusComputer",useUnmergedTree=true).assertExists()
         ui.waitUntil(10000){!vm.state.usageLoading&&vm.state.usage!=null}
@@ -535,15 +583,12 @@ class NativeFlowTest {
         ui.runOnUiThread{vm.openThread(vm.state.threads.first())}
         ui.waitUntil(10000){!vm.state.loadingHistory}
         Assert.assertTrue(activityQueries.isEmpty())
-        ui.onNode(hasContentDescription("展开详情") or hasContentDescription("收起详情")).performClick()
-        Assert.assertTrue(activityQueries.isEmpty())
         ui.onNodeWithTag("activityGroupHeader").performClick()
-        ui.waitUntil(10000){activityQueries.size==1&&!vm.state.events.any{it.activityGroupId.isNotBlank()}}
-        Assert.assertTrue(activityQueries.single().contains("groupId="))
-        Assert.assertTrue(vm.state.events.none{it.command.contains("deferred-body")})
-        ui.onNodeWithTag("activityDetail").onChildren().onFirst().performClick()
         ui.waitUntil(10000){vm.state.events.any{it.command=="echo deferred-body"}}
         Assert.assertEquals(2,activityQueries.size)
+        Assert.assertTrue(activityQueries.first().contains("groupId=lazy-group"))
+        Assert.assertTrue(activityQueries.last().contains("lazy-tool"))
+        ui.onNodeWithTag("activityDetail").assertDoesNotExist()
         ui.waitUntil(10000){historyCounts.size>=2&&!vm.state.loadingHistory}
         Assert.assertEquals(2,activityQueries.size)
         Assert.assertTrue(vm.state.events.any{it.command=="echo deferred-body"})
@@ -595,17 +640,14 @@ class NativeFlowTest {
         ui.waitUntil(10000){!vm.state.loadingHistory}
         val transport=GatewayClient::class.java.getDeclaredField("http").apply{isAccessible=true}.get(vm.client) as okhttp3.OkHttpClient
         stalledActivityThread="t"
-        ui.onNode(hasContentDescription("展开详情") or hasContentDescription("收起详情")).performClick()
         ui.onNodeWithTag("activityGroupHeader").performClick()
         ui.waitUntil(5000){activityQueries.size==1}
         val oldCall=transport.dispatcher.runningCalls().single{it.request().url.encodedPath=="/api/threads/t/activity"&&!it.isCanceled()}
         stalledActivityThread=""
         ui.runOnUiThread{vm.openThread(ThreadRecord("resume-away"));vm.openThread(ThreadRecord("t"))}
-        ui.waitUntil(8000){oldCall.isCanceled()&&activityQueries.size==2&&vm.state.events.none{it.activityGroupId.isNotBlank()}}
-        // The restored disclosure restarts metadata only; opening the row requests its body.
-        ui.onNodeWithTag("activityDetail").onChildren().onFirst().performClick()
-        ui.waitUntil(5000){vm.state.events.any{it.command=="echo resumed-body"}}
+        ui.waitUntil(8000){oldCall.isCanceled()&&vm.state.events.any{it.command=="echo resumed-body"}}
         Assert.assertEquals(3,activityQueries.size)
+        Assert.assertTrue(activityQueries.last().contains("resume-tool"))
         Assert.assertTrue(vm.state.activityErrors.isEmpty())
         Assert.assertTrue(requests.isEmpty())
     }
@@ -683,7 +725,7 @@ class NativeFlowTest {
     }
 
     @Test fun workspaceFilesEntryOpensBrowser(){
-        ui.runOnUiThread{vm.openThread(vm.state.threads.first().copy(projectPath="C:/TestWorkspaces/Codex-mobile-control"))}
+        ui.runOnUiThread{vm.openThread(vm.state.threads.first().copy(projectPath="F:/Code/Codex-mobile-control"))}
         ui.waitUntil(10000){!vm.state.loadingHistory}
         ui.onNodeWithContentDescription("会话菜单").performClick()
         ui.onNodeWithText("导入云端快照").assertDoesNotExist()
@@ -694,8 +736,8 @@ class NativeFlowTest {
     }
 
     @Test fun workspaceFilesResolveOutsideSidebarAndRetry(){
-        sidebarFixture="""{"threads":[{"id":"t","projectPath":"C:/TestWorkspaces/Codex-mobile-control","status":"completed"}]}"""
-        ui.runOnUiThread{vm.openThread(ThreadRecord("t",projectPath="C:/TestWorkspaces/Codex-mobile-control"))}
+        sidebarFixture="""{"threads":[{"id":"t","projectPath":"F:/Code/Codex-mobile-control","status":"completed"}]}"""
+        ui.runOnUiThread{vm.openThread(ThreadRecord("t",projectPath="F:/Code/Codex-mobile-control"))}
         ui.waitUntil(10000){!vm.state.loadingHistory&&!vm.state.loadingSidebar}
         ui.onNodeWithContentDescription("会话菜单").performClick()
         ui.onNodeWithText("工作区文件").performClick()
@@ -783,7 +825,13 @@ class NativeFlowTest {
         ui.onNodeWithTag("automationsSheetContent").assertIsDisplayed()
         ui.onNodeWithTag("automation:own").assertExists()
         ui.onNodeWithTag("automation:other").assertExists()
-        ui.onNodeWithText("执行会话 · 其他目标会话").assertIsDisplayed()
+        ui.onNodeWithText("每 1 小时 · other-project").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("其他目标会话").assertDoesNotExist()
+        ui.onNodeWithContentDescription("展开其他会话任务详情").performClick()
+        ui.onNodeWithText("执行会话").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("其他目标会话").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("项目路径").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("F:/other-project").performScrollTo().assertIsDisplayed()
         ui.onNodeWithContentDescription("关闭").performClick()
         ui.onNodeWithText("设置").performClick()
         ui.onNodeWithText("电脑控制台").assertDoesNotExist()
@@ -823,6 +871,69 @@ class NativeFlowTest {
         ui.onNodeWithContentDescription("关闭").performClick()
         ui.onNodeWithTag("settingsHome").assertDoesNotExist()
         Assert.assertTrue(requests.isEmpty())
+    }
+
+    @Test fun agyQuotaHistoryReadsOnlyTheActiveAccountAndSkipsMissingOrInlineData(){
+        fun usage(accountId:String?,target:String,label:String,trend:String=""):String{
+            val account=if(accountId==null)""""accountId":null,""" else "\"accountId\":\"$accountId\","
+            return """{"quota":{"source":"antigravity",$account"accountTarget":"$target","accountLabel":"$label","stale":false,"windows":[{"name":"Gemini","poolId":"gemini-pro","group":"Gemini","window":"5h","durationMins":300,"remainingPercent":82,"resetsAt":1900000000,"seriesId":"gemini:5h"}]},"quotaTrend":[$trend]}"""
+        }
+        fun load(harness:String,fixture:String,label:String){
+            quotaFixture=fixture
+            ui.runOnUiThread{vm.switchHarness(harness)}
+            ui.waitUntil(10000){vm.state.harness==harness}
+            ui.runOnUiThread{vm.loadUsage(7)}
+            ui.waitUntil(10000){!vm.state.usageLoading&&vm.state.usageDataDays==7&&vm.state.usage?.optJSONObject("quota")?.optString("accountLabel")==label}
+        }
+        fun openQuota(){
+            if(ui.onAllNodesWithTag("accountQuotaCard").fetchSemanticsNodes().isEmpty()){
+                if(ui.onAllNodesWithText("账号额度").fetchSemanticsNodes().isEmpty())ui.onNodeWithContentDescription("展开侧栏").performClick()
+                ui.waitUntil(5000){ui.onAllNodesWithText("账号额度").fetchSemanticsNodes().isNotEmpty()}
+                ui.onNodeWithText("账号额度").performClick()
+            }
+            ui.waitUntil(10000){ui.onAllNodesWithTag("accountQuotaCard").fetchSemanticsNodes().isNotEmpty()}
+        }
+        fun closeQuota(){
+            ui.onNodeWithContentDescription("关闭").performClick()
+            ui.waitUntil(5000){ui.onAllNodesWithTag("accountQuotaCard").fetchSemanticsNodes().isEmpty()}
+        }
+        val now=System.currentTimeMillis()
+        quotaHistoryFixture="""{"points":[
+            {"sourceId":"agy","accountId":"cli-account","at":"${java.time.Instant.ofEpochMilli(now-3600000)}","windows":[
+                {"key":"gemini-cli:5h","poolId":"gemini-cli","label":"CLI 5h 额度","remainingPercent":81,"durationMins":300},
+                {"key":"argon:5h","poolId":"argon","label":"Argon 额度","remainingPercent":63,"durationMins":300}]},
+            {"sourceId":"agy","accountId":"desktop-account","at":"${java.time.Instant.ofEpochMilli(now-1800000)}","windows":[
+                {"key":"gemini-desktop:5h","poolId":"gemini-desktop","label":"Desktop 5h 额度","remainingPercent":22,"durationMins":300}]}
+        ]}"""
+        load("antigravity",usage("cli-account","cli","cli 账号"),"cli 账号")
+        openQuota()
+        ui.waitUntil(10000){quotaHistoryQueries.contains("agy|cli-account|7")}
+        ui.waitUntil(10000){ui.onAllNodesWithText("CLI 5h 额度").fetchSemanticsNodes().isNotEmpty()}
+        ui.onNodeWithText("Desktop 5h 额度").assertDoesNotExist()
+        ui.onNodeWithText("Argon 额度").assertDoesNotExist()
+        closeQuota()
+        load("agy-desktop",usage("desktop-account","desktop","desktop 账号"),"desktop 账号")
+        openQuota()
+        ui.waitUntil(10000){quotaHistoryQueries.contains("agy|desktop-account|7")}
+        ui.waitUntil(10000){ui.onAllNodesWithText("Desktop 5h 额度").fetchSemanticsNodes().isNotEmpty()}
+        ui.onNodeWithText("CLI 5h 额度").assertDoesNotExist()
+        Assert.assertEquals(setOf("cli-account","desktop-account"),quotaHistoryQueries.map{it.split("|")[1]}.toSet())
+        closeQuota()
+        val beforeMissing=quotaHistoryQueries.size
+        load("antigravity",usage(null,"cli","空账号"),"空账号")
+        openQuota()
+        ui.waitForIdle()
+        Thread.sleep(500)
+        Assert.assertEquals("空账号不得读取全账号历史",beforeMissing,quotaHistoryQueries.size)
+        closeQuota()
+        val beforeInline=quotaHistoryQueries.size
+        val inlinePoint="""{"at":${System.currentTimeMillis()-60000},"durationMins":300,"remainingPercent":77,"seriesId":"gemini:5h"}"""
+        load("antigravity",usage("cli-account","cli","inline 账号",inlinePoint),"inline 账号")
+        openQuota()
+        ui.waitUntil(10000){ui.onAllNodesWithTag("quota-trend").fetchSemanticsNodes().isNotEmpty()}
+        ui.waitForIdle()
+        Thread.sleep(400)
+        Assert.assertEquals("有效 inline 样本不应再读历史",beforeInline,quotaHistoryQueries.size)
     }
 
     @Test fun usagePeriodKeepsDataAndPageBoundsDuringDelayedRefresh(){
@@ -1046,7 +1157,7 @@ class NativeFlowTest {
     }
 
     @Test fun readerFileFeedbackRemainsVisibleAndPdfReturnsToMarkdown(){
-        ui.runOnUiThread{vm.openOutput("C:/TestWorkspaces/Codex-mobile-control/guide.md")}
+        ui.runOnUiThread{vm.openOutput("F:/Code/Codex-mobile-control/guide.md")}
         ui.waitUntil(10000){vm.state.markdown!=null&&!vm.state.fileBusy}
         androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withText("打开慢文档"))
             .perform(object:androidx.test.espresso.ViewAction{
@@ -1066,7 +1177,7 @@ class NativeFlowTest {
         ui.onNodeWithText("重试").performClick()
         ui.waitUntil(10000){vm.state.markdown?.content=="# 重试成功"&&!vm.state.fileBusy}
         ui.onNodeWithTag("fileFeedback").assertDoesNotExist()
-        ui.runOnUiThread{vm.openOutput("C:/TestWorkspaces/Codex-mobile-control/report.pdf")}
+        ui.runOnUiThread{vm.openOutput("F:/Code/Codex-mobile-control/report.pdf")}
         ui.waitUntil(10000){vm.state.pdf!=null&&!vm.state.fileBusy}
         ui.waitUntil(10000){ui.onAllNodesWithTag("pdfPages").fetchSemanticsNodes().isNotEmpty()}
         ui.onNodeWithTag("pdfPages").assertIsDisplayed()
@@ -1076,7 +1187,7 @@ class NativeFlowTest {
     }
 
     @Test fun slowFileShowsWaitingThenFailureAndRetry(){
-        ui.runOnUiThread{vm.openOutput("C:/TestWorkspaces/Codex-mobile-control/slow.md")}
+        ui.runOnUiThread{vm.openOutput("F:/Code/Codex-mobile-control/slow.md")}
         ui.onNodeWithText("正在打开 slow.md").assertIsDisplayed()
         ui.onNodeWithTag("composer").performTextInput("文件加载时可继续输入")
         ui.waitUntil(8000){vm.state.fileMessage.contains("网络较慢")}
@@ -1121,9 +1232,13 @@ class NativeFlowTest {
     @Test fun localConsoleStatisticsFiltersAndChartKeepTheChatDraft(){
         ui.onNodeWithTag("composer").performTextReplacement("保留这条草稿")
         ui.onNodeWithContentDescription("展开侧栏").performClick()
-        ui.onNodeWithText("设置").performClick();ui.onNodeWithTag("settings:quota").performClick();ui.onNodeWithText("统计").performClick()
+        ui.onNodeWithText("设置").performClick()
+        ui.onNodeWithTag("settings:console").performScrollTo().performClick()
+        ui.waitUntil(10000){vm.state.localConsole.info!=null}
+        ui.onNodeWithText("统计").performClick()
         ui.waitUntil(10000){vm.state.localConsole.statistics!=null&&vm.state.localConsole.info!=null}
         ui.onNodeWithText("12 条计量记录").assertExists()
+        ui.onNodeWithContentDescription("选择时间").performClick()
         ui.onNodeWithText("本月").performClick()
         ui.waitUntil(10000){consoleQueries.contains("codex:month:codex")&&!vm.state.localConsole.statisticsLoading}
         ui.onNodeWithTag("consoleScroll").performScrollToNode(hasTestTag("consoleDailyChart"))
@@ -1133,7 +1248,7 @@ class NativeFlowTest {
         screenshot("native-console-statistics.png")
         ui.onNodeWithTag("consoleDailyChart").performTouchInput{up()}
         ui.onNodeWithTag("chartCallout").assertDoesNotExist()
-        ui.onNodeWithTag("consoleScroll").performScrollToNode(hasText("AGY"))
+        ui.onNodeWithContentDescription("选择来源").performScrollTo().performClick()
         ui.onNodeWithText("AGY").performClick()
         ui.waitUntil(10000){vm.state.localConsole.statistics?.source=="agy"&&!vm.state.localConsole.statisticsLoading}
         ui.onNodeWithContentDescription("返回").performClick()
@@ -1142,9 +1257,9 @@ class NativeFlowTest {
 
     @Test fun localConsoleRefreshDefaultAndVisibilityUpdateThePicker(){
         ui.onNodeWithContentDescription("展开侧栏").performClick()
-        ui.onNodeWithText("设置").performClick();ui.onNodeWithTag("settings:quota").performClick();ui.onNodeWithText("统计").performClick()
+        ui.onNodeWithText("设置").performClick()
+        ui.onNodeWithTag("settings:console").performScrollTo().performClick()
         ui.waitUntil(10000){vm.state.localConsole.info!=null}
-        ui.onNodeWithText("模型").performClick()
         ui.onNodeWithTag("consoleRefreshModels").performClick()
         ui.waitUntil(10000){vm.state.localConsole.info?.models?.size==2&&vm.state.models.any{it.id=="new-model"}}
         ui.onNodeWithTag("consoleScroll").performScrollToNode(hasTestTag("consoleDefault:new-model"))
@@ -1161,7 +1276,9 @@ class NativeFlowTest {
     @Test fun localConsoleOfflineStateRecoversWithoutZeroStatistics(){
         consoleOffline=true
         ui.onNodeWithContentDescription("展开侧栏").performClick()
-        ui.onNodeWithText("设置").performClick();ui.onNodeWithTag("settings:quota").performClick();ui.onNodeWithText("统计").performClick()
+        ui.onNodeWithText("设置").performClick()
+        ui.onNodeWithTag("settings:console").performScrollTo().performClick()
+        ui.onNodeWithText("统计").performClick()
         ui.waitUntil(10000){vm.state.localConsole.statisticsError.isNotBlank()&&!vm.state.localConsole.infoLoading}
         Assert.assertNull(vm.state.localConsole.statistics)
         ui.onNodeWithText("电脑控制台暂不可用，请检查电脑上的 25819 服务后重试").assertIsDisplayed()
@@ -1201,10 +1318,10 @@ class NativeFlowTest {
         ui.waitUntil(10000){!vm.state.running}
         ui.onNodeWithContentDescription("复制回复").assertExists()
         ui.onNodeWithContentDescription("回复菜单").performClick()
-        ui.onNodeWithText("选择文本",useUnmergedTree=true).assertIsDisplayed()
+        ui.waitUntil(5000){ui.onNodeWithText("整屏选文",useUnmergedTree=true).isDisplayed()}
         screenshot("native-answer-menu.png")
-        ui.onNodeWithText("选择文本",useUnmergedTree=true).performClick()
-        ui.onNodeWithText("选择文本",useUnmergedTree=true).assertIsDisplayed()
+        ui.onNodeWithText("整屏选文",useUnmergedTree=true).performClick()
+        ui.waitUntil(5000){ui.onNodeWithTag("replySelectionText").isDisplayed()}
     }
     @Test fun retryLatestAnswerResendsItsPromptWithoutClearingDraft(){
         history="""[{"type":"user.message","threadId":"t","eventId":"retry-user","text":"原来的问题"},{"type":"message.delta","threadId":"t","eventId":"retry-answer","text":"已经完成的回答"}]"""
@@ -1475,6 +1592,8 @@ class NativeFlowTest {
     @Volatile private var usageDelayMs=0L
     @Volatile private var stalledUsageThread=""
     private val usageQueries=CopyOnWriteArrayList<String>()
+    private val quotaHistoryQueries=CopyOnWriteArrayList<String>()
+    @Volatile private var quotaHistoryFixture="""{"points":[]}"""
     private val sessionRequestQueries=CopyOnWriteArrayList<HttpUrl>()
     @Volatile private var historyDelayMs=0L
     private val activityQueries=CopyOnWriteArrayList<String>()
@@ -1561,7 +1680,7 @@ class NativeFlowTest {
             pdfBytes=java.io.ByteArrayOutputStream().use{output->document.writeTo(output);output.toByteArray()}
         } finally {document.close()}
         application.getSharedPreferences("appearance",0).edit().clear().commit()
-        if(testName.methodName in listOf("linkedWorkbookOpensInTheFullChatAndReturns","longComposerWithTwoImagesKeepsActionsAboveKeyboard"))application.getSharedPreferences("appearance",0).edit().putString("themeId","liquid").commit()
+        if(testName.methodName in listOf("linkedWorkbookOpensInTheFullChatAndReturns","longComposerWithTwoImagesKeepsActionsAboveKeyboard","sentBubbleUsesLongPressAndRunningAnswerHasNoCopy"))application.getSharedPreferences("appearance",0).edit().putString("themeId","liquid").commit()
         application.getSharedPreferences("native",0).edit().clear().commit()
         application.getSharedPreferences("connection",0).edit().clear().commit()
         // Isolate persisted sidebar choices so prior cases cannot change the fixture layout.
@@ -1575,6 +1694,34 @@ class NativeFlowTest {
         server.dispatcher=object:okhttp3.mockwebserver.Dispatcher(){override fun dispatch(r:RecordedRequest):MockResponse {
             fun json(s:String)=MockResponse().setHeader("Content-Type","application/json").setBody(s)
             val path=r.requestUrl!!.encodedPath
+            if(testName.methodName=="projectActivityBadgeOnlyMarksTheRunningProjectAndOpensItsRun"){
+                val projects="""{"projects":[{"id":"app","name":"app","path":"F:/work/app","trusted":true},{"id":"other","name":"其他项目","path":"F:/work/other","trusted":true}],"allowedProjects":[{"id":"app","name":"app","path":"F:/work/app","trusted":true},{"id":"other","name":"其他项目","path":"F:/work/other","trusted":true}]}"""
+                val workflow="""{"id":"wf-1","title":"登录页改分步引导","projectPath":"F:/work/app","permission":"auto","coordinator":{"model":"codex::sol","effort":"high"},"executor":{"model":"codex::sol","effort":"high"},"goal":"把登录页改成分步引导","definition":{"version":1,"steps":[]}}"""
+                val run="""{"id":"run-1","workflowId":"wf-1","status":"running","goal":"把登录页改成分步引导","error":"","nodes":[{"nodeId":"node-1","ordinal":1,"title":"定位入口","model":"codex::sol","effort":"high","status":"completed","output":"找到 Settings.kt:42","error":"","acceptance":"给出文件与行号"},{"nodeId":"node-2","ordinal":2,"title":"改文案","model":"codex::sol","effort":"high","status":"running","output":"","error":"","acceptance":"界面可见"}],"progress":{"done":1,"total":2},"activeNodeId":"node-2","approvals":[]}"""
+                if(path=="/health")return json("""{"ok":true,"protocolVersion":1,"minAndroidProtocolVersion":1,"capabilities":["workflow-project-activity","local-console-management","queue-draft-recovery"]}""")
+                if(path=="/api/sidebar")return json(projects)
+                if(path=="/api/console-management/workflow-studio/project-activity")return json("""{"projects":[{"projectPath":"F:/work/app","workflowId":"wf-1","runId":"run-1","activeCount":1,"state":"running"}]}""")
+                if(path=="/api/console-management/workflow-studio/bootstrap"){
+                    Assert.assertEquals("点标识要落到这条工作流","wf-1",r.requestUrl!!.queryParameter("workflowId"))
+                    return json("""{"models":[],"projects":[],"defaults":{},"workflows":[$workflow],"workflow":$workflow}""")
+                }
+                if(path=="/api/console-management/workflow-studio/chat")return json("""{"threadId":"thread-1","status":"idle","messages":[],"approvals":[]}""")
+                if(path=="/api/console-management/workflow-studio/runs")return json("""{"runs":[{"id":"run-1","workflowId":"wf-1","status":"running"}]}""")
+                if(path=="/api/console-management/workflow-studio/runs/detail"){
+                    Assert.assertEquals("点标识要落到这条运行","run-1",r.requestUrl!!.queryParameter("runId"))
+                    return json(run)
+                }
+            }
+             if(testName.methodName=="workflowScreenKeepsItsTitleBelowTheStatusBarAndExpandsNamedPhases"){
+                 if(path=="/api/workflows")return json("""{"runs":[{"id":"dwfrun-fixture","name":"夜间界面优化","status":"completed","steps":{"done":3,"total":3}}]}""")
+                 if(path=="/api/workflows/dwfrun-fixture")return json("""
+                     {"id":"dwfrun-fixture","name":"夜间界面优化","status":"completed","progress":{"done":3,"total":3},
+                     "phases":["问题定位","双端验证"],
+                     "nodes":[{"id":1,"kind":"world-run","phase":"问题定位","status":"completed"},
+                              {"id":2,"kind":"ask","actor":"Android 验证","phase":"双端验证","status":"completed"},
+                              {"id":3,"kind":"ask","actor":"Web 验证","phase":"双端验证","status":"completed"}]}
+                 """.trimIndent())
+             }
             if(testName.methodName=="linkedWorkbookOpensInTheFullChatAndReturns"){
                 if(path=="/health")return json("""{"ok":true,"minAndroidProtocolVersion":1,"capabilities":["local-thread-output-files","queue-draft-recovery"]}""")
                 if(path.startsWith("/api/threads/t/output-file/")){
@@ -1747,9 +1894,9 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
             }
             if(path=="/api/projects/p/file")return json("""{"content":"工作区文件正文"}""")
             if(path=="/api/automations")return json("""{"automations":[{"id":"own","name":"当前会话任务","threadTitle":"当前目标会话","threadPath":"F:/new-chat","threadId":"t","status":"ACTIVE","kind":"thread","prompt":"检查进度","rrule":"FREQ=HOURLY;INTERVAL=1"},{"id":"other","name":"其他会话任务","threadTitle":"其他目标会话","threadPath":"F:/other-project","threadId":"other","status":"ACTIVE","kind":"thread","prompt":"其他任务","rrule":"FREQ=HOURLY;INTERVAL=1"}]}""")
-            if(path=="/api/sidebar")return json("""{"projects":[{"id":"p","name":"Codex-mobile-control","path":"C:/TestWorkspaces/Codex-mobile-control","trusted":true}],"allowedProjects":[{"id":"p","name":"Codex-mobile-control","path":"C:/TestWorkspaces/Codex-mobile-control","trusted":true}]}""")
+            if(path=="/api/sidebar")return json("""{"projects":[{"id":"p","name":"Codex-mobile-control","path":"F:/Code/Codex-mobile-control","trusted":true}],"allowedProjects":[{"id":"p","name":"Codex-mobile-control","path":"F:/Code/Codex-mobile-control","trusted":true}]}""")
             if(path=="/api/projects/p/files")return json("""{"files":[{"name":"workspace-check.txt","path":"workspace-check.txt","kind":"file"}]}""")
-            if(path=="/api/projects")return json("""{"projects":[{"id":"p","name":"Codex-mobile-control","path":"C:/TestWorkspaces/Codex-mobile-control","trusted":true}]}""")
+            if(path=="/api/projects")return json("""{"projects":[{"id":"p","name":"Codex-mobile-control","path":"F:/Code/Codex-mobile-control","trusted":true}]}""")
             if(path=="/api/approvals")return json("""{"approvals":$approvalsJson}""")
             if(testName.methodName=="readerFileFeedbackRemainsVisibleAndPdfReturnsToMarkdown"&&r.requestUrl!!.queryParameter("path")=="guide.md")return MockResponse().setHeader("Content-Type","text/markdown").setBody("[打开慢文档](slow.md)")
             if(path=="/raw/projects/p/file"){
@@ -1822,6 +1969,11 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
                 if(quotaFixture.isNotBlank())return json(quotaFixture)
                 val now=System.currentTimeMillis()
                 return json("""{"quota":{"plan":"pro","stale":false,"windows":[{"name":"Codex","durationMins":10080,"remainingPercent":77,"resetsAt":1900000000}]},"quotaTrend":[{"at":${now-3600000},"name":"Codex","durationMins":300,"remainingPercent":90},{"at":${now-1800000},"name":"Codex","durationMins":10080,"remainingPercent":78},{"at":$now,"name":"Codex","durationMins":10080,"remainingPercent":77}],"tokens":{"total":12345,"input":10000,"cached":5000,"output":2345,"reasoning":345,"last":1200,"contextWindow":128000}}""")
+            }
+            if(path=="/api/mobile-management/statistics/quotas/history"){
+                val query=r.requestUrl!!
+                quotaHistoryQueries.add(listOf(query.queryParameter("source").orEmpty(),query.queryParameter("accountId").orEmpty(),query.queryParameter("days").orEmpty()).joinToString("|"))
+                return json(quotaHistoryFixture)
             }
             if(path=="/api/mobile-management/statistics/tokens"&&testName.methodName=="detailedStatisticsSeparatesHarnessesForTheSameModel"){
                 return json("""{"source":"all","range":"week","totals":{"input":100,"output":20,"total":120,"records":3},"models":[{"id":"shared-model","sources":["codex","zcode"],"input":70,"output":15,"total":85,"records":2},{"id":"gemini-4-hydrogen","sources":["agy"],"input":30,"output":5,"total":35,"records":1}],"modelDetails":[{"id":"shared-model","sources":["codex"],"input":40,"output":10,"total":50,"records":1},{"id":"shared-model","provider":"OpenCode Go","sources":["zcode"],"input":30,"output":5,"total":35,"records":1},{"id":"gemini-4-hydrogen","sources":["agy"],"input":30,"output":5,"total":35,"records":1}]}""")
@@ -2162,11 +2314,12 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         ui.waitUntil(10000){requests.isNotEmpty()&&vm.state.running}
         Assert.assertEquals("thread.start",requests[0].getString("type"))
         Assert.assertFalse(requests[0].has("projectPath"))
-        val modelBefore=ui.onNodeWithText("Test model · 中").fetchSemanticsNode().boundsInRoot
+        val chip=hasText("Test model") and hasText("中")
+        val modelBefore=ui.onNode(chip).fetchSemanticsNode().boundsInRoot
         ui.onNodeWithContentDescription("停止任务").assertExists()
         ui.onNodeWithTag("composer").performTextInput("排队消息")
         val sendBounds=ui.onNodeWithContentDescription("加入队列").fetchSemanticsNode().boundsInRoot
-        val modelAfter=ui.onNodeWithText("Test model · 中").fetchSemanticsNode().boundsInRoot
+        val modelAfter=ui.onNode(chip).fetchSemanticsNode().boundsInRoot
         val rootBounds=ui.onRoot().fetchSemanticsNode().boundsInRoot
         Assert.assertTrue("发送按钮溢出屏幕",sendBounds.right<=rootBounds.right)
         ui.onNodeWithContentDescription("停止任务").assertDoesNotExist()
@@ -2179,17 +2332,19 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         screenshot("native-056-queue-menu.png")
         ui.onNodeWithText("取消发送").performClick()
         ui.waitUntil(10000){vm.state.queue.isEmpty()}
-        ui.onNodeWithText("Test model · 中").performClick()
-        ui.onNodeWithText("模型").assertIsDisplayed()
-        ui.onNodeWithText("思考强度 · 中").assertIsDisplayed()
+        ui.onNode(chip).performClick()
+        ui.onNodeWithTag("modelControls").assertIsDisplayed()
+        ui.onNodeWithTag("selectedEffort",useUnmergedTree=true).assertTextEquals("中")
         ui.onNodeWithText("搜索模型").assertDoesNotExist()
         Assert.assertFalse("模型弹层外层不应滚动",ui.onNodeWithTag("modernDropdown",useUnmergedTree=true).fetchSemanticsNode().config.contains(androidx.compose.ui.semantics.SemanticsActions.ScrollBy))
+        ui.onNodeWithTag("selectedEffort",useUnmergedTree=true).performClick()
         Assert.assertTrue("模型列表应保留滚动",ui.onNodeWithTag("modelList",useUnmergedTree=true).fetchSemanticsNode().config.contains(androidx.compose.ui.semantics.SemanticsActions.ScrollBy))
+        ui.onNodeWithContentDescription("返回思考强度").performClick()
         screenshot("native-model-compact.png")
         val sliderBounds=ui.onNodeWithTag("effortSlider").fetchSemanticsNode().boundsInRoot
         ui.onNodeWithTag("effortSlider").performTouchInput{click(Offset(sliderBounds.width*0.92f,sliderBounds.height/2f))}
         ui.waitUntil(5000){vm.state.effort=="high"}
-        ui.onNodeWithText("思考强度 · 高").assertIsDisplayed()
+        ui.onNodeWithTag("selectedEffort",useUnmergedTree=true).assertTextEquals("高")
         ui.onNodeWithText("权限与更多设置").performClick()
         ui.onNodeWithText("模型与思考强度").assertIsDisplayed()
         screenshot("native-settings-oneui.png")
@@ -2199,7 +2354,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         ui.onNodeWithContentDescription("展开侧栏").performClick()
         ui.onNodeWithText("新会话").performClick()
         ui.waitUntil(5000){vm.state.threadId.isEmpty()}
-        ui.onNodeWithText("今天想完成什么？").assertIsDisplayed()
+        ui.onNodeWithText("开始构建").assertIsDisplayed()
         screenshot("native-home-050.png")
     }
     @Test fun idleQueuedMessageSendsWithoutEditingOrOpeningConnection(){
@@ -2513,23 +2668,24 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         fun turns(start:Int,end:Int)=org.json.JSONArray().apply{for(i in start until end){
             put(JSONObject().put("type","turn.started").put("threadId","t").put("eventId","turn-start-$i"))
             put(JSONObject().put("type","user.message").put("threadId","t").put("eventId","turn-user-$i").put("text","真实分页提问 $i"))
+            put(JSONObject().put("type","message.delta").put("threadId","t").put("eventId","turn-progress-$i").put("itemId","progress-$i").put("text","正在检查 $i"))
             put(JSONObject().put("type","tool.started").put("threadId","t").put("eventId","turn-tool-$i").put("itemId","tool-$i").put("title","运行命令"))
             put(JSONObject().put("type","message.delta").put("threadId","t").put("eventId","turn-answer-$i").put("itemId","answer-$i").put("text","真实分页回复 $i"))
             put(JSONObject().put("type","turn.completed").put("threadId","t").put("eventId","turn-end-$i").put("status","completed"))
         }}.toString()
         historyStatus="completed";history=turns(8,12);olderHistory=turns(0,12);historyMore=true
         ui.runOnUiThread{vm.openThread(vm.state.threads.first())}
-        ui.waitUntil(10000){vm.state.events.size==20&&vm.state.hasMoreHistory}
+        ui.waitUntil(10000){vm.state.events.size==24&&vm.state.hasMoreHistory}
         ui.onNodeWithTag("messages").performTouchInput{swipe(center,center+Offset(0f,24f),300)}
         ui.onNodeWithTag("messages").performScrollToIndex(0)
         ui.onAllNodes(hasContentDescription("展开详情") or hasContentDescription("收起详情")).onFirst().performClick()
-        ui.onAllNodesWithText("运行命令").onFirst().assertIsDisplayed()
+        ui.onAllNodesWithTag("activityGroupHeader").onFirst().assertIsDisplayed()
         val top=ui.onNodeWithText("真实分页提问 8").fetchSemanticsNode().boundsInRoot.top
         ui.onNodeWithText("查看更早记录").performClick()
-        ui.waitUntil(10000){vm.state.events.size==60&&!vm.state.loadingOlderHistory}
+        ui.waitUntil(10000){vm.state.events.size==72&&!vm.state.loadingOlderHistory}
         ui.waitForIdle()
         Assert.assertEquals(top,ui.onNodeWithText("真实分页提问 8").fetchSemanticsNode().boundsInRoot.top,3f)
-        ui.onAllNodesWithText("运行命令").onFirst().assertIsDisplayed()
+        ui.onAllNodesWithTag("activityGroupHeader").onFirst().assertIsDisplayed()
     }
     @Test fun olderHistoryDoesNotFlashAnAssistantRowDuringPrepend(){
         fun rows(start:Int,end:Int)=org.json.JSONArray().apply{for(i in start until end)put(JSONObject().put("type","message.delta").put("threadId","t").put("text","分页锚点 $i").put("eventId","anchor-$i").put("itemId","anchor-$i"))}.toString()
@@ -2766,10 +2922,20 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         ui.onNodeWithContentDescription("发送消息").performClick()
         ui.waitUntil(10000){requests.any{it.optString("text")=="发送后回到最新"}}
         ui.waitUntil(10000){ui.onAllNodesWithContentDescription("回到最新").fetchSemanticsNodes().isEmpty()}
+        ui.waitUntil(10000){ui.onAllNodesWithText("发送后回到最新",useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()}
+        ui.waitForIdle()
+        val sent=ui.onNode(hasTestTag("outgoingBubble") and hasAnyDescendant(hasText("发送后回到最新")),useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
+        val dock=ui.onNodeWithTag("composerBody",useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
+        Assert.assertTrue("气泡底部 ${sent.bottom} 应在输入区 ${dock.top} 之上",sent.bottom<=dock.top)
+        // 真实网关的历史回显带 history: 前缀 eventId、原发送 requestId 与 createdAt；
+        // 缺失时合并逻辑无法把先到的 socket 回显与这条历史行认作同一条，会重复计数。
+        val sentRequestId=requests.first{it.optString("text")=="发送后回到最新"}.optString("requestId")
+        rows.put(JSONObject().put("type","user.message").put("threadId","t").put("eventId","history:t:send-follow-sent").put("requestId",sentRequestId).put("createdAt",java.time.Instant.now().toString()).put("text","发送后回到最新"))
         rows.put(JSONObject().put("type","message.delta").put("threadId","t").put("eventId","send-follow-answer").put("itemId","send-follow-answer").put("text","新回复继续跟随。\n\n".repeat(45)))
         history=rows.toString()
         kotlinx.coroutines.runBlocking{kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main){vm.refresh()}}
-        ui.waitUntil(10000){vm.state.events.size==46}
+        ui.waitUntil(10000){vm.state.events.any{it.eventId=="send-follow-answer"}}
+        Assert.assertEquals(1,vm.state.events.count{it.type=="user.message"&&it.text=="发送后回到最新"})
         ui.waitForIdle()
         ui.onNodeWithContentDescription("回到最新").assertDoesNotExist()
     }
@@ -3106,7 +3272,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
     }
     @Test fun markdownFileLinkOpensAuthorizedOutput(){
         ui.waitUntil(10000){vm.state.projects.any{it.id=="p"}}
-        history=org.json.JSONArray().put(JSONObject().put("type","message.delta").put("threadId","t").put("eventId","linked-file").put("text","[打开文件](C:/TestWorkspaces/Codex-mobile-control/artifacts/linked-output.txt)")).toString()
+        history=org.json.JSONArray().put(JSONObject().put("type","message.delta").put("threadId","t").put("eventId","linked-file").put("text","[打开文件](F:/Code/Codex-mobile-control/artifacts/linked-output.txt)")).toString()
         ui.runOnUiThread{vm.openThread(vm.state.threads.first())}
         ui.waitUntil(10000){vm.state.events.any{it.eventId=="linked-file"}}
         ui.waitForIdle()
@@ -3147,7 +3313,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
             return stages.joinToString("\n")+"\nfileBusy=${state.fileBusy}, fileError=${state.fileError}, pdfBytes=${state.pdf?.let{java.io.File(it.path).length()}}, requests=${rawFileCount.get()}\n"+roots
         }
         try{
-            ui.runOnUiThread{vm.openOutput("C:/TestWorkspaces/Codex-mobile-control/artifacts/report.pdf")}
+            ui.runOnUiThread{vm.openOutput("F:/Code/Codex-mobile-control/artifacts/report.pdf")}
             mark("open requested")
             ui.waitUntil(10000){vm.state.pdf!=null}
             mark("download available")
@@ -3181,7 +3347,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         screenshot("native-pdf-preview.png")
         ui.onNodeWithContentDescription("关闭 PDF 预览").performClick()
         ui.waitUntil(5000){vm.state.pdf==null}
-        ui.runOnUiThread{vm.openOutput("C:/TestWorkspaces/Codex-mobile-control/artifacts/report.pdf")}
+        ui.runOnUiThread{vm.openOutput("F:/Code/Codex-mobile-control/artifacts/report.pdf")}
         ui.waitUntil(10000){runCatching{ui.onNodeWithContentDescription("PDF 第 1 页").assertIsDisplayed();true}.getOrDefault(false)}
         ui.onNodeWithText("1 / 2").assertIsDisplayed()
         ui.onNodeWithTag("pdfGestureSurface").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"缩放 100%"))
@@ -3191,7 +3357,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
     }
     @Test fun markdownOutputOpensInAppWithSourceMode(){
         ui.waitUntil(10000){vm.state.projects.any{it.id=="p"}}
-        ui.runOnUiThread{vm.openOutput("C:/TestWorkspaces/Codex-mobile-control/artifacts/report.md")}
+        ui.runOnUiThread{vm.openOutput("F:/Code/Codex-mobile-control/artifacts/report.md")}
         ui.waitUntil(10000){vm.state.markdown?.content?.contains("阅读器标题")==true}
         ui.onNodeWithText("report.md").assertIsDisplayed()
         ui.onNodeWithContentDescription("查看源码").performClick()
@@ -3203,7 +3369,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         Assert.assertTrue(rawFileCount.get()>0)
     }
     @Test fun reopeningMarkdownRefreshesItsContentsAndLinkedImageAtTheSamePaths(){
-        val root="C:/TestWorkspaces/Codex-mobile-control"
+        val root="F:/Code/Codex-mobile-control"
         val imageEndpoint="/raw/projects/p/file?path=preview-refresh.png"
         ui.waitUntil(10000){vm.state.projects.any{it.id=="p"}}
         for(version in 1..2){
@@ -3356,7 +3522,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
             android.app.Instrumentation.ActivityResult(android.app.Activity.RESULT_OK,null),true)
         try{
             for(name in names)savedFile(name)?.let{resolver.delete(it,null,null)}
-            ui.runOnUiThread{vm.openThread(vm.state.threads.first().copy(projectPath="C:/TestWorkspaces/Codex-mobile-control"))}
+            ui.runOnUiThread{vm.openThread(vm.state.threads.first().copy(projectPath="F:/Code/Codex-mobile-control"))}
             ui.waitUntil(10000){vm.state.threadId=="t"&&!vm.state.loadingHistory}
             val uri=androidx.core.content.FileProvider.getUriForFile(context,context.packageName+".files",local)
             ui.runOnUiThread{vm.draft("大文档保留草稿");vm.uploadFiles(listOf(uri))}
@@ -3503,7 +3669,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         val projectKey="codex:"+nativePath(project.path)
         ui.runOnUiThread{vm.loadProjectThreads(project)}
         ui.waitUntil(10000){vm.state.projectThreads[projectKey]?.rows?.any{it.id=="t"}==true}
-        ui.runOnUiThread{vm.openThread(vm.state.threads.first().copy(projectPath="C:/TestWorkspaces/Codex-mobile-control"))}
+        ui.runOnUiThread{vm.openThread(vm.state.threads.first().copy(projectPath="F:/Code/Codex-mobile-control"))}
         ui.waitUntil(10000){vm.state.projectId=="p"&&!vm.state.loadingHistory}
         ui.onNodeWithTag("composer").performTextReplacement("/pin")
         ui.onNode(hasText("/pin") and hasAnyAncestor(hasTestTag("slashCommands"))).performClick()
@@ -3535,6 +3701,21 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         ui.runOnUiThread{vm.openThread(vm.state.threads.first())}
         ui.waitUntil(10000){vm.state.events.any{it.eventId=="history:t:9"}}
         ui.waitUntil(10000){runCatching{ui.onNodeWithContentDescription("图片").assertExists();true}.getOrDefault(false)}
+    }
+    @Test fun sentAgyImageDoesNotShowDesktopMirror(){
+        val upload="32a68270-c879-4bb8-aa28-f18fa78daf62.jpg"
+        val other="different.jpg"
+        history=org.json.JSONArray().put(JSONObject().put("type","user.message").put("threadId","t")
+            .put("eventId","agy-dt-fixture:u1").put("text","图片去重")
+            .put("images",org.json.JSONArray().put(JSONObject().put("id",upload).put("name","照片.jpg")))
+            .put("attachments",org.json.JSONArray()
+                .put(JSONObject().put("name","照片.jpg").put("path","C:/Users/Test/.gemini/antigravity/cache/$upload"))
+                .put(JSONObject().put("name","照片.jpg").put("path","C:/Users/Test/cache/$other").put("url","/api/uploads/images/$other")))).toString()
+        ui.runOnUiThread{vm.openThread(vm.state.threads.first())}
+        ui.waitUntil(10000){vm.state.events.any{it.eventId=="agy-dt-fixture:u1"}}
+        ui.onNodeWithTag("imageTile:/api/uploads/images/$upload",useUnmergedTree=true).assertExists()
+        ui.onNodeWithTag("imageTile:/api/uploads/images/$other",useUnmergedTree=true).assertExists()
+        ui.onNodeWithText("图片暂不可用").assertDoesNotExist()
     }
     @Test fun multipleImagesStayCompactWithMessageText(){
         val images=org.json.JSONArray()
@@ -3679,14 +3860,99 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
             Assert.assertTrue("多张图片最后一张不应放大",tiles.all{it.width<=112f*density})
         }finally{file.delete()}
     }
+    @Test fun aSingleThoughtShowsItsBodyWithoutAClick(){
+        val title="Checking preview behavior"
+        val body="核对全屏预览退出后的界面状态。"
+        history=org.json.JSONArray()
+            .put(JSONObject().put("type","reasoning.summary").put("threadId","t").put("eventId","stable-thought")
+                .put("title","思考摘要").put("activitySummary",title).put("text",body))
+            .toString()
+        ui.runOnUiThread{vm.openThread(vm.state.threads.first())}
+        ui.waitUntil(10000){ui.onAllNodesWithTag("activityReasoningBody").fetchSemanticsNodes().isNotEmpty()}
+        // 单条思考就是一行正文：不点题就看得见，且只占一行。
+        ui.onAllNodesWithTag("activityReasoningBody").assertCountEquals(1)
+        ui.onNodeWithTag("activityReasoningBody").assertIsDisplayed()
+        ui.onNodeWithText(body,useUnmergedTree=true).assertIsDisplayed()
+        // 折叠标题与正文重复，已去掉；也没有工具详情行。
+        ui.onNodeWithText(title).assertDoesNotExist()
+        ui.onNodeWithContentDescription("展开思考").assertDoesNotExist()
+        ui.onNodeWithTag("activityDetail").assertDoesNotExist()
+    }
+
+    @Test fun longThoughtDefaultsToOneLineAndCanOpen(){
+        val first="先核对工作流归属。"
+        val second="这段思考还要核对各节点和最终结果，展开后需要完整显示。"
+        val body=first+"\n\n"+second
+        history=org.json.JSONArray()
+            .put(JSONObject().put("type","reasoning.summary").put("threadId","t").put("eventId","long-thought")
+                .put("text",body)).toString()
+        ui.runOnUiThread{vm.openThread(vm.state.threads.first())}
+        ui.waitUntil(10000){ui.onAllNodesWithContentDescription("展开思考").fetchSemanticsNodes().isNotEmpty()}
+        val line=ui.onNodeWithTag("reasoningFirstLine",useUnmergedTree=true)
+        line.assertTextEquals(first+"…")
+        val layouts=mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        line.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult){it(layouts)}
+        Assert.assertEquals(1,layouts.single().lineCount)
+        val textCenter=line.fetchSemanticsNode().boundsInRoot.center.y
+        val arrowCenter=ui.onNodeWithContentDescription("展开思考").fetchSemanticsNode().boundsInRoot.center.y
+        Assert.assertEquals(textCenter,arrowCenter,2f)
+        val rendered=androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withText(
+            org.hamcrest.Matchers.containsString(first)
+        ))
+        ui.onNodeWithContentDescription("展开思考").performClick()
+        ui.waitUntil(5000){ui.onNodeWithContentDescription("收起思考").isDisplayed()}
+        ui.onNodeWithTag("activityReasoningBody").assertIsDisplayed()
+        rendered.check { view, missing ->
+            if(missing!=null)throw missing
+            Assert.assertTrue((view as android.widget.TextView).layout.lineCount>1)
+        }
+        screenshot("native-thought-expanded.png")
+    }
+
+    @Test fun oneToolOpensItsOutputInOneTap(){
+        history=org.json.JSONArray()
+            .put(JSONObject().put("type","tool.started").put("threadId","t").put("eventId","solo-start")
+                .put("itemId","solo").put("title","检查构建").put("command","gradlew test"))
+            .put(JSONObject().put("type","tool.output").put("threadId","t").put("eventId","solo-output")
+                .put("itemId","solo").put("text","ONE TOOL OUTPUT"))
+            .put(JSONObject().put("type","tool.completed").put("threadId","t").put("eventId","solo-end").put("itemId","solo").put("status","ok"))
+            .toString()
+        ui.runOnUiThread{vm.openThread(vm.state.threads.first())}
+        ui.waitUntil(10000){vm.state.events.any{it.eventId=="solo-end"}}
+        ui.onNodeWithText("ONE TOOL OUTPUT",substring=true).assertDoesNotExist()
+        ui.onNodeWithText("检查构建").performClick()
+        ui.onNodeWithText("ONE TOOL OUTPUT",substring=true).assertIsDisplayed()
+        ui.onNodeWithTag("activityDetail").assertDoesNotExist()
+    }
+
+    @Test fun liveSubagentReceiptSurvivesNewerHistory(){
+        historyStatus="running"
+        val user=JSONObject().put("type","user.message").put("threadId","t").put("eventId","history:u").put("text","检查项目").put("createdAt","2026-12-13T01:00:00Z")
+        history=org.json.JSONArray().put(user).toString()
+        ui.runOnUiThread{vm.openThread(ThreadRecord("t"))}
+        ui.waitUntil(10000){chatSockets.isNotEmpty()&&!vm.state.historySyncing&&vm.state.events.any{it.eventId=="history:u"}}
+        val receipt=JSONObject().put("type","tool.completed").put("threadId","t").put("eventId","live:r").put("turnId","turn").put("itemId","subagent-notification:worker").put("title","子代理已完成").put("detail","构建通过").put("createdAt","2026-12-13T01:00:01Z")
+        chatSockets.last().send(receipt.toString())
+        ui.waitUntil(10000){ui.onAllNodesWithTag("subagentResumed").fetchSemanticsNodes().size==1}
+        val top=ui.onNodeWithTag("subagentResumed").fetchSemanticsNode().boundsInWindow.top
+        repeat(2){i->
+            val next=JSONObject().put("type","tool.completed").put("threadId","t").put("eventId","history:x$i").put("itemId","x$i").put("title","检查输出").put("createdAt","2026-12-13T01:00:0${i+2}Z")
+            history=org.json.JSONArray().put(user).put(next).toString()
+            ui.runOnUiThread{vm.viewModelScope.launch{vm.refresh()}}
+            ui.waitUntil(10000){vm.state.events.any{it.eventId=="history:x$i"}&&!vm.state.historySyncing}
+            val card=ui.onNodeWithTag("subagentResumed").assertIsDisplayed()
+            Assert.assertEquals(top,card.fetchSemanticsNode().boundsInWindow.top,1f)
+        }
+        screenshot("native-receipt-retained.png")
+    }
     @Test fun activityTimelineShowsCompactSummaryAndKeepsDetails(){
         history=org.json.JSONArray()
-            .put(JSONObject().put("type","tool.started").put("threadId","t").put("eventId","tool-start").put("itemId","cmd-1").put("title","检查构建").put("command","./gradlew test"))
+            .put(JSONObject().put("type","tool.started").put("threadId","t").put("eventId","tool-start").put("itemId","cmd-1").put("title","检查构建").put("activitySummary","检查构建").put("command","./gradlew test"))
             .put(JSONObject().put("type","tool.output").put("threadId","t").put("eventId","tool-output").put("itemId","cmd-1").put("text","BUILD SUCCESSFUL"))
             .put(JSONObject().put("type","tool.completed").put("threadId","t").put("eventId","tool-end").put("itemId","cmd-1").put("status","completed"))
             .put(JSONObject().put("type","reasoning.summary").put("threadId","t").put("eventId","reasoning").put("text","**接下来检查界面布局。**"))
             .put(JSONObject().put("type","file.changed").put("threadId","t").put("eventId","changed").put("title","文件改动").put("detail","NativeScreen.kt"))
-            .put(JSONObject().put("type","tool.started").put("threadId","t").put("eventId","view").put("itemId","img").put("title","查看图片").put("detail","![查看图片](<C:/TestWorkspaces/Codex-mobile-control/plot.png>)"))
+            .put(JSONObject().put("type","tool.started").put("threadId","t").put("eventId","view").put("itemId","img").put("title","查看图片").put("toolName","view_image").put("detail","![查看图片](<F:/Code/Codex-mobile-control/plot.png>)"))
             .put(JSONObject().put("type","context.compaction").put("threadId","t").put("eventId","compact").put("status","ok"))
             .put(JSONObject().put("type","message.delta").put("threadId","t").put("eventId","answer").put("text","界面已经调整。"))
             .toString()
@@ -3697,13 +3963,20 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
         ui.onNodeWithText("BUILD SUCCESSFUL").assertDoesNotExist()
         screenshot("native-activity-compact.png")
         ui.onNodeWithText("接下来检查界面布局。").performClick()
-        ui.onNodeWithText("接下来检查界面布局。").assertIsDisplayed()
+        ui.onNode(hasTestTag("activityGroupHeader") and hasText("接下来检查界面布局。")).assertIsDisplayed()
+        ui.onNodeWithTag("activityReasoningBody").assertIsDisplayed()
         ui.onNodeWithText("**接下来检查界面布局。**").assertDoesNotExist()
         ui.onNodeWithText("编辑文件").assertIsDisplayed()
+        // 思考默认展开后该组比首屏高，目标行可能还没被 LazyColumn 组合：
+        // 先让消息容器滚到目标，再验证可见与详情。
+        ui.onNodeWithTag("messages").performScrollToNode(hasText("检查构建"))
         ui.onNodeWithText("检查构建").assertIsDisplayed()
         ui.onNodeWithText("检查构建").performClick()
+        ui.onNodeWithTag("messages").performScrollToNode(hasText("BUILD SUCCESSFUL", substring = true))
         ui.onNodeWithText("BUILD SUCCESSFUL",substring=true).assertIsDisplayed()
+        ui.onNodeWithTag("messages").performScrollToNode(hasText("检查构建"))
         ui.onNodeWithText("检查构建").performClick()
+        ui.onNodeWithTag("messages").performScrollToNode(hasText("查看图片"))
         ui.onNodeWithText("查看图片").performClick()
         ui.waitUntil(10000){rawFileCount.get()>0}
         ui.onNodeWithContentDescription("图片").assertExists()
@@ -4210,7 +4483,7 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
     @Test fun sidebarSearchShowsLoadingRetriesAndCancelsWhenClosed(){
         val transport=GatewayClient::class.java.getDeclaredField("http").apply{isAccessible=true}.get(vm.client) as okhttp3.OkHttpClient
         ui.onNodeWithContentDescription("展开侧栏").performClick()
-        ui.onNodeWithText("搜索会话").performClick()
+        ui.onNodeWithContentDescription("搜索会话").performClick()
         ui.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("threadSearchInput"))).performTextInput("old-query")
         ui.waitUntil(5000){vm.state.remoteSearch.query=="old-query"&&vm.state.remoteSearch.loading}
         ui.onNodeWithTag("sidebarList").performScrollToNode(hasTestTag("threadSearchLoading"))

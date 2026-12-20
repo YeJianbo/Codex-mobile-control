@@ -321,10 +321,10 @@ export class QuotaOverview{
     const previous=this.snapshots.get(source);
     if(previous?.pending)return previous.value?Promise.resolve(previous.value):previous.pending;
     if(previous&&previous.until>this.now())return Promise.resolve(previous.value);
-    const entry={until:0,value:previous?.value,error:previous?.error};this.snapshots.set(source,entry);
-    entry.pending=Promise.resolve().then(()=>this.accounts(source)).then(value=>{entry.value=value;entry.error=null;entry.until=this.now()+15000;return value;}).catch(error=>{
+    const entry={until:0,value:previous?.value,error:previous?.error,checkedAt:previous?.checkedAt||null};this.snapshots.set(source,entry);
+    entry.pending=Promise.resolve().then(()=>this.accounts(source)).then(value=>{entry.value=value;entry.error=null;entry.checkedAt=new Date(this.now()).toISOString();entry.until=this.now()+15000;return value;}).catch(error=>{
       if(!entry.value)throw error;
-      entry.until=this.now()+5000;entry.error='账号信息暂不可读取';
+      entry.until=this.now()+5000;entry.error='账号信息暂不可读取';entry.checkedAt=new Date(this.now()).toISOString();
       entry.value=entry.value.map(row=>({...row,stale:true,reason:row.reason||entry.error}));return entry.value;
     }).finally(()=>{entry.pending=null;});
     return entry.value?Promise.resolve(entry.value):entry.pending;
@@ -344,22 +344,42 @@ export class QuotaOverview{
       // A disabled harness is reported as such instead of being sampled: the
       // point of the switch is that no background read touches it.
       if(!this.enabled(id))return {...base,supported:!!this.refreshers[id],disabled:true};
+      // While a refresh (job) or a read (snapshot) is in flight the client
+      // should see "refreshing" plus the last good sample, never a hard
+      // failure from a previous attempt: job/error from the last completed
+      // attempt and the retained snapshot error are suppressed until the
+      // in-flight work settles. Only a settled failure surfaces `error`.
+      const latestCheckedAt=rows=>{
+        const sampled=(rows||[]).reduce((latest,row)=>{
+          const at=Date.parse(row?.updatedAt||'');
+          return Number.isFinite(at)&&at>latest?at:latest;
+        },0);
+        return job?.checkedAt||this.snapshots.get(id)?.checkedAt||(sampled?new Date(sampled).toISOString():null);
+      };
+      const byActive=(a,b)=>Number(b.active)-Number(a.active);
       try{
         const cached=this.snapshots.get(id)?.value;
         const rows=await withTimeout(job?.pending&&cached?Promise.resolve(cached):this.snapshot(id));
         const snapshot=this.snapshots.get(id);
         const refreshing=!!(job?.pending||snapshot?.pending);
-        const accounts=(refreshing&&rows===cached?rows.map(row=>({...row,stale:true})):[...rows]).sort((a,b)=>Number(b.active)-Number(a.active));
-        return {...base,refreshing,error:job?.error||snapshot?.error||null,accounts,supported:!!this.refreshers[id]};
+        // Cached rows keep the per-account stale flags accounts() computed
+        // (expired windows, unavailable latest sample); a blanket stale
+        // marker for "refresh in flight" is what made clients report a
+        // healthy source as unavailable.
+        const accounts=[...rows].sort(byActive);
+        return {...base,refreshing,checkedAt:latestCheckedAt(accounts),error:refreshing?null:(job?.error||snapshot?.error||null),accounts,supported:!!this.refreshers[id]};
       }catch(error){
         const cached=this.snapshots.get(id)?.value;
         const slow=error?.message==='timeout';
-        const refreshing=slow&&!!this.snapshots.get(id)?.pending;
+        const refreshing=!!(job?.pending||this.snapshots.get(id)?.pending);
         const reason=slow?'该来源响应较慢，可单独刷新':'账号信息暂不可读取';
         if(cached?.length){
-          return {...base,error:slow?reason:base.error,accounts:[...cached].map(row=>({...row,stale:true,reason:row.reason||reason})).sort((a,b)=>Number(b.active)-Number(a.active)),supported:!!this.refreshers[id]};
+          if(refreshing){
+            return {...base,refreshing:true,checkedAt:latestCheckedAt(cached),error:null,accounts:[...cached].sort(byActive),supported:!!this.refreshers[id]};
+          }
+          return {...base,refreshing:false,checkedAt:latestCheckedAt(cached),error:job?.error||reason,accounts:[...cached].map(row=>({...row,stale:true,reason:row.reason||reason})).sort(byActive),supported:!!this.refreshers[id]};
         }
-        return {...base,refreshing:base.refreshing||refreshing,error:refreshing?base.error:reason,supported:!!this.refreshers[id]};
+        return {...base,refreshing,checkedAt:latestCheckedAt([]),error:refreshing?null:reason,supported:!!this.refreshers[id]};
       }
     }));
     return {sources,updatedAt:this.now()};
@@ -370,7 +390,9 @@ export class QuotaOverview{
     if(!ids.length)throw Error('该来源对应的 Harness 已关闭');
     for(const id of ids){
       if(this.jobs.get(id)?.pending)continue;
-      const job={pending:true,error:null,checkedAt:null};this.jobs.set(id,job);
+      // Preserve the previous completion time so clients keep showing when
+      // the data was last checked throughout the new refresh.
+      const job={pending:true,error:null,checkedAt:this.jobs.get(id)?.checkedAt||null};this.jobs.set(id,job);
       Promise.resolve().then(()=>this.refreshers[id]()).then(errors=>{if(id==='agy'&&errors)job.targetErrors=errors;}).catch(error=>{job.error=text(error.message)||'额度刷新失败';})
         .then(async()=>{
           if(id==='codex'||this.jobs.get(id)!==job)return;

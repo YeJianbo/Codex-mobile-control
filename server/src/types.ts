@@ -75,7 +75,7 @@ export type ThreadRecord = {
   closureKind?:'gatewayClosed';
   unread?:boolean;
   completedAt?:number;
-  subagent?: {parentThreadId?:string;nickname?:string;role?:string;task?:string};
+  subagent?: {parentThreadId?:string;nickname?:string;role?:string;task?:string;harness?:string;model?:string;effort?:string};
   source?: "localCodex" | "cloudSnapshot" | "cloudCodex";
   readOnly?: boolean;
   snapshotUpdatedAt?: string;
@@ -167,6 +167,7 @@ export type TerminalCommandOutputPage = {
 
 export type GatewayEvent = (
   | { type:'thread.history.changed';threadId:string;turnId?:string }
+  | { type:'workflow.thread.changed';threadId:string }
   | { type:'thread.read-state.changed';threadId?:string }
   | { type: "thread.read"; threadId:string; readThrough:number }
   | { type: "command.accepted"; threadId: string }
@@ -193,7 +194,7 @@ export type GatewayEvent = (
   | { type: "model.changed"; threadId:string; turnId?:string; itemId?:string; fromModel:string; toModel:string; fromModelRef?:string; toModelRef?:string; fromEffort?:string; toEffort?:string; thinkingLevel?:string; text:string }
   | { type: "message.delta"; threadId: string; text: string; itemId?: string; turnId?: string; phase?: "commentary" | "final_answer"; textComplete?: boolean; textSnapshot?: boolean }
   | { type: "terminal.output"; threadId: string; stream: "stdout" | "stderr"; text: string; commandId?: string; cwd?: string; command?: string; status?: TerminalCommandHistory["status"]; createdAt?: string }
-  | { type: "tool.started"; threadId: string; turnId?: string; itemId?: string; title: string; detail?: string }
+  | { type: "tool.started"; threadId: string; turnId?: string; itemId?: string; title: string; detail?: string; editPaths?: string[] }
   | { type: "tool.output"; threadId: string; turnId?: string; itemId?: string; text: string }
   | { type: "tool.completed"; threadId: string; turnId?: string; itemId?: string; title?:string; status: "ok" | "error" | "cancelled"; detail?: string }
   | { type: "approval.requested"; threadId: string; turnId?: string; itemId?: string; approvalId?: string; approvalType: "command" | "file" | "permission" | "question" | "desktop"; title: string; detail?: string }
@@ -203,10 +204,11 @@ export type GatewayEvent = (
   | { type: "warning"; threadId?: string; title: string; detail?: string }
   | { type: "codex.status"; status: "running" | "stopped" | "error"; detail?: string }
   | { type: "turn.completed"; threadId: string; turnId?:string; status: string; text?:string }
+  | { type: "goal.changed"; threadId:string }
   | { type: "goal.completed"; threadId:string; title:string; text:string; status:'complete'; timeUsedSeconds?:number }
   | { type: "turn.started"; threadId: string; turnId?:string }
   | { type: "error"; threadId?: string;turnId?:string; message: string;title?:string;detail?:string;willRetry?:boolean }
-) & { eventId?: string; createdAt?: string; updatedAt?: string; requestId?: string; replayed?: boolean; subagent?:boolean; toolName?:string; toolKind?:string; exitCode?:number; durationMs?:number; detailsDeferred?:boolean; activityGroupId?:string; activitySummary?:string; activityCount?:number; messageSource?:{kind:'thread'|'schedule'|'user';threadId?:string;automationId?:string;name:string;avatar?:string;resumed?:boolean} };
+) & { eventId?: string; createdAt?: string; updatedAt?: string; requestId?: string; replayed?: boolean; subagent?:boolean; toolName?:string; toolKind?:string; exitCode?:number; durationMs?:number; detailsDeferred?:boolean; activityGroupId?:string; activitySummary?:string; activityCount?:number; messageSource?:{kind:'thread'|'schedule'|'user';threadId?:string;automationId?:string;name:string;avatar?:string;resumed?:boolean}; subagentReceipt?:{inputTokens?:number;cachedInputTokens?:number;members?:{roundId:string;name:string;inputTokens?:number;cachedInputTokens?:number}[];taskId:string;childId?:string;roundId:string;roundOrdinal?:number;state:"completed"|"failed"|"interrupted";version:string} };
 
 export type PersistentState = {
   devices: Device[];

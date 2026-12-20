@@ -1,0 +1,31 @@
+{
+  "name": "@cmc/model-accounts",
+  "version": "0.2.0",
+  "description": "Model account configuration as a native DSH right-dock tab type (kind cmcModelAccounts registered through sidebarRightTabs, body/title in the sidebar.right.pane.tab seats): per-channel rows with click-to-expand settings for editable DeepSeek/Hermes accounts (save/test/models/OAuth) plus read-only account list, replacing the #modelAccounts management overlay and its portal panel",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "external": [
+        "@deepseek-ai/dsh-client-ui-sidebar/client",
+        "@deepseek-ai/dsh-client-ui-sidebar-right/client"
+      ]
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

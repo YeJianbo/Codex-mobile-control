@@ -5,9 +5,11 @@ import {Transform} from 'node:stream';
 import {atomicWrite} from './catalog.mjs';
 import {json} from './store.mjs';
 import {calendarRange,normalizeAnalyticsTier} from './analytics-core.mjs';
-import {tokenSpeedStats} from './token-speed.mjs';
-import {RequestJournal} from './request-journal.mjs';
+import {tokenSpeedStats,mergeDailySpeed} from './token-speed.mjs';
+import {RequestJournal,routingTotals} from './request-journal.mjs';
+import {readRetentionDays,retentionCutoff} from './request-retention.mjs';
 import {normalizeCredits} from './credit-balance.mjs';
+import {appendLogSync} from './log-rotation.mjs';
 import {estimateCredits,subscriptionEstimate,creditConsumption,historicalCalibration} from './credit-estimate.mjs';
 import {nativeCreditRequests} from './native-credit-meter.mjs';
 
@@ -16,7 +18,7 @@ export function tailRows(file,maxBytes=4*1024*1024){
   if(!fs.existsSync(file))return [];
   const fd=fs.openSync(file,'r');try{const size=fs.fstatSync(fd).size;const b=Buffer.alloc(Math.min(size,maxBytes));fs.readSync(fd,b,0,b.length,size-b.length);const lines=b.toString().split('\n');if(size>b.length)lines.shift();return lines.map(line=>{try{return JSON.parse(line);}catch{return null;}}).filter(Boolean);}finally{fs.closeSync(fd);}
 }
-function append(file,row){fs.mkdirSync(path.dirname(file),{recursive:true});if(fs.existsSync(file)&&fs.statSync(file).size>4*1024*1024)fs.renameSync(file,file+'.previous');fs.appendFileSync(file,JSON.stringify(row)+'\n',{mode:0o600});}
+function append(file,row){appendLogSync(file,JSON.stringify(row)+'\n',4*1024*1024,{appendOptions:{mode:0o600}});}
 export function normalizeWindows(rate={}){
   const result={primary:null,secondary:null,other:[]};
   for(const w of [rate.primary_window,rate.secondary_window]){if(!w)continue;const normalized={used_percent:percent(w.used_percent),reset_at:w.reset_at??null,limit_window_seconds:w.limit_window_seconds??null};if(w.limit_window_seconds===18000)result.primary=normalized;else if(w.limit_window_seconds===604800)result.secondary=normalized;else result.other.push(normalized);}
@@ -103,22 +105,43 @@ export class UsageService {
     }
     this.creditCache={key,rows};return rows;
   }
-  journal(){return this.requestJournal??=new RequestJournal(this.store.dir,this.requestFile);}
+  journal(){
+    const now=this.now();
+    if(!this.requestJournal)this.requestJournal=new RequestJournal(this.store.dir,this.requestFile,now);
+    else this.requestJournal.rotate(retentionCutoff(readRetentionDays(this.store.dir),now));
+    return this.requestJournal;
+  }
   recordRequest(record){
     const number=value=>Number.isFinite(value)&&value>=0?value:null;
-    const row=this.journal().record({timestampMs:this.now(),accountKey:record.accountKey||null,startedAt:record.startedAt??null,model:record.model,tier:normalizeAnalyticsTier(record.tier),requestedTier:normalizeAnalyticsTier(record.requestedTier),effort:typeof record.effort==='string'?record.effort:null,
+    this.journal().record({timestampMs:this.now(),accountKey:record.accountKey||null,startedAt:record.startedAt??null,model:record.model,tier:normalizeAnalyticsTier(record.tier),requestedTier:normalizeAnalyticsTier(record.requestedTier),effort:typeof record.effort==='string'?record.effort:null,
       provider:record.provider||'openai',resource:record.resource||'responses',status:record.status||0,durationMs:number(record.durationMs),
       sessionId:typeof record.sessionId==='string'?record.sessionId.slice(0,200):null,purpose:record.purpose==='warmup'?'warmup':record.test?'test':'normal',
       ...Object.fromEntries(['firstByteMs','firstOutputMs','firstTextMs','completedMs'].map(key=>[key,number(record.timings?.[key])])),
       inputTokens:number(record.usage?.input_tokens),outputTokens:number(record.usage?.output_tokens),cachedTokens:number(record.usage?.input_tokens_details?.cached_tokens),
       reasoningTokens:number(record.usage?.output_tokens_details?.reasoning_tokens),test:!!record.test,
       ...(record.errorSummary?{errorSummary:record.errorSummary}:{}),...(record.errorCode?{errorCode:record.errorCode}:{})});
-    // Keep the bounded rolling input for existing aggregates; archive queries are indexed.
-    append(this.requestFile,row);
   }
-  requestRows(days=7,range=null,bounds={}){const window=range?calendarRange(range,this.now(),bounds):{since:this.now()-Number(days)*86400000,until:this.now()};const cutoff=window.since/1000,until=window.until/1000;return [...tailRows(this.requestFile+'.previous'),...tailRows(this.requestFile)].filter(row=>row.timestamp>=cutoff&&row.timestamp<=until);}
-  speed(range='week',bounds={},filters={}){const result=tokenSpeedStats(this.requestRows(7,range,bounds),filters);const names=new Map(this.store.providers().map(p=>[p.id,p.name]));for(const option of result.options.provider)if(option.value!=='missing')option.label=option.value==='v:openai'?'OpenAI':names.get(option.value.slice(2))||option.label;for(const row of [...result.groups,...result.recent])row.providerName=row.provider==='openai'?'OpenAI':names.get(row.provider)||row.provider||'未记录';return result;}
-  requests(days=7,range=null,bounds={}){const rows=this.requestRows(days,range,bounds);return {scope:'local-router-only',requests:rows.length,failed:rows.filter(r=>r.status<200||r.status>=400||r.errorCode).length,measuredRequests:rows.filter(r=>r.inputTokens!=null||r.outputTokens!=null).length,inputTokens:rows.reduce((n,r)=>n+(r.inputTokens||0),0),outputTokens:rows.reduce((n,r)=>n+(r.outputTokens||0),0),recent:rows.slice(-30).reverse()};}
+  routingWindow(days,range,bounds){
+    const now=this.now(),{since,until}=range?calendarRange(range,now,bounds):{since:now-Number(days)*86400000,until:now};
+    const journal=this.journal();
+    journal.db.exec('BEGIN');
+    try{return {rows:journal.rows(since,until),daily:journal.daily(since,until)};}
+    finally{journal.db.exec('COMMIT');}
+  }
+  speed(range='week',bounds={},filters={}){
+    const {rows,daily}=this.routingWindow(7,range,bounds);
+    const result=tokenSpeedStats(rows,filters);
+    if(daily.length)mergeDailySpeed(result,daily);
+    const names=new Map(this.store.providers().map(p=>[p.id,p.name]));
+    for(const option of result.options.provider)if(option.value!=='missing')option.label=option.value==='v:openai'?'OpenAI':names.get(option.value.slice(2))||option.label;
+    for(const row of [...result.groups,...result.recent])row.providerName=row.provider==='openai'?'OpenAI':names.get(row.provider)||row.provider||'未记录';
+    return result;
+  }
+  requests(days=7,range=null,bounds={}){
+    const {rows,daily}=this.routingWindow(days,range,bounds),totals=routingTotals(rows);
+    for(const day of daily)for(const key of Object.keys(totals))totals[key]+=day.totals[key];
+    return {scope:'local-router-only',...totals,recent:rows.slice(-30).reverse()};
+  }
   start(){if(this.timer)return;const tick=async()=>{try{if(this.store.data.usageAutoSample!==false&&json(path.join(this.store.home,'auth.json'),{}).tokens?.access_token)await this.refresh();}catch{}finally{if(!this.closed){this.timer=setTimeout(tick,300000);this.timer.unref();}}};this.timer=setTimeout(tick,5000);this.timer.unref();}
   stop(){this.closed=true;clearTimeout(this.timer);this.requestJournal?.close();this.requestJournal=null;}
 }

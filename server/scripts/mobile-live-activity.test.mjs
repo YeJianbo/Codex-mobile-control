@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter,once} from 'node:events';
 import fs from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
-import os from 'node:os';
 import {WebSocket,WebSocketServer} from 'ws';
 import {EventHub} from '../dist/services/eventHub.js';
 
@@ -41,17 +41,23 @@ test('opted sockets defer live and replay details without changing persistence o
 });
 
 test('detail lookup reads archived IDs in requested order and stays within its thread',async()=>{
- const root=os.tmpdir(),home=await fs.mkdtemp(path.join(root,'cmc-activity-'));
+ const root=path.resolve(tmpdir()),home=await fs.mkdtemp(path.join(root,'activity119-'));
  process.env.CODEX_MOBILE_CONTROL_HOME=home;
  const {StateStore}=await import('../dist/services/stateStore.js');const store=new StateStore();
  try{
   await store.load();
   for(const threadId of ['codex-test','opencode-test'])for(let index=0;index<2;index++)await store.appendEvent({type:'tool.completed',threadId,eventId:`${threadId}-${index}`,detail:`body-${index}`,createdAt:new Date().toISOString()});
+  const stream='pi-test',tokens=['让','我','先','看','仓','库'];
+  for(const [index,text] of tokens.entries())await store.appendEvent({type:'reasoning.summary',threadId:stream,eventId:`${stream}-${index}`,itemId:'reasoning-1',turnId:'turn-1',text,createdAt:new Date().toISOString()});
+  await store.appendEvent({type:'tool.started',threadId:stream,eventId:`${stream}-tool`,itemId:'tool-1',turnId:'turn-1'});
+  await store.appendEvent({type:'reasoning.summary',threadId:stream,eventId:`${stream}-after`,itemId:'reasoning-1',turnId:'turn-1',text:'after tool',createdAt:new Date().toISOString()});
   for(let index=0;index<1001;index++)await store.appendEvent({type:'connected',eventId:`filler-${index}`});
   for(const threadId of ['codex-test','opencode-test']){
    assert(!store.events.some(row=>row.threadId===threadId));
-   assert.deepEqual(store.eventsForIds(threadId,[`${threadId}-1`,'missing',`${threadId}-0`]).map(row=>row.detail),['body-1','body-0']);
+   assert.deepEqual((await store.eventsForIds(threadId,[`${threadId}-1`,'missing',`${threadId}-0`])).map(row=>row.detail),['body-1','body-0']);
   }
-  assert.deepEqual(store.eventsForIds('other',['codex-test-0','opencode-test-0']),[]);
+  assert.equal((await store.eventsForIds(stream,[`${stream}-0`]))[0].text,tokens.join(''),'folded detail reads replay the streamed run, not only its first token');
+  assert.equal((await store.eventsForIds(stream,[`${stream}-after`]))[0].text,'after tool','a tool event ends the run');
+  assert.deepEqual(await store.eventsForIds('other',['codex-test-0','opencode-test-0']),[]);
  }finally{store.close();assert(home.startsWith(root+path.sep));await fs.rm(home,{recursive:true,force:true})}
 });

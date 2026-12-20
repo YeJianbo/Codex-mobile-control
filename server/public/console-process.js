@@ -1,4 +1,4 @@
-import {processValue,extractPlanStepsFromToolInput,extractPlanStepsFromToolOutput,reasoningText} from './console-core.js';
+import {processValue,extractPlanStepsFromToolInput,extractPlanStepsFromToolOutput,reasoningText,separateReasoningHeadings} from './console-core.js';
 
 // DOM adaptation of ZCode ToolCallBody/execute/edit and DSH's disclosure rows.
 // Identity, lifecycle, command and plan parsers are copied upstream models;
@@ -35,7 +35,7 @@ export function renderProcessBody(model,{el,button,markdownNode,diffCode,copy,on
   }
   const patch=model.diff||(model.kind==='edit'&&model.text?.includes('*** Begin Patch')?model.text:'');
   if(model.kind==='thinking'){
-    root.classList.add('dsh-think-thinkBody');root.append(markdownNode(reasoningText(model.text||model.output||'')));return root;
+    root.classList.add('dsh-think-thinkBody');root.append(markdownNode(separateReasoningHeadings(reasoningText(model.text||model.output||''))));return root;
   }
   if(model.kind==='plan'){
     const rows=extractPlanStepsFromToolOutput({title:'TodoWrite',output:model.outputValue})||extractPlanStepsFromToolInput({title:'TodoWrite',input:model.inputValue});

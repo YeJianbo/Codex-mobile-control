@@ -1,7 +1,7 @@
 export type Agent = 'codex'|'claude'|'antigravity'|'grok'|'deepseek'|'hermes'|'opencode'|'zcode'|'pi'|'commandcode'|'acp';
 export const agentNames:Record<Agent,string>={codex:'Codex',claude:'Claude Code',antigravity:'Antigravity Cli',grok:'Grok Build',deepseek:'DeepSeek Harness',hermes:'Hermes',opencode:'OpenCode',zcode:'ZCode',pi:'Pi',commandcode:'Command Code',acp:'自定义 ACP'};
 export function modelAgent(model=''):Agent { const prefix=model.split('::')[0];return Object.hasOwn(agentNames,prefix)&&prefix!=='codex'?prefix as Agent:'codex'; }
-export function threadAgent(id=''):Agent {const prefix=id.split('-')[0];return Object.hasOwn(agentNames,prefix)&&prefix!=='codex'?prefix as Agent:'codex';}
+export function threadAgent(id=''):Agent {const end=id.indexOf('-');const prefix=end<0?id:id.slice(0,end);return Object.hasOwn(agentNames,prefix)&&prefix!=='codex'?prefix as Agent:'codex';}
 let publicAgentAccess:Partial<Record<Agent,boolean>>={};
 export function configurePublicAgentAccess(access:Partial<Record<Agent,boolean>>={}){publicAgentAccess={...access};}
 export function publicAgentAllowed(agent:Agent){return publicAgentAccess[agent]!==false;}
@@ -67,7 +67,59 @@ function agyParamTarget(params:Record<string,unknown>|undefined):string{
   const cmd=params.CommandLine??params.command??params.cmd??params.Query??params.query??params.Pattern??params.pattern??params.Role??params.Name??params.Url??params.url;
   return agyCompactLine(cmd);
 }
+export interface McpToolCall{serverName?:string;toolName?:string;args:Record<string,unknown>}
+function mcpObject(value:unknown):Record<string,unknown>{
+  if(typeof value==='string'){try{const parsed=JSON.parse(value);return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:{}}catch{return{}}}
+  return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};
+}
+function mcpString(obj:Record<string,unknown>,keys:string[]):string|undefined{
+  for(const key of keys){const value=obj[key];if(typeof value==='string'&&value.trim())return value.trim();}
+  return undefined;
+}
+/** AGY 把跨 Harness / Peer MCP 调用包成 call_mcp_tool,参数是 {ServerName,ToolName,Arguments}(键名大小写与嵌套形式不一,Arguments 可为对象或 JSON 字符串);这里统一解包,原始参数仍由调用方完整保留进 text 供详情展开。 */
+export function unpackCallMcpTool(params:unknown):McpToolCall{
+  const outer=mcpObject(params);
+  return{serverName:mcpString(outer,['ServerName','serverName','server_name']),toolName:mcpString(outer,['ToolName','toolName','tool_name']),args:mcpObject(outer.Arguments??outer.arguments??outer.args)};
+}
+const mcpToolLabels:Record<string,string>={
+  cross_harness_start:'派发子代理',cross_harness_wait:'等待子代理返回',cross_harness_status:'查看子代理进度',
+  cross_harness_view:'查看子代理面板',cross_harness_followup:'向子代理追问',cross_harness_stop:'停止子代理',
+  cross_harness_models:'查询可用子代理模型',cross_harness_roles:'查询子代理角色',cross_harness_approval:'处理子代理审批',
+  cross_harness_peer_send:'向其他代理发送消息',send_peer_message:'向其他代理发送消息',cross_harness_peer_history:'读取代理消息记录',
+  read_handoff:'读取交接工件',cross_harness_peers:'查找可通信代理',discover_agents:'发现可用代理',
+};
+function mcpModelShort(model:unknown):string{
+  if(typeof model!=='string'||!model.trim())return '';
+  const short=model.trim().split('::').pop()||'';
+  for(const word of['ember','ecnu-max'])if(short.includes(word))return word;
+  return agyCompactLine(short);
+}
+function mcpInnerTarget(args:Record<string,unknown>):string{
+  const known=agyParamTarget(args);if(known)return known;
+  for(const key of['targetTaskId','taskId','target','text','prompt','model','role']){
+    const value=args[key];if(typeof value==='string'&&value.trim())return agyCompactLine(value);
+  }
+  return '';
+}
+export function mcpToolTitle(call:{toolName?:string;args?:Record<string,unknown>}):string{
+  const toolName=call.toolName||'';
+  if(!toolName)return'调用 MCP 工具';
+  const args=call.args||{};
+  const target=toolName==='cross_harness_start'
+    ?mcpModelShort(args.model)||agyCompactLine(args.role)||agyCompactLine(args.text)||mcpInnerTarget(args)
+    :mcpInnerTarget(args);
+  const action=mcpToolLabels[toolName]||`MCP · ${toolName}`;
+  return target?`${action} · ${target}`:action;
+}
 export function agyFormatToolTitle(toolName:string,options:{verb?:string;summary?:string;target?:string;params?:Record<string,unknown>}={}):string{
+  if(toolName==='call_mcp_tool'){
+    const unpacked=unpackCallMcpTool(options.params);
+    if(unpacked.toolName){
+      const base=mcpToolTitle(unpacked);
+      const extra=agyCompactLine(options.summary)||agyCompactLine(options.target);
+      return extra&&!base.includes(extra)?`${base} · ${extra}`:base;
+    }
+  }
   const action=options.verb?agyVerbalAction(options.verb,toolName):agyToolLabel(toolName);
   const detail=agyCompactLine(options.summary)||agyCompactLine(options.target)||agyParamTarget(options.params);
   if(!detail)return action;
@@ -96,8 +148,13 @@ export function agyStepsChecklistText(steps:unknown):string{
 }
 /** Plan/todo entries → the ✓/进行中/待开始 card text shared by live and history. */
 export function planEntriesText(entries:unknown):string{
-  return (Array.isArray(entries)?entries:[]).filter((entry:any)=>entry&&typeof entry.content==='string')
-    .map((entry:any)=>`${entry.status==='completed'?'✓':entry.status==='in_progress'?'进行中':'待开始'} ${entry.content}`).join('\n');
+  return (Array.isArray(entries)?entries:[]).flatMap((entry:any)=>{
+    const title=entry?.content??entry?.step??entry?.title;
+    if(typeof title!=='string'||!title.trim())return [];
+    const status=entry.status;
+    const mark=status==='completed'||status==='done'?'✓':status==='in_progress'||status==='inProgress'?'进行中':status==='failed'?'失败':status==='skipped'?'跳过':'待开始';
+    return [mark+' '+title.trim().replace(/\s*\r?\n\s*/g,' ')];
+  }).join('\n');
 }
 function agyReasoningUpdates(s:any):AgentUpdate[]{
   if(!s||typeof s!=='object'||s.step_type==='tool')return [];
@@ -117,6 +174,105 @@ function agyReasoningUpdates(s:any):AgentUpdate[]{
   }
   return [];
 }
+/** Matches `·\s*[1-9]\d*\s+subagent(s)` (upstream adapters.rs has_agy_subagents_row). */
+export function hasAgySubagentsRow(row:string):boolean{
+  let rest=String(row||'');
+  let index=rest.indexOf('·');
+  while(index>=0){
+    const after=rest.slice(index+1);
+    const trimmed=after.replace(/^\s+/,'');
+    const digits=/^[1-9]\d*/.exec(trimmed)?.[0]||'';
+    if(digits){
+      const afterNum=trimmed.slice(digits.length);
+      if(/^\s/.test(afterNum)&&afterNum.replace(/^\s+/,'').startsWith('subagent(s)'))return true;
+    }
+    rest=after;
+    index=rest.indexOf('·');
+  }
+  return false;
+}
+function hasAgyPostsSuffix(tail:string):boolean{
+  const digits=/^\d+/.exec(tail)?.[0]||'';
+  if(!digits)return false;
+  let rest=tail.slice(digits.length);
+  if(!rest.startsWith(' post'))return false;
+  rest=rest.slice(' post'.length);
+  if(rest.startsWith('s'))rest=rest.slice(1);
+  return rest===''||!/[A-Za-z0-9_]/.test(rest[0]);
+}
+/** Matches `Swarm(...)<2+ spaces><status> · <N> post(s)` where status does not
+ * start with `Done` (upstream adapters.rs has_agy_active_swarm_row). */
+export function hasAgyActiveSwarmRow(row:string):boolean{
+  const text=String(row||'');
+  let offset=0;
+  for(;;){
+    const relative=text.indexOf('Swarm(',offset);
+    if(relative<0)return false;
+    const wordBoundary=relative===0||!/[A-Za-z0-9_]/.test(text[relative-1]!);
+    const afterOpen=text.slice(relative+'Swarm('.length);
+    const close=afterOpen.indexOf(')');
+    if(wordBoundary&&close>=0){
+      const afterClose=afterOpen.slice(close+1);
+      const spaces=/^[ \t\r\n\f\v]{2,}/.exec(afterClose)?.[0]||'';
+      if(spaces.length>=2){
+        const afterSpaces=afterClose.slice(spaces.length);
+        const split=afterSpaces.indexOf(' · ');
+        if(split>0){
+          const status=afterSpaces.slice(0,split),tail=afterSpaces.slice(split+3);
+          if(status&&!status.startsWith('Done')&&hasAgyPostsSuffix(tail))return true;
+        }
+      }
+    }
+    offset=relative+'Swarm('.length;
+  }
+}
+export type AgyNativeActivity='subagents'|'swarm';
+/** Screen-row busy detection translated from the upstream herdr screen scan:
+ * an active Swarm row wins over the subagents footer when both are present. */
+export function agyNativeActivityFromText(text:unknown):AgyNativeActivity|undefined{
+  if(typeof text!=='string'||!text)return;
+  const rows=text.split('\n');
+  if(rows.some(hasAgyActiveSwarmRow))return 'swarm';
+  if(rows.some(hasAgySubagentsRow))return 'subagents';
+  return;
+}
+export function agyNativeBusy(text:unknown):boolean{return agyNativeActivityFromText(text)!==undefined;}
+export function agyNativeActivityName(activity:AgyNativeActivity):string{
+  return activity==='swarm'?'Swarm 执行中':'等待后台子代理';
+}
+/** Current plan/auto mode from the last `for shortcuts` footer rows (upstream
+ * adapters.rs mode_step): returns 'default' for any other first token, and
+ * undefined when no footer row is present in the last three content rows. */
+export function agyModeFromScreen(screen:string):string|undefined{
+  const rows=String(screen||'').split('\n').map(line=>line.replace(/\r$/,'')).filter(line=>line.trim());
+  for(const row of rows.slice(-3).reverse()){
+    const marker=row.indexOf('for shortcuts');
+    if(marker<0)continue;
+    const right=row.slice(marker+'for shortcuts'.length).trim();
+    if(!right)return;
+    const first=right.split(' · ')[0]!.trim();
+    return first==='plan'||first==='accept-edits'||first==='auto'?first:'default';
+  }
+  return;
+}
+export function agyWantedModeReached(screen:string,wanted:string):boolean|undefined{
+  if(!wanted)return true;
+  const current=agyModeFromScreen(screen);
+  return current===undefined?undefined:current===wanted;
+}
+function agyNativeActivityUpdates(s:any):AgentUpdate[]{
+  if(!s||typeof s!=='object')return [];
+  const stepId=s.step_index!=null?String(s.step_index):undefined;
+  const running=s.state==='RUNNING'||s.state==='ACTIVE'||s.state==='IN_PROGRESS';
+  const toolName=typeof s.tool_name==='string'?s.tool_name:'';
+  if(running&&(toolName==='invoke_subagent'||toolName==='manage_subagents'))return [{kind:'reasoning',id:stepId,text:'',status:'running',name:'等待后台子代理'}];
+  const candidates=[s.tool_info?.summary,typeof s.text==='string'?s.text:'',typeof s.text_delta==='string'?s.text_delta:'',typeof s.tool_info?.output==='string'?s.tool_info.output:''];
+  for(const candidate of candidates){
+    const activity=agyNativeActivityFromText(candidate);
+    if(activity)return [{kind:'reasoning',id:stepId,text:'',status:'running',name:agyNativeActivityName(activity)}];
+  }
+  return [];
+}
 export function agentUpdates(agent:Agent,line:any):AgentUpdate[]{
   if(agent==='antigravity'){
     if(line.event==='init')return [{kind:'session',id:line.conversation_id}];
@@ -126,10 +282,13 @@ export function agentUpdates(agent:Agent,line:any):AgentUpdate[]{
         const checklist=agyStepsChecklistText(s.tool_info?.parameters?.steps);
         if(checklist)return [{kind:'plan',id:String(s.step_index),text:checklist}];
       }
-      return [{kind:'tool',id:String(s.step_index),name:agyFormatToolTitle(String(s.tool_name||''),{params:s.tool_info?.parameters}),toolName:s.tool_name,text:JSON.stringify(s.tool_info?.parameters||{}),files:editedFilePaths(s.tool_name,s.tool_info?.parameters)},...(s.tool_info?.output!=null?[{kind:'output' as const,id:String(s.step_index),text:recordText(s.tool_info.output)}]:[]),...(['DONE','ERROR','FAILED'].includes(s.state)?[{kind:'complete' as const,id:String(s.step_index),error:s.state!=='DONE'||!!s.tool_info?.error}]:[])];
+      const params=s.tool_info?.parameters;
+      // call_mcp_tool 只见外壳不见内里:标题用解包后的内部工具,files 纳入内部工具真正改的文件;text 仍保留完整原始参数供详情展开。
+      const mcp=s.tool_name==='call_mcp_tool'?unpackCallMcpTool(params):undefined;
+      return [...agyNativeActivityUpdates(s),{kind:'tool',id:String(s.step_index),name:mcp?.toolName?mcpToolTitle(mcp):agyFormatToolTitle(String(s.tool_name||''),{params}),toolName:s.tool_name,text:JSON.stringify(params||{}),files:[...new Set([...editedFilePaths(s.tool_name,params),...(mcp?.toolName?editedFilePaths(mcp.toolName,mcp.args):[])])]},...(s.tool_info?.output!=null?[{kind:'output' as const,id:String(s.step_index),text:recordText(s.tool_info.output)}]:[]),...(['DONE','ERROR','FAILED'].includes(s.state)?[{kind:'complete' as const,id:String(s.step_index),error:s.state!=='DONE'||!!s.tool_info?.error}]:[])];
     }
     if(line.event==='result'){const r=line.result||{};const failed=r.status!=='SUCCESS';return [{kind:'session',id:r.conversation_id},{kind:'result',text:recordText(failed?(r.error||r.response||'Antigravity 返回无效结果'):r.response),error:failed,usage:r.usage}];}
-    const reasoning=agyReasoningUpdates(s);
+    const reasoning=[...agyNativeActivityUpdates(s),...agyReasoningUpdates(s)];
     if(s?.step_type==='agent_response'&&s.text_delta)return [...reasoning,{kind:'text',id:String(s.step_index),text:s.text_delta}];
     return reasoning;
   }

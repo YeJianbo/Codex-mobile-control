@@ -1,3 +1,4 @@
+import {usageWorkerOptions} from './usage-reader.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -7,6 +8,7 @@ import {calendarRange,classifyTool} from './analytics-core.mjs';
 import {skillReadRequests} from './skill-analytics.mjs';
 import {fields,first,stepTime} from './agy-protobuf.mjs';
 import {localDate} from './usage-dates.mjs';
+import {readUsageProjection,usageReaderInstalled} from './usage-reader.mjs';
 import {tokenSpeedStats} from './token-speed.mjs';
 import {requestRecord} from './request-records.mjs';
 import {openCodeV2ContentSql} from './opencode-usage.mjs';
@@ -49,9 +51,11 @@ async function lines(file,visit){
 
 /** Runs only in the existing statistics worker. Retains tool metadata, never arguments or output. */
 export class HarnessAnalytics{
+  refreshRequested=new Set();
+  aggregating=new Map();
   constructor(directory,{home=process.env.USERPROFILE||'',environment=process.env}={}){this.directory=directory;this.home=home;this.environment=environment;this.checked=new Map();this.reading=new Map();}
   database(){
-    if(!this.db){fs.mkdirSync(this.directory,{recursive:true});this.db=new DatabaseSync(path.join(this.directory,'harness-activity.sqlite'));this.db.exec(`PRAGMA journal_mode=WAL;PRAGMA busy_timeout=1000;
+    if(!this.db){fs.mkdirSync(this.directory,{recursive:true});this.db=new DatabaseSync(path.join(this.directory,'harness-activity.sqlite'));this.db.exec(`PRAGMA journal_mode=WAL;PRAGMA busy_timeout=1000;PRAGMA cache_size=-32768;
       CREATE TABLE IF NOT EXISTS files(source TEXT,file TEXT,signature TEXT,PRIMARY KEY(source,file));
       CREATE TABLE IF NOT EXISTS calls(source TEXT,file TEXT,id TEXT,session TEXT,time REAL,name TEXT,category TEXT,skills TEXT,PRIMARY KEY(source,file,id));
       CREATE INDEX IF NOT EXISTS calls_source_time ON calls(source,time);
@@ -68,7 +72,7 @@ export class HarnessAnalytics{
     if(source==='agy')return ['antigravity','antigravity-cli'].flatMap(n=>walk(path.join(h,'.gemini',n,'conversations'),f=>f.endsWith('.db')));
     if(source==='grok')return walk(path.join(h,'.grok','sessions'),n=>n==='events.jsonl');
     if(source==='deepseek'){const files=walk(path.join(e.DSH_HOME||path.join(h,'.dsh'),'sessions'),n=>/\.jsonl(?:\.zstd?)?$/.test(n));const selected=new Map();for(const file of files){const key=file.replace(/\.zstd?$/,'');if(!selected.has(key)||file.endsWith('.jsonl'))selected.set(key,file);}return [...selected.values()];}
-    if(source==='research'){const root=e.AA_DATA_DIR;if(!root)return [];const disciplines=path.join(root,'disciplines');return [path.join(root,'agent','agent.sqlite'),...(fs.existsSync(disciplines)?fs.readdirSync(disciplines,{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>path.join(disciplines,d.name,'agent','agent.sqlite')):[])].filter(fs.existsSync);}
+    if(source==='research'){const root=e.AA_DATA_DIR||'D:\\codex\\project\\2026-10-08\\task\\autoacademic-rewrite\\data-v07-scientific',disciplines=path.join(root,'disciplines');return [path.join(root,'agent','agent.sqlite'),...(fs.existsSync(disciplines)?fs.readdirSync(disciplines,{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>path.join(disciplines,d.name,'agent','agent.sqlite')):[])].filter(fs.existsSync);}
     return [];
   }
   async parse(source,file){
@@ -146,16 +150,23 @@ export class HarnessAnalytics{
     // An index built by an earlier process is still valid; restore it instead of
     // forcing another full walk after every restart.
     const previous=this.checked.get(source)||this.restore(source);
-    const stale=!previous||Date.now()-previous.at>=60000;
+    // The refresh endpoint also serves speed-only views. Defer transcript
+    // work until the first activity read, then share it across ranges/views.
+    const refresh=this.refreshRequested.has(source);
+    const stale=refresh||!previous||Date.now()-previous.at>=60000;
     if(!read&&stale){
       // A transcript walk over every history file costs seconds. Serve the rows
       // already indexed and refresh in the background; only a source that has
       // never been read has to block, because it has nothing to show yet.
       const work=(previous?this.startScan(source):this.scan(source)).finally(()=>this.reading.delete(source));
       this.reading.set(source,work);
-      if(previous)work.catch(()=>{});else read=work;
+      read=work;
+      if(previous&&!refresh)work.catch(()=>{});
     }
-    if(read&&!previous)await read;
+    if(read&&(!previous||refresh)){
+      await read;
+      this.refreshRequested.delete(source);
+    }
     const indexed=this.checked.get(source)?.coverage;
     if(!indexed)throw Error('统计来源尚未建立索引');
     const db=this.database(),coverage=indexed;
@@ -165,18 +176,74 @@ export class HarnessAnalytics{
     // unrelated refresh. scan() now bumps a per-source version exactly when
     // this source's indexed calls really changed, so unrelated writes keep the
     // cache while real additions, modifications and deletions invalidate at once.
-    const marker=db.prepare('SELECT version FROM activity_state WHERE source=?').get(source)?.version??0;
-    const summaries=this.summaries??=new Map(),key=JSON.stringify([source,range,bounds,new Date(now).setHours(0,0,0,0),marker]),cached=summaries.get(key);
+    const version=db.prepare('SELECT version FROM activity_state WHERE source=?');
+    const marker=version.get(source)?.version??0;
+    const summaries=this.summaries??=new Map();
+    const key=JSON.stringify([source,range,since,range==='custom'?bounds.to:null,new Date(now).setHours(0,0,0,0),marker]);
+    const cached=summaries.get(key);
     if(cached&&now-cached.at<300000)return coverage===cached.coverage?cached.result:{...cached.result,coverage};
-    const events=new Map();
-    for(const r of db.prepare('SELECT * FROM calls WHERE source=? AND time>=? AND time<=?').iterate(source,since,until)){
-      const key=JSON.stringify([r.session,r.id]);if(!events.has(key))events.set(key,r);
+    const pending=this.aggregating.get(key);
+    if(pending)return pending;
+    const work=this.aggregate(source,since,until,coverage,marker).then(result=>{
+      // A background scanner may have committed while the pipe was busy.
+      // Never evict a newer result or publish this one under a different version.
+      if((version.get(source)?.version??0)===marker){
+        for(const [name,item] of summaries)if(item.source===source&&item.marker!==marker)summaries.delete(name);
+        summaries.set(key,{at:now,result,source,marker,coverage});
+        if(summaries.size>24)summaries.delete(summaries.keys().next().value);
+      }
+      return result;
+    }).catch(error=>{
+      // Installed gateway but the projection failed: never fall back to a
+      // JS re-scan here, and never fake an empty result. A cache entry for
+      // this exact version describes the same rows, so it may still answer.
+      if(cached&&cached.marker===marker)return coverage===cached.coverage?cached.result:{...cached.result,coverage};
+      throw error;
+    }).finally(()=>this.aggregating.delete(key));
+    this.aggregating.set(key,work);
+    return work;
+  }
+  async aggregate(source,since,until,coverage,marker){
+    const db=this.database();
+    const starts=[];
+    for(const day=new Date(since);day.getTime()<=until&&starts.length<=4096;day.setHours(24,0,0,0))starts.push(day.getTime());
+    if(usageReaderInstalled&&starts.length&&starts.length<=4096){
+      const file=path.join(this.directory,'harness-activity.sqlite');
+      const page=await readUsageProjection('activity',{file,source,since,until,starts}).catch(()=>undefined);
+      const valid=page&&Array.isArray(page.days)&&page.days.length===starts.length&&page.totals&&typeof page.totals==='object'&&Number.isFinite(page.totals.toolCalls)&&Array.isArray(page.tools)&&page.skills&&typeof page.skills==='object';
+      if(!valid)throw Error(`工具活动投影不可用: ${source}`);
+      // A page version newer than `marker` means a scan committed while the
+      // pipe was busy. It is still one consistent snapshot; activity()
+      // re-checks the version before caching, so a mismatched version is
+      // returned but never published under this marker. On failure the
+      // caller keeps a same-version cache entry or surfaces the error —
+      // a busy native reader must not trigger a JS re-scan of the range.
+      const series=[];
+      for(const [i,counts] of page.days.entries()){
+        if(!counts)continue;
+        if(typeof counts!=='object'||Array.isArray(counts))throw Error(`工具活动投影不可用: ${source}`);
+        series.push({date:localDate(starts[i]),...counts});
+      }
+      return {source,since,until,totals:page.totals,tools:page.tools,series,coverage,
+        skills:{...page.skills,definition:'可识别的 SKILL.md 读取请求'}};
     }
-    const result=summarizeCalls(source,[...events.values()],{since,until},coverage);
-    for(const [name,item] of summaries)if(item.source===source&&item.marker!==marker)summaries.delete(name);
-    summaries.set(key,{at:now,result,source,marker,coverage});
-    if(summaries.size>24)summaries.delete(summaries.keys().next().value);
-    return result;
+    // No installed gateway, or a range beyond the projection's 4096-day
+    // limit (which the native reader must reject): the JS reader over the
+    // indexed calls is the only equivalent path.
+    // The time index visits scattered table pages. Keep those pages in
+    // SQLite's cache, not hundreds of thousands of row objects in the worker.
+    const rows=db.prepare('SELECT session,id,time,name,category,skills FROM calls WHERE source=? AND time>=? AND time<=? ORDER BY time,rowid').iterate(source,since,until);
+    function* uniqueCalls(){
+      const sessions=new Map();
+      for(const row of rows){
+        let ids=sessions.get(row.session);
+        if(!ids){ids=new Set();sessions.set(row.session,ids);}
+        if(ids.has(row.id))continue;
+        ids.add(row.id);
+        yield row;
+      }
+    }
+    return summarizeCalls(source,uniqueCalls(),{since,until},coverage);
   }
   // Rebuild the in-memory coverage record from the persisted file index.
   restore(source){
@@ -194,7 +261,7 @@ export class HarnessAnalytics{
     const pending=this.scanPending??=new Map();
     if(pending.has(source))return pending.get(source).promise;
     if(!this.scanWorker){
-      const worker=new Worker(new URL(import.meta.url),{workerData:{activityIndex:true,directory:this.directory,home:this.home,environment:this.environment},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:96}});this.scanWorker=worker;
+      const worker=new Worker(new URL(import.meta.url),{...usageWorkerOptions({activityIndex:true,directory:this.directory,home:this.home,environment:this.environment}),execArgv:[],resourceLimits:{maxOldGenerationSizeMb:96}});this.scanWorker=worker;
       worker.on('message',message=>{const read=pending.get(message.source);if(!read)return;pending.delete(message.source);if(message.error)read.reject(Error(message.error));else{this.checked.set(message.source,{at:Date.now(),coverage:message.coverage});read.resolve();}});
       const failed=error=>{if(this.scanWorker!==worker)return;this.scanWorker=null;for(const read of pending.values())read.reject(error);pending.clear();};
       worker.on('error',failed);worker.on('exit',code=>failed(Error('工具索引线程已退出 ('+code+')')));
@@ -207,9 +274,10 @@ export class HarnessAnalytics{
       const files=this.sources(source),coverage={available:files.length>0,files:files.length,readableFiles:0,failedFiles:0};
       const put=db.prepare('INSERT INTO calls VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source,file,id) DO UPDATE SET session=excluded.session,time=excluded.time,name=excluded.name,category=excluded.category,skills=excluded.skills WHERE calls.session IS NOT excluded.session OR calls.time IS NOT excluded.time OR calls.name IS NOT excluded.name OR calls.category IS NOT excluded.category OR calls.skills IS NOT excluded.skills');
       const remove=db.prepare('DELETE FROM calls WHERE source=? AND file=? AND id=?');
+      const lookup=db.prepare('SELECT signature FROM files WHERE source=? AND file=?');
       let checked=0;
       for(const file of files){if(++checked%32===0)await yieldWork();try{
-        const signature=sourceSignature(source,file),old=db.prepare('SELECT signature FROM files WHERE source=? AND file=?').get(source,file);
+        const signature=sourceSignature(source,file),old=lookup.get(source,file);
         if(old?.signature!==signature){const calls=await this.parse(source,file),after=sourceSignature(source,file);
           db.exec('BEGIN');try{
             const missing=new Set(db.prepare('SELECT id FROM calls WHERE source=? AND file=?').all(source,file).map(row=>row.id));
@@ -240,12 +308,18 @@ if(!isMainThread&&workerData?.activityIndex){
 
 export function summarizeCalls(source,calls,{since,until},coverage){
   const totals={toolCalls:0,reads:0,writes:0,commands:0,other:0},tools=new Map(),days=new Map(),ranks=new Map(),recent=[],sessions=new Set();
+  // Rows arrive time-ordered on the activity path, so one cached calendar day
+  // covers almost every row; the bounds check keeps shuffled inputs correct.
+  let cachedDay=null,cachedStart=0,cachedEnd=0;
   for(const r of calls){
     if(r.time<since||r.time>until)continue;
-    totals.toolCalls++;const key={read:'reads',write:'writes',command:'commands'}[r.category]||'other';totals[key]++;
-    const tool=tools.get(r.name)||{name:r.name,category:r.category,count:0};tool.count++;tools.set(r.name,tool);
-    const date=localDate(r.time),day=days.get(date)||{date,reads:0,writes:0,commands:0,other:0};day[key]++;days.set(date,day);
-    for(const name of typeof r.skills==='string'?json(r.skills)||[]:r.skills||[]){const rank=ranks.get(name)||{name,reads:0,lastRead:0,sessions:new Set()};rank.reads++;rank.lastRead=Math.max(rank.lastRead,r.time);rank.sessions.add(r.session);sessions.add(r.session);ranks.set(name,rank);recent.push({name,time:r.time,session:r.session});}
+    totals.toolCalls++;const key=r.category==='read'?'reads':r.category==='write'?'writes':r.category==='command'?'commands':'other';totals[key]++;
+    let tool=tools.get(r.name);if(!tool){tool={name:r.name,category:r.category,count:0};tools.set(r.name,tool);}tool.count++;
+    let date;
+    if(cachedDay!==null&&r.time>=cachedStart&&r.time<=cachedEnd)date=cachedDay;
+    else{date=localDate(r.time);const d=new Date(r.time);cachedStart=new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();const next=new Date(cachedStart);next.setDate(next.getDate()+1);cachedEnd=next.getTime()-1;cachedDay=date;}
+    let day=days.get(date);if(!day){day={date,reads:0,writes:0,commands:0,other:0};days.set(date,day);}day[key]++;
+    for(const name of typeof r.skills==='string'?(r.skills==='[]'||r.skills==='')?[]:json(r.skills)||[]:r.skills||[]){let rank=ranks.get(name);if(!rank){rank={name,reads:0,lastRead:0,sessions:new Set()};ranks.set(name,rank);}rank.reads++;rank.lastRead=Math.max(rank.lastRead,r.time);rank.sessions.add(r.session);sessions.add(r.session);recent.push({name,time:r.time,session:r.session});}
   }
   const ranking=[...ranks.values()].map(r=>({...r,sessions:r.sessions.size})).sort((a,b)=>b.reads-a.reads);
   return {source,since,until,totals,tools:[...tools.values()].sort((a,b)=>b.count-a.count),series:[...days.values()].sort((a,b)=>a.date.localeCompare(b.date)),coverage,

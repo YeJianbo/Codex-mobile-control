@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {AnalyticsQueries} from '../src/analytics-query-worker.mjs';
 import {ExternalUsageIndexer} from '../src/external-usage-worker.mjs';
 
@@ -136,6 +137,7 @@ test('external worker: timed-out work keeps its slot, is cancelled and bounds re
     const pending=service.analytics('claude','week',{},'tools');
     service.handle({type:'summary',id:postBox.findLast(c=>c.id!==undefined&&c.type!=='cancel').id,result:{}});
     await pending;
+    service.lastRefreshStarted=Date.now();
     const doomed=service.analytics('claude','week',{},'speed');
     await assert.rejects(async()=>doomed,/超时/);
     assert.equal(service.orphaned.size,1);
@@ -166,6 +168,35 @@ test('external worker: late reply frees only its own slot and cancel is forwarde
 
 const clockFrom=()=>{let at=new Date(2026,11,3,9,0,0).getTime();return{now:()=>at,advance:ms=>{at+=ms;}};};
 const lastQuery=postBox=>postBox.findLast(c=>c.id!==undefined&&c.type!=='cancel');
+
+test('OpenCode refresh and reads are isolated from shared metering, and stale snapshots are not cached',async()=>{
+  const shared=[],openCode=[],service=new ExternalUsageIndexer(analyticsDir,{timeoutMs:1000});
+  const workers={worker:fakeWorker(shared),openCodeWorker:fakeWorker(openCode)};
+  service.ensureWorker=lane=>workers[lane??'worker'];
+  const answer=(box,result)=>service.handle({type:'summary',id:lastQuery(box).id,result});
+  try{
+    const refresh=service.start();
+    assert.equal(shared.at(-1),'refresh');
+    assert.equal(lastQuery(openCode).operation,'refresh-source');
+    service.handle({type:'refresh',result:{sources:{zcode:true},changedSources:['zcode']}});
+    assert.equal(service.progress.running,true,'global progress includes the independent OpenCode refresh');
+    answer(openCode,{changed:true});
+    assert.deepEqual((await refresh).sources,{zcode:true,opencode:true});
+    assert.equal(service.progress.running,false);
+
+    const sharedRead=service.summary('zcode','today'), old=service.summary('opencode','today');
+    assert.equal(lastQuery(shared).source,'zcode');
+    assert.equal(lastQuery(openCode).source,'opencode');
+    answer(openCode,{freshness:{stale:true},totals:{requests:0}});
+    assert.equal((await old).freshness.stale,true);
+    const current=service.summary('opencode','today');
+    assert.equal(postedQueries(openCode),3,'a retained old result must not mask the completed refresh');
+    answer(openCode,{freshness:{stale:false},totals:{requests:1}});
+    assert.equal((await current).totals.requests,1);
+    answer(shared,{totals:{requests:2}});
+    assert.equal((await sharedRead).totals.requests,2);
+  }finally{await service.close();}
+});
 
 test('external worker: fresh summary replies are cached per source/range/bounds and day',async()=>{
   const postBox=[],fake=fakeWorker(postBox),clock=clockFrom();
@@ -305,4 +336,65 @@ test('external worker: summary cache keeps common periods and only invalidates c
     assert.equal(service.summaries.size,0);
     await assert.rejects(async()=>service.summary('zcode','week',{from:'k1'}),/已关闭/);
   }finally{await service.close();}
+});
+
+test('external worker: openCodeWorker failure preserves error and close settles in-flight start',async()=>{
+  const shared=[],openCode=[],service=new ExternalUsageIndexer(analyticsDir,{timeoutMs:1000});
+  const sharedWorker=fakeWorker(shared),openCodeWorker=fakeWorker(openCode);
+  const workers={worker:sharedWorker,openCodeWorker};
+  service.worker=sharedWorker;service.openCodeWorker=openCodeWorker;
+  service.ensureWorker=lane=>workers[lane??'worker'];
+  try{
+    const failedRefresh=service.start();
+    service.workerError('openCodeWorker',openCodeWorker,Error('ERR_WORKER_OUT_OF_MEMORY'));
+    service.handle({type:'refresh',result:{sources:{zcode:true},changedSources:[]}});
+    const result=await failedRefresh;
+    assert.deepEqual(result.sources,{zcode:true,opencode:false});
+    assert.match(service.progress.error,/ERR_WORKER_OUT_OF_MEMORY/);
+
+    const closingRefresh=service.start();
+    await service.close();
+    await assert.rejects(async()=>closingRefresh,/已关闭/);
+    assert.equal(service.progress.running,false);
+  }finally{await service.close();}
+});
+
+test('external worker: start invalidates stale main-thread OpenCode summaries after background kickRefresh',async()=>{
+  const isolated=fs.mkdtempSync(path.join(os.tmpdir(),'opencode-refresh-'));
+  const xdgDir=path.join(isolated,'xdg'),dataDir=path.join(xdgDir,'opencode'),cacheDir=path.join(isolated,'analytics');
+  fs.mkdirSync(dataDir,{recursive:true});fs.mkdirSync(cacheDir,{recursive:true});
+  const db=new DatabaseSync(path.join(dataDir,'opencode.db'));
+  const now=Date.now();
+  db.exec('CREATE TABLE session(id TEXT PRIMARY KEY,time_created INTEGER);CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);');
+  db.prepare('INSERT INTO session VALUES(?,?)').run('s1',now-5000);
+  const insertMsg=(id,at)=>db.prepare('INSERT INTO message VALUES(?,?,?,?)').run(id,'s1',at,JSON.stringify({role:'assistant',time:{created:at,completed:at+100},modelID:'m1',providerID:'p1',tokens:{input:10,output:2,cache:{read:0,write:0}},cost:0,finish:'stop'}));
+  insertMsg('m1',now-3000);
+  const previousXdg=process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME=xdgDir;
+  const service=new ExternalUsageIndexer(cacheDir,{timeoutMs:15000,freshMs:20,staleMs:30000});
+  const sharedStub={postMessage:cmd=>{if(cmd==='refresh')queueMicrotask(()=>service.handle({type:'refresh',result:{sources:{zcode:true},changedSources:[]}}));},terminate:async()=>{}};
+  const realEnsure=ExternalUsageIndexer.prototype.ensureWorker;
+  service.ensureWorker=(lane='worker')=>lane==='worker'?sharedStub:realEnsure.call(service,lane);
+  try{
+    const first=await service.summary('opencode','today');
+    assert.equal(first.totals.requests,1);
+    assert.equal(first.freshness.stale,false);
+    const weekFirst=await service.summary('opencode','week');
+    assert.equal(weekFirst.totals.requests,1);
+    insertMsg('m2',now-1000);
+    await new Promise(resolve=>setTimeout(resolve,40));
+    await service.summary('opencode','today');
+    await new Promise(resolve=>setTimeout(resolve,120));
+    const refreshed=await service.start();
+    assert.equal(refreshed.sources.opencode,true);
+    assert.ok(refreshed.changedSources.includes('opencode'));
+    const weekAfter=await service.summary('opencode','week');
+    assert.equal(weekAfter.totals.requests,2);
+  }finally{
+    await service.close();
+    db.close();
+    if(previousXdg===undefined)delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME=previousXdg;
+    fs.rmSync(isolated,{recursive:true,force:true});
+  }
 });

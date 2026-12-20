@@ -1,15 +1,16 @@
 package com.localcodex.control
 
-import androidx.compose.foundation.background
+import android.graphics.ComposeShader
+import android.graphics.PorterDuff
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.LinearGradientShader
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -37,7 +38,7 @@ import androidx.compose.ui.unit.dp
         val bottomInset=dock.height.toDp()
         val sceneHeight=if(liquid)constraints.maxHeight else (constraints.maxHeight-toolbar.height-dock.height).coerceAtLeast(0)
         val scene=subcompose("scene"){
-            Box(Modifier.fillMaxSize().nativeGlassSource(source).background(LocalNativeTheme.current.palette.chat).nativeGlassBackdrop()){
+            Box(Modifier.fillMaxSize().nativeGlassSource(source)){
                 Box(Modifier.fillMaxSize()){
                     CompositionLocalProvider(LocalNativeScrollBackdrop provides source){
                         messages(if(liquid)topInset else 0.dp,if(liquid)bottomInset else 0.dp)
@@ -57,9 +58,10 @@ import androidx.compose.ui.unit.dp
     val material=LocalNativeTheme.current.material
     val distance=material.edgeFadeDp
     if(distance<=0f)return this
-    // Isolate only the foreground: DstIn must never erase or tint the chat
-    // background. The cached mask follows measured chrome, not scroll state.
-    return graphicsLayer { compositingStrategy=CompositingStrategy.Offscreen }.drawWithCache {
+    // Blend the same opaque backdrop over just the edges. The list itself
+    // stays on screen instead of going through a full-size offscreen mask.
+    val palette=LocalNativeTheme.current.palette
+    return drawWithCache {
         val height=size.height.coerceAtLeast(1f)
         val upper=top.toPx().coerceIn(0f,height)
         val lower=(height-bottom.toPx()).coerceIn(upper,height)
@@ -67,19 +69,17 @@ import androidx.compose.ui.unit.dp
         val topEnd=(upper+fade).coerceAtMost(lower)
         // Keep messages visible beneath floating chrome. Only a short band
         // softens at each reading edge; neither side becomes an empty strip.
-        val edge=Color.Black.copy(alpha=material.edgeFadeMinAlpha)
-        val mask=Brush.verticalGradient(
-            0f to edge,
-            (upper/height) to edge,
-            (topEnd/height) to Color.Black,
-            (lower/height) to Color.Black,
-            ((lower+fade).coerceAtMost(height)/height) to edge,
-            1f to edge,
-            endY=height,
-        )
+        val end=Offset(0f,height)
+        val wash=LinearGradientShader(Offset.Zero,end,listOf(palette.gradientStart,palette.chat,palette.gradientEnd))
+        val edge=Color.Black.copy(alpha=1f-material.edgeFadeMinAlpha)
+        val mask=LinearGradientShader(Offset.Zero,end,
+            listOf(edge,edge,Color.Transparent,Color.Transparent,edge,edge),
+            listOf(0f,upper/height,topEnd/height,lower/height,(lower+fade).coerceAtMost(height)/height,1f))
+        val overlay=ShaderBrush(ComposeShader(wash,mask,PorterDuff.Mode.DST_IN))
         onDrawWithContent{
             drawContent()
-            drawRect(mask,blendMode=BlendMode.DstIn)
+            drawRect(overlay,size=Size(size.width,topEnd))
+            drawRect(overlay,topLeft=Offset(0f,lower),size=Size(size.width,height-lower))
         }
     }
 }

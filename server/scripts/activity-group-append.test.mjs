@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {activityEntries,activitySummary,dshActivityModel,dshProcessSummary,reasoningText} from '../public/console-core.js';
+import {activityEntries,activitySummary,dshActivityModel,dshProcessSummary,dshReasoningPreview,reasoningText,separateReasoningHeadings} from '../public/console-core.js';
 import {renderProcessBody} from '../public/console-process.js';
 
 const source=fs.readFileSync(new URL('../public/console.js',import.meta.url),'utf8');
@@ -122,6 +122,28 @@ test('deleting an operation hands the group back to a rebuild',()=>{
   const replacement=f.render([one]);
   assert.notEqual(replacement,group);
   assert.equal(replacement.query('.tool-entry').length,1);
+});
+
+test('glued reasoning headings separate into paragraphs and fold to one summary',()=>{
+  const glued='**Assessing root status****Preparing the full gateway****Checking release changes**';
+  assert.equal(separateReasoningHeadings(glued),'**Assessing root status**\n\n**Preparing the full gateway**\n\n**Checking release changes**');
+  assert.equal(dshReasoningPreview(glued),'Assessing root status');
+  assert.equal(dshReasoningPreview(glued+'\n\n',true),'Checking release changes');
+  assert.equal(separateReasoningHeadings('**Assessing '+'root status**'),'**Assessing root status**');
+  assert.equal(separateReasoningHeadings('see **this** and **that** done'),'see **this** and **that** done');
+  const entries=activityEntries([
+    {type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'rs-a',text:'**Assessing root status**'},
+    {type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'rs-b',text:'**Preparing the full gateway**'},
+  ]);
+  assert.equal(entries.length,2,'distinct reasoning items stay distinct entries');
+  assert.equal(entries[0].title,'Assessing root status');
+  const merged=activityEntries([
+    {type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'rs-a',text:'**Assessing root status**'},
+    {type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'rs-a',text:'**Preparing the full gateway**'},
+  ]);
+  assert.equal(merged.length,1);
+  assert.equal(merged[0].title,'Assessing root status');
+  assert.equal(dshReasoningPreview(merged[0].text),'Assessing root status');
 });
 
 test('an earlier detail response cannot overwrite a newer streamed operation',async()=>{

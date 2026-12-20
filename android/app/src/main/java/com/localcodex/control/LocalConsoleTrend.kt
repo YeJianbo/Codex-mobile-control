@@ -61,7 +61,10 @@ private fun consoleTrendData(data:ConsoleStatistics):ConsoleTrendData{
     val touchPosition=remember(trend){mutableStateOf(Offset.Zero)}
     val focused=focus?.takeIf{it in trend.models}
     val maximum=buckets.maxOfOrNull{it.models.values.maxOrNull()?:0}?.coerceAtLeast(1)?:1
-    Text(if(trend.hourly)"每小时 Token" else "每日 Token",fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+    Row(verticalAlignment=Alignment.CenterVertically){
+        ModernIcon(R.drawable.ic_lucide_chart_spline,null,Modifier.size(16.dp),MaterialTheme.colors.primary)
+        Text(if(trend.hourly)"每小时 Token" else "每日 Token",Modifier.padding(start=6.dp),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+    }
     if(buckets.isEmpty()){
         Text(if(trend.hourly)"当前服务暂无小时明细，更新电脑网关后刷新" else "暂无用量记录",Modifier.padding(top=12.dp),fontSize=12.sp,color=muted)
         return
@@ -71,7 +74,7 @@ private fun consoleTrendData(data:ConsoleStatistics):ConsoleTrendData{
             row.forEach{model->
                 val index=trend.models.indexOf(model)
                 Row(Modifier.weight(1f).clip(Radius.Control).background(if(focused==model)palette[index%palette.size].copy(alpha=0.08f) else Color.Transparent)
-                    .clickable{focus=if(focus==model)null else model}.padding(horizontal=6.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
+                    .clickable{focus=if(focus==model)null else model}.heightIn(min=48.dp).padding(horizontal=6.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
                     Box(Modifier.size(6.dp).background(palette[index%palette.size],CircleShape))
                     Text(nativeCompactModelName(model),Modifier.padding(start=6.dp),fontSize=10.sp,color=if(focused==null||focused==model)MaterialTheme.colors.onSurface else muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
@@ -120,7 +123,7 @@ private fun consoleTrendData(data:ConsoleStatistics):ConsoleTrendData{
             }
             Row(Modifier.fillMaxWidth().padding(top=8.dp),horizontalArrangement=Arrangement.SpaceBetween){
                 (0..3).map{it*(buckets.size-1)/3}.distinct().forEach{index->
-                    Text(if(trend.hourly)buckets[index].key.takeLast(2)+":00" else buckets[index].key.takeLast(5).replace('-','/'),fontSize=9.sp,color=muted)
+                    Text(if(trend.hourly)buckets[index].key.takeLast(2)+":00" else buckets[index].key.takeLast(5).replace('-','/'),fontSize=9.sp,color=muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
             }
         }
@@ -137,7 +140,7 @@ private fun consoleTrendData(data:ConsoleStatistics):ConsoleTrendData{
                 Text(if(trend.hourly)bucket.key.takeLast(2)+":00–"+(bucket.key.takeLast(2).toInt()+1).toString().padStart(2,'0')+":00" else bucket.key,fontSize=10.sp,color=muted)
                 shown.forEach{model->Row(verticalAlignment=Alignment.CenterVertically){
                     Text(nativeCompactModelName(model),Modifier.weight(1f).padding(end=8.dp),fontSize=10.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                    Text(nativeTokenCount(bucket.models[model]?:0),fontSize=11.sp,fontWeight=FontWeight.Medium)
+                    Text(nativeTokenCount(bucket.models[model]?:0),fontSize=11.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }}
                 if(focused==null&&trend.models.size>3)Text("合计 ${nativeTokenCount(bucket.models.values.sum())}",fontSize=10.sp,color=muted)
             }

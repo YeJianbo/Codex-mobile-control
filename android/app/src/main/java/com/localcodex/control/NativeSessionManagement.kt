@@ -7,10 +7,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
@@ -60,9 +65,14 @@ private class SessionManagementController(
     private var job:Job?=null
     private var ticket=0
     fun cancel(){ticket++;job?.cancel();job=null;state=state.copy(loading=false,busy=false)}
-    fun filters(value:ManagedSessionFilters,reload:Boolean){state=state.copy(filters=value);if(reload)load()}
-    fun load(cursor:String?=null,page:Int=1,useApplied:Boolean=false){
-        job?.cancel();val token=++ticket;val query=if(useApplied)state.applied else state.filters
+    fun draft(value:ManagedSessionFilters){state=state.copy(filters=value)}
+    /**
+     * Only an applied set reaches the gateway. Page, home and refresh reads keep the
+     * last successful filters, so a type-in search or an unpreviewed advanced field
+     * stays a draft until the user applies it.
+     */
+    fun load(cursor:String?=null,page:Int=1,query:ManagedSessionFilters=state.applied){
+        job?.cancel();val token=++ticket
         state=state.copy(loading=true,busy=false,error="",selected=emptySet(),confirmation=null)
         job=scope.launch{
             try{
@@ -72,11 +82,24 @@ private class SessionManagementController(
                 val route="/api/mobile-management/sessions?"+params.entries.joinToString("&"){URLEncoder.encode(it.key,"UTF-8")+"="+URLEncoder.encode(it.value,"UTF-8")}
                 val result=request(route,null);if(token!=ticket)return@launch
                 val paths=result.optJSONArray("projects")
-                state=state.copy(applied=query,threads=result.sessionRows("threads").map(::managedSession),projects=(0 until (paths?.length()?:0)).map{paths!!.optString(it)}.filter{it.isNotBlank()},
+                // The loaded category becomes the one the tabs show, while the deferred
+                // fields keep whatever the user is still editing.
+                state=state.copy(applied=query,filters=state.filters.copy(archived=query.archived,source=query.source),
+                    threads=result.sessionRows("threads").map(::managedSession),projects=(0 until (paths?.length()?:0)).map{paths!!.optString(it)}.filter{it.isNotBlank()},
                     loading=false,loaded=true,cursor=cursor,nextCursor=result.sessionText("nextCursor").ifBlank{null},page=page,
                     pageLogBytes=result.sessionLong("pageLogBytes"),unknownSizes=result.optInt("unknownSizes"))
             }catch(error:CancellationException){throw error}catch(error:Exception){if(token==ticket)state=state.copy(loading=false,error=error.message?:"读取会话失败")}
         }
+    }
+    fun applyDraft(){load(query=state.filters)}
+    /** A tab reloads the first page under the applied set and leaves the draft untouched. */
+    fun category(archived:Boolean?=null,source:String?=null){
+        val query=state.applied.copy(archived=archived?:state.applied.archived,source=source?:state.applied.source)
+        if(query!=state.applied)load(query=query)
+    }
+    fun resetFilters(){
+        val value=ManagedSessionFilters(archived=state.applied.archived,source=state.applied.source)
+        state=state.copy(filters=value);load(query=value)
     }
     fun select(id:String,checked:Boolean){
         if(state.loading||state.busy)return
@@ -114,13 +137,13 @@ private class SessionManagementController(
                 val count=if(confirmation.action=="delete")result.sessionLong("affectedCount")?:result.optLong("completed") else result.optLong("completed")
                 val verb=when(confirmation.action){"delete"->"删除";"archive"->"归档";else->"恢复"}
                 state=state.copy(busy=false,confirmation=null,message="已$verb $count 个会话"+(if(failed.isNotEmpty())"；${failed.size} 个未完成：${failed.first().sessionText("error")}" else ""))
-                load(state.cursor,state.page,useApplied=true)
+                load(state.cursor,state.page)
             }catch(error:CancellationException){throw error}catch(error:Exception){if(token==ticket)state=state.copy(busy=false,error=error.message?:"会话操作未完成")}
         }
     }
 }
 
-@Composable internal fun NativeSessionManagement(vm:NativeViewModel,back:()->Unit){
+@Composable internal fun NativeSessionManagement(vm:NativeViewModel,back:()->Unit,openClosed:(()->Unit)?=null){
     val scope=rememberCoroutineScope()
     val address=vm.state.address
     val controller=remember(vm,address){SessionManagementController(scope){route,body->vm.managementRequest(route,body)}}
@@ -129,38 +152,43 @@ private class SessionManagementController(
     LaunchedEffect(controller,connected,active){if(connected&&active)controller.load() else controller.cancel()}
     DisposableEffect(controller){onDispose{controller.cancel()}}
     NativeSessionManagementContent(controller.state,connected,vm.state.projects.map{it.path},back,
-        {controller.load(controller.state.cursor,controller.state.page,useApplied=true)},controller::filters,controller::select,controller::selectPage,
+        {controller.load(controller.state.cursor,controller.state.page)},controller::draft,controller::applyDraft,
+        {archived,source->controller.category(archived,source)},
+        controller::resetFilters,controller::select,controller::selectPage,
         {action,ids->controller.preview(action,ids)},controller::dismiss,controller::confirm,
-        {controller.load()}, {controller.load(controller.state.nextCursor,controller.state.page+1,useApplied=true)})
+        {controller.load()}, {controller.load(controller.state.nextCursor,controller.state.page+1)},openClosed)
 }
 
 @Composable internal fun NativeSessionManagementContent(
     state:SessionManagementState,connected:Boolean,knownProjects:List<String>,back:()->Unit,refresh:()->Unit,
-    filters:(ManagedSessionFilters,Boolean)->Unit,select:(String,Boolean)->Unit,selectPage:()->Unit,
-    preview:(String,List<String>)->Unit,dismiss:()->Unit,confirm:()->Unit,first:()->Unit,next:()->Unit
+    draft:(ManagedSessionFilters)->Unit,apply:()->Unit,category:(Boolean?,String?)->Unit,reset:()->Unit,
+    select:(String,Boolean)->Unit,selectPage:()->Unit,
+    preview:(String,List<String>)->Unit,dismiss:()->Unit,confirm:()->Unit,first:()->Unit,next:()->Unit,openClosed:(()->Unit)?=null
 ){
     val enabled=connected&&!state.loading&&!state.busy
+    // Tabs and row actions follow the result actually loaded, never an unapplied draft.
     val archived=state.applied.archived
     NativeManagementPage("会话管理","",back,modifier=Modifier.testTag("sessionManagement"),actions={
+        if(openClosed!=null)TextButton(onClick=openClosed,enabled=enabled){Text("恢复会话")}
         ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)
     }){
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("sessionManagementList"),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp)),verticalArrangement=Arrangement.spacedBy(12.dp)){
             item{
-                DashboardCard{
-                    DashboardTabs(listOf("current" to "当前会话","archived" to "已归档"),if(state.filters.archived)"archived" else "current",{filters(state.filters.copy(archived=it=="archived"),true)},enabled=enabled)
-                    DashboardTabs(listOf("interactive" to "主会话","subagent" to "子代理会话"),state.filters.source,{filters(state.filters.copy(source=it),true)},enabled=enabled)
-                    OutlinedTextField(state.filters.search,{filters(state.filters.copy(search=it.take(200)),false)},label={Text("搜索会话")},enabled=enabled,singleLine=true,modifier=Modifier.fillMaxWidth().testTag("sessionSearch"))
-                    OutlinedTextField(state.filters.cwd,{filters(state.filters.copy(cwd=it.take(2000)),false)},label={Text("项目目录（留空为全部）")},enabled=enabled,singleLine=true,modifier=Modifier.fillMaxWidth())
-                    val directories=(knownProjects+state.projects).distinct().filter{it.isNotBlank()}
-                    if(directories.isNotEmpty())SessionChoice("选择目录",state.filters.cwd,listOf("" to "全部项目")+directories.map{it to it},enabled){filters(state.filters.copy(cwd=it),false)}
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        Box(Modifier.weight(1f)){SessionChoice("未更新时间",state.filters.olderThanDays.toString(),listOf("0" to "不限","7" to "超过 7 天","30" to "超过 30 天","90" to "超过 90 天"),enabled){filters(state.filters.copy(olderThanDays=it.toInt()),false)}}
-                        Box(Modifier.weight(1f)){SessionChoice("日志大小",state.filters.minBytes.toString(),listOf("0" to "不限","1048576" to "至少 1 MB","10485760" to "至少 10 MB","52428800" to "至少 50 MB"),enabled){filters(state.filters.copy(minBytes=it.toLong()),false)}}
-                    }
-                    Row(verticalAlignment=Alignment.CenterVertically){Checkbox(state.filters.onlyIdle,{filters(state.filters.copy(onlyIdle=it),false)},enabled=enabled);Text("仅已结束",fontSize=14.sp)}
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        Button(onClick={filters(state.filters,true)},enabled=enabled){Text("应用筛选")}
-                        TextButton(onClick={filters(ManagedSessionFilters(archived=state.filters.archived,source=state.filters.source),true)},enabled=enabled){Text("重置筛选")}
+                NativeSettingsSection("筛选"){
+                    NativeSettingsGroup{
+                        Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                            DashboardTabs(listOf("current" to "当前会话","archived" to "已归档"),if(archived)"archived" else "current",
+                                {category(it=="archived",null)},enabled=enabled)
+                            DashboardTabs(listOf("interactive" to "主会话","subagent" to "子代理会话"),state.applied.source,
+                                {category(null,it)},enabled=enabled)
+                            OutlinedTextField(state.filters.search,{draft(state.filters.copy(search=it.take(200)))},
+                                label={Text("搜索会话")},enabled=enabled,singleLine=true,modifier=Modifier.fillMaxWidth().testTag("sessionSearch"))
+                            SessionMoreFilters(state,knownProjects,enabled,
+                                change={draft(it)},
+                                apply=apply,
+                                restore={draft(state.applied)},
+                                reset=reset)
+                        }
                     }
                 }
             }
@@ -172,35 +200,11 @@ private class SessionManagementController(
                     if(state.message.isNotBlank())Text(state.message,fontSize=13.sp,modifier=Modifier.testTag("sessionManagementResult"))
                 }
             }
-            if(state.threads.isNotEmpty())item{
-                DashboardCard{
-                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                        Text("已选 ${state.selected.size} / 30",Modifier.weight(1f),fontWeight=FontWeight.Medium)
-                        TextButton(onClick=selectPage,enabled=enabled){Text(if(state.selected.isEmpty())"选择本页" else "选择／取消本页")}
-                    }
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        Button(onClick={preview(if(archived)"restore" else "archive",state.selected.toList())},enabled=enabled&&state.selected.isNotEmpty()){Text(if(archived)"恢复所选" else "归档所选")}
-                        if(archived)OutlinedButton(onClick={preview("delete",state.selected.toList())},enabled=enabled&&state.selected.isNotEmpty()){Text("删除所选",color=MaterialTheme.colors.error)}
-                    }
-                }
+            if(state.threads.any{it.selectable})item{
+                ManagedSessionSelectionBar(state,enabled,archived,selectPage,preview)
             }
             items(state.threads,key={it.id}){thread->
-                DashboardCard(Modifier.testTag("managedSession:${thread.id}")){
-                    Row(verticalAlignment=Alignment.CenterVertically){
-                        Checkbox(thread.id in state.selected,{select(thread.id,it)},enabled=enabled&&thread.selectable)
-                        Column(Modifier.weight(1f)){
-                            Text(nativeDisplayThreadTitle(thread.title,thread.id),fontSize=15.sp,fontWeight=FontWeight.Medium)
-                            if(thread.isSubagent)Text(thread.agentRole.ifBlank{"子代理"},fontSize=12.sp,color=MaterialTheme.colors.primary)
-                        }
-                    }
-                    if(thread.cwd.isNotBlank())Text(nativeDisplayPath(thread.cwd),fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                    Text("${sessionDate(thread.updatedAt)} · ${sessionSize(thread.logBytes)}",fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                    Text(when{thread.activity=="inProgress"||thread.status=="inProgress"->"运行中";thread.activity=="unknown"||thread.status=="unknown"->if(archived)"已归档 · 状态待确认" else "状态待确认";archived->"已归档";else->"已结束"},fontSize=12.sp)
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        TextButton(onClick={preview(if(archived)"restore" else "archive",listOf(thread.id))},enabled=enabled&&thread.selectable){Text(if(archived)"恢复" else "归档")}
-                        if(archived)TextButton(onClick={preview("delete",listOf(thread.id))},enabled=enabled&&thread.selectable){Text("预览删除",color=MaterialTheme.colors.error)}
-                    }
-                }
+                ManagedSessionRow(thread,thread.id in state.selected,enabled,archived,{select(thread.id,it)},{preview(if(archived)"restore" else "archive",listOf(thread.id))},{preview("delete",listOf(thread.id))})
             }
             if(state.loaded&&state.threads.isEmpty()&&!state.loading)item{Text("没有匹配的会话",Modifier.padding(16.dp),fontSize=14.sp)}
             item{
@@ -215,6 +219,146 @@ private class SessionManagementController(
         }
     }
     state.confirmation?.let{value->ManagedSessionConfirmationDialog(value,state.busy,state.error,dismiss,confirm)}
+}
+
+/** Category and search stay visible; the storage, age and status filters open only when needed. */
+@Composable private fun SessionMoreFilters(state:SessionManagementState,knownProjects:List<String>,enabled:Boolean,change:(ManagedSessionFilters)->Unit,apply:()->Unit,restore:()->Unit,reset:()->Unit){
+    val applied=state.applied
+    var expanded by rememberSaveable{ mutableStateOf(false) }
+    val extra=remember(applied){sessionExtraFilterLabels(applied)}
+    // Tabs read the applied set; only the deferred fields (search, path, age, size, idle) stay draft until applied.
+    val dirty=state.filters.copy(archived=applied.archived,source=applied.source)!=applied
+    val summary=extra.joinToString(" · ").ifBlank{"全部项目 · 不限时间 · 不限大小 · 含运行中"}
+    Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
+        Row(Modifier.fillMaxWidth().nativeSettingsRowClick(enabled=enabled,role=Role.Button){expanded=!expanded}.heightIn(min=48.dp).padding(vertical=4.dp),verticalAlignment=Alignment.CenterVertically){
+            Icon(painterResource(R.drawable.ic_lucide_sliders_horizontal),null,Modifier.size(16.dp),tint=NativeMuted)
+            Column(Modifier.weight(1f).padding(start=10.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){
+                Text(if(extra.isEmpty())"更多筛选" else "更多筛选 · ${extra.size} 项",fontSize=13.sp,fontWeight=FontWeight.Medium)
+                Text(summary,fontSize=12.sp,lineHeight=16.sp,color=NativeMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
+            }
+            if(dirty)Text("未应用",fontSize=11.sp,color=MaterialTheme.colors.primary,modifier=Modifier.padding(end=6.dp))
+            Icon(painterResource(if(expanded)R.drawable.ic_lucide_chevron_up else R.drawable.ic_lucide_chevron_down),if(expanded)"收起更多筛选" else "展开更多筛选",Modifier.size(16.dp),tint=NativeMuted.copy(alpha=.7f))
+        }
+        if(dirty&&!expanded)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End){
+            TextButton(onClick=restore,enabled=enabled){Text("还原")}
+            Button(onClick=apply,enabled=enabled){Text("应用")}
+        }
+        if(expanded){
+            val directories=remember(knownProjects,state.projects,state.filters.cwd){
+                (knownProjects+state.projects+listOfNotNull(state.filters.cwd.takeIf{it.isNotBlank()})).distinct().filter{it.isNotBlank()}
+            }
+            // One path control at a time: pick a known project, or switch to typing a path.
+            var manual by rememberSaveable(directories.isEmpty()){ mutableStateOf(directories.isEmpty()) }
+            if(directories.isEmpty()||manual){
+                OutlinedTextField(state.filters.cwd,{change(state.filters.copy(cwd=it.take(2000)))},label={Text("项目目录（留空为全部）")},enabled=enabled,singleLine=true,modifier=Modifier.fillMaxWidth())
+                if(directories.isNotEmpty()&&enabled)TextButton(onClick={manual=false}){Text("从已知项目选择")}
+            }else{
+                SessionChoice("项目目录",state.filters.cwd,listOf("" to "全部项目")+directories.map{it to nativeDisplayPath(it)}+listOf(sessionManualPath to "输入其他路径…"),enabled){picked->
+                    if(picked==sessionManualPath)manual=true else change(state.filters.copy(cwd=picked))
+                }
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                Box(Modifier.weight(1f)){SessionChoice("未更新时间",state.filters.olderThanDays.toString(),sessionAgeChoices,enabled){change(state.filters.copy(olderThanDays=it.toInt()))}}
+                Box(Modifier.weight(1f)){SessionChoice("日志大小",state.filters.minBytes.toString(),sessionSizeChoices,enabled){change(state.filters.copy(minBytes=it.toLong()))}}
+            }
+            Row(verticalAlignment=Alignment.CenterVertically){
+                Checkbox(state.filters.onlyIdle,{change(state.filters.copy(onlyIdle=it))},enabled=enabled)
+                Text("仅已结束",Modifier.weight(1f),fontSize=14.sp)
+            }
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                Button(onClick=apply,enabled=enabled){Text("应用筛选")}
+                if(dirty)TextButton(onClick=restore,enabled=enabled){Text("还原")}
+                TextButton(onClick=reset,enabled=enabled){Text("重置筛选")}
+            }
+        }
+    }
+}
+
+private val sessionAgeChoices=listOf("0" to "不限","7" to "超过 7 天","30" to "超过 30 天","90" to "超过 90 天")
+private val sessionSizeChoices=listOf("0" to "不限","1048576" to "至少 1 MB","10485760" to "至少 10 MB","52428800" to "至少 50 MB")
+// Sentinel for the "type a path instead" entry; never equals a real cwd.
+private const val sessionManualPath="\u0000manual"
+
+/** Describe the applied advanced filters without repeating the category tabs or the search box. */
+private fun sessionExtraFilterLabels(filters:ManagedSessionFilters):List<String>{
+    val labels=mutableListOf<String>()
+    if(filters.cwd.isNotBlank())labels+="项目：${nativeDisplayPath(filters.cwd)}"
+    if(filters.olderThanDays>0)labels+="未更新 "+(sessionAgeChoices.firstOrNull{it.first==filters.olderThanDays.toString()}?.second?.removePrefix("超过 ") ?: "${filters.olderThanDays} 天以上")
+    if(filters.minBytes>0)labels+="日志 "+(sessionSizeChoices.firstOrNull{it.first==filters.minBytes.toString()}?.second?.removePrefix("至少 ") ?: "≥ ${sessionSize(filters.minBytes)}")
+    if(filters.onlyIdle)labels+="仅已结束"
+    return labels
+}
+
+/** Mirrors the controller's page selection: the first 30 selectable rows toggle as one group. */
+@Composable private fun ManagedSessionSelectionBar(state:SessionManagementState,enabled:Boolean,archived:Boolean,selectPage:()->Unit,preview:(String,List<String>)->Unit){
+    val eligible=state.threads.filter{it.selectable}.map{it.id}.take(30)
+    val pageSelectable=state.threads.count{it.selectable}
+    val allOnPage=eligible.count{it in state.selected}==eligible.size
+    val selected=state.selected.isNotEmpty()
+    NativeSettingsGroup{
+        Column(Modifier.padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text(
+                    when{
+                        !selected&&pageSelectable>eligible.size->"本页 $pageSelectable 条可选 · 单次最多 ${eligible.size}"
+                        !selected->"本页 $pageSelectable 条可管理"
+                        pageSelectable>eligible.size->"已选 ${state.selected.size} / ${eligible.size} 条 · 本页 $pageSelectable 条可选"
+                        else->"已选 ${state.selected.size} / ${eligible.size} 条"
+                    },
+                    Modifier.weight(1f),fontSize=14.sp,lineHeight=20.sp,fontWeight=FontWeight.Medium,maxLines=2,
+                )
+                TextButton(onClick=selectPage,enabled=enabled){Text(
+                    when{
+                        allOnPage->"取消本页"
+                        pageSelectable>eligible.size->"选择前 ${eligible.size} 条"
+                        else->"选择本页"
+                    }
+                )}
+            }
+            if(selected)Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                Button(onClick={preview(if(archived)"restore" else "archive",state.selected.toList())},enabled=enabled){Text(if(archived)"恢复所选" else "归档所选")}
+                if(archived)OutlinedButton(onClick={preview("delete",state.selected.toList())},enabled=enabled){Text("删除所选",color=MaterialTheme.colors.error)}
+            }
+        }
+    }
+}
+
+@Composable private fun ManagedSessionRow(
+    thread:ManagedSession,selected:Boolean,enabled:Boolean,archived:Boolean,
+    onSelect:(Boolean)->Unit,onPrimary:()->Unit,onDelete:()->Unit,
+){
+    DashboardCard(Modifier.testTag("managedSession:${thread.id}")){
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Checkbox(selected,onSelect,enabled=enabled&&thread.selectable)
+            Column(Modifier.weight(1f).padding(start=4.dp),verticalArrangement=Arrangement.spacedBy(3.dp)){
+                Text(nativeDisplayThreadTitle(thread.title,thread.id),fontSize=15.sp,lineHeight=20.sp,fontWeight=FontWeight.Medium,maxLines=2,overflow=TextOverflow.Ellipsis)
+                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                    Text(sessionStatusLabel(thread,archived),fontSize=12.sp,color=sessionStatusColor(thread))
+                    if(thread.isSubagent)Text(thread.agentRole.ifBlank{"子代理"},fontSize=12.sp,color=MaterialTheme.colors.primary,maxLines=1,overflow=TextOverflow.Ellipsis)
+                }
+            }
+        }
+        if(thread.cwd.isNotBlank())Text(nativeDisplayPath(thread.cwd),fontSize=12.sp,lineHeight=16.sp,color=NativeMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+        Text("${sessionDate(thread.updatedAt)} · ${sessionSize(thread.logBytes)}",fontSize=12.sp,lineHeight=16.sp,color=NativeMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+        if(thread.reason.isNotBlank())Text(thread.reason,fontSize=12.sp,color=MaterialTheme.colors.error)
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+            TextButton(onClick=onPrimary,enabled=enabled&&thread.selectable){Text(if(archived)"恢复" else "归档")}
+            if(archived)TextButton(onClick=onDelete,enabled=enabled&&thread.selectable){Text("预览删除",color=MaterialTheme.colors.error)}
+        }
+    }
+}
+
+private fun sessionStatusLabel(thread:ManagedSession,archived:Boolean):String=when{
+    thread.activity=="inProgress"||thread.status=="inProgress"->"运行中"
+    thread.activity=="unknown"||thread.status=="unknown"->if(archived)"已归档 · 状态待确认" else "状态待确认"
+    archived->"已归档"
+    else->"已结束"
+}
+/** Running sessions are live, not failures; only an unconfirmable or undeletable state gets the warning tint. */
+@Composable private fun sessionStatusColor(thread:ManagedSession):Color=when{
+    thread.activity=="inProgress"||thread.status=="inProgress"->MaterialTheme.colors.primary
+    !thread.selectable->MaterialTheme.colors.error.copy(alpha=.85f)
+    else->NativeMuted
 }
 
 @Composable private fun ManagedSessionConfirmationDialog(value:ManagedSessionConfirmation,busy:Boolean,error:String,dismiss:()->Unit,confirm:()->Unit){

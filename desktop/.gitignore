@@ -1,2 +1,8 @@
 node_modules/
 dist/
+/chat/bundle.js
+/chat/bundle.css
+/chat/chat.css
+/dsh-app/plugins-lib/
+/dsh-app/gateway-transport.js
+/dsh-app/.prepare-*/

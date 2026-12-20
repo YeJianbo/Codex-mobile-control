@@ -9,7 +9,9 @@ import {zcodeNativeSessions,watchZcodeSessions} from '../dist/services/zcodeNati
 const iso=at=>new Date(at).toISOString();
 const session=(status,completedAt,revision)=>({sessionId:'s1',completedAt,revision:String(revision),model:'',
   thread:{id:'zcode-s1',projectPath:'/p',title:'t',status,createdAt:iso(0),updatedAt:iso(completedAt||revision)}});
-const fakeStore=completion=>({threads:[],readAgentMeta:()=>({}),writeAgentMeta:()=>{},upsertThread:async()=>({}),isThreadHidden:()=>false,threadCompletion:()=>completion});
+const fakeStore=completion=>({threads:[],readAgentMeta:()=>({}),writeAgentMeta:()=>{},mergeAgentSessionMetaBatch:async()=>[],upsertThread:async()=>({}),isThreadHidden:()=>false,
+  threadReadStates:async ids=>({completions:new Map(ids.map(id=>[id,{completedAt:completion,unreadSeen:false}])),manual:new Map(),readThrough:new Map()}),
+  recordNativeCompletion:async(_id,at)=>{const advanced=at>completion;if(advanced)completion=at;return advanced;}});
 
 test('a turn that ends after a quiet-stretch misread still marks unread',async t=>{
   const original=zcodeNativeSessions.list.bind(zcodeNativeSessions);
@@ -36,11 +38,25 @@ test('a completion recorded while the watcher was down is published on restart',
   t.after(()=>{zcodeNativeSessions.list=original;});
   const events=[];
   zcodeNativeSessions.list=async()=>[session('completed',9000,1)];
-  const close=await watchZcodeSessions(fakeStore(4000),{publish:event=>events.push(event)},()=>false);
+  const store=fakeStore(4000),hub={publish:event=>events.push(event)};
+  const saved=session('completed',4000,0).thread;
+  store.threads.push(saved);
+  store.upsertThread=async next=>Object.assign(saved,next);
+  const close=await watchZcodeSessions(store,hub,()=>false);
   t.after(()=>close());
   await new Promise(resolve=>setTimeout(resolve,1400));
   assert.deepEqual(events.filter(event=>event.type==='turn.completed').map(event=>event.createdAt),[iso(9000)]);
   await new Promise(resolve=>setTimeout(resolve,1200));
-  // No duplicates on later scans of the same end marker.
+  // No duplicates on later scans or when a fresh watcher sees the same end marker.
+  await close();
+  // A pre-upgrade mirror already saw this turn, but only persisted the
+  // earlier mobile completion. Restart must not mark the old turn unread.
+  const legacy=fakeStore(4000);
+  legacy.threads.push({...saved});
+  const closeLegacy=await watchZcodeSessions(legacy,hub,()=>false);
+  await closeLegacy();
+  assert.equal((await legacy.threadReadStates(['zcode-s1'])).completions.get('zcode-s1')?.completedAt,4000);
+  const closeAgain=await watchZcodeSessions(store,hub,()=>false);
+  t.after(()=>closeAgain());
   assert.equal(events.filter(event=>event.type==='turn.completed').length,1);
 });

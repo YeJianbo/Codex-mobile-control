@@ -6,7 +6,7 @@ import path from 'node:path';
 import {FollowupQueue} from '../src/services/followupQueue.ts';
 import {UsageReader} from '../src/services/usage.ts';
 
-const store=()=>({readFollowups:()=>[],writeFollowup:()=>{},writeFollowupOrder:()=>{}});
+const store=()=>{const saved=new Map();return {readFollowups:()=>[...saved.values()].map(e=>({...e})),readActiveFollowups:()=>[...saved.values()].filter(e=>e.status!=='sent').map(e=>({...e})),readFollowup:id=>saved.has(id)?{...saved.get(id)}:undefined,writeFollowup:(id,v,onlyIfAbsent)=>{if(onlyIfAbsent&&saved.has(id))return{...saved.get(id)};saved.set(id,{...v});},removeFollowup:id=>saved.delete(id),writeFollowupOrder:()=>{}}};
 const entry=(id)=>({id,threadId:id,text:id,images:[],files:[]});
 const bounded=async promise=>{
   let timer;
@@ -17,10 +17,10 @@ const bounded=async promise=>{
 test('a pending status lookup blocks neither another queue nor an explicit steer',async()=>{
   let resolveStatus,resolveSent;const sent=[],steered=[];
   const slow=new Promise(resolve=>{resolveStatus=resolve;}),otherSent=new Promise(resolve=>{resolveSent=resolve;});
-  const queue=new FollowupQueue(store(),{canSteer:()=>true,steer:async id=>{steered.push(id);}},id=>id==='slow'?slow:Promise.resolve('completed'),async e=>{sent.push(e.id);resolveSent();});
+  const queue=await FollowupQueue.open(store(),{canSteer:()=>true,steer:async id=>{steered.push(id);}},id=>id==='slow'?slow:Promise.resolve('completed'),async e=>{sent.push(e.id);resolveSent();});
   let tick;
   try{
-    queue.add(entry('slow'));queue.add(entry('other'));tick=queue.tick();
+    await queue.add(entry('slow'));await queue.add(entry('other'));tick=queue.tick();
     await bounded(otherSent);assert.deepEqual(sent,['other']);
     await queue.steer('slow','slow','turn');assert.deepEqual(steered,['slow']);
     resolveStatus('completed');await tick;assert.deepEqual(sent,['other']);
@@ -29,9 +29,9 @@ test('a pending status lookup blocks neither another queue nor an explicit steer
 
 test('an uncertain steer result stays retained and is never automatically submitted as a new turn',async()=>{
   let sends=0;
-  const queue=new FollowupQueue(store(),{canSteer:()=>true,steer:async()=>{throw Error('Codex app-server 请求超时：turn/steer');}},async()=>'completed',async()=>{sends++;});
+  const queue=await FollowupQueue.open(store(),{canSteer:()=>true,steer:async()=>{throw Error('Codex app-server 请求超时：turn/steer');}},async()=>'completed',async()=>{sends++;});
   try{
-    queue.add(entry('uncertain'));await assert.rejects(queue.steer('uncertain','uncertain','turn'),/超时/);
+    await queue.add(entry('uncertain'));await assert.rejects(queue.steer('uncertain','uncertain','turn'),/超时/);
     assert.equal(queue.list('uncertain')[0].status,'failed');await queue.tick();assert.equal(sends,0);
   }finally{queue.close();}
 });

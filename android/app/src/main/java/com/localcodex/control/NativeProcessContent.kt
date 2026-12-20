@@ -171,13 +171,14 @@ internal fun NativeProcessContent(detail: NativePreparedActivityDetail, threadId
     val clipboard = LocalClipboardManager.current
 
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
+        // A thought row carries its own 6dp gutter and its own disclosure, so the
+        // process body must not indent it one step deeper than the tool rows.
+        Modifier.fillMaxWidth().padding(if (entry.type == "reasoning.summary") PaddingValues(vertical = 6.dp) else PaddingValues(horizontal = 6.dp, vertical = 6.dp)),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         when {
-            entry.type == "reasoning.summary" || entry.type == "context.compaction" -> {
-                NativeMarkdown(detail.text)
-            }
+            entry.type == "reasoning.summary" -> NativeReasoningBody(detail.text)
+            entry.type == "context.compaction" -> NativeMarkdown(detail.text)
             parsed.variant == NativeToolVariant.PLAN && view != null && view.steps.isNotEmpty() -> {
                 view.steps.forEach { step ->
                     Row(Modifier.fillMaxWidth()) {
@@ -390,7 +391,22 @@ private fun ProcessSubagentSection(
     vm: NativeViewModel?,
     onCopy: (String) -> Unit,
 ) {
+    LaunchedEffect(vm, subagent.childThreadId, vm?.uiForeground, vm?.state?.connected) {
+        if (vm != null && vm.uiForeground && vm.state.connected && subagent.childThreadId.isNotBlank())
+            vm.watchHuddleWork(subagent.childThreadId)
+    }
     Column(Modifier.fillMaxWidth().testTag("activitySubagentDetail"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        vm?.huddleMemberFor(subagent.childThreadId)?.let { huddle ->
+            if (huddle.name.isNotBlank()) ProcessMetadata("名称", huddle.name)
+            if (huddle.charter.isNotBlank()) ProcessMetadata("职责", huddle.charter)
+            huddle.externalMail.forEach { ProcessMetadata("往来", it) }
+            huddle.currentWork?.let { ProcessMetadata("当前工作", it) }
+            if (huddle.activityLabel.isNotBlank() && huddle.activityLabel != huddle.currentWork)
+                ProcessMetadata("最近动作", huddle.activityLabel)
+            if (huddle.files.isNotEmpty()) ProcessMetadata("涉及文件", huddle.files.joinToString("、"))
+            if (huddle.initiatorLabel.isNotBlank()) ProcessMetadata("发起人", huddle.initiatorLabel)
+            if (huddle.status.isNotBlank() && subagent.statusLabel.isBlank()) ProcessMetadata("实时状态", nativeHuddleStatusLabel(huddle.status))
+        }
         if (subagent.role.isNotBlank()) ProcessMetadata("角色", subagent.role)
         if (subagent.taskSummary.isNotBlank()) ProcessOutput("任务", subagent.taskSummary)
         val modelAndEffort = listOf(subagent.model, subagent.effort).filter { it.isNotBlank() }.joinToString(" · ")

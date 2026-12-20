@@ -6,6 +6,7 @@ import type {CodexAppServerClient} from '../codex/appServerClient.js';
 import {desktopThreadSettings} from './desktopSidebar.js';
 import {modelAgent,type Agent} from './agentProtocol.js';
 import {catalogReadBudget} from './catalogReadBudget.js';
+import {rustRead} from './rustRead.js';
 
 export type PickerModel = {model:string; displayName:string; harness?:Agent; modelProvider?:string; providerId?:string; providerName?:string; shortName?:string; supportedReasoningEfforts:{reasoningEffort:string}[]; defaultReasoningEffort?:string; contextWindow?:number; maxOutputTokens?:number; inputModalities?:string[]};
 type ModelCatalog={models:PickerModel[];source:string};
@@ -49,9 +50,9 @@ async function loadModelCatalog(codex: ModelRpc): Promise<ModelCatalog> {
   catch(error) { if((error as NodeJS.ErrnoException).code!=='ENOENT') throw error; }
   if(typeof config.model_catalog_json==='string') {
     const catalogPath=path.resolve(path.dirname(userCodexConfigPath()),config.model_catalog_json);
-    const catalog=JSON.parse(await fs.readFile(catalogPath,'utf8'));
-    if(!Array.isArray(catalog.models)) throw new Error('桌面模型目录格式无效');
-    return appendConsoleRelays({source:'desktop-catalog',models:catalog.models.filter((m:any)=>m.visibility==='list').map((m:any)=>({
+    const models=await rustRead<any[]>('catalog',{file:catalogPath});
+    if(!Array.isArray(models)) throw new Error('桌面模型目录格式无效');
+    return appendConsoleRelays({source:'desktop-catalog',models:models.map((m:any)=>({
       model:m.slug,displayName:m.display_name || m.slug,
       supportedReasoningEfforts:(m.supported_reasoning_levels || []).map((e:any)=>({reasoningEffort:e.effort})),
       defaultReasoningEffort:m.default_reasoning_level,
@@ -81,13 +82,11 @@ async function appendConsoleRelays(catalog:ModelCatalog,config:Record<string,unk
     try{const url=new URL(value.base_url||'');return ['http:','https:'].includes(url.protocol)&&['127.0.0.1','localhost','[::1]'].includes(url.hostname)&&url.pathname.replace(/\/$/,'')==='/relay/v1'&&!url.username&&!url.password&&!url.search&&!url.hash;}catch{return false;}
   })?.[0];
   if(!provider)return catalog;
-  let relay:any;
-  try{relay=JSON.parse(await fs.readFile(path.join(consoleDirectory(),'relay-model-catalog.json'),'utf8'));}
-  catch{return catalog;}
-  if(!Array.isArray(relay.models))return catalog;
+  const relay=await rustRead<any[]>('catalog',{file:path.join(consoleDirectory(),'relay-model-catalog.json')});
+  if(!Array.isArray(relay))return catalog;
   const models=new Map(catalog.models.map(model=>[model.model,model]));
-  for(const entry of relay.models){
-    if(entry.visibility!=='list'||typeof entry.slug!=='string'||!entry.slug.includes('::'))continue;
+  for(const entry of relay){
+    if(typeof entry.slug!=='string'||!entry.slug.includes('::'))continue;
     models.set(entry.slug,{model:entry.slug,displayName:entry.display_name||entry.slug,modelProvider:provider,
       ...catalogCapabilities(entry),
       supportedReasoningEfforts:(entry.supported_reasoning_levels||[]).map((level:any)=>({reasoningEffort:level.effort})),defaultReasoningEffort:entry.default_reasoning_level});
@@ -106,7 +105,7 @@ export async function consoleModelOverrides(codex:ModelRpc,model?:string):Promis
 }
 
 export async function consoleResumeOverrides(codex:ModelRpc,threadId:string):Promise<{model?:string;modelProvider?:string;config?:ConsoleModelConfig}>{
-  const model=desktopThreadSettings(threadId)?.model;
+  const model=(await desktopThreadSettings(threadId))?.model;
   const route=await consoleModelOverrides(codex,model);
   return route.modelProvider?{...route,model}:{};
 }

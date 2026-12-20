@@ -3,6 +3,13 @@ package com.localcodex.control
 data class NativeDocumentPart(val kind:String,val text:String,val language:String="")
 private val documentFence=Regex("^(`{3,}|~{3,})(.*)$")
 private val documentTableSeparator=Regex("^[| :\\-]+$")
+private fun isClosingFence(line:String,markerChar:Char,markerLength:Int):Boolean{
+    var count=0
+    while(count<line.length&&line[count]==markerChar)count++
+    if(count<markerLength)return false
+    for(idx in count until line.length){if(!line[idx].isWhitespace())return false}
+    return true
+}
 
 /** Keep fenced code literal; wide blocks scroll independently from the conversation. */
 fun nativeDocumentParts(text:String):List<NativeDocumentPart>{
@@ -15,9 +22,9 @@ fun nativeDocumentParts(text:String):List<NativeDocumentPart>{
         val line=lines[i].trim()
         val fence=documentFence.matchEntire(line)
         if(fence!=null){
-            flush();val marker=fence.groupValues[1];val content=mutableListOf<String>();i++
-            val closingFence=Regex("^${Regex.escape(marker.first().toString())}{${marker.length},}\\s*$")
-            while(i<lines.size&&!closingFence.matches(lines[i].trim())){content.add(lines[i]);i++}
+            flush();val marker=fence.groupValues[1];val markerChar=marker.first();val markerLength=marker.length
+            val content=mutableListOf<String>();i++
+            while(i<lines.size&&!isClosingFence(lines[i].trim(),markerChar,markerLength)){content.add(lines[i]);i++}
             if(i<lines.size)i++
             result.add(NativeDocumentPart("code",content.joinToString("\n"),fence.groupValues[2].trim()));continue
         }

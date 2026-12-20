@@ -3,10 +3,12 @@ package com.localcodex.control
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -28,7 +30,8 @@ internal val LocalManagementPageActive=compositionLocalOf{true}
 /** Management destinations share the Activity window, so native dialog margins cannot resize the page. */
 @Composable internal fun NativeManagementPage(
     title:String,subtitle:String,onBack:()->Unit,modifier:Modifier=Modifier,
-    actions:@Composable RowScope.()->Unit={},pinnedContent:@Composable ColumnScope.()->Unit={},content:@Composable ColumnScope.()->Unit
+    actions:@Composable RowScope.()->Unit={},pinnedContent:@Composable ColumnScope.()->Unit={},
+    stackedHeader:Boolean=false,content:@Composable ColumnScope.()->Unit
 ){
     BackHandler(enabled=LocalManagementPageActive.current,onBack=onBack)
     val focus=LocalFocusManager.current
@@ -57,7 +60,28 @@ internal val LocalManagementPageActive=compositionLocalOf{true}
         val roomy=maxWidth>=600.dp
         Surface(modifier.padding(horizontal=if(roomy)24.dp else 0.dp).widthIn(max=960.dp).fillMaxWidth().fillMaxHeight(),
             color=if(liquid)Color.Transparent else MaterialTheme.colors.background,shape=if(roomy)Radius.Panel else RectangleShape){
-            NativeReaderLayout(header={
+            if(stackedHeader){
+                // The whole header takes measured height in normal flow: scrolling
+                // starts below the slab, so rows can never show through it. The
+                // content layer gets no top inset, avoiding a second offset.
+                val floatingChrome=LocalNativeGlassMode.current.floatingChrome
+                Column(Modifier.fillMaxSize()){
+                    CompositionLocalProvider(LocalNativeFloatingChrome provides floatingChrome){
+                        NativeGlassSurface(Modifier.fillMaxWidth(),
+                            shape=if(roomy)Radius.Panel.copy(bottomStart=CornerSize(0.dp),bottomEnd=CornerSize(0.dp)) else RectangleShape,
+                            color=MaterialTheme.colors.surface,kind=NativeGlassKind.MENU){
+                            Column(Modifier.fillMaxWidth()){
+                                NativeReaderToolbar(title,"返回",onBack,Modifier.testTag("managementToolbar"),
+                                    subtitle=if(roomy)subtitle else "",actions=actions)
+                                pinnedContent()
+                            }
+                        }
+                    }
+                    CompositionLocalProvider(LocalNativeManagementTopInset provides 0.dp){
+                        Column(Modifier.weight(1f).fillMaxWidth().clipToBounds().nativeSettingsEdgeFade(),content=content)
+                    }
+                }
+            }else NativeReaderLayout(header={
                 Column{
                     NativeReaderToolbar(title,"返回",onBack,Modifier.testTag("managementToolbar"),
                         subtitle=if(roomy)subtitle else "",actions=actions)

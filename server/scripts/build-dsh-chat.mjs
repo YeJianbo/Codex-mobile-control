@@ -17,7 +17,7 @@ const js=await transform(await fs.readFile(new URL('chat-model.ts',source),'utf8
 const zcode=new URL('../vendor/zcode/',import.meta.url);
 const process=await build({entryPoints:[fileURLToPath(new URL('process-model.ts',zcode))],bundle:true,write:false,format:'esm',target:'es2022',treeShaking:true});
 const zcodeNotice='/*\n'+await fs.readFile(new URL('NOTICE',zcode),'utf8')+'\n'+await fs.readFile(new URL('LICENSE',zcode),'utf8')+'\n*/\n';
-await replaceSection('console-core.js','MODEL',js.code+'\n'+zcodeNotice+process.outputFiles[0].text);
+await replaceSection('console-dsh-model.js','MODEL',js.code+'\n'+zcodeNotice+process.outputFiles[0].text);
 const names={'ToolRow':'tool','ChatGroupSeat':'process','ReasoningRow':'think','DisclosureRow':'disclosure','TerminalBlock':'terminal'};
 let styles='';
 for(const [name,prefix] of Object.entries(names)){
@@ -25,5 +25,5 @@ for(const [name,prefix] of Object.entries(names)){
  styles+='\n/* '+name+'.module.css; CSS-module names scoped for the gateway DOM. */\n'+css.replace(/\.([A-Za-z_][\w-]*)/g,(_match,name)=>'.dsh-'+prefix+'-'+name).replace(/:global\(([^)]+)\)/g,'$1');
 }
 styles+='\n'+await fs.readFile(new URL('gateway.css',source),'utf8');
-await replaceSection('console.css','STYLES',styles);
+await replaceSection('console-dsh-process.css','STYLES',styles);
 console.log('DSH chat models and component styles built from '+revision.slice(0,12));

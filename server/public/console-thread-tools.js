@@ -17,9 +17,9 @@ export function reconcileSideSnapshot(history,live){
 // while only an explicit end closes the ephemeral backend thread.
 export function createThreadTools({api,getState,openThread,refreshThreads,markdownNode,el,button,iconNode,diffCode,copy,openOutputFile}){
   const path=id=>`/api/threads/${encodeURIComponent(id)}`;
-  let side=null,sideDialog=null,socket=null,reconnect=null,paintTimer=null,pendingTimer=null;
+  let side=null,sideDialog=null,socket=null,reconnect=null,paintTimer=null,pendingTimer=null,connectSeq=0;
   const current=owner=>side===owner&&getState().generation===owner.generation;
-  function disconnect(){clearTimeout(reconnect);clearTimeout(pendingTimer);const old=socket;socket=null;old?.close();}
+  function disconnect(){connectSeq++;clearTimeout(reconnect);clearTimeout(pendingTimer);const old=socket;socket=null;old?.close();}
   function shell(title,cls='',modal=true){
     const dialog=el('dialog','modal thread-tool-dialog '+cls),head=el('div','modal-heading');
     dialog.setAttribute('aria-label',title);head.append(el('h2',null,title),button('关闭',()=>dialog.close()));dialog.append(head);
@@ -107,6 +107,13 @@ export function createThreadTools({api,getState,openThread,refreshThreads,markdo
           await api('/api/approvals/'+encodeURIComponent(block.approvalId)+'/resolve',{method:'POST',body:{decision}});resolveApproval(owner,block.approvalId);
         },'button secondary compact'));
       }
+    }else if(block.type==='user.message'){
+      const token=getState().token||'',gallery=el('div','image-gallery');
+      for(const image of block.images||[]){const tile=el('img','inline-output-image');tile.alt=image.name||'';tile.loading='lazy';tile.decoding='async';tile.src=`/api/uploads/images/${encodeURIComponent(image.id)}?token=${encodeURIComponent(token)}`;gallery.append(tile);}
+      for(const file of block.attachments||[]){if(!file.url?.startsWith('/api/'))continue;const tile=el('img','inline-output-image');tile.alt=file.name||'';tile.loading='lazy';tile.decoding='async';tile.src=file.url+(file.url.includes('?')?'&':'?')+`token=${encodeURIComponent(token)}`;gallery.append(tile);}
+      if(gallery.childNodes.length)node.append(gallery);
+      if(block.files?.length)node.append(el('div','side-user-files',block.files.map(file=>file.name).join('、')));
+      node.append(markdownNode(block.text||''));
     }else node.append(markdownNode(block.text||block.detail||block.title||''));
     restore(node);return node;
   }
@@ -141,12 +148,29 @@ export function createThreadTools({api,getState,openThread,refreshThreads,markdo
     owner.running=lifecycle?lifecycle.type==='turn.started':history.status==='running';
     paint(owner);await checkSubmission(owner);
   }
-  function connectSide(owner){
+  async function connectSide(owner){
     disconnect();if(!current(owner)||!sideDialog?.open||document.hidden)return;
+    const seq=++connectSeq,state=getState();
+    let wsTicket='';
+    if(state.capabilities?.includes('ws-ticket-auth')){
+      update(owner);
+      try{
+        const issued=await api('/api/auth/ws-ticket',{method:'POST',body:{}});
+        if(seq!==connectSeq||!current(owner)||!sideDialog?.open||document.hidden)return;
+        wsTicket=issued?.ticket||'';
+      }catch(error){
+        if(seq!==connectSeq||!current(owner))return;
+        report(owner.error,error);update(owner);
+        if(error?.status!==401&&error?.status!==403&&sideDialog?.open&&!document.hidden)reconnect=setTimeout(()=>void connectSide(owner),1500);
+        return;
+      }
+    }
     const url=new URL('/ws',location.href);url.protocol=url.protocol==='https:'?'wss:':'ws:';
-    url.searchParams.set('token',getState().token);url.searchParams.set('device','Web 侧聊');url.searchParams.set('streamThread',owner.id);
+    if(wsTicket)url.searchParams.set('ticket',wsTicket);
+    else if(state.token)url.searchParams.set('token',state.token);
+    url.searchParams.set('device','Web 侧聊');url.searchParams.set('streamThread',owner.id);
     const reader=new WebSocket(url);socket=reader;update(owner);
-    reader.onopen=()=>{if(socket!==reader||!current(owner))return;update(owner);snapshot(owner).catch(error=>{if(current(owner))report(owner.error,error);});};
+    reader.onopen=()=>{if(socket!==reader||!current(owner))return;report(owner.error,'');update(owner);snapshot(owner).catch(error=>{if(current(owner))report(owner.error,error);});};
     reader.onmessage=message=>{
       if(socket!==reader||!current(owner))return;
       let event;try{event=JSON.parse(message.data);}catch{return;}
@@ -157,7 +181,12 @@ export function createThreadTools({api,getState,openThread,refreshThreads,markdo
       owner.events=mergeEvents(owner.events,[event]);schedulePaint(owner);
     };
     reader.onerror=()=>reader.close();
-    reader.onclose=()=>{if(socket!==reader)return;socket=null;update(owner);if(current(owner)&&sideDialog?.open&&!document.hidden)reconnect=setTimeout(()=>connectSide(owner),1500);};
+    reader.onclose=event=>{
+      if(socket!==reader)return;socket=null;
+      if(event.code===1008){report(owner.error,'访问凭据已失效，请重新连接。');update(owner);return;}
+      update(owner);
+      if(current(owner)&&sideDialog?.open&&!document.hidden)reconnect=setTimeout(()=>void connectSide(owner),1500);
+    };
   }
   async function showSide(){
     if(sideDialog?.open){sideDialog.focus();return;}

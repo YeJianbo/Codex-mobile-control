@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -49,50 +50,110 @@ internal fun parseNativeAgentHealth(row:JSONObject):NativeAgentHealth{
 }
 
 @Composable internal fun NativeAgentManagementContent(state:NativeAgentHealthState,connected:Boolean,back:()->Unit,onRefresh:()->Unit,onCheckUpdates:()->Unit,restart:NativeBackendRestart=NativeBackendRestart(),canRestart:Boolean=false,onRestart:()->Unit={},canManagePublic:Boolean=false,onPublicAccess:(String,Boolean)->Unit={_,_->}){
-    NativeManagementPage("助手管理","",back,modifier=Modifier.testTag("agentManagement"),actions={
+    NativeManagementPage("助手状态与更新","",back,modifier=Modifier.testTag("agentManagement"),actions={
         ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",onRefresh,enabled=connected&&!state.loading)
+        ChromeButton(R.drawable.ic_lucide_arrow_down_to_line,if(state.checkingUpdates)"正在检查更新" else "检查更新",onCheckUpdates,
+            enabled=connected&&!state.checkingUpdates,modifier=Modifier.padding(start=6.dp).testTag("checkHarnessUpdates"))
     }){
-        Column(Modifier.weight(1f).nativeManagementScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-            if(!connected)Text("连接电脑后查看助手状态",fontSize=14.sp)
-            DashboardAction(if(state.checkingUpdates)"正在检查更新…" else "检查更新",onCheckUpdates,Modifier.fillMaxWidth().testTag("checkHarnessUpdates"),connected&&!state.checkingUpdates)
-            if(state.error.isNotBlank())Text(state.error,color=MaterialTheme.colors.error,fontSize=13.sp)
-            (state.agents+listOfNotNull(state.desktop)).forEach{agent->key(agent.agent){DashboardCard(Modifier.testTag("agentHealth:${agent.agent}")){
-                val muted=MaterialTheme.colors.onSurface.copy(alpha=.6f)
-                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                    Text(agent.name,Modifier.weight(1f),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
-                    Text(when{!connected->"未连接";agent.installed==null->"安装状态未知";agent.installed==false->"未安装";agent.state=="ready"->"可用";agent.state=="connecting"->"连接中";agent.agent=="codex-desktop"->"已安装";else->"需检查"},fontSize=12.sp,color=if(connected&&agent.state=="ready")MaterialTheme.colors.primary else muted)
-                }
-                if(agent.version.isNotBlank())Text(agent.version,Modifier.padding(top=6.dp),fontSize=12.sp,color=muted)
-                val details=listOfNotNull(agent.activeCount?.let{"$it 个任务运行中"},agent.models?.let{"$it 个模型"},if(agent.agent=="codex")"${agent.pending} 个等待请求" else null)
-                if(details.isNotEmpty())Text(details.joinToString(" · "),Modifier.padding(top=8.dp),fontSize=12.sp,color=muted)
-                Row(Modifier.fillMaxWidth().padding(top=12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                    Column(Modifier.weight(1f)){
-                        Text("进程",fontSize=11.sp,color=muted)
-                        Text(when{!connected->"—";agent.process.state=="running"->"运行中 · ${agent.process.count}";agent.process.state=="stopped"->"未运行";else->"未读取"},fontSize=14.sp,fontWeight=FontWeight.Medium)
-                    }
-                    Column(Modifier.weight(1f)){
-                        Text("内存",fontSize=11.sp,color=muted)
-                        Text(if(!connected)"—" else agent.process.memoryBytes?.let{if(it>=1024L*1024*1024)String.format(Locale.ROOT,"%.2f GB",it.toDouble()/(1024*1024*1024)) else String.format(Locale.ROOT,"%.1f MB",it.toDouble()/(1024*1024))}?:"—",fontSize=14.sp,fontWeight=FontWeight.Medium)
-                    }
-                }
-                val update=agent.update
-                Text(when(update.state){"checking"->"正在检查新版…";"current"->"已是最新版本";"available"->"发现新版 ${update.latestVersion}";"unsupported"->"${update.source.ifBlank{"当前来源"}} · 暂不支持版本比较";"unknown"->"暂未确认最新版本";else->"尚未检查新版"},Modifier.padding(top=10.dp),fontSize=12.sp,color=if(update.state=="available")MaterialTheme.colors.primary else muted)
-                if(update.error.isNotBlank())Text(update.error,fontSize=11.sp,color=muted)
-                if(agent.process.error.isNotBlank())Text(agent.process.error,fontSize=11.sp,color=muted)
-                if(agent.reason.isNotBlank())Text(agent.reason,Modifier.padding(top=8.dp),fontSize=12.sp,color=MaterialTheme.colors.error)
-                if(agent.versionError.isNotBlank())Text(agent.versionError,Modifier.padding(top=8.dp),fontSize=12.sp,color=muted)
-                if(agent.lastFailure.isNotBlank())Text("上次任务失败 · ${agent.lastFailure}",Modifier.padding(top=8.dp),fontSize=12.sp,color=muted)
-                if(canManagePublic&&agent.agent!="codex-desktop")Row(Modifier.fillMaxWidth().padding(top=12.dp),verticalAlignment=Alignment.CenterVertically){
-                    Text("公网访问",Modifier.weight(1f),fontSize=14.sp)
-                    DashboardSwitch(agent.publicAllowed,{onPublicAccess(agent.agent,it)},enabled=connected&&state.accessBusy.isBlank(),modifier=Modifier.testTag("harnessPublic:${agent.agent}"))
-                }
-                if(agent.agent=="codex"&&canRestart){
-                    TextButton(onClick=onRestart,enabled=connected&&!restart.busy,modifier=Modifier.testTag("agentRestart:codex")){Text(if(restart.busy)"正在检查…" else "重启 Codex")}
-                    if(restart.error.isNotBlank())Text(restart.error,fontSize=12.sp,color=MaterialTheme.colors.error)
-                    if(restart.done)Text("共享后端已重启",fontSize=12.sp,color=muted)
-                }
-            }}}
-            if(state.checkedAt.isNotBlank())Text("检查于 ${runCatching{java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date.from(java.time.Instant.parse(state.checkedAt)))}.getOrDefault(state.checkedAt)}",Modifier.padding(horizontal=4.dp),fontSize=11.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.5f))
+        Column(Modifier.weight(1f).nativeManagementScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+            if(!connected)Text("连接电脑后查看助手状态",Modifier.padding(horizontal=4.dp),fontSize=13.sp,color=NativeMuted)
+            if(state.error.isNotBlank())Text(state.error,Modifier.padding(horizontal=4.dp),fontSize=13.sp,color=MaterialTheme.colors.error)
+            if(connected&&!state.loading&&state.error.isBlank()&&state.agents.isEmpty()&&state.desktop==null){
+                Text("没有可显示的助手",Modifier.padding(horizontal=4.dp,vertical=24.dp),fontSize=13.sp,color=NativeMuted)
+            }
+            (state.agents+listOfNotNull(state.desktop)).forEach{agent->key(agent.agent){AgentHealthCard(agent,connected,state,restart,canRestart,onRestart,canManagePublic,onPublicAccess)}}
+            if(state.checkedAt.isNotBlank())Text("检查于 ${runCatching{java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date.from(java.time.Instant.parse(state.checkedAt)))}.getOrDefault(state.checkedAt)}",
+                Modifier.padding(horizontal=4.dp,vertical=2.dp),fontSize=11.sp,color=NativeMuted.copy(alpha=.75f))
         }
+    }
+}
+
+private fun agentStateLabel(agent:NativeAgentHealth,connected:Boolean)=when{
+    !connected->"未连接"
+    agent.activeCount!=null&&agent.activeCount>0->"运行中"
+    agent.installed==null->"安装状态未知"
+    agent.installed==false->"未安装"
+    agent.state=="ready"->"可用"
+    agent.state=="connecting"->"连接中"
+    agent.agent=="codex-desktop"->"已安装"
+    else->"需检查"
+}
+
+private fun agentMemory(value:Long?):String=value?.let{
+    if(it>=1024L*1024*1024)String.format(Locale.ROOT,"%.2f GB",it.toDouble()/(1024*1024*1024))
+    else String.format(Locale.ROOT,"%.1f MB",it.toDouble()/(1024*1024))
+}?:"—"
+
+private fun agentProcessLabel(agent:NativeAgentHealth,connected:Boolean)=when{
+    !connected->"—"
+    agent.process.state=="running"->"运行中 · ${agent.process.count}"
+    agent.process.state=="stopped"->"未运行"
+    else->"—"
+}
+
+@Composable private fun AgentHealthCard(agent:NativeAgentHealth,connected:Boolean,state:NativeAgentHealthState,restart:NativeBackendRestart,canRestart:Boolean,onRestart:()->Unit,canManagePublic:Boolean,onPublicAccess:(String,Boolean)->Unit){
+    DashboardCard(Modifier.testTag("agentHealth:${agent.agent}")){
+        val ready=connected&&agent.state=="ready"
+        val running=agent.activeCount?.takeIf{it>0}
+        val issues=listOfNotNull(
+            agent.reason.takeIf{it.isNotBlank()},
+            agent.process.error.takeIf{it.isNotBlank()},
+            agent.update.error.takeIf{it.isNotBlank()},
+            agent.versionError.takeIf{it.isNotBlank()},
+        ).distinct()
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Text(agent.name,Modifier.weight(1f),fontSize=16.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
+            AgentStatusPill(agentStateLabel(agent,connected),ready||running!=null)
+        }
+        if(running!=null||(agent.agent=="codex"&&agent.pending>0)){
+            val runningLabel=running?.let{"$it 个任务运行中"}.orEmpty()
+            val pendingLabel=if(agent.agent=="codex"&&agent.pending>0)"${agent.pending} 个等待请求" else ""
+            Text(listOf(runningLabel,pendingLabel).filter{it.isNotBlank()}.joinToString(" · "),
+                fontSize=12.sp,fontWeight=FontWeight.Medium,color=MaterialTheme.colors.primary)
+        }
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            AgentMeta("版本",agent.version.ifBlank{"—"},Modifier.weight(1.2f))
+            AgentMeta("进程",agentProcessLabel(agent,connected),Modifier.weight(1f))
+            AgentMeta("内存",if(connected)agentMemory(agent.process.memoryBytes) else "—",Modifier.weight(.8f))
+        }
+        val counts=listOfNotNull(agent.models?.takeIf{it>0}?.let{"$it 个模型"})
+        if(counts.isNotEmpty())Text(counts.joinToString(" · "),fontSize=11.sp,color=NativeMuted.copy(alpha=.85f))
+        val updateLine=when(agent.update.state){
+            "checking"->"正在检查新版…"
+            "current"->"已是最新版本"
+            "available"->"发现新版 "+agent.update.latestVersion.ifBlank{"可用"}
+            else->""
+        }
+        if(updateLine.isNotBlank())Text(updateLine,fontSize=12.sp,color=if(agent.update.state=="available")MaterialTheme.colors.primary else NativeMuted)
+        if(issues.isNotEmpty())Column(verticalArrangement=Arrangement.spacedBy(3.dp)){
+            issues.forEach{Text(it,fontSize=12.sp,lineHeight=17.sp,color=MaterialTheme.colors.error)}
+        }
+        if(agent.lastFailure.isNotBlank())Text("上次任务失败 · ${agent.lastFailure}",fontSize=12.sp,lineHeight=17.sp,color=MaterialTheme.colors.error)
+        if(canManagePublic&&agent.agent!="codex-desktop")Row(Modifier.fillMaxWidth().padding(top=2.dp),verticalAlignment=Alignment.CenterVertically){
+            Text("公网访问",Modifier.weight(1f),fontSize=14.sp)
+            DashboardSwitch(agent.publicAllowed,{onPublicAccess(agent.agent,it)},enabled=connected&&state.accessBusy.isBlank(),modifier=Modifier.testTag("harnessPublic:${agent.agent}"))
+        }
+        if(agent.agent=="codex"&&canRestart){
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                if(restart.done)Text("共享后端已重启",fontSize=12.sp,color=NativeMuted)
+                else if(restart.error.isNotBlank())Text(restart.error,Modifier.weight(1f),fontSize=12.sp,color=MaterialTheme.colors.error,maxLines=2,overflow=TextOverflow.Ellipsis)
+                else Spacer(Modifier.weight(1f))
+                TextButton(onClick=onRestart,enabled=connected&&!restart.busy,modifier=Modifier.testTag("agentRestart:codex")){Text(if(restart.busy)"正在检查…" else "重启 Codex",fontSize=13.sp)}
+            }
+        }
+    }
+}
+
+@Composable private fun AgentStatusPill(label:String,positive:Boolean){
+    Surface(shape=Radius.Chip,color=if(positive)MaterialTheme.colors.primary.copy(alpha=.12f) else MaterialTheme.colors.onSurface.copy(alpha=.06f)){
+        Text(label,Modifier.padding(horizontal=9.dp,vertical=4.dp),fontSize=11.sp,fontWeight=FontWeight.Medium,maxLines=1,
+            color=if(positive)MaterialTheme.colors.primary else NativeMuted)
+    }
+}
+
+@Composable private fun AgentMeta(label:String,value:String,modifier:Modifier=Modifier){
+    Column(modifier,verticalArrangement=Arrangement.spacedBy(3.dp)){
+        Text(label,fontSize=11.sp,color=NativeMuted.copy(alpha=.8f),maxLines=1)
+        Text(value,fontSize=13.sp,lineHeight=18.sp,fontWeight=FontWeight.Medium,maxLines=2,overflow=TextOverflow.Ellipsis)
     }
 }

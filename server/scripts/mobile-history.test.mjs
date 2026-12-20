@@ -161,6 +161,19 @@ test('a sent image is not shown again as its desktop embedded copy',()=>{
   assert.deepEqual(result[0].attachments,[{name:'notes.txt',path:'C:/notes.txt'}]);
 });
 
+test('AGY desktop cache mirrors a mobile image under the upload ID',()=>{
+  const id='32a68270-c879-4bb8-aa28-f18fa78daf62.jpg';
+  const native={type:'user.message',threadId:'antigravity-t',turnId:'desktop-turn',text:'看图',eventId:'agy-dt-t:u1',createdAt:'2026-09-28T10:00:00Z',attachments:[
+    {name:'照片.jpg',path:`C:/Users/Test/.gemini/antigravity/cache/${id}`},
+    {name:'照片.jpg',path:'C:/Users/Test/.gemini/antigravity/cache/different.jpg'},
+  ]};
+  const receipt={type:'user.message',threadId:native.threadId,turnId:'gateway-turn',text:native.text,eventId:'mobile:1',createdAt:'2026-09-28T10:00:08Z',images:[{id,name:'照片.jpg'}]};
+  const result=mergeDeepSeekThreadEvents([native],[receipt],false,true);
+  assert.equal(result.length,1);
+  assert.deepEqual(result[0].images,receipt.images);
+  assert.deepEqual(result[0].attachments,[native.attachments[1]]);
+});
+
 const upload={id:'70f9db6b-845a-4c58-8026-32b6651b99b6',name:'Gallery_20261007_203331_261007_203341.pdf',mime:'application/pdf',size:17222947};
 const fileText=text=>text+filePrompt([{...upload,absolutePath:path.join(appHome(),'uploads','files',upload.id,'content')}]);
 const savedFile=text=>({type:'user.message',threadId:'t',text,files:[upload],eventId:'mobile:file',createdAt:'2026-10-07T12:34:08Z'});
@@ -265,4 +278,16 @@ test('DeepSeek steer receipts strip appended image prompts and preserve native e
  assert.equal(users[0].requestId,'req-steer-1');
  assert.deepEqual(users[0].images,receipt.images);
  assert.deepEqual(result.map(row=>row.eventId),['native-1','native-2','native-3'],'preserveNativeOrder keeps transcript order despite clock overlap');
+});
+test('DeepSeek native history-image attachments survive without a receipt and yield to receipt uploads',()=>{
+ const attachment={name:'截图.png',path:'C:\\dsh\\attachments\\v1\\objects\\ab\\abab.png',url:'/api/threads/deepseek-t/history-image?eventId=evt&index=0'};
+ const native=[{type:'user.message',threadId:'deepseek-t',eventId:'deepseek-history:s1:2:user/message',turnId:'deepseek-turn:s1:1',text:'看图',attachments:[attachment],createdAt:'2026-12-01T00:00:05.000Z'}];
+ const bare=mergeDeepSeekThreadEvents(native,[],false).filter(row=>row.type==='user.message');
+ assert.equal(bare.length,1);
+ assert.deepEqual(bare[0].attachments,[attachment],'without a gateway receipt the native attachment reaches the renderer');
+ const receipt={type:'user.message',threadId:'deepseek-t',eventId:'dsh-upload:s1:req-9',requestId:'req-9',text:'看图',images:[{id:'11111111-1111-4111-8111-111111111111.png',name:'截图.png'}],createdAt:'2026-12-01T00:00:05.100Z'};
+ const merged=mergeDeepSeekThreadEvents(native,[receipt],false).filter(row=>row.type==='user.message');
+ assert.equal(merged.length,1);
+ assert.deepEqual(merged[0].images,receipt.images);
+ assert.equal(merged[0].attachments,undefined,'the receipt upload replaces the native copy instead of duplicating it');
 });

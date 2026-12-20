@@ -20,6 +20,7 @@ import {
   subscribeRouteMount,
   windowLabel,
 } from './console-management-client.js';
+import {serviceIcon} from './service-icons.js';
 
 const TAB_ACCOUNTS = 'accounts';
 
@@ -135,7 +136,7 @@ function compactWindows(windows) {
         label: windowLabel(w.name || w.label, w.durationMins),
         pct,
         tone,
-        toneText: quotaToneLabel(tone),
+        toneText: quotaToneLabel(tone, pct),
         reset: reset === '—' ? '' : reset,
       };
     });
@@ -169,6 +170,7 @@ function codexView() {
         ].filter(Boolean));
     cards.push({
       key: id,
+      serviceId: 'codex',
       name: item.alias || item.email || q?.label || 'Codex 账号',
       sub: [item.alias && item.email ? item.email : '', planLabel(item.plan || q?.plan), item.workspace].filter(Boolean).join(' · ') || 'ChatGPT',
       active: isActive,
@@ -186,6 +188,7 @@ function codexView() {
     if (mergedIds.has(id)) continue;
     cards.push({
       key: id,
+      serviceId: 'codex',
       name: row.accountLabel || row.label || row.email || 'Codex 账号',
       sub: planLabel(row.plan) || 'ChatGPT',
       active: !!row.active,
@@ -198,7 +201,7 @@ function codexView() {
     });
   }
 
-  let status = '尚未登录 ChatGPT，请点击右上角「重新登录 ChatGPT」';
+  let status = '尚未登录 ChatGPT';
   let statusTone = 'danger';
   if (stateAccounts.hasLogin) {
     status = info
@@ -243,6 +246,7 @@ function agyView() {
     }
     return {
       key: item.id,
+      serviceId: 'agy',
       name: item.email || item.name || q?.accountLabel || 'AGY 账号',
       sub: [item.source === 'tools' ? 'Antigravity Tools' : 'AGY 本机登录', item.disabled ? '已停用' : ''].filter(Boolean).join(' · '),
       active: isCli || isDesktop || isAcp,
@@ -292,6 +296,7 @@ function claudeView() {
 
   const headCard = current.configured ? {
     key: 'claude-current',
+    serviceId: 'claude',
     name: current.serviceHost || current.name || '当前生效配置',
     avatar: initials(current.serviceHost || current.baseUrl || 'CL'),
     sub: [current.authMethod, current.baseUrl].filter(Boolean).join(' · '),
@@ -316,6 +321,7 @@ function claudeView() {
       const active = profile.id === payload.selectedId;
       return {
         key: profile.id,
+        serviceId: 'claude',
         name: profile.name,
         sub: [profile.baseUrl, profile.model].filter(Boolean).join(' · '),
         active,
@@ -345,6 +351,7 @@ function genericView(id) {
     const isActive = !!item.active;
     return {
       key,
+      serviceId: id,
       name: item.accountLabel || item.label || item.email || item.name || '账号',
       sub: [planLabel(item.plan), item.configured === false ? '未配置' : ''].filter(Boolean).join(' · '),
       active: isActive,
@@ -435,6 +442,16 @@ function allView() {
 
 // ---- 渲染 ----
 
+// 每张账号卡一个稳定强调色，按服务名取，同一家的多个账号同色，
+// 不同服务之间颜色分得开。用于卡片左缘色条与头像底色。
+const ACCENTS=['#10b981','#3b82f6','#a855f7','#f59e0b','#f43f5e','#14b8a6','#8b5cf6','#ec4899','#0ea5e9'];
+function accentOf(item){
+  const key=String(item.serviceId||item.key||item.name||'');
+  let h=0;
+  for(let i=0;i<key.length;i++)h=(h*31+key.charCodeAt(i))>>>0;
+  return ACCENTS[h%ACCENTS.length];
+}
+
 function cardHtml(item) {
   const classes = ['acct-card'];
   if (item.active) classes.push('is-active');
@@ -449,7 +466,7 @@ function cardHtml(item) {
     ? `<div class="acct-quotas">${item.windows.map((w) =>
         `<div class="acct-qitem is-${esc(w.tone)}">
           <div class="acct-qhead"><span>${esc(w.label)}</span><b>${w.pct}% · ${esc(w.toneText)}</b></div>
-          <progress class="acct-qmeter" max="100" value="${w.pct}"></progress>
+          <progress class="acct-qmeter" max="100" value="${w.pct}" aria-label="${esc(w.label)} 剩余额度"></progress>
           ${w.reset ? `<div class="acct-qreset">重置 ${esc(w.reset)}</div>` : ''}
         </div>`
       ).join('')}</div>`
@@ -474,7 +491,7 @@ function cardHtml(item) {
     actionsHtml.push(`<a class="acct-btn is-ghost" href="#${esc(item.configLink)}">服务配置</a>`);
   }
 
-  return `<article class="${classes.join(' ')}" data-key="${esc(item.key)}">
+  return `<article class="${classes.join(' ')}" data-key="${esc(item.key)}" data-accent="${accentOf(item)}">
     <header>
       <span class="acct-avatar" aria-hidden="true">${esc(item.avatar || initials(item.name))}</span>
       <div class="acct-id">
@@ -492,7 +509,7 @@ function buildSkeleton() {
   shell.innerHTML = `
     <div class="acct-toolbar">
       <div class="acct-tabs" role="tablist" aria-label="服务账号列表">
-        ${SURFACES.map((s) => `<button type="button" role="tab" id="acct-tab-${s.id}" data-surface="${s.id}" aria-selected="${s.id === surface}" tabindex="${s.id === surface ? 0 : -1}"><span>${esc(s.label)}</span><span class="acct-count" data-tab-count="${s.id}">—</span></button>`).join('')}
+        ${SURFACES.map((s) => `<button type="button" role="tab" id="acct-tab-${s.id}" data-surface="${s.id}" aria-controls="acct-panel" aria-selected="${s.id === surface}" tabindex="${s.id === surface ? 0 : -1}">${s.id === 'all' ? '' : serviceIcon(s.id)}<span>${esc(s.label)}</span><span class="acct-count" data-tab-count="${s.id}">—</span></button>`).join('')}
       </div>
       <div class="acct-actions-bar" data-toolbar-actions></div>
     </div>
@@ -584,7 +601,7 @@ function renderAgyIsolationSection(container) {
             <div class="acct-field-row">
               <input id="agyCustomModelInput" name="modelId" type="text" required pattern="[A-Za-z0-9._-]+" autocomplete="off" spellcheck="false" placeholder="gemini-4-argon" value="${esc(isolationDraft.customModel || '')}" aria-describedby="agyCustomModelHint" data-error="agyCustomModelError" ${busy ? 'disabled' : ''}>
               <button type="submit" class="acct-btn" ${busy ? 'disabled' : ''}>添加</button>
-              ${isolationDraft.systemModels.length ? `<button type="button" class="acct-btn" data-act="agy-clear-system-models" ${busy ? 'disabled' : ''}>清空已选</button>` : ''}
+              <button type="button" class="acct-btn" data-act="agy-clear-system-models" ${isolationDraft.systemModels.length ? '' : 'hidden'} ${busy ? 'disabled' : ''}>清空已选</button>
             </div>
             <div id="agyCustomModelError" class="acct-field-error">请填写有效的模型 ID（仅含字母、数字、._-）</div>
           </div>
@@ -627,6 +644,15 @@ function syncIsolationUi() {
     const cb = label.querySelector('input[data-agy-system-model]');
     if (cb) label.classList.toggle('is-pinned', cb.checked);
   }
+  const clearBtn = isoSection.querySelector('[data-act="agy-clear-system-models"]');
+  if (clearBtn) {
+    clearBtn.hidden = !isolationDraft.systemModels.length;
+    clearBtn.disabled = !!busy || !isolationDraft.systemModels.length;
+  }
+}
+
+function emptyStateHtml(message, actionHtml = '') {
+  return `<div class="acct-empty"><p>${esc(message)}</p>${actionHtml ? `<div class="acct-empty-actions">${actionHtml}</div>` : ''}</div>`;
 }
 
 function renderPanelBody() {
@@ -634,8 +660,10 @@ function renderPanelBody() {
   updateToolbar();
   const panel = shell.querySelector('[data-acct-panel]');
   if (!panel) return;
+  panel.setAttribute('aria-busy', String(Boolean(busy)));
 
   if (!raw.quotas && !raw.agy && !raw.claude && !raw.state) {
+    panel.setAttribute('aria-busy', 'true');
     panel.innerHTML = '<div class="acct-empty">正在读取账号信息…</div>';
     return;
   }
@@ -648,6 +676,7 @@ function renderPanelBody() {
   else data = genericView(surface);
 
   if (!data) {
+    panel.setAttribute('aria-busy', 'true');
     panel.innerHTML = '<div class="acct-empty">正在读取账号信息…</div>';
     return;
   }
@@ -693,22 +722,41 @@ function renderPanelBody() {
     }
     const extWrap = document.createElement('section');
     extWrap.className = 'acct-section';
-    const filterMarkup = data.totalProfiles > 4
-      ? `<search class="acct-search"><label class="visually-hidden" for="claudeProfileSearch">筛选 Claude 外部配置</label><input id="claudeProfileSearch" type="search" placeholder="筛选配置名称、地址或模型…" value="${esc(claudeFilter)}" autocomplete="off"></search>`
+    const hasQuery = claudeFilter.trim() !== '';
+    const filterMarkup = data.totalProfiles > 4 || hasQuery
+      ? `<search class="acct-search"><label class="visually-hidden" for="claudeProfileSearch">筛选 Claude 外部配置</label><input id="claudeProfileSearch" type="search" placeholder="筛选配置名称、地址或模型…" value="${esc(claudeFilter)}" autocomplete="off" spellcheck="false" aria-controls="acct-claude-grid"></search>`
       : '';
-    extWrap.innerHTML = `<div class="acct-section-head"><h3>外部配置档案（${data.totalProfiles}）</h3>${filterMarkup}</div><div class="acct-grid" data-claude-grid>${data.items.length ? data.items.map(cardHtml).join('') : '<div class="acct-empty">没有匹配的 Claude 外部配置</div>'}</div>`;
+    const countText = hasQuery ? `${data.items.length} / ${data.totalProfiles}` : String(data.totalProfiles);
+    extWrap.innerHTML = `<div class="acct-section-head"><h3>外部配置档案（<span data-claude-count aria-live="polite">${countText}</span>）</h3>${filterMarkup}</div><div class="acct-grid" id="acct-claude-grid" data-claude-grid></div>`;
+    const grid = extWrap.querySelector('[data-claude-grid]');
+    const countEl = extWrap.querySelector('[data-claude-count]');
+    const renderClaudeGrid = () => {
+      if (!grid) return;
+      const next = claudeView();
+      const query = claudeFilter.trim();
+      if (next.items.length) {
+        grid.innerHTML = next.items.map(cardHtml).join('');
+      } else if (!next.totalProfiles) {
+        grid.innerHTML = emptyStateHtml('暂无外部配置档案');
+      } else {
+        grid.innerHTML = emptyStateHtml('没有匹配的外部配置档案', '<button type="button" class="acct-btn" data-claude-clear-filter>清除筛选</button>');
+      }
+      if (countEl) countEl.textContent = query ? `${next.items.length} / ${next.totalProfiles}` : String(next.totalProfiles);
+    };
+    renderClaudeGrid();
     panel.append(extWrap);
     const searchInput = extWrap.querySelector('#claudeProfileSearch');
     if (searchInput) {
       searchInput.addEventListener('input', (e) => {
         claudeFilter = e.target.value;
-        const next = claudeView();
-        const grid = extWrap.querySelector('[data-claude-grid]');
-        if (grid) {
-          grid.innerHTML = next.items.length
-            ? next.items.map(cardHtml).join('')
-            : '<div class="acct-empty">没有匹配的 Claude 外部配置</div>';
-        }
+        renderClaudeGrid();
+      });
+      searchInput.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !searchInput.value) return;
+        e.preventDefault();
+        searchInput.value = '';
+        claudeFilter = '';
+        renderClaudeGrid();
       });
     }
     return;
@@ -716,9 +764,20 @@ function renderPanelBody() {
 
   const grid = document.createElement('div');
   grid.className = 'acct-grid';
+  let emptyAction = '';
+  if (surface === 'codex') {
+    emptyAction = `<button type="button" class="acct-btn is-primary" data-act="codex-login" ${busy ? 'disabled' : ''}>重新登录 ChatGPT</button>`;
+  } else if (surface === 'zcode' || surface === 'opencode') {
+    emptyAction = `<button type="button" class="acct-btn" data-open-config="${surface}" ${busy ? 'disabled' : ''}>${surface === 'zcode' ? '查看 ZCode 配置' : '查看 OpenCode 配置'}</button>`;
+  }
+  const emptyMessage = surface === 'codex'
+    ? '尚未登录 ChatGPT'
+    : surface === 'agy'
+      ? '尚未导入 AGY 账号'
+      : '当前来源暂未检测到已登录账号';
   grid.innerHTML = data.items.length
     ? data.items.map(cardHtml).join('')
-    : `<div class="acct-empty">${surface === 'codex' ? '还没有登录 ChatGPT，请点击右上角「重新登录 ChatGPT」' : '当前来源暂未检测到已登录账号'}</div>`;
+    : emptyStateHtml(emptyMessage, emptyAction);
   panel.append(grid);
 }
 
@@ -750,6 +809,15 @@ async function completePendingQuotas(revision) {
   }
 }
 
+function setPanelBusyFlag() {
+  const panel = shell?.querySelector('[data-acct-panel]');
+  if (!panel) return;
+  const active = Boolean(busy);
+  panel.setAttribute('aria-busy', String(active));
+  if (!active) return;
+  for (const control of panel.querySelectorAll('button, input, select, textarea')) control.disabled = true;
+}
+
 async function load(silent = false, force = false) {
   if (busy === 'load') return;
   busy = 'load';
@@ -758,7 +826,9 @@ async function load(silent = false, force = false) {
     statusNotice = { text: '', tone: 'ok' };
     updateToolbar();
   }
+  setPanelBusyFlag();
 
+  const extraErrors = [];
   const extras = [
     ['state', '/api/state'],
     ['agy', '/api/agy/accounts'],
@@ -771,7 +841,9 @@ async function load(silent = false, force = false) {
         if (key === 'agy') syncIsolationDraft(payload);
       })
       .catch((error) => {
-        if (revision === loadRevision && key === 'agy') raw.agy = { ...raw.agy, error: error.message };
+        if (revision !== loadRevision) return;
+        extraErrors.push(`${key === 'state' ? 'Codex 登录状态' : key === 'claude' ? 'Claude 配置' : 'AGY 账号'}：${error.message}`);
+        if (key === 'agy') raw.agy = { ...raw.agy, error: error.message };
       })
       .finally(() => {
         if (revision === loadRevision && shell) renderPanelBody();
@@ -796,6 +868,8 @@ async function load(silent = false, force = false) {
       statusNotice = hasAnyData
         ? { text: `部分额度读取超时或失败（${quotaError.message}），已保留已获取账号数据，可稍后点刷新重试`, tone: 'warn' }
         : { text: `账号读取失败：${quotaError.message}`, tone: 'danger' };
+    } else if (extraErrors.length) {
+      statusNotice = { text: `部分账号读取失败（${extraErrors.join('；')}）`, tone: 'warn' };
     }
     busy = '';
     renderPanelBody();
@@ -818,8 +892,11 @@ async function applyClaudeProfileSwitch(id, claudePayload) {
 async function performAction(name, meta = {}) {
   if (busy) return;
   if (name === 'agy-clear-system-models') {
-    if (isolationDraft) isolationDraft.systemModels = [];
-    renderPanelBody();
+    if (!isolationDraft) return;
+    isolationDraft.systemModels = [];
+    const isoSection = shell?.querySelector('.acct-isolation');
+    for (const input of isoSection?.querySelectorAll('[data-agy-system-model]') || []) input.checked = false;
+    syncIsolationUi();
     return;
   }
   if (name === 'agy-reset-isolation') {
@@ -840,7 +917,8 @@ async function performAction(name, meta = {}) {
     ++loadRevision;
     busy = 'codex-switch';
     statusNotice = { text: '', tone: 'ok' };
-    updateToolbar();
+    renderPanelBody();
+    setPanelBusyFlag();
     try {
       const preview = await api('/api/account/switch-preview', { id });
       if (preview?.canSwitch === false || !preview?.planId) throw new Error(preview?.message || '当前无法切换此账号');
@@ -871,7 +949,8 @@ async function performAction(name, meta = {}) {
     ++loadRevision;
     busy = 'agy-select';
     statusNotice = { text: '', tone: 'ok' };
-    updateToolbar();
+    renderPanelBody();
+    setPanelBusyFlag();
     try {
       const preview = await api('/api/agy/accounts/select-preview', { target, accountId });
       if (!preview?.canSwitch || !preview?.planId) throw new Error(preview?.message || '当前无法切换此账号');
@@ -899,7 +978,8 @@ async function performAction(name, meta = {}) {
     ++loadRevision;
     busy = 'claude-switch';
     statusNotice = { text: '', tone: 'ok' };
-    updateToolbar();
+    renderPanelBody();
+    setPanelBusyFlag();
     try {
       await applyClaudeProfileSwitch(id, raw.claude);
       invalidateQuotasCache();
@@ -916,16 +996,22 @@ async function performAction(name, meta = {}) {
   ++loadRevision;
   busy = name;
   statusNotice = { text: '', tone: 'ok' };
-  updateToolbar();
+  renderPanelBody();
+  setPanelBusyFlag();
   try {
     if (name === 'all-refresh') {
-      await Promise.allSettled([
+      const results = await Promise.allSettled([
         api('quota-overview/refresh', {}),
         api('/api/agy/accounts/refresh', {}),
       ]);
       await new Promise((r) => setTimeout(r, 700));
       invalidateQuotasCache();
-      statusNotice = { text: '已触发全部服务刷新，正在更新当前额度', tone: 'ok' };
+      const failed = results.filter((result) => result.status === 'rejected');
+      statusNotice = !failed.length
+        ? { text: '已触发全部服务刷新', tone: 'ok' }
+        : failed.length === results.length
+          ? { text: `刷新全部服务失败：${failed[0].reason?.message || '未知错误'}`, tone: 'danger' }
+          : { text: `部分服务刷新失败：${failed[0].reason?.message || '未知错误'}`, tone: 'warn' };
     } else if (name === 'agy-save-current') {
       const result = await api('/api/agy/accounts/import', { source: 'current' });
       statusNotice = { text: result?.message || '已保存当前 AGY 账号', tone: 'ok' };
@@ -962,20 +1048,20 @@ async function performAction(name, meta = {}) {
 // ---- 服务配置弹窗（不跳离 #accounts） ----
 
 const CONFIG_TITLES = {
-  claude: { title: 'Claude Code 服务配置', sub: '查看当前生效配置、切换外部档案或保存当前配置为新档案。' },
-  opencode: { title: 'OpenCode 服务配置', sub: '查看已配置模型供应商、授权状态、切换档案或刷新额度。' },
-  zcode: { title: 'ZCode 服务配置与额度', sub: '查看 ZCode 登录账号与套餐状态，或触发客户端额度刷新。' },
+  claude: { title: 'Claude Code 服务配置' },
+  opencode: { title: 'OpenCode 服务配置' },
+  zcode: { title: 'ZCode 服务配置与额度' },
 };
 
 function renderConfigDialog() {
   if (!configDialog || !configDialog.isConnected) return;
   const target = configModalState.target;
-  const meta = CONFIG_TITLES[target] || { title: '服务配置', sub: '' };
+  const meta = CONFIG_TITLES[target] || { title: '服务配置' };
   const titleEl = configDialog.querySelector('#acctConfigTitle');
   const subEl = configDialog.querySelector('[data-acct-config-sub]');
   const bodyEl = configDialog.querySelector('[data-acct-config-body]');
   if (titleEl) titleEl.textContent = meta.title;
-  if (subEl) subEl.textContent = meta.sub;
+  if (subEl) subEl.textContent = meta.sub || '';
   if (!bodyEl) return;
 
   const noticeHtml = configModalState.notice
@@ -1007,7 +1093,7 @@ function renderConfigDialog() {
               : `<button type="button" class="acct-btn is-primary" data-cfg-action="claude-switch" data-id="${esc(p.id)}" data-name="${esc(p.name || p.id)}" ${configModalState.busy ? 'disabled' : ''}>切换此配置</button>`}
           </div>`;
         }).join('')
-      : '<p class="muted">暂无已保存的外部配置档案，可点击下方「保存当前为新档案」。</p>';
+      : '<p class="muted">暂无外部配置档案</p>';
 
     sectionsHtml = `
       <section class="acct-config-box">
@@ -1028,7 +1114,7 @@ function renderConfigDialog() {
           <button type="button" class="acct-btn" data-cfg-action="claude-import" ${configModalState.busy ? 'disabled' : ''}>保存当前为新档案</button>
           <button type="button" class="acct-btn is-ghost" data-cfg-action="refresh-source" data-source="claude" ${configModalState.busy ? 'disabled' : ''}>刷新 Claude 额度</button>
         </div>
-        <a class="acct-btn is-ghost" href="#modelAccounts?harness=claude" data-cfg-link>打开完整模型与中继页 →</a>
+        <a class="acct-btn is-ghost" href="#modelAccounts?harness=claude" data-cfg-link>打开模型与中继页</a>
       </div>`;
   } else if (target === 'opencode') {
     const oc = configModalState.harnesses?.opencode || configModalState.opencode || {};
@@ -1083,7 +1169,7 @@ function renderConfigDialog() {
       ${profileRows ? `<section class="acct-config-box"><h3>可切换配置档案 (${profiles.length})</h3><div class="acct-config-list">${profileRows}</div></section>` : ''}
       <div class="acct-config-actions">
         <button type="button" class="acct-btn" data-cfg-action="refresh-source" data-source="opencode" ${configModalState.busy ? 'disabled' : ''}>刷新 OpenCode 额度</button>
-        <a class="acct-btn is-ghost" href="#modelAccounts?harness=opencode" data-cfg-link>打开完整模型与中继页 →</a>
+        <a class="acct-btn is-ghost" href="#modelAccounts?harness=opencode" data-cfg-link>打开模型与中继页</a>
       </div>`;
   } else if (target === 'zcode') {
     const src = configModalState.zcode || sourceOf('zcode') || {};
@@ -1100,7 +1186,7 @@ function renderConfigDialog() {
             <span class="acct-badge ${a.active ? 'is-cli' : 'is-warn'}">${a.active ? '当前' : '待刷新'}</span>
           </div>`;
         }).join('')
-      : `<p class="muted">${esc(src.error || '暂未读取到 ZCode 账号状态，可点击下方按钮尝试刷新桌面客户端采样。')}</p>`;
+      : `<p class="muted">${esc(src.error || '暂未读取到 ZCode 账号状态')}</p>`;
 
     sectionsHtml = `
       <section class="acct-config-box">
@@ -1108,8 +1194,8 @@ function renderConfigDialog() {
         <div class="acct-config-list">${rows}</div>
       </section>
       <section class="acct-config-box">
-        <h3>说明与排查</h3>
-        <p class="acct-config-row-sub">ZCode 不在「模型与中继」页面单独编辑；其额度与登录状态直接同步自本机 ZCode 客户端。如显示暂未配置或数据陈旧，请先确认 ZCode 客户端已登录，再点击下方按钮重新采样。</p>
+        <h3>账号来源</h3>
+        <p class="acct-config-row-sub">ZCode 账号由本机客户端登录，此页只读。</p>
       </section>
       <div class="acct-config-actions">
         <button type="button" class="acct-btn is-primary" data-cfg-action="zcode-refresh" ${configModalState.busy ? 'disabled' : ''}>${configModalState.busy ? '正在刷新…' : '刷新 ZCode 额度'}</button>
@@ -1123,33 +1209,53 @@ function renderConfigDialog() {
 async function fetchConfigDialogData(target) {
   configModalState.loading = true;
   renderConfigDialog();
+  const failures = [];
+  const failureText = (result) => result.reason?.message || '读取失败';
   try {
     if (target === 'claude') {
       const [claudeRes, harnessesRes] = await Promise.allSettled([api('/api/claude-accounts'), api('/api/harnesses')]);
       if (claudeRes.status === 'fulfilled') {
         configModalState.claude = claudeRes.value;
         raw.claude = claudeRes.value;
-      }
+      } else failures.push(`Claude 账号：${failureText(claudeRes)}`);
       if (harnessesRes.status === 'fulfilled') configModalState.harnesses = harnessesRes.value;
+      else failures.push(`Harness 配置：${failureText(harnessesRes)}`);
     } else if (target === 'opencode') {
       const [harnessesRes, quotaRes] = await Promise.allSettled([api('/api/harnesses'), fetchQuotas({ source: 'opencode', force: true })]);
       if (harnessesRes.status === 'fulfilled') configModalState.harnesses = harnessesRes.value;
+      else failures.push(`Harness 配置：${failureText(harnessesRes)}`);
       if (quotaRes.status === 'fulfilled') configModalState.opencode = quotaRes.value?.sources?.[0] || null;
+      else failures.push(`OpenCode 额度：${failureText(quotaRes)}`);
     } else if (target === 'zcode') {
       const quotaRes = await fetchQuotas({ source: 'zcode', force: true });
       configModalState.zcode = quotaRes?.sources?.[0] || null;
     }
   } catch (error) {
     configModalState.notice = { text: `读取配置失败：${error.message}`, tone: 'danger' };
-  } finally {
-    configModalState.loading = false;
-    renderConfigDialog();
   }
+  if (failures.length && configModalState.notice?.tone !== 'danger') {
+    const prefix = configModalState.notice?.text ? `${configModalState.notice.text}；` : '';
+    configModalState.notice = { text: `${prefix}部分配置读取失败（${failures.join('；')}）`, tone: 'warn' };
+  }
+  configModalState.loading = false;
+  renderConfigDialog();
 }
 
 async function handleConfigAction(btn) {
   if (configModalState.busy) return;
   const act = btn.dataset.cfgAction;
+  if (act === 'claude-switch' || act === 'opencode-switch') {
+    const appName = act === 'claude-switch' ? 'Claude Code' : 'OpenCode';
+    const ok = await confirmModal({
+      title: `切换 ${appName} 配置？`,
+      description: act === 'claude-switch'
+        ? '将改写当前生效的 Claude 服务地址、密钥与模型路由配置。'
+        : '将改写当前生效的 OpenCode 配置与模型路由。',
+      details: [['目标配置', btn.dataset.name || btn.dataset.id || '']],
+      confirmLabel: '确认切换',
+    });
+    if (!ok) return;
+  }
   configModalState.busy = true;
   configModalState.notice = null;
   renderConfigDialog();
@@ -1172,14 +1278,21 @@ async function handleConfigAction(btn) {
       invalidateQuotasCache();
       configModalState.notice = { text: `已切换到 OpenCode 配置：${name}`, tone: 'ok' };
     } else if (act === 'zcode-refresh') {
-      await api('/api/zcode/desktop/refresh', {}).catch(() => null);
-      await api('quota-overview/refresh', { source: 'zcode' }).catch(() => null);
+      const results = await Promise.allSettled([
+        api('/api/zcode/desktop/refresh', {}),
+        api('quota-overview/refresh', { source: 'zcode' }),
+      ]);
       await new Promise((r) => setTimeout(r, 700));
       invalidateQuotasCache();
-      configModalState.notice = { text: '已触发 ZCode 客户端刷新并重新采样', tone: 'ok' };
+      const failed = results.filter((result) => result.status === 'rejected');
+      if (failed.length === results.length) throw failed[0].reason || new Error('ZCode 刷新失败');
+      configModalState.notice = failed.length
+        ? { text: `部分刷新失败：${failed[0].reason?.message || '未知错误'}`, tone: 'warn' }
+        : { text: '已刷新 ZCode 额度', tone: 'ok' };
     } else if (act === 'refresh-source') {
       const src = btn.dataset.source;
-      await api('quota-overview/refresh', { source: src }).catch(() => null);
+      if (!src) throw new Error('缺少刷新来源');
+      await api('quota-overview/refresh', { source: src });
       await new Promise((r) => setTimeout(r, 700));
       invalidateQuotasCache();
       configModalState.notice = { text: '已触发刷新，正在读取最新状态', tone: 'ok' };
@@ -1277,6 +1390,19 @@ function bindShellEvents(rootEl) {
       selectSurface(switchBtn.dataset.switchSurface, true);
       return;
     }
+    const clearClaude = target.closest('[data-claude-clear-filter]');
+    if (clearClaude) {
+      claudeFilter = '';
+      const input = shell?.querySelector('#claudeProfileSearch');
+      if (input) {
+        input.value = '';
+        input.focus();
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        renderPanelBody();
+      }
+      return;
+    }
     const openHistoryBtn = target.closest('[data-open-history]');
     if (openHistoryBtn) {
       window.dispatchEvent(new CustomEvent('console:open-quota-history', {
@@ -1350,7 +1476,7 @@ function bindShellEvents(rootEl) {
     event.preventDefault();
     const input = form.querySelector('#agyCustomModelInput');
     if (!input) return;
-    const cleaned = agyBaseModelId(input.value);
+    const cleaned = input.value.trim();
     if (!cleaned || !/^[A-Za-z0-9._-]+$/.test(cleaned)) {
       input.setCustomValidity('请输入合法的模型 ID（仅含字母、数字、._-）');
       input.reportValidity();

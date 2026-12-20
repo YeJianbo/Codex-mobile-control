@@ -2,7 +2,6 @@ package com.localcodex.control
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.*
@@ -120,7 +119,7 @@ import org.json.JSONObject
             if(state.uploading)NativeUploadStatus(state.uploadMessage,state.uploadProgress,controller::cancelUpload)
             if(state.images.isNotEmpty()&&vm!=null)NativeImageGallery(vm,state.images.map{"/api/uploads/images/${it.id}"}){controller.removeImage(it.substringAfterLast('/'))}
             state.uploads.forEach{file->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                Text(file.name,Modifier.weight(1f).clickable{vm?.openUpload(file)}.padding(8.dp),fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Text(file.name,Modifier.weight(1f).nativeChatTextClick{vm?.openUpload(file)}.padding(8.dp),fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
                 IconButton(onClick={controller.removeFile(file.id)},enabled=!state.pending){ModernIcon(R.drawable.ic_lucide_x,"移除文件",Modifier.size(16.dp))}
             }}
             }
@@ -161,8 +160,11 @@ import org.json.JSONObject
 }
 
 @Composable private fun NativeSideBlock(block:NativeBlock,controller:NativeSideChatController,vm:NativeViewModel?){
+    val single=nativeSingleProcessChild(block)
+    if(single!=null){NativeSideBlock(single,controller,vm);return}
     val event=block.event
     when{
+        event.type=="subagent.resumed"||isNativeSubagentReceipt(event)->NativeReceiptCard(event,vm)
         event.type=="user.message"->Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.CenterEnd){
             Column(horizontalAlignment=Alignment.End){
                 if(event.images.isNotEmpty()&&vm!=null)NativeImageGallery(vm,event.images.map{"/api/uploads/images/${it.id}"})
@@ -173,15 +175,20 @@ import org.json.JSONObject
             }
         }
         event.type=="approval.requested"->{
-            val resolved=controller.state.events.any{(it.type=="approval.resolved"&&it.approvalId==event.approvalId)||nativeAnsweredApproval(it)==event.approvalId}
+            val resolved=controller.approvalResolved(event.approvalId)
+            val busy=event.approvalId in controller.state.submittingApprovals
             if(!resolved)NativeLiquidSurface(kind=NativeGlassKind.INSET,shape=Radius.Card){Column(Modifier.padding(12.dp)){
                 if(event.approvalType=="question"){
                     val questions=remember(event.detail){runCatching{JSONObject(event.detail).getJSONArray("questions").let{rows->(0 until rows.length()).map{rows.getJSONObject(it)}}}.getOrDefault(emptyList())}
-                    NativeQuestionForm(questions,controller.state.answers[event.approvalId].orEmpty(),false,false,
-                        {id,value->controller.answer(event.approvalId,id,value)},{controller.submitAnswers(event.approvalId)})
+                    NativeQuestionForm(questions,controller.state.answers[event.approvalId].orEmpty(),false,busy,
+                        {id,value->controller.answer(event.approvalId,id,value)}){controller.submitAnswers(event.approvalId,it)}
                 }else{
                     NativeMarkdown(event.title.ifBlank{event.detail})
-                    Row{TextButton(onClick={controller.approve(event.approvalId,false)}){Text("拒绝")};TextButton(onClick={controller.approve(event.approvalId,true)}){Text("允许")}}
+                    Row{
+                        TextButton(enabled=!busy,onClick={controller.approve(event.approvalId,false)}){Text("拒绝")}
+                        TextButton(enabled=!busy,onClick={controller.approve(event.approvalId,true)}){Text("允许")}
+                        if(busy)Text("提交中…",Modifier.align(Alignment.CenterVertically))
+                    }
                 }
             }}
         }
@@ -204,7 +211,7 @@ import org.json.JSONObject
                             block.children.isNotEmpty()->block.children.forEach{key(it.key){NativeSideBlock(it,controller,vm)}}
                             block.activities.isNotEmpty()->{
                                 val entries=remember(block.activities,running){nativeActivityItems(block.activities,running)}
-                                entries.forEach{entry->key(entry.key){NativeSideActivityDetail(entry,event.threadId,vm)}}
+                                entries.forEach{entry->key(entry.key){NativeSideActivityDetail(entry,event.threadId,vm,inline=entries.size==1)}}
                             }
                             else->NativeMarkdown(event.text.ifBlank{event.detail})
                         }
@@ -213,15 +220,17 @@ import org.json.JSONObject
             }
         }
         event.type=="error"->NativeErrorDetail(event)
-        event.type in setOf("message.delta","warning")->NativeMarkdown(event.text.ifBlank{event.detail})
+        event.type=="message.delta"->NativeMarkdown(nativeAnswerText(event.text.ifBlank{event.detail}))
+        event.type=="warning"->NativeMarkdown(event.text.ifBlank{event.detail})
     }
 }
 
-@Composable private fun NativeSideActivityDetail(entry:NativeActivityItem,threadId:String,vm:NativeViewModel?){
+@Composable private fun NativeSideActivityDetail(entry:NativeActivityItem,threadId:String,vm:NativeViewModel?,inline:Boolean=false){
     var expanded by remember(entry.key){mutableStateOf(false)}
+    val direct=inline||entry.type=="reasoning.summary"
     Column{
-        NativeActivityHeader(entry.title,expanded,{expanded=!expanded})
-        if(expanded){
+        if(!direct)NativeActivityHeader(entry.title,expanded,{expanded=!expanded})
+        if(direct||expanded){
             val detail by produceState<NativePreparedActivityDetail?>(null,entry){value=withContext(Dispatchers.Default){prepareNativeActivityDetail(entry)}}
             detail?.let{NativeProcessContent(it,threadId,vm)}
         }

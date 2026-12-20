@@ -106,3 +106,81 @@ test('an old connection cannot fill the current usage cache',async()=>{
   requests[1].resolve({tokens:{context:3000}});await current;
   assert.equal((await context.readSessionUsage('first')).tokens.context,3000);assert.equal(requests.length,2);
 });
+
+test('an AGY desktop panel refreshes only its context snapshot and keeps cumulative and quota data',async()=>{
+  const {context,requests}=fixture();context.thread={id:'desktop',title:'Desktop',harness:'agy-desktop'};context.state.threadId='desktop';
+  context.showUsage();const owner=context.openUsage;
+  requests[0].resolve({tokens:{input:10000,output:2000,cached:2500,total:12000,last:1234,
+    context:60000,contextWindow:512000,contextState:'reported',
+    contextBreakdown:{instructionsAndTools:30000,conversation:30000,free:452000}}});
+  await until(()=>metric(owner.dialog,'总 Token')==='1.2 万');
+  assert.equal(metric(owner.dialog,'剩余'),'452K');
+  const work=owner.reload({quiet:true});
+  assert.equal(requests.length,2);
+  const quietUrl=new URL(requests[1].url,'http://fixture');
+  assert.equal(quietUrl.pathname,'/api/threads/desktop/usage');
+  assert.equal(quietUrl.searchParams.get('contextOnly'),'1');
+  requests[1].resolve({available:true,context:64538,contextWindow:512000,contextState:'reported',
+    contextBreakdown:{instructionsAndTools:30781,conversation:33757,free:447462}});
+  await work;
+  assert.equal(metric(owner.dialog,'当前上下文'),'64.5K');
+  assert.equal(metric(owner.dialog,'剩余'),'447.5K');
+  // Cumulative accounting and quota metadata come from the last full read.
+  assert.equal(metric(owner.dialog,'总 Token'),'1.2 万');assert.equal(metric(owner.dialog,'缓存命中率'),'25%');
+  assert.equal(metric(owner.dialog,'最近一轮 Token'),'1,234');
+  owner.dialog.close();
+});
+
+test('a quiet context refresh drops a missing split and an explicit null capacity',async()=>{
+  const {context,requests}=fixture();context.thread={id:'desktop',title:'Desktop',harness:'agy-desktop'};context.state.threadId='desktop';
+  context.showUsage();const owner=context.openUsage;
+  requests[0].resolve({tokens:{total:5000,context:60000,contextWindow:512000,contextState:'reported',
+    contextBreakdown:{instructionsAndTools:30000,conversation:30000,free:452000}},
+    quota:{windows:[{name:'5h',remainingPercent:80}]}});
+  await until(()=>metric(owner.dialog,'总 Token')==='5,000');
+  const work=owner.reload({quiet:true});
+  requests[1].resolve({available:true,context:70000,contextWindow:null,contextState:'reported'});
+  await work;
+  assert.equal(metric(owner.dialog,'当前上下文'),'70K');
+  // No stale 512K: an explicit null clears it instead of being treated as absent.
+  assert.equal(metric(owner.dialog,'上下文窗口'),'—');
+  const instructionRow=all(owner.dialog).find(node=>node.children[0]?.tag==='small'&&node.children[0].textContent==='指令和工具');
+  assert.equal(instructionRow.hidden,true,'a missing native split hides the previous rows');
+  assert.equal(metric(owner.dialog,'总 Token'),'5,000');
+  owner.dialog.close();
+});
+
+test('quiet refreshes stop while hidden or on another thread and do not touch the panel',async()=>{
+  const {context,requests}=fixture();context.thread={id:'desktop',title:'Desktop',harness:'agy-desktop'};context.state.threadId='desktop';
+  context.document.hidden=true;context.showUsage();const owner=context.openUsage;
+  requests[0].resolve({tokens:{total:1,context:1000,contextWindow:2000,contextState:'reported'}});
+  await until(()=>metric(owner.dialog,'总 Token')==='1');
+  const work=owner.reload({quiet:true});await work;
+  assert.equal(requests.length,1,'a hidden document skips the context-only read');
+  context.document.hidden=false;context.state.threadId='other';
+  await owner.reload({quiet:true});
+  assert.equal(requests.length,1,'another selected thread skips the context-only read');
+  assert.equal(metric(owner.dialog,'总 Token'),'1');
+  owner.dialog.close();
+});
+
+test('a manual refresh during a quiet context read still runs a full read afterwards',async()=>{
+  const {context,requests}=fixture();context.thread={id:'desktop',title:'Desktop',harness:'agy-desktop'};context.state.threadId='desktop';
+  context.showUsage();const owner=context.openUsage;
+  requests[0].resolve({tokens:{total:5000,context:60000,contextWindow:512000,contextState:'reported'}});
+  await until(()=>metric(owner.dialog,'总 Token')==='5,000');
+  const quiet=owner.reload({quiet:true});
+  assert.equal(new URL(requests[1].url,'http://fixture').searchParams.get('contextOnly'),'1');
+  // A click while the quiet read is in flight must queue a full read. Scheduling
+  // it again would re-enter the quiet path and drop the manual request.
+  const manual=owner.reload();
+  requests[1].resolve({available:true,context:70000,contextWindow:512000,contextState:'reported'});
+  await quiet;await manual;
+  await until(()=>requests.length===3);
+  const follow=requests[2],url=new URL(follow.url,'http://fixture');
+  assert.equal(url.pathname,'/api/usage');assert.equal(url.searchParams.get('tokensOnly'),'1');
+  assert.equal(url.searchParams.get('threadId'),'desktop');
+  follow.resolve({tokens:{total:6000,context:70000,contextWindow:512000,contextState:'reported'}});
+  await until(()=>metric(owner.dialog,'总 Token')==='6,000');
+  owner.dialog.close();
+});

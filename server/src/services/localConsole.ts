@@ -3,6 +3,7 @@ import {z} from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
 import {codexHome} from './paths.js';
+import {rustRead} from './rustRead.js';
 
 const sources=['codex','agy','claude','zcode','grok','hermes','deepseek','opencode','pi','research'] as const;
 type Source=typeof sources[number];
@@ -24,8 +25,20 @@ export function usageModelKey(value:unknown):string{
 }
 const canonicalModelKey=usageModelKey;
 
+export type ConsoleErrorReason='timeout'|'connection'|'auth'|'upstream';
 class ConsoleError extends Error {
-  constructor(readonly status:number,message:string){super(message);}
+  constructor(readonly status:number,message:string,readonly reason?:ConsoleErrorReason,readonly code?:string){super(message);}
+}
+
+function classifyLocalFetchError(error:unknown):{status:number;message:string;reason:'timeout'|'connection';code?:string}{
+  const err=error as {name?:unknown;code?:unknown;cause?:{name?:unknown;code?:unknown}};
+  const rawCode=typeof err?.code==='string'?err.code:typeof err?.cause?.code==='string'?err.cause.code:undefined;
+  const code=rawCode&&/^[A-Z0-9_]{2,32}$/.test(rawCode)?rawCode:undefined;
+  const name=typeof err?.name==='string'?err.name:typeof err?.cause?.name==='string'?err.cause.name:'';
+  if(name==='TimeoutError'||name==='AbortError'||code==='UND_ERR_HEADERS_TIMEOUT'||code==='UND_ERR_BODY_TIMEOUT'||code==='ETIMEDOUT'){
+    return {status:502,message:'电脑控制台响应超时，请稍后重试',reason:'timeout',code:code||(name==='TimeoutError'||name==='AbortError'?name:undefined)};
+  }
+  return {status:503,message:'Web 管理后台暂不可用，请检查电脑上的后台服务',reason:'connection',code};
 }
 
 // The console's process token stays on the gateway. Only fixed loopback routes
@@ -35,7 +48,7 @@ export class LocalConsoleClient {
   private tokenAt=0;
   private tokenReading:Promise<string>|null=null;
   private readonly origin:string;
-  private speedSnapshots=new Map<string,{at:number;value:Data}>();
+  private speedSnapshots=new Map<string,{at:number;indexAt?:number;value:Data}>();
   private speedReads=new Map<string,Promise<Data>>();
   constructor(private readonly fetchImpl:typeof fetch=fetch,port=Number(process.env.LOCAL_CONSOLE_UI_PORT||25818),private readonly tokenFile:string|null=path.join(codexHome(),'codexmate','local-console','.local-token')){
     if(!Number.isInteger(port)||port<1024||port>65535)throw new Error('Web 管理端口无效');
@@ -49,7 +62,8 @@ export class LocalConsoleClient {
       return {response,body};
     }catch(error){
       if(error instanceof ConsoleError)throw error;
-      throw new ConsoleError(503,'Web 管理后台暂不可用，请检查电脑上的后台服务');
+      const detail=classifyLocalFetchError(error);
+      throw new ConsoleError(detail.status,detail.message,detail.reason,detail.code);
     }
   }
   private async processToken(refresh=false,rejectedToken?:string):Promise<string>{
@@ -66,7 +80,7 @@ export class LocalConsoleClient {
         const {response,body}=await this.fetchLocal('/',{method:'GET'},5000);
         token=response.ok?/<meta\s+name=["']local-token["']\s+content=["']([a-f0-9]{64})["']/i.exec(body)?.[1]:undefined;
       }
-      if(!token)throw new ConsoleError(503,'无法连接电脑控制台，请在电脑上重新打开控制台');
+      if(!token)throw new ConsoleError(503,'无法连接电脑控制台，请在电脑上重新打开控制台','auth');
       this.token=token;this.tokenAt=Date.now();return token;
     })().finally(()=>{this.tokenReading=null;});
     return this.tokenReading;
@@ -76,7 +90,10 @@ export class LocalConsoleClient {
     for(let attempt=0;attempt<2;attempt++){
       const token=await this.processToken(refresh,rejectedToken);
       const result=await this.fetchLocal(route,{method:body?'POST':'GET',headers:{'x-local-token':token,'content-type':'application/json'},...(body?{body:JSON.stringify(body)}:{})},timeout??(body?45000:15000));
-      if(result.response.status===403&&attempt===0){if(this.token===token){this.token=null;refresh=true;rejectedToken=token;}continue;}
+      if(result.response.status===403){
+        if(attempt===0){if(this.token===token){this.token=null;refresh=true;rejectedToken=token;}continue;}
+        throw new ConsoleError(503,'电脑控制台认证已失效，请重新打开控制台','auth');
+      }
       if(!result.response.ok){
         const safeErrors=['模型未启用','中转模式不使用官方模型','模型不存在','启停状态无效','请至少保留一个当前模式可用的模型','此路由需要连接工作台，请确认后保存'];
         let message='电脑控制台操作失败，请在电脑控制台检查状态后重试';
@@ -98,11 +115,11 @@ export class LocalConsoleClient {
             else if(/等待共享后端恢复超时/.test(error))message='等待共享后端恢复超时，请重新检查连接';
           }
         }catch{}
-        throw new ConsoleError(result.response.status>=500?502:409,message);
+        throw new ConsoleError(result.response.status>=500?502:409,message,'upstream');
       }
       try{return object(JSON.parse(result.body));}catch{throw new ConsoleError(502,'电脑控制台返回了无效数据');}
     }
-    throw new ConsoleError(503,'电脑控制台认证已失效，请重新打开控制台');
+    throw new ConsoleError(503,'电脑控制台认证已失效，请重新打开控制台','auth');
   }
   // Server modules supply fixed local routes and apply their own response
   // projection. This method is never registered as a general proxy endpoint.
@@ -168,16 +185,26 @@ export class LocalConsoleClient {
     if(saved&&Date.now()-saved.at<5000)return saved.value;
     let reading=this.speedReads.get(key);
     if(!reading){
-      reading=this.request('/api/usage/session-speed?'+new URLSearchParams({source,sessionId}),undefined,15000).then(raw=>{
-        const value={averageTPS:num(raw.averageTPS),samples:num(raw.samples),outputTokens:num(raw.outputTokens),durationMs:num(raw.durationMs),updatedAt:num(raw.updatedAt),estimated:raw.definition==='visible-text-estimate'};
-        this.speedSnapshots.delete(key);this.speedSnapshots.set(key,{at:Date.now(),value});
+      const route='/api/usage/session-speed?'+new URLSearchParams({source,sessionId});
+      reading=(async()=>{
+        const native=source==='codex'&&this.fetchImpl===fetch&&this.tokenFile===path.join(codexHome(),'codexmate','local-console','.local-token');
+        const local=native?await rustRead<Data|null>('speed',{home:codexHome(),sessionId}):undefined;
+        let indexAt=saved?.indexAt;
+        if(local&&(!indexAt||Date.now()-indexAt>=30000)){
+          // Keep the console's incremental index current, without asking its
+          // analytics worker to aggregate the same samples a second time.
+          indexAt=Date.now();
+          void this.request(route+'&indexOnly=1',undefined,3000).catch(()=>{});
+        }
+        const raw=local??await this.request(route,undefined,15000);
+        const value={averageTPS:num(raw.averageTPS),samples:num(raw.samples),outputTokens:num(raw.outputTokens),durationMs:num(raw.durationMs),updatedAt:num(raw.updatedAt),estimated:local?local.estimated===true:raw.definition==='visible-text-estimate'};
+        this.speedSnapshots.delete(key);
+        this.speedSnapshots.set(key,{at:Date.now(),indexAt:local?indexAt:Date.now(),value});
         if(this.speedSnapshots.size>64)this.speedSnapshots.delete(this.speedSnapshots.keys().next().value!);
         return value;
-      }).finally(()=>this.speedReads.delete(key));
+      })().finally(()=>this.speedReads.delete(key));
       this.speedReads.set(key,reading);
     }
-    // Keep the last measured speed visible while statistics are busy. Retain
-    // the real timestamp; a transient timeout must not blank an existing value.
     if(saved){void reading.catch(()=>{});return saved.value;}
     return reading;
   }
@@ -304,36 +331,77 @@ export function consoleStatistics(raw:Data,source:Source,range:string,pricing='c
   };
 }
 
-// tokens(source=all) 的合并：把每个来源的统计部件合成当前网关响应形状。
-// 同一真实模型（canonicalModelKey 相同）跨来源、跨供应商、跨思考强度只保留一行，
-// 数字直接相加；行上新增 sources（来源 ID 列表）与 sourceCount 供客户端标注。
-// 每来源 sourceTotals 原样保留；failedSources 由调用方补充。
-export function mergeUsageParts(parts:Data[],sourceNames:Record<string,string>):Data{
-  const totalFields=['input','cached','cacheWrite','output','reasoning','total','records'];
-  const totals=Object.fromEntries(totalFields.map(key=>[key,parts.reduce((sum:number,part:Data)=>sum+count(part.totals?.[key]),0)]));
-  const daily=new Map<string,Data>();
-  for(const part of parts)for(const point of part.series){const previous=daily.get(point.date)??{date:point.date,...Object.fromEntries(totalFields.map(key=>[key,0])),activeMinutes:null};for(const key of totalFields)previous[key]+=count(point[key]);daily.set(point.date,previous);}
-  const groups=new Map<string,{rows:Data[];sources:string[]}>();
-  for(const part of parts){const sourceId=String(part.source??'');
-    for(const row of part.models){const key=canonicalModelKey(row.id);const entry=groups.get(key);
-      if(entry){entry.rows.push(row);if(!entry.sources.includes(sourceId))entry.sources.push(sourceId);}
-      else groups.set(key,{rows:[row],sources:[sourceId]});}}
-  const models=[...groups.values()].map(({rows,sources})=>{
-    const merged=mergeUsageGroup(rows);
-    merged.sources=sources;merged.sourceCount=sources.length;
-    return merged;
-  }).sort((a,b)=>b.total-a.total);
-  const modelDetails=parts.flatMap(part=>part.models.map((row:Data)=>({...row,id:canonicalModelKey(row.id),sources:[part.source]})))
-    .sort((a,b)=>count(b.total)-count(a.total));
-  const seriesGroups=new Map<string,Data[]>();
-  for(const part of parts)for(const point of part.modelSeries){const key=point.date+'\u0000'+point.hour+'\u0000'+canonicalModelKey(point.model);const members=seriesGroups.get(key);if(members)members.push(point);else seriesGroups.set(key,[point]);}
-  const modelSeries=[...seriesGroups.values()].map(mergeUsageGroup);
-  return {source:'all',range:String(parts[0]?.range??''),since:Math.min(...parts.map(part=>count(part.since))),until:Math.max(...parts.map(part=>count(part.until))),updatedAt:new Date().toISOString(),totals,
-    cost:{usd:null,basis:'mixed'},activity:null,models,modelDetails,
-    series:[...daily.values()].sort((a,b)=>a.date.localeCompare(b.date)),modelSeries,tools:[],
-    index:{running:parts.some(part=>part.index?.running===true),error:parts.some(part=>part.index?.error)?'部分统计索引未完成':null},coverage:{available:parts.some(part=>part.coverage?.available!==false)},options:{},dimensions:[],
-    sourceTotals:parts.map(part=>({source:part.source,label:sourceNames[part.source]??part.source,totals:part.totals,cost:part.cost,coverage:part.coverage})),
-  };
+// consoleStatistics normalizes each source. Keep hourly values in Node and
+// send only time/model keys to Rust, which returns the duplicate indices.
+function compactUsageParts(parts:Data[],sourceNames:Record<string,string>){
+  if(!parts.length)throw new Error('用量合并输入无效，缺少来源');
+  const compact:Data[]=[];
+  const originals:Data[]=[],pointKeys:number[]=[];
+  const slots=new Map<string,number>(),modelIds=new Map<string,number>();
+  const modelsByName=new Map<string,{id:number;key:string}>();
+  for(const part of parts){
+    const series=part.series.map((row:Data)=>[row.date,row.input,row.cached,row.cacheWrite,row.output,row.reasoning,row.total,row.records]);
+    const models=part.models.map((row:Data)=>[
+      row.id,row.provider,row.billingMode,row.input,row.cached,row.cacheWrite,row.output,row.reasoning,row.total,row.records,
+      row.usd,row.cny,row.credits,row.peakCredits,row.offPeakCredits,row.includedRecords,row.actualUsd,row.estimatedUsd,
+      row.unpricedRecords,row.partialCostFields,
+    ]);
+    for(const row of part.modelSeries){
+      const time=row.hour??row.date;
+      let slot=slots.get(time);
+      if(slot===undefined){slot=slots.size;slots.set(time,slot);}
+      let model=modelsByName.get(row.model);
+      if(!model){
+        const key=canonicalModelKey(row.model),id=modelIds.get(key)??modelIds.size;
+        modelIds.set(key,id);
+        model={key,id};modelsByName.set(row.model,model);
+      }
+      originals.push(model.key===row.model?row:{...row,model:model.key});
+      pointKeys.push(slot,model.id);
+    }
+    compact.push({
+      source:part.source,label:sourceNames[part.source]??part.source,
+      since:count(part.since),until:count(part.until),indexRunning:part.index.running===true,indexError:!!part.index.error,
+      totals:part.totals,cost:part.cost,coverage:part.coverage,series,models,
+    });
+  }
+  return {compact,pointKeys,originals};
+}
+function projectSeries(points:Data[],folds:number[]):Data[]{
+  if(!folds.length)return points;
+  // Inputs belong to the individual sources and may also be served from cache.
+  // Copy a shared point only on its first merge, before compacting the array.
+  const copied=new Set<number>();
+  for(let i=0;i<folds.length;i+=2){
+    const from=folds[i]!,to=folds[i+1]!,other=points[from]!;
+    if(!Number.isInteger(from)||!Number.isInteger(to)||to<0||to>=from||from>=points.length||(i>0&&from<=folds[i-2]!))
+      throw new Error('用量合并返回了无效的折叠位置');
+    if(!copied.has(to)){points[to]={...points[to]};copied.add(to);}
+    const row=points[to]!;
+    row.input+=other.input;row.cached+=other.cached;row.cacheWrite+=other.cacheWrite;
+    row.output+=other.output;row.total+=other.total;row.records+=other.records;
+    if(other.reasoning!==null)row.reasoning=(row.reasoning??0)+other.reasoning;
+  }
+  let cursor=0;
+  return points.filter((_,index)=>{
+    if(folds[cursor]!==index)return true;
+    cursor+=2;return false;
+  });
+}
+
+export async function mergeUsagePartsAsync(parts:Data[],sourceNames:Record<string,string>):Promise<Data>{
+  const {compact,pointKeys,originals}=compactUsageParts(parts,sourceNames);
+  const range=String(parts[0]!.range??'');
+  const merged=await rustRead<Data>('mobile_statistics',{
+    action:'mergeUsageParts',updatedAt:new Date().toISOString(),range,parts:compact,pointKeys,
+  });
+  if(!merged)throw new Error('用量合并失败，Rust 统计服务未返回结果');
+  const {pointDelta,sourceTotals,...result}=merged;
+  if(result.source!=='all'||result.range!==range||!result.totals||!result.coverage||!result.index||!result.cost||
+    !Array.isArray(result.series)||!Array.isArray(result.models)||!Array.isArray(result.modelDetails)||
+    !Array.isArray(sourceTotals)||sourceTotals.length!==parts.length||sourceTotals.some((row,i)=>row?.source!==parts[i]!.source)||
+    !Array.isArray(pointDelta)||pointDelta.length%2)throw new Error('用量合并结果不完整');
+  return {...result,sourceTotals,modelSeries:projectSeries(originals,pointDelta)};
 }
 
 export function registerLocalConsole(app:FastifyInstance,client=new LocalConsoleClient()){

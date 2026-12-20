@@ -1,0 +1,9 @@
+[package]
+name = "cmc-core"
+version = "0.1.0"
+edition = "2021"
+description = "Codex Mobile Control diagnostics and subagent turn engine"
+default-run = "cmc-core"
+
+[dependencies]
+serde_json = "1.0"

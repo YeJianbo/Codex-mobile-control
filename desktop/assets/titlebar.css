@@ -1,0 +1,127 @@
+/* Desktop-only single-row titlebar (Windows Electron shell).
+   Injected by desktop/main.js into the DSH page; never served to a
+   browser. It reserves the native Window Controls Overlay zone on the
+   right (min/max/close stay OS-drawn) and pushes #root down instead of
+   covering DSH's own session header. Palette prefers DSH's own theme
+   variables and falls back to independent light/dark values. */
+#cmc-titlebar {
+  --cmc-tb-bg-fallback: #f2f4f1;
+  --cmc-tb-ink-fallback: #23272a;
+  --cmc-tb-muted-fallback: #62686d;
+  --cmc-tb-line-fallback: rgba(35, 39, 42, 0.12);
+  --cmc-tb-hover-fallback: rgba(35, 39, 42, 0.07);
+  --cmc-tb-bg: var(--dsw-alias-bg-base, var(--cmc-tb-bg-fallback));
+  --cmc-tb-ink: var(--dsw-alias-label-primary, var(--cmc-tb-ink-fallback));
+  --cmc-tb-muted: var(--dsw-alias-label-secondary, var(--cmc-tb-muted-fallback));
+  --cmc-tb-line: var(--dsw-alias-border-l2, var(--cmc-tb-line-fallback));
+  --cmc-tb-hover: var(--cmc-tb-hover-fallback);
+  --cmc-tb-focus: #2f6f4e;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 32px;
+  box-sizing: border-box;
+  z-index: 2147483000;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  /* 140px keeps interactive content clear of the native overlay buttons
+     (3 x ~46px) at any DPI; the bar background runs underneath them. */
+  padding: 0 140px 0 12px;
+  border-bottom: 1px solid var(--cmc-tb-line);
+  background: var(--cmc-tb-bg);
+  color: var(--cmc-tb-ink);
+  font-family: var(--dsw-font-family, "Segoe UI", "Microsoft YaHei UI", sans-serif);
+  font-size: 12px;
+  line-height: 1.4;
+  color-scheme: light;
+  -webkit-app-region: drag;
+  user-select: none;
+}
+#cmc-titlebar[data-theme="dark"] {
+  --cmc-tb-bg-fallback: #222328;
+  --cmc-tb-ink-fallback: #eceef1;
+  --cmc-tb-muted-fallback: #a7adb5;
+  --cmc-tb-line-fallback: rgba(255, 255, 255, 0.12);
+  --cmc-tb-hover-fallback: rgba(255, 255, 255, 0.09);
+  --cmc-tb-focus: #6db38f;
+  color-scheme: dark;
+}
+#cmc-titlebar[data-active="false"] {
+  opacity: 0.72;
+}
+#cmc-titlebar .cmc-tb-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  -webkit-app-region: no-drag;
+}
+#cmc-titlebar .cmc-tb-menu {
+  -webkit-app-region: no-drag;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--cmc-tb-muted);
+  font: inherit;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#cmc-titlebar .cmc-tb-menu:hover {
+  background: var(--cmc-tb-hover);
+  color: var(--cmc-tb-ink);
+}
+#cmc-titlebar .cmc-tb-menu:focus-visible {
+  outline: 2px solid var(--cmc-tb-focus);
+  outline-offset: 1px;
+  color: var(--cmc-tb-ink);
+}
+#cmc-titlebar .cmc-tb-spacer {
+  flex: 1 1 auto;
+  height: 100%;
+  min-width: 8px;
+}
+/* The document is fixed to the viewport; DSH owns the sidebar and chat scroll areas. */
+html.cmc-desktop-titlebar,
+html.cmc-desktop-titlebar body {
+  overflow: hidden;
+}
+html.cmc-desktop-titlebar #root {
+  box-sizing: border-box;
+  height: 100%;
+  min-height: 0;
+}
+/* DSH accounts for the overlay on native Windows. The fallback reserves it inside the root. */
+html.cmc-desktop-titlebar:not([data-windows-titlebar]) #root {
+  padding-top: 32px;
+}
+
+/* Keep the harness switcher just below the menu row in the desktop shell. */
+html.cmc-desktop-titlebar div[data-window-drag]:has([data-harness-switcher-trigger]) {
+  height: 40px;
+  padding-block: 2px;
+  align-items: center;
+}
+
+/* Actual Electron geometry: at non-1x scaling a fixed 32px bar no longer
+   matches the OS-drawn button zone (e.g. 125% system + 1.2x page zoom:
+   32px renders 48 physical px while env reports the zone as 27px).
+   Follow env(titlebar-area-*) so the bar, the #root reservation and the
+   right safe padding track the native zone in the same CSS pixels at
+   any zoom, below 1x included. The static declarations above remain
+   the fallback where the env vars are unavailable. Menu height is
+   capped at 28px and always stays inside the bar. */
+html.cmc-desktop-titlebar #cmc-titlebar {
+  height: env(titlebar-area-height, 32px);
+  padding-right: max(140px, calc(100vw - env(titlebar-area-width, 100vw)));
+}
+html.cmc-desktop-titlebar:not([data-windows-titlebar]) #root {
+  padding-top: env(titlebar-area-height, 32px);
+}
+html.cmc-desktop-titlebar #cmc-titlebar .cmc-tb-menu {
+  height: min(28px, calc(env(titlebar-area-height, 32px) - 4px));
+}

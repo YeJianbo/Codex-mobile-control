@@ -2,14 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {appHome} from './paths.js';
+import {appHome,codexHome} from './paths.js';
+import {rustRead} from './rustRead.js';
 
 export type PiSessionTokens={input:number;cached:number;output:number;reasoning:number;total:number;
   last:number|null;context:number|null;contextWindow:number|null;contextState?:'reported'|'awaiting_usage'};
-type Usage={input:number;cacheRead:number;cacheWrite:number;output:number;reasoning:number;totalTokens:number};
-
-const number=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
-const cache=new Map<string,{signature:string;tokens:PiSessionTokens|null}>();
 
 function agentDir(){return process.env.PI_CODING_AGENT_DIR||path.join(os.homedir(),'.pi','agent');}
 function sessionsRoot(){
@@ -20,6 +17,7 @@ function sessionsRoot(){
   }catch{}
   return path.join(dir,'sessions');
 }
+const files=new Map<string,string>();
 function findSessionFile(root:string,session:string,depth=0):string|null{
   if(depth>8||!fs.existsSync(root))return null;
   let entries:fs.Dirent[];
@@ -31,73 +29,88 @@ function findSessionFile(root:string,session:string,depth=0):string|null{
   }
   return null;
 }
-function usageOf(value:any):Usage|null{
-  const input=number(value?.input),cacheRead=number(value?.cacheRead)??0,cacheWrite=number(value?.cacheWrite)??0,output=number(value?.output);
-  if(input===null||output===null)return null;
-  return {input,cacheRead,cacheWrite,output,reasoning:number(value?.reasoning)??0,
-    totalTokens:number(value?.totalTokens)??input+cacheRead+cacheWrite+output};
-}
 /**
  * Pi appends every request's usage to one JSONL session file. The file is the
  * durable source of truth: the host's in-memory snapshot used to add the
  * growing session total again on every turn, which inflated a 38M-token
- * conversation to 91M. Deduplicate by entry id so a resumed or replayed log
- * cannot count a request twice.
+ * conversation to 91M. The native reader deduplicates by entry id so a
+ * resumed or replayed log cannot count a request twice.
  */
-export function readPiSessionTokens(session:string,root=sessionsRoot()):PiSessionTokens|null{
+function fileSignature(file:string){
+  try{
+    const stat=fs.statSync(file,{bigint:true});
+    return [stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');
+  }catch{return null;}
+}
+function locate(session:string,root:string){
   if(!/^[A-Za-z0-9_-]{1,100}$/.test(session))return null;
-  const file=findSessionFile(root,session);
-  if(!file)return null;
-  let signature:string;
-  try{const stat=fs.statSync(file,{bigint:true});signature=[stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');}catch{return null;}
-  const cached=cache.get(file);
-  if(cached?.signature===signature)return cached.tokens;
-  let text:string;
-  try{text=fs.readFileSync(file,'utf8');}catch{return null;}
-  const seen=new Set<string>();
-  let input=0,cachedTokens=0,cacheWrite=0,output=0,reasoning=0,last:number|null=null,lastIndex=-1,compactionIndex=-1,index=0,found=false;
-  for(const line of text.split('\n')){
-    if(!line)continue;
-    let entry:any;
-    try{entry=JSON.parse(line);}catch{continue;}
-    const order=index++;
-    if(entry.type==='session'&&typeof entry.id==='string'&&entry.id!==session)continue;
-    const summary=entry.type==='compaction'||entry.type==='branch_summary';
-    if(summary)compactionIndex=order;
-    if(!summary&&entry.type!=='message'&&entry.type!=='usage')continue;
-    const usage=usageOf(entry.message?.usage??entry.usage);
-    if(!usage)continue;
-    const key=entry.id?String(entry.id):`line:${order}`;
-    if(seen.has(key))continue;
-    seen.add(key);found=true;
-    input+=usage.input;cachedTokens+=usage.cacheRead;cacheWrite+=usage.cacheWrite;output+=usage.output;reasoning+=usage.reasoning;
-    // Summary calls contribute to billed usage, not the resumed chat context.
-    if(!summary&&order>lastIndex){lastIndex=order;last=usage.totalTokens;}
+  const key=root+'\0'+session;
+  let file=files.get(key);
+  if(!file||!fs.existsSync(file)){
+    file=findSessionFile(root,session)??undefined;
+    if(!file)return null;
+    files.set(key,file);
+    if(files.size>64)files.delete(files.keys().next().value!);
   }
-  if(!found){
-    cache.set(file,{signature,tokens:null});
-    if(cache.size>32)cache.delete(cache.keys().next().value!);
-    return null;
-  }
-  const prompt=input+cachedTokens+cacheWrite;
-  const pending=compactionIndex>lastIndex,context=pending?null:last;
-  const tokens:PiSessionTokens={input:prompt,cached:cachedTokens,output,reasoning,total:prompt+output,last,
-    context,contextWindow:null,...(pending?{contextState:'awaiting_usage' as const}:{})};
-  cache.set(file,{signature,tokens});
-  if(cache.size>32)cache.delete(cache.keys().next().value!);
-  return tokens;
+  const signature=fileSignature(file);
+  if(!signature)return null;
+  return {file,signature};
+}
+async function readPiFileTokens(file:string):Promise<PiSessionTokens|null>{
+  const tokens=await rustRead<PiSessionTokens|null>('pi_tokens',{file}).catch(()=>null);
+  return tokens??null;
+}
+export async function readPiSessionTokens(session:string,root=sessionsRoot()):Promise<PiSessionTokens|null>{
+  const current=locate(session,root);
+  return current?await readPiFileTokens(current.file):null;
 }
 
-export function readPiThreadTokens(threadId:string):PiSessionTokens|null{
+// Resolve both roots per call. Parallel usage and retention reads can share
+// one native scan, but never reuse a settled value after an append or rebind.
+const threadReads=new Map<string,Promise<PiSessionTokens|null>>();
+export async function readPiThreadTokens(threadId:string):Promise<PiSessionTokens|null>{
   if(!/^pi-[a-zA-Z0-9-]{1,100}$/.test(threadId))return null;
-  let db:DatabaseSync|undefined;
+  const input={threadId,state:path.join(appHome(),'state.sqlite'),agentDir:agentDir()};
+  const key=JSON.stringify(input);
+  const pending=threadReads.get(key);
+  if(pending)return pending;
+  const read=rustRead<PiSessionTokens|null>('pi_tokens',input).then(tokens=>tokens??null,()=>null);
+  threadReads.set(key,read);
+  try{return await read;}finally{threadReads.delete(key);}
+}
+
+// The caller has retired a CMC-owned child. Never remove shared, imported,
+// recently modified or incompletely indexed transcripts.
+function verifiableTranscript(file:string,realRoot:string,session:string,cutoff:number,signature:string){
+  if(fileSignature(file)!==signature)return false;
+  const st=fs.lstatSync(file);
+  if(!st.isFile()||st.nlink!==1||st.mtimeMs>=cutoff||
+    !fs.realpathSync(file).startsWith(realRoot+path.sep))return false;
+  const first=Buffer.alloc(8192),fd=fs.openSync(file,'r');
   try{
-    db=new DatabaseSync(path.join(appHome(),'state.sqlite'),{readOnly:true});
-    db.exec('PRAGMA busy_timeout=500');
-    const row=db.prepare('SELECT payload FROM agent_sessions WHERE id=?').get(threadId) as {payload:string}|undefined;
-    const meta=row?JSON.parse(row.payload):null;
-    const session=typeof meta?.session==='string'?meta.session:threadId.replace(/^pi-/,'');
-    return readPiSessionTokens(session);
-  }catch{return null;}
-  finally{db?.close();}
+    const n=fs.readSync(fd,first);
+    const header=JSON.parse(first.subarray(0,n).toString('utf8').split('\n',1)[0]);
+    if(header.type!=='session'||header.id!==session)return false;
+  }finally{fs.closeSync(fd);}
+  return true;
+}
+export async function prunePiTranscript(session:string,cutoff:number,total:number){
+  if(!/^[a-f0-9-]{36}$/i.test(session)||total<=0)return;
+  const root=sessionsRoot(),current=locate(session,root);
+  if(!current)return;
+  const {file,signature}=current,realRoot=fs.realpathSync(root);
+  if(!verifiableTranscript(file,realRoot,session,cutoff,signature))return;
+  const tokens=await readPiFileTokens(file);
+  if(!tokens||tokens.total!==total)return;
+  // The settings may have moved sessions to another root while the recount was in flight.
+  const currentRoot=sessionsRoot();
+  if(path.resolve(currentRoot)!==path.resolve(root)||fs.realpathSync(currentRoot)!==realRoot)return;
+  if(!verifiableTranscript(file,realRoot,session,cutoff,signature))return;
+  const usage=new DatabaseSync(path.join(codexHome(),'codexmate','local-console','analytics','external-history.sqlite'),{readOnly:true});
+  try{
+    const saved=usage.prepare(`SELECT SUM(json_extract(data,'$.input')+json_extract(data,'$.output')) total
+      FROM usage WHERE source='pi' AND json_extract(data,'$.sessionId')=?`).get(session);
+    if(saved?.total!==total)return;
+  }finally{usage.close();}
+  if(fileSignature(file)===signature)fs.unlinkSync(file);
 }

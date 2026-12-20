@@ -1,4 +1,7 @@
 import test from 'node:test';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import {PassThrough} from 'node:stream';
 import {AgentSessions} from '../src/services/agentSessions.ts';
@@ -8,7 +11,7 @@ const fixtureExecutable=async agent=>({command:agent==='antigravity'?'agy':agent
 
 function fixture(t,terminate){
   const threads=[],metadata=new Map(),events=[],runs=[],approvals=new Map(),resolved=[];
-  const store={threads,readAgentMeta:id=>metadata.get(id),writeAgentMeta:(id,v)=>metadata.set(id,structuredClone(v)),async upsertThread(v){let row=threads.find(x=>x.id===v.id);if(row)Object.assign(row,v);else threads.push(row={...v});return row;},async addApproval(v){approvals.set(v.id,v);},async resolveApproval(id,decision){resolved.push({id,decision});approvals.delete(id);}};
+  const store={threads,readAgentMeta:id=>metadata.get(id),readAgentMetaBatch:async ids=>new Map(ids.filter(id=>metadata.has(id)).map(id=>[id,metadata.get(id)])),writeAgentMeta:(id,v)=>metadata.set(id,structuredClone(v)),async upsertThread(v){let row=threads.find(x=>x.id===v.id);if(row)Object.assign(row,v);else threads.push(row={...v});return row;},async addApproval(v){approvals.set(v.id,v);},async resolveApproval(id,decision){resolved.push({id,decision});approvals.delete(id);}};
   const launch=(command,args,options)=>{
     let resolve;const done=new Promise(r=>resolve=r),stdout=new PassThrough(),stderr=new PassThrough(),stdin=new PassThrough();let closed=false;const inputs=[];stdin.on('data',v=>inputs.push(v.toString()));
     const child={stdout,stderr,stdin,then:done.then.bind(done),line(v){stdout.write(JSON.stringify(v)+'\n');},finish(exitCode=0){if(closed)return;closed=true;stdout.end();stderr.end();resolve({exitCode});},kill(){this.finish(1);}};
@@ -35,12 +38,22 @@ test('AGY rejects ask and omitted permissions before creating any visible task',
   f.runs[0].child.line({event:'result',result:{status:'SUCCESS',response:'fixture complete'}});f.runs[0].child.finish();await f.settle();
 });
 
-test('explicit AGY delegation adds the bridge through session-only settings',async t=>{
+test('AGY plugin keeps the parent id in the child environment only',async t=>{
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-agy-bridge-'));
+  const previous=process.env.USERPROFILE;
+  process.env.USERPROFILE=home;
+  t.after(async()=>{
+    if(previous===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=previous;
+    await fs.rm(home,{recursive:true,force:true});
+  });
   const f=fixture(t);
   await f.start({model:'antigravity::default',subagentPolicy:{version:1,approval:'full',source:'delegation-default',readOnly:false,writablePaths:null}});
-  const run=f.runs[0],settings=JSON.parse(run.args[run.args.indexOf('--settings')+1]);
+  const run=f.runs[0];
+  const config=await fs.readFile(path.join(home,'.gemini','config','plugins','cmc-gateway-subagents','mcp_config.json'),'utf8');
+  assert.ok(JSON.parse(config).mcpServers.cmc.args.includes('--agy-plugin'));
+  assert.equal(config.includes(f.threads[0].id),false);
   assert.ok(run.args.includes('--dangerously-skip-permissions'));
-  assert.equal(settings.mcpServers['codex-mobile-control-subagents'].env.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID,f.threads[0].id);
+  assert.equal(run.options.env.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID,f.threads[0].id);
   run.child.line({event:'result',result:{status:'SUCCESS',response:'done'}});run.child.finish();await f.settle();
 });
 
@@ -76,7 +89,10 @@ test('Claude partial text, repeated assistant snapshots and final records do not
   const assistant={type:'assistant',message:{id:'message-1',content:[{type:'thinking',thinking:'PRIVATE_FIXTURE_REASONING'},{type:'text',text:'visible'},{type:'tool_use',id:'tool-1',name:'Read',input:{file_path:'fixture.txt'}}]}};
   child.line(assistant);child.line(assistant);child.line({type:'user',message:{content:[{type:'tool_result',tool_use_id:'tool-1',content:'fixture output',is_error:true}]}});
   const final={type:'result',session_id:'mock-session',result:'visible',usage:{input_tokens:10,cache_read_input_tokens:3,output_tokens:2}};child.line(final);child.line(final);child.finish();await f.settle();
-  assert.equal(f.events.filter(e=>e.type==='message.delta').map(e=>e.text).join(''),'visible');assert.equal(f.events.filter(e=>e.type==='tool.started').length,1);assert.equal(f.events.find(e=>e.type==='tool.completed').status,'error');assert.doesNotMatch(JSON.stringify(f.events),/PRIVATE_FIXTURE_REASONING/);assert.equal(f.metadata.get(f.threads[0].id).tokens.total,15);
+  assert.equal(f.events.filter(e=>e.type==='message.delta').map(e=>e.text).join(''),'visible');assert.equal(f.events.filter(e=>e.type==='tool.started').length,1);assert.equal(f.events.find(e=>e.type==='tool.completed').status,'error');
+  assert.deepEqual(f.events.filter(e=>e.type==='reasoning.summary').map(e=>e.text),['PRIVATE_FIXTURE_REASONING']);
+  assert.doesNotMatch(JSON.stringify(f.events.filter(e=>e.type!=='reasoning.summary')),/PRIVATE_FIXTURE_REASONING/);
+  assert.equal(f.metadata.get(f.threads[0].id).tokens.total,15);
 });
 
 test('Claude resume after manager recreation retains session and selected effort',async t=>{
@@ -151,7 +167,7 @@ test('Windows taskkill exit race waits for the owned process instead of reportin
 test('backend-reported model is persisted independently of CLI brand and restored after completion',async t=>{
  const f=fixture(t);await f.start();const id=f.threads[0].id;
  f.runs[0].child.line({type:'assistant',message:{id:'observed',model:'grok-4.7',content:[{type:'text',text:'fixture'}]}});
- f.complete(f.runs[0]);await f.settle();assert.equal(f.manager.settings(id).model,'claude::default');assert.equal(f.manager.settings(id).actualModel,'grok-4.7');
+ f.complete(f.runs[0]);await f.settle();const settings=await f.manager.settings(id);assert.equal(settings.model,'claude::default');assert.equal(settings.actualModel,'grok-4.7');
 });
 test('unavailable executable fails before visible thread creation and launch',async t=>{
  const f=fixture(t);f.manager.locate=async()=>{throw Error('CLI 路径无效')};

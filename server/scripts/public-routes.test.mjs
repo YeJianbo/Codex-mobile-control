@@ -16,6 +16,7 @@ test('public API admits mobile chat, approvals, uploads and workspace files',()=
   for(const [method,url] of [
     ['GET','/ws?token=example'],['GET','/api/threads/t/events?count=60'],
     ['GET','/api/diagnostics/performance'],
+    ['GET','/api/threads/t/huddle/conversations'],['GET','/api/threads/t/huddle/conversations?peerId=p&limit=10'],
     ['GET','/api/threads/t/events?turns=10'],['GET','/api/threads/t/activity?groupId=example'],['GET','/api/threads/t/submission?requestId=example'],
     ['GET','/api/threads/search?q=example'],['GET','/api/sidebar/pins'],
     ['POST','/api/codex/start'],
@@ -30,6 +31,7 @@ test('public API admits mobile chat, approvals, uploads and workspace files',()=
 
 test('public API excludes the console, terminal, settings and project creation',()=>{
   for(const [method,url] of [
+    ['POST','/api/threads/t/huddle/conversations'],['DELETE','/api/threads/t/huddle/conversations'],['GET','/api/threads/t/huddle/settings'],['GET','/api/huddle/conversations'],
     ['GET','/console'],['GET','/console/assets/console.js'],['GET','/api/threads/t/goal/continue'],['PATCH','/api/threads/t/goal/continue'],
     ['POST','/api/network/openai'],['GET','/api/network/openai/node'],['PUT','/api/network/openai/test'],['PUT','/api/network/other/node'],
     ['POST','/api/threads/search'],['PATCH','/api/threads/search'],['POST','/api/sidebar/pins'],['GET','/api/threads/t/queue/q/restore'],['DELETE','/api/threads/t/queue/q/restore/complete'],['POST','/api/threads/t/queue/q/restore/delete'],

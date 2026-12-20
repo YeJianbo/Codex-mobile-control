@@ -7,7 +7,10 @@ import type {PickerModel} from './modelCatalog.js';
 import type {DesktopMediaInput} from './imageUploads.js';
 import {agyProcess} from './agyProcess.js';
 import {SubmissionFailure} from './submissionErrors.js';
-import {agyContextWindow,normalizeAgyModel} from './agySessionTokens.js';
+import {normalizeAgyModel} from './agySessionTokens.js';
+import {agyWorkerCall} from './historyWorkers.js';
+import {rustRead} from './rustRead.js';
+import {agyDesktopContextUsage,type AgyDesktopContextBreakdown} from './agyDesktopContext.js';
 
 // AGY Desktop native send. The desktop app's language server exposes an
 // `agentapi` subcommand (get-conversation-metadata / send-message) that reaches
@@ -44,21 +47,145 @@ function alive(pid:number){
 // stale registration. Returns null when the desktop host is not running —
 // callers turn that into a recoverable error instead of a CLI fallback.
 export function agyDesktopHost():AgyDesktopHost|null{
-  let newest:string|undefined,newestAt=0;
+  const registrations:{name:string;at:number}[]=[];
   try{
-    for(const name of fs.readdirSync(daemonDir())){
+    const directory=daemonDir();
+    for(const name of fs.readdirSync(directory)){
       if(!/^(?:hub|ls)_\S+\.json$/.test(name))continue;
-      const at=fs.statSync(path.join(daemonDir(),name)).mtimeMs;
-      if(at>newestAt){newest=name;newestAt=at;}
+      try{registrations.push({name,at:fs.statSync(path.join(directory,name)).mtimeMs});}catch{/* a registration may disappear while scanning */}
     }
   }catch{return null;}
-  if(!newest)return null;
+  registrations.sort((a,b)=>b.at-a.at||b.name.localeCompare(a.name));
+  for(const {name} of registrations){
+    try{
+      const parsed=JSON.parse(fs.readFileSync(path.join(daemonDir(),name),'utf8')) as {pid?:number;httpPort?:number;csrfToken?:string};
+      if(typeof parsed.pid!=='number'||!Number.isFinite(parsed.pid)||!alive(parsed.pid))continue;
+      if(typeof parsed.httpPort!=='number'||parsed.httpPort<=0||typeof parsed.csrfToken!=='string'||!parsed.csrfToken)continue;
+      return {address:`localhost:${parsed.httpPort}`,csrfToken:parsed.csrfToken,executable:lsExecutable()};
+    }catch{continue;}
+  }
+  return null;
+}
+// Read-only status probing (currentThreadStatus) reads live registrations in
+// the reader process and reuses one probe for a fixed 250ms window from the
+// moment it was taken — hits never extend it, so continuous requests cannot
+// keep a stale registration alive. A timeout or unavailable reader is treated
+// as an unknown host and never falls back to synchronous directory reads.
+// Write and launch paths still call agyDesktopHost() directly and never reuse
+// this snapshot's token.
+const agyDesktopStatusHostReuseMs=250;
+let agyDesktopStatusHostCache:{key:string;at:number;value:AgyDesktopHost|null}|undefined;
+const agyDesktopStatusHostFlights=new Map<string,Promise<AgyDesktopHost|null>>();
+type RustStatusHostCandidate={name:string;mtimeMs:number;pid:number;httpPort?:number;csrfToken?:string};
+type RustStatusHostToken={pid:number;httpPort:number;csrfToken:string};
+async function agyDesktopHostForStatusRust(directory:string):Promise<AgyDesktopHost|null>{
   try{
-    const parsed=JSON.parse(fs.readFileSync(path.join(daemonDir(),newest),'utf8')) as {pid?:number;httpPort?:number;csrfToken?:string};
-    if(typeof parsed.pid!=='number'||!alive(parsed.pid))return null;
-    if(typeof parsed.httpPort!=='number'||parsed.httpPort<=0||typeof parsed.csrfToken!=='string'||!parsed.csrfToken)return null;
-    return {address:`localhost:${parsed.httpPort}`,csrfToken:parsed.csrfToken,executable:lsExecutable()};
+    const rows=await rustRead<RustStatusHostCandidate[]>('agy_status',{kind:'host',directory});
+    if(!Array.isArray(rows))return null;
+    const registrations=rows.flatMap(row=>{
+      if(!row||typeof row!=='object')return [];
+      const {name,mtimeMs,pid,httpPort,csrfToken}=row;
+      if(typeof name!=='string'||typeof mtimeMs!=='number'||!Number.isFinite(mtimeMs)||typeof pid!=='number'||!Number.isFinite(pid))return [];
+      return [{name,mtimeMs,pid,httpPort,csrfToken}];
+    });
+    registrations.sort((a,b)=>b.mtimeMs-a.mtimeMs||b.name.localeCompare(a.name));
+    for(const entry of registrations){
+      if(!alive(entry.pid))continue;
+      let token:RustStatusHostToken|null;
+      if(registrations.length===1&&typeof entry.httpPort==='number'&&Number.isFinite(entry.httpPort)&&typeof entry.csrfToken==='string'&&entry.csrfToken){
+        token={pid:entry.pid,httpPort:entry.httpPort,csrfToken:entry.csrfToken};
+      }else{
+        const reply=await rustRead<RustStatusHostToken|null>('agy_status',{kind:'host',directory,name:entry.name});
+        if(reply===undefined)return null;
+        if(!reply||typeof reply!=='object')continue;
+        token=reply;
+      }
+      if(typeof token.pid!=='number'||!Number.isFinite(token.pid)||!alive(token.pid))continue;
+      if(typeof token.httpPort!=='number'||token.httpPort<=0||typeof token.csrfToken!=='string'||!token.csrfToken)continue;
+      return {address:`localhost:${token.httpPort}`,csrfToken:token.csrfToken,executable:lsExecutable()};
+    }
+    return null;
   }catch{return null;}
+}
+export function agyDesktopHostForStatusAsync():Promise<AgyDesktopHost|null>{
+  const directory=daemonDir();
+  const key=[directory,process.env.CODEX_MOBILE_CONTROL_AGY_DESKTOP_LS||'',process.env.LOCALAPPDATA||''].join('\0');
+  const now=Date.now();
+  if(agyDesktopStatusHostCache&&agyDesktopStatusHostCache.key===key&&now-agyDesktopStatusHostCache.at<agyDesktopStatusHostReuseMs){
+    return Promise.resolve(agyDesktopStatusHostCache.value);
+  }
+  const existing=agyDesktopStatusHostFlights.get(key);
+  if(existing)return existing;
+  let reading!:Promise<AgyDesktopHost|null>;
+  reading=agyDesktopHostForStatusRust(directory)
+    .then(value=>{
+      agyDesktopStatusHostCache={key,at:now,value};
+      return value;
+    })
+    .finally(()=>{
+      if(agyDesktopStatusHostFlights.get(key)===reading)agyDesktopStatusHostFlights.delete(key);
+    });
+  agyDesktopStatusHostFlights.set(key,reading);
+  return reading;
+}
+// The desktop's own main program, located only under trusted install roots
+// (the per-user LOCALAPPDATA\Programs layout the Windows installer uses, plus
+// the system Program Files roots): never PATH, the working directory, or a
+// stray `agy` CLI, so launching can never mistake the CLI or a planted binary
+// for the desktop app. The language_server sidecar is spawned by this main
+// program, not launched directly.
+function agyDesktopExecutable():string|undefined{
+  const candidates:string[]=[];
+  if(process.platform==='win32'){
+    const local=process.env.LOCALAPPDATA||path.join(os.homedir(),'AppData','Local');
+    candidates.push(
+      path.join(local,'Programs','antigravity','Antigravity.exe'),
+      path.join(process.env.ProgramFiles||'C:\\Program Files','Antigravity','Antigravity.exe'),
+      path.join(process.env['ProgramFiles(x86)']||'C:\\Program Files (x86)','Antigravity','Antigravity.exe'),
+    );
+  }else if(process.platform==='darwin'){
+    candidates.push('/Applications/Antigravity.app/Contents/MacOS/Antigravity');
+  }else{
+    candidates.push('/usr/bin/antigravity','/usr/local/bin/antigravity');
+  }
+  for(const candidate of candidates){try{if(fs.statSync(candidate).isFile())return candidate;}catch{/* not installed at this root */}}
+  return undefined;
+}
+export function agyDesktopInstalled():boolean{return Boolean(agyDesktopExecutable());}
+const agyDesktopStartTimeoutMs=45000;
+let agyDesktopHostStart:Promise<AgyDesktopHost>|undefined;
+// Explicit, caller-driven launch only (the phone's start action and real sends):
+// status/catalog probes call agyDesktopHost()/agyDesktopHostForStatusAsync() and
+// must never reach this. Concurrent callers share one launch, the promise is
+// dropped as soon as it settles so a failed launch can be retried, and
+// readiness is the same live registration check every other path uses.
+async function startAgyDesktopHost():Promise<AgyDesktopHost>{
+  const executable=agyDesktopExecutable();
+  if(!executable)throw new SubmissionFailure('not_started','电脑未安装 Antigravity 桌面端：请先安装桌面端后重试');
+  let launchError:Error|undefined;
+  let child:ReturnType<typeof spawn>;
+  const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^CODEX_|^ELECTRON_RUN_AS_NODE$|^NODE_OPTIONS$/i.test(key)));
+  try{child=spawn(executable,[],{env,cwd:path.dirname(executable),detached:true,stdio:'ignore',shell:false,windowsHide:false});}
+  catch(error){throw new SubmissionFailure('not_started',`Antigravity 桌面端启动失败：${String((error as Error).message).slice(0,200)}；请在电脑上打开 Antigravity 后重试`,{cause:error});}
+  child.on('error',error=>{launchError=error;});
+  child.unref();
+  const deadline=Date.now()+agyDesktopStartTimeoutMs;
+  for(;;){
+    // Registration is written before the language server can handle sends.
+    const host=agyDesktopHost();
+    if(host&&await desktopConfigs().then(()=>true,()=>false))return host;
+    if(launchError)throw new SubmissionFailure('not_started',`Antigravity 桌面端启动失败：${launchError.message.slice(0,200)}；请在电脑上打开 Antigravity 后重试`,{cause:launchError});
+    const remaining=deadline-Date.now();
+    if(remaining<=0)break;
+    await new Promise(resolve=>setTimeout(resolve,Math.min(500,remaining)));
+  }
+  throw new SubmissionFailure('not_started','Antigravity 桌面端启动后 45 秒内未就绪：请稍后重试；若桌面端已打开，请进入任一会话后重试');
+}
+export function ensureAgyDesktopHost():Promise<AgyDesktopHost>{
+  if(agyDesktopHostStart)return agyDesktopHostStart;
+  const online=agyDesktopHost();if(online)return Promise.resolve(online);
+  agyDesktopHostStart=startAgyDesktopHost().finally(()=>{agyDesktopHostStart=undefined;});
+  return agyDesktopHostStart;
 }
 function agyAgentApiEnvironment(host:AgyDesktopHost):Record<string,string>{
   // A hand-picked environment, not a filtered copy: gRPC dials honor proxy
@@ -316,6 +443,10 @@ export async function agyDesktopModels(refresh=false):Promise<PickerModel[]>{
 }
 export async function agyDesktopCreate(sessionId:string,model:string,effort:string|undefined,projectPath:string|undefined):Promise<void>{
   if(!uuidPattern.test(sessionId))throw Error('AGY 桌面会话 ID 不合法');
+  // Creating a conversation is an explicit send action: bring the desktop up
+  // first (a no-op when already online) so the catalog read below sees the
+  // live host instead of failing on a closed desktop.
+  if(!agyDesktopHost())await ensureAgyDesktopHost();
   const configs=await desktopConfigs();
   const config=findDesktopConfig(configs,{model,effort});
   if(!config)throw Error('所选桌面模型或思考强度不可用，请刷新模型目录');
@@ -326,14 +457,15 @@ export async function agyDesktopCreate(sessionId:string,model:string,effort:stri
   if(result.cascadeId!==sessionId)throw new SubmissionFailure('uncertain','AGY 桌面创建返回了不同会话 ID，请在桌面端核对');
 }
 
-/** Per-cascade token usage, straight from the desktop's generator metadata:
- * the latest step prompt + output is the live context size (including cached
- * tokens), while totals and compaction peaks accumulate across steps. Cached
- * briefly so polling does not hammer the language server. */
+/** Per-cascade token usage. `context`/`contextWindow` and the budget breakdown
+ * come from the desktop's own Context Window panel (`AgentStateUpdate.
+ * context_window_usage`), which the composer's "Context Window" popover reads;
+ * generator metadata only fills cumulative request totals and the model. */
 export type AgyDesktopUsage={
   inputTokens:number;input:number;cached:number;outputTokens:number;output:number;
   thinkingTokens:number;reasoning:number;total:number;last:number;context:number;
   contextWindow:number|null;contextState?:'estimated'|'reported'|'awaiting_usage'|'unavailable';
+  contextBreakdown?:AgyDesktopContextBreakdown;
   steps:number;model?:string;
 };
 let usageCache:{key:string;at:number;value:AgyDesktopUsage|null}|null=null;
@@ -377,11 +509,21 @@ export async function agyDesktopUsage(sessionId:string,host:AgyDesktopHost,model
     if(candidateModel){resolvedModel=String(u.model||item?.chatModel?.model);prevModel=candidateModel;}
   }
   const effectiveModel=resolvedModel||modelHint;
-  const contextWindow=agyContextWindow(effectiveModel,{observedContext:maxContext,compactionPeaks});
-  const value:AgyDesktopUsage={
+  // The Context Window panel reads a live snapshot rather than the last
+  // generation's prompt, so it also accounts for compaction and prompt cache.
+  // It is authoritative for capacity and current occupancy; the generator walk
+  // above still supplies cumulative request totals.
+  const nativeContext=await agyDesktopContextUsage(sessionId,host).catch(()=>null);
+  const estimatedWindow=nativeContext?null:await agyWorkerCall<number>('agyContextWindow',[effectiveModel,{observedContext:maxContext,compactionPeaks}]);
+  const value:AgyDesktopUsage=nativeContext?{
     inputTokens:lastContext,input,cached,outputTokens:output,output,thinkingTokens:thinking,reasoning:thinking,
-    total:input+output,last:lastContext,context:lastContext,contextWindow,
-    ...(lastContext>0&&contextWindow!==null?{contextState:'estimated' as const}:{}),
+    total:input+output,last:lastContext,context:nativeContext.context,contextWindow:nativeContext.contextWindow,
+    contextState:'reported',...(nativeContext.contextBreakdown?{contextBreakdown:nativeContext.contextBreakdown}:{}),
+    steps:list.length,...(effectiveModel?{model:effectiveModel}:{}),
+  }:{
+    inputTokens:lastContext,input,cached,outputTokens:output,output,thinkingTokens:thinking,reasoning:thinking,
+    total:input+output,last:lastContext,context:lastContext,contextWindow:estimatedWindow,
+    ...(lastContext>0&&estimatedWindow!==null?{contextState:'estimated' as const}:{}),
     steps:list.length,...(effectiveModel?{model:effectiveModel}:{}),
   };
   usageCache={key,at:Date.now(),value};

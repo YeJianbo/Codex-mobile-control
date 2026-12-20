@@ -33,20 +33,32 @@ test('thread writes touch only their row, roll back memory with SQL, and survive
   assert.equal(current.title,'renamed');assert.equal(current.createdAt,createdAt);assert.equal(current.status,'running');
   await store.upsertThread({id:'new',title:'new thread',source:'localCodex'});
   assert.deepEqual(store.threads.find(row=>row.id==='b'),other);assert.deepEqual(unrelated(),original);
+  const saveFailed={statusCode:503,code:'save_failed'};
   const stable=structuredClone(current),disk=inspect.prepare("SELECT * FROM threads WHERE id='a'").get();
   inspect.exec("CREATE TRIGGER reject_source BEFORE INSERT ON thread_sources WHEN NEW.source='cloudCodex' BEGIN SELECT RAISE(ABORT,'source rejected'); END");
-  await assert.rejects(store.upsertThread({id:'a',title:'must roll back',source:'cloudCodex'}),/source rejected/);
+  await assert.rejects(store.upsertThread({id:'a',title:'must roll back',source:'cloudCodex'}),saveFailed);
   assert.deepEqual(current,stable);assert.deepEqual(inspect.prepare("SELECT * FROM threads WHERE id='a'").get(),disk);
   assert.equal(inspect.prepare("SELECT source FROM thread_sources WHERE thread_id='a'").get().source,'localCodex');
-  await assert.rejects(store.upsertThread({id:'failed-new',source:'cloudCodex'}),/source rejected/);
+  await assert.rejects(store.upsertThread({id:'failed-new',source:'cloudCodex',subagent:{parentThreadId:'a'}}),saveFailed);
   assert(!store.threads.some(row=>row.id==='failed-new'));assert.equal(inspect.prepare("SELECT COUNT(*) AS n FROM threads WHERE id='failed-new'").get().n,0);
+  for(const table of ['thread_sources','thread_subagents','session_usage_relations']){
+   assert.equal(inspect.prepare("SELECT COUNT(*) AS n FROM "+table+" WHERE thread_id='failed-new'").get().n,0,table);
+  }
   inspect.exec("CREATE TRIGGER reject_rename BEFORE UPDATE ON threads WHEN NEW.id='a' BEGIN SELECT RAISE(ABORT,'rename rejected'); END");
-  await assert.rejects(store.updateThread('a',{title:'must not appear'}),/rename rejected/);assert.deepEqual(current,stable);
+  await assert.rejects(store.updateThread('a',{title:'must not appear'}),saveFailed);assert.deepEqual(current,stable);
   inspect.exec('DROP TRIGGER reject_source; DROP TRIGGER reject_rename');
   await store.upsertThread({id:'a',title:'recovered'});
   store.close();await store.load();
   assert.equal(store.threads.find(row=>row.id==='a').title,'recovered');assert.equal(store.threads.find(row=>row.id==='a').source,'localCodex');
   assert.equal(store.threads.find(row=>row.id==='new').title,'new thread');assert.deepEqual(store.threads.find(row=>row.id==='b'),other);
+  await store.upsertThread({id:'native-child',title:'子代理',status:'running',subagent:{parentThreadId:'parent-1',nickname:'worker',role:'reviewer',task:'worker'}});
+  assert.deepEqual(store.cachedThread('native-child')?.subagent,{parentThreadId:'parent-1',nickname:'worker',role:'reviewer',task:'worker'});
+  assert.equal(JSON.parse(inspect.prepare("SELECT payload FROM thread_subagents WHERE thread_id='native-child'").get().payload).parentThreadId,'parent-1');
+  await store.upsertThread({id:'native-child',status:'idle'});
+  assert.equal(store.cachedThread('native-child')?.subagent?.parentThreadId,'parent-1','partial update retains the native parent link');
+  store.close();await store.load();
+  assert.deepEqual(store.cachedThread('native-child')?.subagent,{parentThreadId:'parent-1',nickname:'worker',role:'reviewer',task:'worker'},'subagent metadata survives SQLite reopen');
+  assert.equal(store.refreshThreadProjection('native-child')?.subagent?.parentThreadId,'parent-1','projection readback carries subagent metadata');
   await store.upsertThread({id:'a',status:'idle'});assert.equal(inspect.prepare("SELECT status FROM threads WHERE id='a'").get().status,'idle');
   assert.deepEqual(unrelated(),original);
  }finally{inspect?.close();store.close();assert(path.resolve(home).startsWith(root+path.sep));await fs.rm(home,{recursive:true,force:true})}

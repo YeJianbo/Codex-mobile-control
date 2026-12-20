@@ -110,7 +110,7 @@ export async function resolveZcodeWorkspaceCwd(cwd:string):Promise<string>{
   if(failedAt!==undefined&&Date.now()-failedAt<failedWorkspaceProbeTtlMs)return cwd;
   try{
     const endpoint=await sharedRuntimeEndpoint();if(!endpoint)return cwd;
-    const status=await runtimeStatus(endpoint);if(!status)return cwd;
+    const status=await probeRuntimeStatus(endpoint);if(!status)return cwd;
     // Sleeping bridges still own their workspace registration (the backend
     // keeps the entry and wakes it on attach), so only closed rows are stale.
     const runtimes=(status.runtimes||[]).filter((row:any)=>typeof row.cwd==='string'&&path.isAbsolute(row.cwd));
@@ -232,10 +232,21 @@ async function runtimeStatus(endpoint:{url:string;token:string}){
   try{statusSocket=await openRuntimeSocket(endpoint);}catch(error){if((error as NodeJS.ErrnoException).code==='ECONNREFUSED')return null;throw error;}
   try{return await receiveRuntimeState(statusSocket,{type:'status'});}finally{statusSocket.close();}
 }
+// Only read probes share the in-flight status request. Each attachment still
+// selects and verifies its own owner, and sends always fetch fresh state.
+const runtimeProbes=new Map<string,Promise<any>>();
+function probeRuntimeStatus(endpoint:{url:string;token:string}){
+  const key=JSON.stringify([bridgeConfigPath(),endpoint.url,endpoint.token]);
+  const current=runtimeProbes.get(key);
+  if(current)return current;
+  const probe=runtimeStatus(endpoint).finally(()=>runtimeProbes.delete(key));
+  runtimeProbes.set(key,probe);
+  return probe;
+}
 /** Inspect live runtimes without waking sleeping projects or starting a backend. */
 export async function zcodeRuntimeWorkspaces():Promise<{cwd:string;providerConfigFile?:string}[]>{
   const endpoint=await sharedRuntimeEndpoint();if(!endpoint)return [];
-  const status=await runtimeStatus(endpoint);
+  const status=await probeRuntimeStatus(endpoint);
   return (status?.runtimes||[]).filter((row:any)=>row.pid>0&&typeof row.cwd==='string'&&path.isAbsolute(row.cwd)).map((row:any)=>({cwd:row.cwd,providerConfigFile:typeof row.providerConfigFile==='string'&&path.isAbsolute(row.providerConfigFile)?row.providerConfigFile:undefined}));
 }
 
@@ -248,7 +259,7 @@ export const probeZcodeRuntime:RuntimeOperation=(cwd,operation,sessionId)=>attac
 
 async function attachZcodeRuntime(cwd:string,operation:(request:Request)=>Promise<any>,sessionId:string|undefined,reverse:ReverseRequest|undefined,ensure:boolean){
   const endpoint=await sharedRuntimeEndpoint(ensure);if(!endpoint)return null;
-  const status=await runtimeStatus(endpoint);if(!status)return null;
+  const status=await (ensure?runtimeStatus(endpoint):probeRuntimeStatus(endpoint));if(!status)return null;
   // Scratch projects are children of the desktop runtime's cwd. Attach to an
   // existing owner rather than creating a second runtime at the scratch path.
   const candidates=(status.runtimes||[]).filter((row:any)=>row.pid>0&&containsWorkspace(row.cwd,cwd)).sort((a:any,b:any)=>workspaceKey(b.cwd).length-workspaceKey(a.cwd).length);

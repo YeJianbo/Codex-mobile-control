@@ -17,12 +17,25 @@ type RpcMessage = {
 
 export type CodexConnectionState={initialized:boolean;shared:boolean;generation:number};
 
+// thread-config-overrides.json is consulted on every thread/resume RPC;
+// cache the parsed policy for 1s so the hot path stays off disk. A missing
+// or unreadable file caches as null and is retried after the TTL.
+let resumePolicyCache:{at:number;policy:Record<string,{openai_base_url?:string}>|null}|undefined;
+function readResumePolicy():Record<string,{openai_base_url?:string}>|null{
+  const now=Date.now();
+  if(resumePolicyCache&&now-resumePolicyCache.at<1000)return resumePolicyCache.policy;
+  let policy:Record<string,{openai_base_url?:string}>|null=null;
+  try{policy=JSON.parse(readFileSync(path.join(appHome(),'desktop-bridge','thread-config-overrides.json'),'utf8'));}catch{policy=null;}
+  resumePolicyCache={at:now,policy};
+  return policy;
+}
+
 export function applyResumeConfig(method:string,params:unknown):unknown {
   if(method!=="thread/resume"||!params||typeof params!=="object"||Array.isArray(params))return params;
   const input=params as Record<string,unknown>;
   if(typeof input.threadId!=="string")return params;
-  let policy:Record<string,{openai_base_url?:string}>;
-  try{policy=JSON.parse(readFileSync(path.join(appHome(),'desktop-bridge','thread-config-overrides.json'),'utf8'));}catch{return params;}
+  const policy=readResumePolicy();
+  if(!policy)return params;
   const baseUrl=policy[input.threadId]?.openai_base_url;
   if(typeof baseUrl!=="string")return params;
   let url:URL;try{url=new URL(baseUrl);}catch{return params;}
@@ -35,6 +48,12 @@ export class CodexAppServerClient extends EventEmitter {
   private process: ChildProcessWithoutNullStreams | null = null;
   private socket:WebSocket|null=null;
   private desktopEndpoint:{url:string;token:string}|null=null;
+  // enabled.json / endpoint.json are re-checked on the write hot path;
+  // short TTL caches keep steady-state traffic off disk. Disconnect and
+  // stop invalidate immediately so a restarted bridge is seen at once.
+  private bridgeEnabledCache:{at:number;value:boolean}|null=null;
+  private desktopEndpointCache:{at:number;url:string;token:string}|null=null;
+  private invalidateBridgeCaches():void{this.bridgeEnabledCache=null;this.desktopEndpointCache=null;}
   private approvalSocket:WebSocket|null=null;
   private connectionGeneration=0;
   private readyGeneration=0;
@@ -131,6 +150,7 @@ export class CodexAppServerClient extends EventEmitter {
       this.emit("processError", error);
     });
     this.process.on("close", (code) => {
+      this.invalidateBridgeCaches();
       const expectedStop = this.stopping;
       this.process = null;
       this.startedAt = null;
@@ -222,11 +242,12 @@ export class CodexAppServerClient extends EventEmitter {
 
   async stop(): Promise<void> {
     this.stopping=true;
+    this.invalidateBridgeCaches();
     this.connectionGeneration++;
     this.clearRestartTimer();
     if(this.approvalRestartTimer){clearTimeout(this.approvalRestartTimer);this.approvalRestartTimer=null;}
     this.rejectDesktopResolutions();
-    this.approvalSocket?.close();this.approvalSocket=null;
+    if(this.approvalSocket){const approval=this.approvalSocket;this.approvalSocket=null;approval.close();this.emit('approvalStatus',{connected:false});}
     if(this.socket){
       const socket=this.socket;
       this.socket=null;this.desktopEndpoint=null;this.initialized=false;this.initializedAt=null;this.startedAt=null;
@@ -315,7 +336,7 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   private write(message: RpcMessage): void {
-    if(this.socket&&!this.desktopEndpointIsCurrent())throw new Error('电脑端 Codex 连接已更新，请重试；原消息不会自动重发');
+    if(this.socket&&!this.desktopEndpointIsCurrent()){this.desktopEndpointCache=null;throw new Error('电脑端 Codex 连接已更新，请重试；原消息不会自动重发');}
     if(this.socket?.readyState===WebSocket.OPEN){this.socket.send(JSON.stringify(message));return;}
     if (!this.process) {
       throw new Error("Codex app-server 未启动");
@@ -358,16 +379,31 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   private useDesktopBridge():boolean {
-    return existsSync(path.join(appHome(),'desktop-bridge','enabled.json'));
+    const now=Date.now();
+    if(this.bridgeEnabledCache&&now-this.bridgeEnabledCache.at<1000)return this.bridgeEnabledCache.value;
+    const value=existsSync(path.join(appHome(),'desktop-bridge','enabled.json'));
+    this.bridgeEnabledCache={at:now,value};
+    return value;
+  }
+
+  private readDesktopEndpoint():{url:string;token:string}|null{
+    const now=Date.now();
+    if(this.desktopEndpointCache&&now-this.desktopEndpointCache.at<500)return this.desktopEndpointCache;
+    try{
+      const endpoint:unknown=JSON.parse(readFileSync(path.join(appHome(),'desktop-bridge','endpoint.json'),'utf8'));
+      const url=(endpoint as {url?:unknown})?.url,token=(endpoint as {token?:unknown})?.token;
+      if(typeof url!=='string'||typeof token!=='string')return null;
+      this.desktopEndpointCache={at:now,url,token};
+      return this.desktopEndpointCache;
+    }catch{return null;}
   }
 
   private desktopEndpointIsCurrent():boolean {
-    try{
-      const endpoint=JSON.parse(readFileSync(path.join(appHome(),'desktop-bridge','endpoint.json'),'utf8'));
-      return this.desktopEndpoint?.url===endpoint.url&&this.desktopEndpoint?.token===endpoint.token;
-    }catch{return false;}
+    const endpoint=this.readDesktopEndpoint();
+    return Boolean(endpoint&&this.desktopEndpoint?.url===endpoint.url&&this.desktopEndpoint?.token===endpoint.token);
   }
 
+  async readDesktopApprovalStatus(){return this.desktopApprovalStatus();}
   desktopApprovalStatus():{bridgeConfigured:boolean;connected:boolean}{
     return {bridgeConfigured:this.useDesktopBridge(),connected:this.approvalSocket?.readyState===WebSocket.OPEN};
   }
@@ -388,14 +424,16 @@ export class CodexAppServerClient extends EventEmitter {
     const socket=new WebSocket(endpoint.url,{headers:{Authorization:`Bearer ${endpoint.token}`},handshakeTimeout:8000});
     this.socket=socket;
     this.desktopEndpoint={url:endpoint.url,token:endpoint.token};
+    this.desktopEndpointCache={at:Date.now(),url:endpoint.url,token:endpoint.token};
     socket.on('message',data=>{if(this.socket===socket)this.handleLine(data.toString());});
     socket.on('error',()=>{if(this.socket===socket)this.lastError='连接电脑端 Codex 失败，请检查桌面是否已启动';});
     socket.on('close',()=>{
       if(this.socket!==socket)return;
+      this.invalidateBridgeCaches();
       this.connectionGeneration++;
       if(this.approvalRestartTimer){clearTimeout(this.approvalRestartTimer);this.approvalRestartTimer=null;}
       this.rejectDesktopResolutions();
-      this.approvalSocket?.close();this.approvalSocket=null;
+      if(this.approvalSocket){const approval=this.approvalSocket;this.approvalSocket=null;approval.close();this.emit('approvalStatus',{connected:false});}
       this.socket=null;this.desktopEndpoint=null;this.initialized=false;this.initializedAt=null;this.startedAt=null;
       this.rejectAllPending(new Error('桌面连接中断，消息发送结果待确认'));
       this.emit('exit',null,{shared:true});
@@ -449,10 +487,14 @@ export class CodexAppServerClient extends EventEmitter {
       if(message.type==='resolved')this.emit('notification',{method:'serverRequest/resolved',params:{requestId:message.id,threadId:message.threadId}});
       if(message.type==='resolution'&&message.id){const pending=this.pendingDesktopResolutions.get(message.id);if(pending){clearTimeout(pending.timer);this.pendingDesktopResolutions.delete(message.id);message.ok?pending.resolve():pending.reject(new Error('审批已在电脑端处理或失效，请刷新状态'));}}
     });
-    peer.on('open',()=>{if(this.approvalSocket!==peer||!isCurrent())peer.close();});
+    peer.on('open',()=>{
+      if(this.approvalSocket!==peer||!isCurrent()){peer.close();return;}
+      this.emit('approvalStatus',{connected:true});
+    });
     peer.on('close',()=>{
       if(this.approvalSocket!==peer)return;
       this.approvalSocket=null;
+      this.emit('approvalStatus',{connected:false});
       this.rejectDesktopResolutions();
       if(isCurrent()&&!this.approvalRestartTimer){
         this.approvalRestartTimer=setTimeout(()=>{this.approvalRestartTimer=null;void this.connectApprovalChannel(endpoint,socket,generation);},1500);

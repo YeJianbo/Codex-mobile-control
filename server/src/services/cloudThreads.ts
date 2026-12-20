@@ -72,7 +72,10 @@ export class CloudThreads {
   }
   async list():Promise<ThreadRecord[]>{
     await this.checkAccount();
-    if(Date.now()-this.listedAt<30000)return this.rows;
+    return this.loadList();
+  }
+  private loadList():Promise<ThreadRecord[]>{
+    if(Date.now()-this.listedAt<30000)return Promise.resolve(this.rows);
     if(this.listing)return this.listing;
     this.listing=(async()=>{
       const epoch=this.epoch;
@@ -88,7 +91,7 @@ export class CloudThreads {
   async cachedList():Promise<ThreadRecord[]>{
     await this.checkAccount();
     // Local sidebar rows must not wait for the cloud handshake or its RPC timeout.
-    void this.list().catch(error=>{this.error=(error as Error).message;});
+    void this.loadList().catch(error=>{this.error=(error as Error).message;});
     return this.rows;
   }
   async read(id:string,turns=10){

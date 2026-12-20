@@ -6,7 +6,6 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -48,12 +47,10 @@ internal fun nativeAppInstallIntent(context:android.content.Context,file:File)=I
     val release=state.release
     val newer=release!=null&&release.code>currentCode
     val busy=state.checking||state.downloading||state.verifying
-    NativeManagementPage("应用更新","",back,modifier=Modifier.testTag("appUpdatePage"),actions={
-        ChromeButton(R.drawable.ic_lucide_rotate_cw,"检查更新",check,enabled=!busy)
-    }){
-        Column(Modifier.weight(1f).nativeManagementScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp)){
+    NativeManagementPage("应用更新","",back,modifier=Modifier.testTag("appUpdatePage")){
+        NativeSettingsBody {
             NativeSettingsGroup{
-                Column(Modifier.padding(20.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
                     Text(when{state.checking->"正在检查更新";state.verifying->"正在校验安装包";newer->"发现新版本";release!=null->"已是最新版本";else->"检查应用更新"},fontSize=21.sp,fontWeight=FontWeight.SemiBold)
                     Text("当前版本 $currentVersion",fontSize=13.sp,color=NativeMuted)
                     if(newer)Text("${release!!.version} · ${String.format(Locale.ROOT,"%.1f",release.size/1048576.0)} MB",fontSize=15.sp,color=NativeAccent)
@@ -64,18 +61,19 @@ internal fun nativeAppInstallIntent(context:android.content.Context,file:File)=I
                         Text(if(progress!=null)"${(progress*100).toInt()}% · ${String.format(Locale.ROOT,"%.1f / %.1f MB",state.downloaded/1048576.0,state.total/1048576.0)}" else "正在连接下载",fontSize=13.sp,color=NativeMuted)
                         TextButton(cancel){Text("取消下载")}
                     }else if(state.verifying)LinearProgressIndicator(Modifier.fillMaxWidth(),color=NativeAccent)
-                    else if(state.ready!=null&&newer)Button(install,Modifier.fillMaxWidth()){Text("安装更新")}
-                    else if(newer)Button(download,Modifier.fillMaxWidth(),enabled=!busy){Text("下载并安装")}
-                    else Button(check,Modifier.fillMaxWidth(),enabled=!busy){Text("检查更新")}
+                    else if(state.ready!=null&&newer)DashboardAction("安装更新",install,Modifier.fillMaxWidth(),primary=true)
+                    else if(newer)DashboardAction("下载并安装",download,Modifier.fillMaxWidth(),enabled=!busy,primary=true)
+                    else DashboardAction("检查更新",check,Modifier.fillMaxWidth(),enabled=!busy,primary=true)
                     if(state.error.isNotBlank())Text(state.error,color=MaterialTheme.colors.error,fontSize=13.sp)
                 }
             }
             if(release?.notes?.isNotBlank()==true){
-                SettingsSectionLabel("更新内容")
-                NativeSettingsGroup{Text(release.notes,Modifier.padding(18.dp),fontSize=14.sp,lineHeight=22.sp)}
+                NativeSettingsSection("更新内容") {
+                    NativeSettingsGroup{Text(release.notes,Modifier.padding(16.dp),fontSize=14.sp,lineHeight=22.sp)}
+                }
             }
             NativeSettingsGroup{
-                Row(Modifier.fillMaxWidth().padding(18.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+                Row(Modifier.fillMaxWidth().padding(start=16.dp,end=10.dp,top=4.dp,bottom=4.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
                     Column(Modifier.weight(1f).padding(end=12.dp)){
                         Text("自动检查更新",fontSize=15.sp)
                         Text("连接电脑后检查，不自动下载",fontSize=12.sp,color=NativeMuted)

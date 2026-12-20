@@ -4,6 +4,7 @@ import path from 'node:path';
 import {spawnBackgroundNode} from './background-node.mjs';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {GatewayService,portListening} from './gateway.mjs';
+import {appendLogSync,openLogForAppend} from './log-rotation.mjs';
 import {ZcodeDesktopDailyRefresh} from './zcode-desktop-refresh.mjs';
 import {ZcodeDailyClaim} from './zcode-daily-claim.mjs';
 import {createHarnessSwitchReader} from './harness-switches.mjs';
@@ -28,12 +29,10 @@ const pending={console:null,relay:null};
 const retry={console:{failures:0,nextAt:0},relay:{failures:0,nextAt:0},gateway:{failures:0,nextAt:0},publicEntry:{failures:0,nextAt:0},tunnel:{failures:0,nextAt:0}};
 
 function writeLog(event,details={}){
-  fs.mkdirSync(path.dirname(logFile),{recursive:true});
-  if(fs.existsSync(logFile)&&fs.statSync(logFile).size>1048576){
-    fs.rmSync(logFile+'.previous',{force:true});
-    fs.renameSync(logFile,logFile+'.previous');
-  }
-  fs.appendFileSync(logFile,JSON.stringify({at:new Date().toISOString(),event,...details})+'\n');
+  // Logging must never crash the supervisor loop: appendLogSync already
+  // degrades past locked-file rotation/append failures, and any remaining
+  // failure (e.g. disk full) is swallowed here.
+  try{appendLogSync(logFile,JSON.stringify({at:new Date().toISOString(),event,...details})+'\n',1048576);}catch{}
 }
 function pidAlive(pid){try{process.kill(pid,0);return true;}catch{return false;}}
 function acquireLock(){
@@ -74,11 +73,14 @@ async function restoreService(name){
   try{
     if(await portListening(config.port))throw new Error(`${config.label}端口仍有服务监听，但健康检查未通过，暂不启动新实例`);
     writeLog(name+'-restart-requested',{port:config.port});
-    const fd=fs.openSync(path.join(stateDir,'logs',name+'.log'),'a');
+    // Log-open failure (every archive locked) must not hold the service
+    // restart hostage: fall back to discarded stdio and still start it.
+    let fd=null;
+    try{({fd}=openLogForAppend(path.join(stateDir,'logs',name+'.log'),5*1048576));}catch{fd=null;}
     try{
-      const child=spawnBackgroundNode([path.join(root,'src',config.script),'--home',home],{cwd:root,windowsHide:true,detached:true,stdio:['ignore',fd,fd]});
+      const child=spawnBackgroundNode([path.join(root,'src',config.script),'--home',home],{cwd:root,windowsHide:true,detached:true,stdio:['ignore',fd??'ignore',fd??'ignore']});
       child.unref();
-    }finally{fs.closeSync(fd);}
+    }finally{if(fd!==null)fs.closeSync(fd);}
     if(!await waitFor(config.check))throw new Error(`${config.label}健康检查超时`);
     recovered(name);writeLog(name+'-restarted',{port:config.port});return true;
   }catch(error){failed(name,error);return false;}
@@ -105,7 +107,7 @@ async function ensureGateway(){
   if((await gateway.status()).running){recovered('gateway');return true;}
   if(Date.now()<retry.gateway.nextAt)return false;
   writeLog('gateway-restart-requested');
-  try{const result=await gateway.ensure();recovered('gateway');writeLog(result.reused?'gateway-recovered':'gateway-restarted');return true;}
+  try{const result=await gateway.ensure();recovered('gateway');writeLog(result.reused?'gateway-recovered':'gateway-restarted',{pid:result.pid});return true;}
   catch(e){failed('gateway',e);return false;}
 }
 async function check(){

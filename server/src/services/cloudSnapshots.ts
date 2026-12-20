@@ -46,7 +46,20 @@ export class CloudSnapshots {
     });
     this.write=operation.then(()=>{},()=>{});return operation;
   }
-  async list():Promise<ThreadRecord[]>{await this.load();return this.rows.map(row=>this.record(row));}
+  private listing?:{source:CloudSnapshot[];threads:ThreadRecord[];expiresAt:number};
+  async list():Promise<ThreadRecord[]>{
+    await this.load();
+    const now=Date.now();
+    if(this.listing?.source===this.rows&&now<this.listing.expiresAt)return this.listing.threads;
+    let expiresAt=Infinity;
+    const threads=this.rows.map(row=>{
+      const thread=this.record(row);
+      if(!thread.snapshotStale)expiresAt=Math.min(expiresAt,Date.parse(row.updatedAt)+300001);
+      return thread;
+    });
+    this.listing={source:this.rows,threads,expiresAt};
+    return threads;
+  }
   async read(id:string,count=200,turns?:number){await this.load();const row=this.rows.find(row=>prefix+row.externalId===id);if(!row)throw new Error('云端快照不存在，请先导入。');
     let start=Math.max(0,row.messages.length-count);
     if(turns!==undefined){start=0;let seen=0;for(let i=row.messages.length-1;i>=0;i--)if(row.messages[i].role==='user'&&++seen===turns){start=i;break;}}

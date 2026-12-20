@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Gateway Fault Stress & Isolation Test Suite (AGY)
- *
+ * 
  * Focus Areas:
  * 1. StreamVerifier negative control verification (missing slice / out-of-order detection).
  * 2. Slow client backpressure isolation & healthy client stream integrity.
@@ -538,6 +538,7 @@ async function runSqliteContention(tier, logger) {
       '--duration-ms', '250'
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
+    const closed250 = once(worker250, 'close');
     const handshake250 = await waitForWorkerLocked(worker250);
     console.log(`    ✓ Received worker locked handshake: pid=${handshake250.pid}, mode=${handshake250.mode}`);
 
@@ -550,7 +551,7 @@ async function runSqliteContention(tier, logger) {
     });
 
     const dur250 = performance.now() - start250;
-    await once(worker250, 'close');
+    await closed250;
 
     console.log(`    ✓ Write completed in ${Math.round(dur250)}ms (worker held 250ms lock).`);
     if (dur250 < 150) {
@@ -569,6 +570,7 @@ async function runSqliteContention(tier, logger) {
       '--duration-ms', '1000'
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
+    const closed1000 = once(worker1000, 'close');
     const handshake1000 = await waitForWorkerLocked(worker1000);
     console.log(`    ✓ Received worker locked handshake: pid=${handshake1000.pid}, mode=${handshake1000.mode}`);
 
@@ -580,7 +582,7 @@ async function runSqliteContention(tier, logger) {
     });
 
     const dur1000 = performance.now() - start1000;
-    await once(worker1000, 'close');
+    await closed1000;
 
     console.log(`    ✓ Write completed in ${Math.round(dur1000)}ms (worker held 1000ms lock).`);
     // Strict assertion: 1000ms lock MUST block for approximately 1000ms (800ms - 3000ms)
@@ -600,10 +602,11 @@ async function runSqliteContention(tier, logger) {
       '--stay-locked'
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
 
+    const closedExceed = once(workerExceed, 'close');
     const handshakeExceed = await waitForWorkerLocked(workerExceed);
     console.log(`    ✓ Received worker locked handshake: pid=${handshakeExceed.pid}, holding indefinite lock`);
 
-    // Attempt write via store.appendEvent. With PRAGMA busy_timeout=5000, this should reject after ~5s
+    // StateStore retries asynchronously for 3000ms, then rejects with SQLITE_BUSY.
     const startExceed = performance.now();
     let writeError = null;
     try {
@@ -619,7 +622,7 @@ async function runSqliteContention(tier, logger) {
 
     // Release worker lock now
     workerExceed.stdin.write('release\n');
-    await once(workerExceed, 'close');
+    await closedExceed;
 
     const isBusyError = Boolean(
       writeError && (
@@ -631,15 +634,15 @@ async function runSqliteContention(tier, logger) {
     console.log(`    ✓ Write failed after ${Math.round(durExceed)}ms with error: ${writeError?.message}`);
     console.log(`    ✓ Confirmed SQLITE_BUSY error detected: ${isBusyError}`);
 
-    // Strict assertion: Must fail with locked/busy after waiting for busy_timeout
+    // Verify the retry budget as well as recovery after the lock is released.
     if (!writeError) {
       throw new Error(`Contention assertion failed: write succeeded despite lock held past busy_timeout!`);
     }
     if (!isBusyError) {
       throw new Error(`Contention assertion failed: unexpected error type: ${writeError.message}, expected database is locked!`);
     }
-    if (durExceed < 4000) {
-      throw new Error(`Contention assertion failed: write failed prematurely after ${Math.round(durExceed)}ms (expected >= 4000ms for busy_timeout=5000)!`);
+    if (durExceed < 2950 || durExceed > 4500) {
+      throw new Error(`Contention assertion failed: write failed after ${Math.round(durExceed)}ms (expected 2950-4500ms for a 3000ms async retry budget)!`);
     }
 
     // Verify subsequent write recovers after lock release
@@ -794,7 +797,7 @@ async function runConnectionFlapping(tier, logger) {
     for (let r = 0; r < rounds; r++) {
       const ws = await harness.connectWs(`threadId=thread-${r % 5}`);
       harness.hub.focusStream(ws, `thread-${r % 5}`, `req-${r}`);
-
+      
       // Send a delta event
       harness.hub.publish({
         type: 'message.delta',

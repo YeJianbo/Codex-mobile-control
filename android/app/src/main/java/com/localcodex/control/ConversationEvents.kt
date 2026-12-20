@@ -183,9 +183,11 @@ fun providerChoices(current: String, rawConfigContent: String = ""): List<String
         .distinct()
 }
 
+private val rawConfigModelPattern = Regex("""(?m)^\s*model\s*=\s*["']([^"']+)["']""")
+private val rawConfigProviderPattern = Regex("""(?m)^\s*\[model_providers\.([^\]\s]+)]\s*$""")
+
 fun modelsFromRawConfig(rawConfigContent: String): List<String> {
-    val pattern = Regex("""(?m)^\s*model\s*=\s*["']([^"']+)["']""")
-    return pattern.findAll(rawConfigContent)
+    return rawConfigModelPattern.findAll(rawConfigContent)
         .map { it.groupValues[1].trim() }
         .filter { it.isNotBlank() }
         .distinct()
@@ -193,8 +195,7 @@ fun modelsFromRawConfig(rawConfigContent: String): List<String> {
 }
 
 fun providersFromRawConfig(rawConfigContent: String): List<String> {
-    val pattern = Regex("""(?m)^\s*\[model_providers\.([^\]\s]+)]\s*$""")
-    return pattern.findAll(rawConfigContent)
+    return rawConfigProviderPattern.findAll(rawConfigContent)
         .map { it.groupValues[1].trim() }
         .filter { it.isNotBlank() }
         .distinct()

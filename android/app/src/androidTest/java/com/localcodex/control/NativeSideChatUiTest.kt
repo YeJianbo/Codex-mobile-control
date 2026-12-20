@@ -64,7 +64,7 @@ class NativeSideChatUiTest {
                     }
                 })
                 val body=when{
-                    path.endsWith("/fork")->{forks.incrementAndGet();JSONObject().put("thread",JSONObject().put("id",if(path.contains("/other/"))"side-other" else "side"))}
+                    path.endsWith("/side")->{forks.incrementAndGet();JSONObject().put("thread",JSONObject().put("id",if(path.contains("/other/"))"side-other" else "side"))}
                     path.endsWith("/side/close")->{ended.incrementAndGet();JSONObject().put("ok",true)}
                     path.endsWith("/events")->JSONObject().put("events",JSONArray(history.filter{it.optString("threadId")==path.substringAfter("/threads/").substringBefore('/')})).put("status",snapshotStatus)
                     path=="/api/uploads/files"->JSONObject().put("id","file-fixture").put("name","notes.txt").put("mime","text/plain").put("size",12)
@@ -81,7 +81,7 @@ class NativeSideChatUiTest {
         gateway=GatewayClient(server.url("/").toString().trimEnd('/'),"fixture")
         ui.setContent{
             val scope=rememberCoroutineScope()
-            val manager=remember{NativeSideChats(scope,{ConnectionStore(ui.activity)},{"side-ui-test:$it"}){gateway}.also{sessions.set(it)}}
+            val manager=remember{NativeSideChats(scope,{ConnectionStore(ui.activity)},{"side-ui-test:${server.port}:$it"}){gateway}.also{sessions.set(it)}}
             val controller=manager.current
             val theme=NativeBuiltinThemes.liquid.resolve(dark.value)
             NativeThemeProvider(theme,theme.palette.material(dark.value)){

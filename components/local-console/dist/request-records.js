@@ -32,6 +32,9 @@ const timingUnavailable=row=>row.timingUnavailableReason||(row.kind==='aggregate
 const speedUnavailable=row=>row.speedUnavailableReason||(row.outputTokens==null?'记录未包含输出 Token 数':timingUnavailable(row));
 const missingSpeedLabel=row=>{if(row.kind==='aggregate')return'多次汇总，无单次速度';const hasTokens=(row.speedTokens??row.outputTokens)!=null,hasDuration=Number.isFinite(row.durationMs)&&row.durationMs>0;if(!hasTokens&&!hasDuration)return'缺输出 Token 和耗时';if(!hasTokens)return'缺输出 Token';if(!hasDuration)return row.source==='codex'?'Codex 历史缺耗时':row.source==='router'?'网关缺耗时':'来源缺耗时';return'无法计算速度';};
 let dialog,controller,cursors=[''],data=null,generation=0;
+// 已提交的筛选快照。翻页、失败重试和后台追踪都从这份值拼接游标：
+// 输入框里还没点「查询」的草稿，不能和上一条件产生的游标一起发给网关。
+let committed=null;
 const active=()=>dialog?.isConnected&&location.hash==='#requests';
 function option(values){return Object.entries(values).map(([id,label])=>`<option value="${id}">${label}</option>`).join('');}
 function record(row){
@@ -69,13 +72,29 @@ function emptyMessage(){
   dialog.querySelector('[data-requests-prev]').disabled=cursors.length===1;
   dialog.querySelector('[data-requests-next]').disabled=!data?.hasMore;
 }
-async function load(reset=false){
+function filterSnapshot(model){
+  const form=dialog.querySelector('form');
+  const value=name=>String(form.querySelector(`[name=${name}]`)?.value??'');
+  // 模型是显式查询：只有提交表单才读取输入框；下拉即时提交时沿用已提交的模型条件。
+  return {range:value('range'),source:value('source'),protocol:value('protocol'),purpose:value('purpose'),model:model??value('model').trim()};
+}
+function requestParams(){
+  const params=new URLSearchParams(committed||filterSnapshot(''));
+  params.set('cursor',cursors.at(-1));
+  return params;
+}
+async function load({reset=false,commit=false}={}){
   if(!active())return;
   const list=dialog.querySelector('[data-request-list]');
+  // 首次进入、点「查询」和下拉即时提交才更新快照；翻页、重试和后台
+  // 追踪只读快照，模型输入框里的草稿因此不会混进上一页条件的游标。
+  if(commit==='query')committed=filterSnapshot();
+  else if(commit)committed=filterSnapshot(committed?.model??'');
+  else if(!committed)committed=filterSnapshot('');
   if(reset){cursors=[''];data=null;list.scrollTop=0;}
   if(!data&&!list.children.length)list.innerHTML='<div class="request-record-empty" role="status"><strong>正在读取请求记录…</strong></div>';
   controller?.abort();controller=new AbortController();const ticket=++generation;
-  const params=new URLSearchParams(new FormData(dialog.querySelector('form')));params.set('cursor',cursors.at(-1));
+  const params=requestParams();
   const tokenTarget=dialog.querySelector('[data-request-status]');tokenTarget.textContent='正在读取';tokenTarget.classList.add('analytics-loading-text');
   const error=dialog.querySelector('[data-request-error]');error.textContent='';
   for(const button of dialog.querySelectorAll('[data-requests-prev],[data-requests-next]'))button.disabled=true;
@@ -89,13 +108,14 @@ async function load(reset=false){
 function mount(){
   if(currentHashParts().route!=='requests'){generation++;controller?.abort();if(dialog&&!dialog.isConnected)dialog=null;return;}
   const main=document.querySelector('#app main');if(!main||main.querySelector('[data-request-page-root]'))return;
-  generation++;controller?.abort();cursors=[''];data=null;
+  generation++;controller?.abort();cursors=[''];data=null;committed=null;
   dialog=document.createElement('section');dialog.className='request-records-page';dialog.dataset.requestPageRoot='';
     dialog.innerHTML=`<div class="heading request-records-heading"><div class="page-head-row"><h1>请求记录</h1><span data-request-status role="status"></span></div><nav class="management-tabs" aria-label="统计分类"><a href="#statistics">用量统计</a><a href="#requests" aria-current="page">请求记录</a></nav></div><search aria-label="筛选请求记录"><form class="request-records-filters"><div class="request-filter-group"><label>时间<select name="range">${option({today:'今天',yesterday:'昨天',week:'本周',month:'本月',year:'今年'})}</select></label><label>来源<select name="source">${option(sources)}</select></label><label>协议<select name="protocol">${option({all:'全部协议',response:'response',anthropic:'anthropic',completion:'completion',gemini:'gemini'})}</select></label><label>请求类型<select name="purpose">${option({all:'全部请求',normal:'日常',compact:'压缩','branch-summary':'分支摘要',warmup:'预热',test:'测试'})}</select></label></div><div class="request-filter-group request-filter-query"><label class="request-model-filter">模型<input name="model" type="search" placeholder="搜索模型 ID" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label><button type="submit">查询</button></div></form></search><p data-request-error role="alert"></p><div class="request-list-head" aria-hidden="true"><span>模型</span><span>Token</span><span>速度</span><span>缓存命中</span><span>耗时</span><span>费用</span></div><div data-request-list class="request-records-list"></div><footer><nav aria-label="请求记录分页"><button type="button" data-requests-prev aria-label="上一页请求记录">上一页</button><span data-request-page aria-live="polite"></span><button type="button" data-requests-next aria-label="下一页请求记录">下一页</button></nav></footer>`;
     dialog.querySelector('[name=range]').value='week';
-    dialog.querySelector('form').addEventListener('submit',event=>{event.preventDefault();void load(true);});
-    dialog.addEventListener('change',event=>{if(event.target.matches('select'))void load(true);});
-    dialog.addEventListener('click',event=>{if(event.target.closest('[data-request-retry]'))void load(true);});
+    dialog.querySelector('form').addEventListener('submit',event=>{event.preventDefault();void load({reset:true,commit:'query'});});
+    // 下拉筛选沿用即时提交；模型输入只在显式查询（提交）时进入快照。
+    dialog.addEventListener('change',event=>{if(event.target.matches('select'))void load({reset:true,commit:'select'});});
+    dialog.addEventListener('click',event=>{if(event.target.closest('[data-request-retry]'))void load();});
     dialog.querySelector('[data-requests-prev]').onclick=()=>{cursors.pop();data=null;dialog.querySelector('[data-request-list]').scrollTop=0;void load();};
     dialog.querySelector('[data-requests-next]').onclick=()=>{if(data?.nextCursor){cursors.push(data.nextCursor);data=null;dialog.querySelector('[data-request-list]').scrollTop=0;void load();}};
   main.append(dialog);void load();

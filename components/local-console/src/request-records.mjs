@@ -6,6 +6,7 @@ import {estimateTokenCost,pricingVersion} from './token-pricing.mjs';
 import {agyPrice} from './agy-usage.mjs';
 import {ecnuQuote,deepseekReference,glmQuote,longcatQuote,museQuote} from './harness-usage.mjs';
 import {nativeSessionGroups} from './native-speed.mjs';
+import {readRetentionDays,retentionCutoff} from './request-retention.mjs';
 import {zcodeApiType} from './zcode-provider-api.mjs';
 
 export const REQUEST_SOURCES=['codex','router','agy','claude','zcode','grok','hermes','deepseek','opencode','pi','research'];
@@ -208,7 +209,12 @@ export class RequestRecords{
       let records;
       if(source==='agy'){
         const suffix=sessionId+'.db';
-        records=db.prepare("SELECT data FROM usage WHERE substr(file,-?)=? AND substr(file,-?,1) IN ('/','\\')").iterate(suffix.length,suffix,suffix.length+1);
+        // Match each filename once in the covering (file,idx) index. Keep the
+        // original row order because the first copy of a message wins.
+        records=db.prepare(`SELECT data FROM usage WHERE file IN (
+          SELECT file FROM (SELECT DISTINCT file FROM usage)
+          WHERE substr(file,-?)=? AND substr(file,-?,1) IN ('/','\\')
+        ) ORDER BY rowid`).iterate(suffix.length,suffix,suffix.length+1);
       }else records=db.prepare("SELECT data FROM usage WHERE source=? AND json_extract(data,'$.sessionId')=?").iterate(source,sessionId);
       const seen=new Set();let samples=0,outputTokens=0,durationMs=0,updatedAt=null;
       for(const record of records){
@@ -420,8 +426,12 @@ export class RequestRecords{
     let sessionGroups=new Map();
     if(scope&&includes('codex'))try{sessionGroups=nativeSessionGroups(this.home);}catch{/* Retained records remain available by thread ID. */}
     const sessionIds=scope?[...new Set([threadId,nativeSessionId,...(sessionGroups.get(threadId)||[])].filter(Boolean))]:undefined;
-    const bounds=range==='all'?{since:0,until:this.now()}:calendarRange(range,this.now(),query);let before={time:bounds.until+1,id:''};
+    const now=this.now(),cutoff=retentionCutoff(readRetentionDays(this.directory),now);
+    const bounds=range==='all'?{since:0,until:now}:calendarRange(range,now,query);
+    bounds.since=Math.max(bounds.since,cutoff);
+    let before={time:bounds.until+1,id:''};
     if(cursor){try{before=JSON.parse(Buffer.from(cursor,'base64url'));}catch{throw Error('请求记录分页无效');}if(!Number.isFinite(before?.time)||typeof before.id!=='string'||before.id.length>4096||before.scope!==scope)throw Error('请求记录分页无效');}
+    if(includes('router'))this.usage.journal().rotate(cutoff);
     // Only the indexes this page reads may invalidate it. Every source refreshes
     // on its own schedule, so a shared signature made each write drop the cache
     // of every single-source page. The all-source page still watches every file.
@@ -429,7 +439,8 @@ export class RequestRecords{
     const files=[...(includes('router')?['request-records.sqlite']:[]),...(includes('codex')?['analytics/activity.sqlite','native-speed.sqlite']:[]),
       ...(includes('agy')?['analytics/agy-usage.sqlite']:[]),...(external.length?['analytics/external-history.sqlite']:[])];
     const signature=files.flatMap(name=>[name,name+'-wal']).map(name=>{try{const s=fs.statSync(path.join(this.directory,name),{bigint:true});return [name,String(s.ino),String(s.size),String(s.mtimeNs),String(s.ctimeNs)];}catch{return [name,null];}});
-    const cacheKey=JSON.stringify([query,new Date(this.now()).setHours(0,0,0,0),pricingVersion(this.now()),signature]),pages=this.pages??=new Map(),cached=pages.get(cacheKey);
+    const rangeKey=[range,query.from??null,query.to??null,new Date(now).setHours(0,0,0,0),cutoff];
+    const cacheKey=JSON.stringify([query,rangeKey,pricingVersion(now),signature]),pages=this.pages??=new Map(),cached=pages.get(cacheKey);
     if(cached&&this.now()-cached.at<60000)return {...cached.result,refreshing:!!this.refreshing||this.indexing(),updatedAt:this.now()};
     const pageSize=Number(limit),candidates=[],coverage=[];
     const where=(time,id,modelColumn='model',sessionColumn='session',ids=sessionIds)=>{
@@ -513,7 +524,7 @@ export class RequestRecords{
           const prefix='token:'+turn+':';
           const ids=[...(sessionGroups.get(row.session)||[row.session])],marks=ids.map(()=>'?').join(',');
           const events=db.prepare(`SELECT key,time,model FROM events WHERE key>=? AND key<? AND session IN (${marks}) AND +kind='token' ORDER BY +time`).all(prefix,prefix+'\uffff',...ids);
-          const items=speed.prepare(`SELECT * FROM items WHERE session IN (${marks}) AND turn_id=? AND model=? AND (reason IS NULL AND tokens>0 OR reason='reasoning-timing') AND end_ms>start_ms`).all(...ids,turn,row.model);
+          const items=speed.prepare(`SELECT * FROM items WHERE session IN (${marks}) AND turn_id=? AND model=? AND end_ms>=? AND (reason IS NULL AND tokens>0 OR reason='reasoning-timing') AND end_ms>start_ms`).all(...ids,turn,row.model,cutoff);
           for(const item of items){
             let low=0,high=events.length;
             while(low<high){const mid=(low+high)>>>1;if(events[mid].time<item.end_ms-1000)low=mid+1;else high=mid;}
@@ -567,7 +578,6 @@ export class RequestRecords{
     }
     const merged=mergeRouter(candidates);
     const unique=[...new Map(merged.map(row=>[row.id,row])).values()].sort(compare).filter(row=>protocol==='all'||row.protocol===protocol),rows=unique.slice(0,pageSize),last=rows.at(-1);
-    const rangeKey=[range,query.from??null,query.to??null,new Date(this.now()).setHours(0,0,0,0)];
     const options=this.modelOptions({source,purpose,bounds,signature,includes,sessionIds,scope,rangeKey});
     const rangeSummary=scope?this.rangeSummary({scope,rangeKey,source,model,purpose,protocol,bounds,signature,includes,sessionIds,external}):undefined;
     const result={range,source,model,pricing,purpose,protocol,rows,coverage,...options,...(rangeSummary?{rangeSummary}:{}),hasMore:unique.length>pageSize,

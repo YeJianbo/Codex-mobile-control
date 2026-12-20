@@ -1,4 +1,5 @@
 import {execa} from 'execa';
+import {appendFileSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import {randomUUID} from 'node:crypto';
@@ -10,14 +11,15 @@ import {zcodeWorkflowProgressEvent} from './zcodeWorkflowProgress.js';
 import {desktopMediaInputs,imageInputs,resolveImageFiles,type ImageAttachment} from './imageUploads.js';
 import {resolveFiles,filePrompt,type FileAttachment} from './fileUploads.js';
 import {appHome} from './paths.js';
-import type {StateStore} from './stateStore.js';
-import type {EventHub} from './eventHub.js';
+import {lookupStoreThread,type StateStore} from './stateStore.js';
+import type {PendingApproval,ThreadRecord} from '../types.js';
+import {StreamDeltaBuffer,type EventHub} from './eventHub.js';
 import type {PickerModel} from './modelCatalog.js';
 import {grokAcp} from './grokAcp.js';
 import {harnessAcp,readHarnessCatalog,subagentMcpServers} from './harnessAcp.js';
 import {piRpc,readPiRpcCatalog} from './piRpcAdapter.js';
-import {piConfigStamp} from './piProviderStore.js';
-import {findAgentExecutable,type AgentExecutable,type CliAgent} from './agentExecutable.js';
+import {piPickerStamp} from './piProviderStore.js';
+import {findAgentExecutable,installedPathProbe,type AgentExecutable,type CliAgent} from './agentExecutable.js';
 import {readAgentCatalog} from './agentCatalog.js';
 import {deepseekConfigStamp,canonicalDeepseekModel} from './deepseekDesktopConfig.js';
 import {deepseekNativeSessions,deepseekGoal} from './deepseekNativeSessions.js';
@@ -27,26 +29,29 @@ import {AgyCliPool} from './agyCli.js';
 import {AgyAcpPool} from './agyAcp.js';
 import {agyProcess} from './agyProcess.js';
 import {agyCliIsolation} from './agyCliProfile.js';
-import {readAgySessionTokens,agyContextWindow} from './agySessionTokens.js';
-import {agyDesktopSessions,agyDesktopModelSelection,agyDesktopSummarySelection,agyDesktopTurnSelection} from './agyDesktopSessions.js';
-import {agyDesktopHost,agyDesktopSend,agyDesktopModels,agyDesktopCreate,agyDesktopCancel,agyDesktopRunning,agyDesktopSteer,findDesktopPickerModel} from './agyDesktopSend.js';
-export {agyContextWindow} from './agySessionTokens.js';
+import type {Tokens as AgyTokens} from './agySessionTokens.js';
+import {agyWorkerCall} from './historyWorkers.js';
+import {agyDesktopSessions,agyDesktopPageSelection,agyDesktopModelSelection,agyDesktopSummarySelection,agyDesktopTurnSelection} from './agyDesktopSessions.js';
+import {agyDesktopHost,ensureAgyDesktopHost,agyDesktopSend,agyDesktopModels,agyDesktopCreate,agyDesktopCancel,agyDesktopRunning,agyDesktopSteer,findDesktopPickerModel} from './agyDesktopSend.js';
+export {agyContextWindowAsync as agyContextWindow} from './agySessionTokens.js';
 import {officialAcp,readOfficialAcpCatalog} from './claudeAcp.js';
 import {opencodeConfigStamp,refreshOpencodeModels} from './opencodeConfig.js';
 import {catalogReadBudget} from './catalogReadBudget.js';
 import {readZcodeCatalog,zcodeRun,controlZcodeSession,configureZcodeControl,closeZcodeConnections,type ZcodeControlSettings} from './zcodeClient.js';
 import {zcodeConfigFilesStamp,zcodeConfigStamp} from './zcodeRefreshPolicy.js';
-import {readZcodeSessionTokens,zcodeSessionTokens} from './zcodeUsage.js';
+import {readZcodeSessionTokensAsync,zcodeSessionTokensAsync} from './zcodeUsage.js';
 import {withZcodeRuntime} from './zcodeRuntime.js';
 import {zcodeDesktopSteer} from './zcodeDesktopSteer.js';
+import {SubmissionNotStartedError} from './commandReceipts.js';
 import {SubmissionFailure,submissionFailureKind} from './submissionErrors.js';
 import {readCustomAcp,customAcpModel,customAcpStamp,parseCustomAcpModel} from './customAcp.js';
-import {canonicalPath,insidePath,isScopedPolicy,assertSubagentCapability,type SubagentPolicy} from './subagentPolicy.js';
+import {canonicalPath,insidePath,isScopedPolicy,assertSubagentCapability,geminiRemotePolicySource,geminiWorkspacePath,type SubagentPolicy} from './subagentPolicy.js';
 import {agentChildEnvironment} from './agentChildEnv.js';
 import {DshDesktopBridge} from './dshDesktopBridge.js';
 import {readRemoteAutoApproval} from './remoteApprovalSettings.js';
 
 const commands={claude:'claude',antigravity:'agy',grok:'grok',deepseek:'dsh',hermes:'hermes',opencode:'opencode',zcode:'zcode',pi:'pi-acp',commandcode:'command-code',acp:'custom-acp'};
+const hostEnabled=(agent:CliAgent)=>!process.env.CODEX_MOBILE_CONTROL_AGENTS||process.env.CODEX_MOBILE_CONTROL_AGENTS.split(',').includes(agent);
 const agyEfforts=['low','medium','high','xhigh','max'];
 const agyVariant=/-(low|medium|high|xhigh|max)$/;
 // Antigravity's stream input only accepts text blocks. Handing over the local
@@ -64,8 +69,50 @@ export function agyTailRecovered(responded:boolean,failed:boolean,stderr:string)
   return responded&&!failed&&agyTransportNoise.test(stderr);
 }
 // ---- Unified subagent approval attribution and path policy ----
-export type SubagentTaskPolicy={readOnly?:boolean;writablePaths?:string[]|null;approval?:'ask'|'auto'|'full';source?:string};
+export type SubagentTaskPolicy={readOnly?:boolean;writablePaths?:string[]|null;approval?:'ask'|'auto'|'full';source?:string;geminiWorkspace?:string};
 export type SubagentApprovalAnnotation={rootParentId?:string;parentTaskId?:string;roundId?:string;policy?:SubagentTaskPolicy};
+/**
+ * The workflow-step marker, validated from the two places it may legitimately
+ * come from: the gateway's own command for the first turn, and the host meta it
+ * was persisted into for every later turn of the same step. Anything else (no
+ * marker, a half-filled object, a value of another shape) is not a marker, so the
+ * child simply gets the tools it would have had before.
+ */
+export function workflowPeerMarker(
+  fromCommand?:{runId?:unknown;nodeId?:unknown}|undefined,
+  fromMeta?:{runId?:unknown;nodeId?:unknown}|undefined,
+):{runId:string;nodeId:string}|undefined{
+  const read=(value:{runId?:unknown;nodeId?:unknown}|undefined)=>
+    typeof value?.runId==='string'&&value.runId&&typeof value.nodeId==='string'&&value.nodeId
+      ?{runId:value.runId,nodeId:value.nodeId}
+      :undefined;
+  return read(fromCommand)??read(fromMeta);
+}
+export function workflowCoordinatorMarker(
+  fromCommand?:{workflowId?:unknown}|undefined,
+  fromMeta?:{workflowId?:unknown}|undefined,
+):{workflowId:string}|undefined{
+  const read=(value:{workflowId?:unknown}|undefined)=>
+    typeof value?.workflowId==='string'&&value.workflowId
+      ?{workflowId:value.workflowId}
+      :undefined;
+  return read(fromCommand)??read(fromMeta);
+}
+/**
+ * Which MCP binding a managed task gets. Gemini's remote policy is scoped to a
+ * workspace, so it keeps the general control tools off the CLI entirely; a
+ * direct ZCode child is the one case that still needs sibling messaging, and it
+ * receives a peer-only descriptor bound to its own id. Everything else keeps
+ * the historical parent-thread binding.
+ */
+export function managedMcpBinding(agent:string,policy:SubagentTaskPolicy|undefined,taskId:string,execution?:'direct'|'native-schedule'){
+  const geminiScoped=Boolean(policy?.geminiWorkspace||policy?.source===geminiRemotePolicySource);
+  return {
+    geminiScoped,
+    parentThreadId:geminiScoped?undefined:taskId,
+    peerOnlyMcpThreadId:geminiScoped&&agent==='zcode'&&execution!=='native-schedule'?taskId:undefined,
+  };
+}
 // File-write tools whose targets can be checked against a task's writablePaths.
 const writePathKeys=['file_path','filePath','path','notebook_path','filename','target_file','source_path','destination_path','source','destination','new_path'] as const;
 export function subagentWriteTargets(toolCall:any):string[]{
@@ -87,8 +134,25 @@ function readOnlyTool(toolCall:any):boolean{
   const name=String(toolCall?.name??toolCall?.title??'').toLowerCase().replace(/[ -]/g,'_');
   return nonMutatingToolKinds.has(toolCall?.kind)||/^(?:read_file|read_text_file|read|view_file|list_dir|list_directory|glob|grep|grep_search|search|web_search|web_fetch)$/.test(name);
 }
+function geminiFileToolBlocked(toolCall:any,policy:SubagentTaskPolicy):boolean{
+  const root=policy.geminiWorkspace;
+  const name=String(toolCall?.name??toolCall?.title??'').toLowerCase().replace(/[ -]/g,'_');
+  const read=/^(?:read|read_file|read_text_file|view_file)$/.test(name);
+  const edit=/^(?:edit|edit_file|write|write_file|create_file|replace_file_content)$/.test(name);
+  if(!root||(!read&&!edit)||(edit&&policy.readOnly))return true;
+  const targets=subagentWriteTargets(toolCall);
+  if(!targets.length)return true;
+  try{
+    return !targets.every(value=>{
+      const {target,info}=geminiWorkspacePath(root,value);
+      if(edit&&(!Array.isArray(policy.writablePaths)||!policy.writablePaths.some(candidate=>insidePath(candidate,target))))return false;
+      return info?.isFile()||(!info&&edit);
+    });
+  }catch{return true;}
+}
 export function subagentWriteBlocked(toolCall:any,policy:SubagentTaskPolicy|undefined,cwd?:string):boolean{
   if(!policy)return false;
+  if(policy.geminiWorkspace||policy.source===geminiRemotePolicySource)return geminiFileToolBlocked(toolCall,policy);
   const kind=typeof toolCall?.kind==='string'?toolCall.kind:undefined;
   const name=String(toolCall?.name??toolCall?.title??'').toLowerCase().replace(/[ -]/g,'_');
   if(readOnlyTool(toolCall))return false;
@@ -108,6 +172,19 @@ export function subagentWriteBlocked(toolCall:any,policy:SubagentTaskPolicy|unde
   }catch{return true;}
 }
 const sortAgentModels=(models:PickerModel[])=>models.sort((a,b)=>modelAgent(a.model)==='opencode'&&modelAgent(b.model)==='opencode'?(a.providerId||'').localeCompare(b.providerId||'')||(a.model==='opencode::default'?-1:b.model==='opencode::default'?1:0)||(a.shortName||a.displayName).localeCompare(b.shortName||b.displayName):a.model.localeCompare(b.model));
+// Automatic health reads (page open and polling) share a short wait budget.
+// Slow executable discovery and `--version` probes keep running in the
+// background and later reads reuse their results; manual refresh still waits.
+const healthAutoWaitMs=1200;
+function healthWaitWithin(read:Promise<unknown>,deadline:number):Promise<void>{
+  const remaining=deadline-Date.now();
+  if(remaining<=0)return Promise.resolve();
+  let timer:NodeJS.Timeout|undefined;
+  return Promise.race([
+    read.then(()=>undefined,()=>undefined),
+    new Promise<void>(resolve=>{timer=setTimeout(resolve,remaining);}),
+  ]).finally(()=>{if(timer)clearTimeout(timer);});
+}
 
 // Pi names its own sessions; the thread id is the one identifier this gateway
 // already owns for the conversation. Seeding --session-id with it gives every
@@ -119,7 +196,13 @@ function piSessionSeed(threadId:string){
   const seed=threadId.replace(/^pi-/,'').replace(/[^A-Za-z0-9._-]/g,'');
   return /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(seed)?seed:undefined;
 }
-type Meta={execution?:'direct'|'native-schedule';zcodeSchedule?:{automationId:string;requestId?:string;status:string;label?:string;turnId?:string};session?:string;model?:string;effort?:string;actualModel?:string;transport?:'acp'|'cli';tokens?:Record<string,number|null>;tokensAccounting?:'cache-in-input';customIdentity?:string;permission?:'ask'|'auto'|'full';subagentPolicy?:SubagentPolicy;hostScope?:string;extUi?:ExtUiState};
+type Meta={execution?:'direct'|'native-schedule';zcodeSchedule?:{automationId:string;requestId?:string;status:string;label?:string;turnId?:string};session?:string;model?:string;effort?:string;actualModel?:string;transport?:'acp'|'cli';tokens?:Record<string,number|null>;tokensAccounting?:'cache-in-input';customIdentity?:string;permission?:'ask'|'auto'|'full';subagentPolicy?:SubagentPolicy;hostScope?:string;extUi?:ExtUiState;
+  /** Persisted from the gateway's own workflow-step command so later turns keep
+   * the peer tools. It only prepares tools; authorization stays in the gateway. */
+  workflowPeer?:{runId:string;nodeId:string};
+  /** Persisted from the gateway's workflow planning entry so coordinator turns
+   * stay separate from peer-enabled workflow steps. */
+  workflowCoordinator?:{workflowId:string}};
 /** Latest extension UI state per thread. `editorText` is deliberately not kept:
  *  it is a one-shot composer write, and restoring it late would overwrite the
  *  draft the user has typed since. */
@@ -127,17 +210,28 @@ export type ExtUiState={statuses?:Record<string,string>;widgets?:Record<string,{
 export class AgentSessions {
   // Latest serialized extUi per thread: skips duplicate meta writes for chatty status extensions.
   private readonly extUiStamps=new Map<string,string>();
+  private readonly streamBuffer=new StreamDeltaBuffer(event=>this.hub.publish(event));
   onThreadCreated?:(requestId:string|undefined,threadId:string)=>Promise<void>;
   // Wiring point (index.ts): attaches cross-harness attribution to approval
   // requests. When unset (agent-host process), the shared databases below
   // provide the same attribution without wiring.
   annotateApproval?:(threadId:string)=>SubagentApprovalAnnotation|undefined;
+  // Wiring point (index.ts): mints the per-session peer proof this launcher
+  // hands to the peer client it starts (Pi extension env / peer-only MCP
+  // descriptor env). Unset in the agent-host process, where no proof is
+  // issued here; the gateway bearer alone then only reaches the historical
+  // child-task path, never a strict live-session identity.
+  peerProofIssuer?:(childId:string)=>string|undefined|Promise<string>;
   private crossHarnessDb?:DatabaseSync;
   private crossHarnessDbFailed=false;
   private active=new Map<string,{process:any;stopped:boolean;turnId:string}>();
   private starting=new Set<string>();
-  private catalog?:{at:number;models:PickerModel[];deepseekStamp:string;opencodeStamp:string;customStamp:string;zcodeStamp:string;piStamp:string};
+  private catalog?:{at:number;models:PickerModel[]};
+  // Probe attempts drive picker retries. Only successful reads advance the
+  // separate pickerStamps used for dispatch validation.
+  private readonly pickerChecks=new Map<CliAgent,{at:number;stamp:string|undefined}>();
   private catalogRead?:Promise<PickerModel[]>;
+  private refreshingAll=false;
   private pickerReads=new Map<CliAgent,Promise<void>>();
   private readonly pickerSources=new Map<CliAgent,PickerModel[]>();
   private readonly pickerStamps=new Map<CliAgent,string|undefined>();
@@ -159,14 +253,14 @@ export class AgentSessions {
   private healthDiscoveryAt=0;
   private healthDiscoveryRead?:Promise<void>;
   private lastFailures=new Map<CliAgent,{message:string;at:string}>();
-  private officialCatalogs=new Map<string,{at:number;models:PickerModel[];available:boolean;reason:string}>();
-  private officialReads=new Map<string,Promise<{models:PickerModel[];available:boolean;reason:string}>>();
-  async officialModels(agent:'claude'|'antigravity',refresh=false):Promise<{models:PickerModel[];available:boolean;reason:string}>{
+  private officialCatalogs=new Map<string,{at:number;models:PickerModel[];available:boolean;reason:string;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean}>();
+  private officialReads=new Map<string,Promise<{models:PickerModel[];available:boolean;reason:string;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean}>>();
+  async officialModels(agent:'claude'|'antigravity',refresh=false):Promise<{models:PickerModel[];available:boolean;reason:string;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean}>{
     const cached=this.officialCatalogs.get(agent);
     if(!refresh&&cached&&Date.now()-cached.at<60000)return cached;
     let pending=this.officialReads.get(agent);
     if(!pending){
-      pending=readOfficialAcpCatalog(agent,process.cwd()).then(result=>({models:result.models.map(model=>({...model,...(result.supportsImages?{inputModalities:['text','image']}:{})})),available:true,reason:''}),error=>({models:[],available:false,reason:String((error as Error).message)})).then(result=>{this.officialCatalogs.set(agent,{...result,at:Date.now()});return result;}).finally(()=>this.officialReads.delete(agent));
+      pending=readOfficialAcpCatalog(agent,process.cwd()).then(result=>({models:result.models.map(model=>({...model,...(result.supportsImages?{inputModalities:['text','image']}:{})})),available:true,reason:'',...(result.supportsPlan!==undefined?{supportsPlan:result.supportsPlan}:{}),...(result.supportsSteer!==undefined?{supportsSteer:result.supportsSteer}:{}),...(result.supportsResume!==undefined?{supportsResume:result.supportsResume}:{})}),error=>({models:[],available:false,reason:String((error as Error).message)})).then(result=>{this.officialCatalogs.set(agent,{...result,at:Date.now()});return result;}).finally(()=>this.officialReads.delete(agent));
       this.officialReads.set(agent,pending);
     }
     return pending!;
@@ -180,21 +274,37 @@ export class AgentSessions {
   // Expire the ones this scope owns; the gateway keeps live ones on its restart.
   private recoverOrphanApprovals(){
     if(process.env.CODEX_MOBILE_CONTROL_AGENT_HOST!=='1')return;
+    const scope=process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE||'';
+    // Capture candidates synchronously before the startup timer, so approvals
+    // registered right after construction are never mistaken for orphans.
+    let candidates:PendingApproval[];
+    try{
+      candidates=(this.store.approvals||[]).filter(approval=>approval.status==='pending'
+        &&approval.id.startsWith('agent-'));
+    }catch{return;}
+    if(!candidates.length)return;
     const timer=setTimeout(()=>{
-      try{
-        const scope=process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE||'';
-        const pending=(this.store.approvals||[]).filter(approval=>approval.status==='pending'
-          &&(approval.id.startsWith('agent-')||approval.id.startsWith('agent-question-'))
-          &&((this.store.readAgentMeta(approval.threadId) as Meta|undefined)?.hostScope!==undefined
-            ?(this.store.readAgentMeta(approval.threadId) as Meta).hostScope===scope
-            :scope?threadAgent(approval.threadId)===scope:threadAgent(approval.threadId)!=='zcode'));
-        for(const approval of pending){
-          void Promise.resolve(this.store.expireApproval(approval.id)).catch(()=>{});
-          this.hub.publish({type:'approval.resolved',threadId:approval.threadId,approvalId:approval.id,decision:'resolved'});
-        }
-      }catch{/* Recovery must never block host startup. */}
+      void (async()=>{
+        try{
+          const metas=await this.store.readAgentMetaBatch(candidates.map(approval=>approval.threadId));
+          const targets=new Set(candidates.filter(approval=>{
+            const hostScope=(metas.get(approval.threadId) as Meta|undefined)?.hostScope;
+            return hostScope!==undefined?hostScope===scope:scope?threadAgent(approval.threadId)===scope:threadAgent(approval.threadId)!=='zcode';
+          }));
+          if(!targets.size)return;
+          // Keep object identity: only captured targets may expire, and only
+          // approvals actually committed by the store are published.
+          const expired=await this.store.expirePendingApprovals(approval=>!targets.has(approval));
+          for(const approval of expired)this.hub.publish({type:'approval.resolved',threadId:approval.threadId,approvalId:approval.id,decision:'resolved'});
+        }catch{/* Recovery must never block host startup. */}
+      })();
     },0);
     timer.unref?.();
+  }
+  private findStoredWorkflowThread(threadId:string):ThreadRecord|undefined{
+    const thread=this.store.findStoredThread(threadId);
+    if(!thread||thread.readOnly||thread.source==='cloudCodex'||thread.closureKind||thread.ephemeral)return undefined;
+    return thread;
   }
   private readCrossHarnessLink(childId:string):{parentTaskId?:string;roundId?:string;policy?:SubagentTaskPolicy}|undefined{
     if(this.crossHarnessDbFailed)return undefined;
@@ -214,7 +324,7 @@ export class AgentSessions {
       const round=this.crossHarnessDb.prepare('SELECT id FROM rounds WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(String(task.id)) as {id?:string}|undefined;
       let policy:SubagentTaskPolicy|undefined;
       if(typeof task.taskPolicy==='string'&&task.taskPolicy){
-        try{const parsed=JSON.parse(task.taskPolicy);if(parsed&&typeof parsed==='object'&&(parsed.readOnly!==undefined||Array.isArray(parsed.writablePaths)))policy={readOnly:parsed.readOnly===true,...(parsed.writablePaths===null?{writablePaths:null}:Array.isArray(parsed.writablePaths)?{writablePaths:parsed.writablePaths.filter((p:unknown):p is string=>typeof p==='string')}:{}),...(['ask','auto','full'].includes(parsed.approval)?{approval:parsed.approval}:{}),...(typeof parsed.source==='string'?{source:parsed.source}:{})};}catch{/* malformed policy annotation is ignored */}
+        try{const parsed=JSON.parse(task.taskPolicy);if(parsed&&typeof parsed==='object'&&(parsed.readOnly!==undefined||Array.isArray(parsed.writablePaths)))policy={readOnly:parsed.readOnly===true,...(parsed.writablePaths===null?{writablePaths:null}:Array.isArray(parsed.writablePaths)?{writablePaths:parsed.writablePaths.filter((p:unknown):p is string=>typeof p==='string')}:{}),...(['ask','auto','full'].includes(parsed.approval)?{approval:parsed.approval}:{}),...(typeof parsed.source==='string'?{source:parsed.source}:{}),...(typeof parsed.geminiWorkspace==='string'?{geminiWorkspace:parsed.geminiWorkspace}:{})};}catch{/* malformed policy annotation is ignored */}
       }
       // The real schema stores accessMode ('read'|'write') plus a writablePaths
       // JSON column; derive the enforcement policy from those when no explicit
@@ -227,8 +337,9 @@ export class AgentSessions {
     }catch{return undefined;}
   }
   // Attribution for approval events: which unified subagent (if any) is asking.
-  private subagentContext(threadId:string):SubagentApprovalAnnotation|undefined{
-    const savedPolicy=(this.store.readAgentMeta(threadId) as Meta|undefined)?.subagentPolicy;
+  private subagentContext(threadId:string,meta?:Meta):SubagentApprovalAnnotation|undefined{
+    // settings passes its snapshot so one request does not re-read the same metadata.
+    const savedPolicy=(meta??(this.store.readAgentMeta(threadId) as Meta|undefined))?.subagentPolicy;
     if(this.annotateApproval){
       try{const injected=this.annotateApproval(threadId);if(injected)return {...injected,...(injected.policy||savedPolicy?{policy:injected.policy||savedPolicy}:{})};}catch{/* fall through to shared state */}
     }
@@ -242,6 +353,7 @@ export class AgentSessions {
   }
   // Observable waiting_approval support: how many approvals/questions this
   // thread still owes a decision for.
+  get hasPendingInteractions(){return this.permissions.size>0||this.questions.size>0||this.dshBridge.hasPendingInteractions;}
   pendingApprovals(threadId:string):number{
     let count=0;
     for(const entry of this.permissions.values())if(entry.threadId===threadId)count++;
@@ -249,6 +361,7 @@ export class AgentSessions {
     return count+this.dshBridge.pending(threadId);
   }
   async close(){
+    this.streamBuffer.flushAll();
     closeZcodeConnections();
     await Promise.all([...this.active.keys()].filter(id=>threadAgent(id)==='zcode').map(threadId=>this.handle({type:'turn.interrupt',threadId})));
     // Non-ZCode CLI children are owned by this process: end them explicitly on
@@ -271,29 +384,39 @@ export class AgentSessions {
   // Located executables are cached: the locate spawns where.exe plus stats
   // (~300ms measured) and ordinary sends must not pay it. Health discovery
   // re-locates on its refresh pass; a failed discovery clears the entry.
-  private async executable(agent:CliAgent,refresh=false){
+  private async executable(agent:CliAgent,refresh=false,probe?:ReturnType<typeof installedPathProbe>){
     if(!refresh){const cached=this.executables.get(agent);if(cached){this.discoveryErrors.delete(agent);return cached;}}
-    const found=await this.locate(agent,this.discover);this.executables.set(agent,found);this.discoveryErrors.delete(agent);return found;
+    const found=await this.locate(agent,this.discover,probe);this.executables.set(agent,found);this.discoveryErrors.delete(agent);return found;
   }
   async backends(viaPublic=false){
-    await Promise.all([this.models(),this.dshBridge.ensure()]);
+    await Promise.all([this.models(),hostEnabled('deepseek')&&this.dshBridge.ensure()]);
     return this.backendSnapshot(viaPublic);
   }
-  async pickerCatalog(refresh=false,viaPublic=false){
-    let desktop:PickerModel[]=[],desktopPending=true;
-    const desktopRead=agyDesktopModels(refresh).then(models=>{desktop=models;}).catch(()=>{}).finally(()=>{desktopPending=false;});
-    await Promise.all([catalogReadBudget(this.models(refresh,false)),catalogReadBudget(desktopRead),this.dshBridge.ensure()]);
-    if(this.pickerSources.has('antigravity')||this.pickerPending.has('antigravity'))void this.officialModels('antigravity',refresh);
-    const acp=this.officialCatalogs.get('antigravity');
+  async pickerCatalog(refresh=false,viaPublic=false,options?:{budgetMs?:number;piOnly?:boolean}){
+    if(options?.piOnly){
+      const models=await this.modelsForAgent('pi');
+      return {models,pending:[],backends:this.backendSnapshot(viaPublic).filter(row=>row.agent==='pi'),
+        piSourceStamp:this.protocolErrors.has('pi')?undefined:this.pickerStamps.get('pi')};
+    }
+    // A scoped host must not start another desktop's subscription loop.
+    const agy=hostEnabled('antigravity');
+    let desktop:PickerModel[]=[],desktopPending=agy&&(!viaPublic||publicAgentAllowed('antigravity'));
+    const desktopRead=desktopPending&&agyDesktopModels(refresh).then(models=>{desktop=models;}).catch(()=>{}).finally(()=>{desktopPending=false;});
+    await Promise.all([catalogReadBudget(this.models(refresh,false)),desktopRead&&catalogReadBudget(desktopRead),
+      hostEnabled('deepseek')&&catalogReadBudget(this.dshBridge.ensure(),options?.budgetMs)]);
+    if(agy&&(this.pickerSources.has('antigravity')||this.pickerPending.has('antigravity')))void this.officialModels('antigravity',refresh);
+    const acp=agy?this.officialCatalogs.get('antigravity'):undefined;
     const models=[...this.pickerSources.values()].flat();
     if(!viaPublic||publicAgentAllowed('antigravity'))models.push(...desktop);
     if(acp?.available)models.push(...acp.models.map(model=>({...model,model:model.model.replace('antigravity::','antigravity::acp/'),displayName:model.displayName+' · ACP',providerId:'antigravity-acp',providerName:'Antigravity ACP'})));
-    const pending=new Set(this.pickerPending);if(this.officialReads.has('antigravity')||desktopPending)pending.add('antigravity');
-    return {models:sortAgentModels(models),pending:[...pending],backends:this.backendSnapshot(viaPublic)};
+    const pending=new Set(this.pickerPending);if(agy&&(this.officialReads.has('antigravity')||desktopPending))pending.add('antigravity');
+    return {models:sortAgentModels(models),pending:[...pending],backends:this.backendSnapshot(viaPublic),
+      ...(this.pickerSources.has('pi')&&!pending.has('pi')&&!this.protocolErrors.has('pi')?
+        {piSourceStamp:this.pickerStamps.get('pi')}:{})};
   }
   private backendSnapshot(viaPublic=false){
     return Object.keys(commands).map(key=>{
-      const agent=key as CliAgent,enabled=!process.env.CODEX_MOBILE_CONTROL_AGENTS||process.env.CODEX_MOBILE_CONTROL_AGENTS.split(',').includes(agent);
+      const agent=key as CliAgent,enabled=hostEnabled(agent);
       const installed=this.executables.has(agent),publicAllowed=publicAgentAllowed(agent);
       const supportsPlan=this.planCapabilities.get(agent)===true||agent==='claude'||agent==='antigravity';
       const protocolError=this.protocolErrors.get(agent)||'';
@@ -303,27 +426,32 @@ export class AgentSessions {
       const usableCatalog=Boolean(this.pickerSources.get(agent)?.length);
       const liveDesktop=agent==='deepseek'&&this.dshBridge.available();
       const available=enabled&&installed&&!loginExpired&&(!protocolError||usableCatalog||liveDesktop)&&(!viaPublic||publicAllowed);
-      return {agent,name:agentNames[agent],installed,publicAllowed,available,supportsGoal:agent==='zcode'||agent==='deepseek'&&this.dshBridge.supportsControl('goal'),supportsCompact:agent==='zcode'||agent==='deepseek'&&this.dshBridge.supportsControl('compact')||this.commandCapabilities.get(agent)?.some(command=>command==='compact'||command==='compress')===true,supportsImages:liveDesktop?true:this.imageCapabilities.get(agent),supportsPlan,supportsPlanMode:supportsPlan,supportsApproval:agent!=='antigravity'&&agent!=='pi'&&agent!=='acp',accountStatus:loginExpired?'reauth-required':'not-checked',reason:available?'':!enabled?'此网关未启用该助手':viaPublic&&!publicAllowed?'此助手的公网访问已关闭':!installed?(this.discoveryErrors.get(agent)||'未检测到 CLI'):loginExpired?'登录已失效，请在账号中重新授权':protocolError,catalogError:protocolError,catalogStale:Boolean(protocolError&&usableCatalog),discovery:this.executables.get(agent)?.source};
+      return {agent,name:agentNames[agent],installed,publicAllowed,available,supportsGoal:agent==='zcode'||agent==='deepseek'&&this.dshBridge.supportsControl('goal'),supportsCompact:agent==='zcode'||agent==='pi'||agent==='deepseek'&&this.dshBridge.supportsControl('compact')||this.commandCapabilities.get(agent)?.some(command=>command==='compact'||command==='compress')===true,supportsImages:liveDesktop?true:this.imageCapabilities.get(agent),supportsPlan,supportsPlanMode:supportsPlan,supportsApproval:agent!=='antigravity'&&agent!=='pi'&&agent!=='acp',accountStatus:loginExpired?'reauth-required':'not-checked',reason:available?'':!enabled?'此网关未启用该助手':viaPublic&&!publicAllowed?'此助手的公网访问已关闭':!installed?(this.discoveryErrors.get(agent)||'未检测到 CLI'):loginExpired?'登录已失效，请在账号中重新授权':protocolError,catalogError:protocolError,catalogStale:Boolean(protocolError&&usableCatalog),discovery:this.executables.get(agent)?.source};
     });
   }
   async health(refresh=false,viaPublic=false){
     // Remote model discovery can stall independently of local runtime health.
     // Refresh the local executable paths without launching model/ACP catalogs.
+    const deadline=refresh?Infinity:Date.now()+healthAutoWaitMs;
     const discoveryStale=refresh||!this.healthDiscoveryAt||Date.now()-this.healthDiscoveryAt>300000;
     if(discoveryStale){
       if(!this.healthDiscoveryRead){
+        // One batched Rust cli_paths read covers every enabled harness instead
+        // of one where.exe probe per command.
+        const probe=installedPathProbe((Object.keys(commands) as CliAgent[]).filter(agent=>hostEnabled(agent)&&agent!=='acp'));
         this.healthDiscoveryRead=Promise.all((Object.keys(commands) as CliAgent[]).map(async agent=>{
-          if(process.env.CODEX_MOBILE_CONTROL_AGENTS&&!process.env.CODEX_MOBILE_CONTROL_AGENTS.split(',').includes(agent))return;
-          try{if(agent!=='acp')await this.executable(agent,true);}
+          if(!hostEnabled(agent))return;
+          try{if(agent!=='acp')await this.executable(agent,true,probe);}
           catch(error){this.executables.delete(agent);this.discoveryErrors.set(agent,String((error as Error).message));}
         })).then(()=>{this.healthDiscoveryAt=Date.now();}).finally(()=>{this.healthDiscoveryRead=undefined;});
       }
-      // Only the first answer waits. Later sweeps cost ~3s of PATH probing and
-      // used to stall the first health poll after every 5-minute window; the
-      // previous executable list is still accurate enough to serve meanwhile.
-      if(refresh||!this.healthDiscoveryAt)await this.healthDiscoveryRead;
+      // Automatic reads only spend the short budget here; the sweep keeps
+      // running in the background and later reads use its executable list.
+      if(refresh)await this.healthDiscoveryRead;
+      else await healthWaitWithin(this.healthDiscoveryRead,deadline);
     }
     const backends=this.backendSnapshot(viaPublic);
+    const versionReads:Promise<void>[]=[];
     await Promise.all(backends.map(async backend=>{
       const agent=backend.agent,command=this.executables.get(agent)?.command;
       const saved=this.healthVersions.get(agent);
@@ -344,10 +472,14 @@ export class AgentSessions {
           })().finally(()=>{this.healthVersionReads.delete(readKey);});
           this.healthVersionReads.set(readKey,pending);
         }
-        if(refresh||!version)await pending;
+        if(refresh)await pending;
+        else versionReads.push(pending);
       }
     }));
-    // Assemble runtime state after version I/O, so a slow CLI cannot leave
+    // Slow version probes already started above stay pending for the next
+    // health read; this answer reports only versions that actually completed.
+    if(!refresh&&versionReads.length)await healthWaitWithin(Promise.all(versionReads),deadline);
+    // Assemble runtime state after waiting, so a fast CLI cannot leave
     // another harness's active task count or availability frozen in the past.
     return this.backendSnapshot(viaPublic).map(backend=>{
       const agent=backend.agent,command=this.executables.get(agent)?.command;
@@ -357,6 +489,8 @@ export class AgentSessions {
     });
   }
   owns(id:string){return this.active.has(id)||this.starting.has(id);}
+  /** Snapshot of every thread `owns` accepts: local active + starting, de-duplicated. A fresh array per call, so callers can never reach the live sets. */
+  ownedThreadIds():string[]{return [...new Set([...this.active.keys(),...this.starting])];}
   async resolveApproval(id:string,decision:'accept'|'decline'){
     if(await this.dshBridge.resolveApproval(id,decision))return;
     const question=this.questions.get(id);
@@ -388,29 +522,24 @@ export class AgentSessions {
   }
   /**
    * Phone-facing entry for a reverse interaction raised by a turn the gateway
-   * does not run in-process (a desktop-owned ZCode turn it submitted to). The
-   * turn is not in `active`, so the ownership guard inside askQuestions would
-   * refuse; these wrappers present it as a live interaction for that thread.
+   * does not run in-process (a desktop-owned ZCode turn it submitted to).
+   * The desktop turn is intentionally not copied into `active`: ownership and
+   * turn.interrupt must keep routing to zcodeDesktopSteer.
    */
   async askQuestionsPublic(threadId:string,input:any):Promise<Record<string,string>|null>{
-    const tracked=this.active.has(threadId);
-    if(!tracked)this.active.set(threadId,{process:{interrupt:async()=>{}},stopped:false,turnId:''} as any);
-    try{return await this.askQuestions(threadId,input);}
-    finally{if(!tracked&&!this.questions.size)this.active.delete(threadId);}
+    return await this.askQuestions(threadId,input,true);
   }
   async approveToolCallPublic(threadId:string,params:any):Promise<boolean>{
-    const tracked=this.active.has(threadId);
-    if(!tracked)this.active.set(threadId,{process:{interrupt:async()=>{}},stopped:false,turnId:''} as any);
-    try{return await this.approve(threadId,params);}
-    finally{if(!tracked)this.active.delete(threadId);}
+    return await this.approve(threadId,params,true);
   }
   /** True while a phone question card for this thread is still unanswered. */
   hasOpenQuestion(threadId:string){
     for(const [,entry] of this.questions)if(entry.threadId===threadId)return true;
     return false;
   }
-  private async askQuestions(threadId:string,input:any):Promise<Record<string,string>|null>{
-    if(!this.active.has(threadId)||this.active.get(threadId)?.stopped)return null;
+  private async askQuestions(threadId:string,input:any,allowExternal=false):Promise<Record<string,string>|null>{
+    const run=this.active.get(threadId);
+    if(run?.stopped||(!allowExternal&&!run))return null;
     const questions=(Array.isArray(input?.questions)?input.questions:[]).filter((q:any)=>typeof q.question==='string'&&q.question.trim()).map((q:any,index:number)=>({id:'q'+index,question:q.question,header:q.header,options:Array.isArray(q.options)?q.options:[],
       // Pi extension dialogs distinguish a one-line prompt from a multi-line
       // editor and carry a placeholder/initial value; keep those so the two
@@ -435,28 +564,38 @@ export class AgentSessions {
         this.questionAliases.set(existingId,waiters);
       });
     }
-    const id='agent-question-'+randomUUID(),detail=JSON.stringify({questions});
-    // A subagent's clarifying question stays a question (never auto-approved);
-    // only its title carries the attribution.
+    const id='agent-question-'+randomUUID();
     const questionAnnotation=this.subagentContext(threadId);
-    const questionTitle=questionAnnotation?'子代理任务 · 需要你的回答':'需要你的回答';
+    const toParent=questionAnnotation&&questions.length===1&&!questions[0].isSecret&&questions[0].question.startsWith('[ask_parent] ');
+    const detail=JSON.stringify({questions,...(toParent?{audience:'parent'}:{})});
+    const questionTitle=toParent?'子代理请示父会话':questionAnnotation?'子代理任务 · 需要你的回答':'需要你的回答';
     await this.store.addApproval({id,rpcId:id,method:'agent/question',threadId,approvalId:id,approvalType:'question',title:questionTitle,detail});
-    if(!this.active.has(threadId)||this.active.get(threadId)?.stopped){await this.store.resolveApproval(id,'decline');return null;}
+    const current=this.active.get(threadId);
+    if(current?.stopped||(!allowExternal&&!current)){await this.store.resolveApproval(id,'decline');return null;}
     const result=new Promise<Record<string,string>|null>(resolve=>this.questions.set(id,{threadId,questions,resolve}));
-    this.hub.publish({type:'approval.requested',threadId,approvalId:id,approvalType:'question',title:questionTitle,detail});return result;
+    this.streamBuffer.flush(threadId);this.hub.publish({type:'approval.requested',threadId,approvalId:id,approvalType:'question',title:questionTitle,detail});return result;
   }
-  private async approve(threadId:string,params:any):Promise<boolean>{
+  private async approve(threadId:string,params:any,allowExternal=false):Promise<boolean>{
     const nativeId=params?.toolCall?.toolCallId??params?.requestId;
-    if(typeof nativeId!=='string'||!nativeId)return this.evaluateApproval(threadId,params);
+    if(typeof nativeId!=='string'||!nativeId)return this.evaluateApproval(threadId,params,allowExternal);
     const key=`${threadId}\0${this.active.get(threadId)?.turnId}\0${nativeId}`;
     let decision=this.nativePermissionDecisions.get(key);
-    if(!decision){decision=this.evaluateApproval(threadId,params);this.nativePermissionDecisions.set(key,decision);}
+    if(!decision){decision=this.evaluateApproval(threadId,params,allowExternal);this.nativePermissionDecisions.set(key,decision);}
     return decision;
   }
-  private async evaluateApproval(threadId:string,params:any):Promise<boolean>{
-    if(!this.active.has(threadId)||this.active.get(threadId)?.stopped)return false;
+  private async evaluateApproval(threadId:string,params:any,allowExternal=false):Promise<boolean>{
+    const run=this.active.get(threadId);
+    if(run?.stopped||(!allowExternal&&!run))return false;
     const annotation=this.subagentContext(threadId);
-    if(annotation?.policy&&subagentWriteBlocked(params.toolCall,annotation.policy,this.store.threads?.find(thread=>thread.id===threadId)?.projectPath)){
+    if(annotation?.policy&&(annotation.policy.geminiWorkspace||annotation.policy.source===geminiRemotePolicySource)){
+      return !geminiFileToolBlocked(params.toolCall,annotation.policy);
+    }
+    const approvalMeta=this.store.readAgentMeta(threadId) as Meta|undefined;
+    const approvalThread=lookupStoreThread(this.store,threadId,true)
+      ??((workflowPeerMarker(undefined,approvalMeta?.workflowPeer)||workflowCoordinatorMarker(undefined,approvalMeta?.workflowCoordinator))
+        ?this.findStoredWorkflowThread(threadId)
+        :undefined);
+    if(annotation?.policy&&subagentWriteBlocked(params.toolCall,annotation.policy,approvalThread?.projectPath)){
       // Write outside the task's writablePaths (or into a read-only task) is
       // denied outright: it never becomes an approval the user could allow.
       return false;
@@ -465,43 +604,85 @@ export class AgentSessions {
     if(annotation?.policy?.approval==='auto'&&(readOnlyTool(params.toolCall)||params.toolCall?.kind==='edit'&&subagentWriteTargets(params.toolCall).length>0))return true;
     // A delegated task is governed by its parent's grant. The desktop switch
     // must not override a parent that explicitly requires confirmation.
-    if(!annotation&&await readRemoteAutoApproval())return this.active.has(threadId)&&!this.active.get(threadId)?.stopped;
+    if(!annotation&&await readRemoteAutoApproval()){
+      const current=this.active.get(threadId);
+      return allowExternal?!current?.stopped:Boolean(current&&!current.stopped);
+    }
     const id='agent-'+randomUUID();
     const baseTitle=params.toolCall?.title||'执行工具';
     const title=annotation?`子代理任务 · ${baseTitle}`:baseTitle;
     const detail=annotation?JSON.stringify({toolCall:params.toolCall?.rawInput||{},subagent:{...(annotation.rootParentId?{rootParentId:annotation.rootParentId}:{}),...(annotation.parentTaskId?{parentTaskId:annotation.parentTaskId}:{}),...(annotation.roundId?{roundId:annotation.roundId}:{})}}):JSON.stringify(params.toolCall?.rawInput||{});
     await this.store.addApproval({id,rpcId:id,method:'agent/permission',threadId,approvalId:id,approvalType:'command',title,detail});
-    if(!this.active.has(threadId)||this.active.get(threadId)?.stopped){await this.store.resolveApproval(id,'decline');return false;}
+    const current=this.active.get(threadId);
+    if(current?.stopped||(!allowExternal&&!current)){await this.store.resolveApproval(id,'decline');return false;}
     const response=new Promise<boolean>(resolve=>this.permissions.set(id,{threadId,resolve}));
-    this.hub.publish({type:'approval.requested',threadId,approvalId:id,approvalType:'command',title,detail});
+    this.streamBuffer.flush(threadId);this.hub.publish({type:'approval.requested',threadId,approvalId:id,approvalType:'command',title,detail});
     return response;
   }
   async models(refresh=false,waitForRefresh=true):Promise<PickerModel[]>{
-    const forceRefresh=refresh;
-    if(this.catalog&&this.catalog.deepseekStamp!==deepseekConfigStamp())refresh=true;
-    if(this.catalog&&this.catalog.opencodeStamp!==opencodeConfigStamp())refresh=true;
-    if(this.catalog&&this.catalog.customStamp!==customAcpStamp())refresh=true;
-    if(this.catalog&&this.catalog.piStamp!==piConfigStamp())refresh=true;
-    if(this.catalog&&(this.catalog.zcodeStamp!==zcodeConfigStamp()||this.protocolErrors.has('zcode')&&Date.now()-this.catalog.at>=30000))refresh=true;
-    if(!refresh&&this.catalog&&Date.now()-this.catalog.at<300000)return this.catalog.models;
-    if(!this.catalogRead){
-      this.catalogRead=this.discoverModels(forceRefresh).then(models=>{this.catalogRead=undefined;return models;},error=>{this.catalogRead=undefined;throw error;});
+    if(this.catalogRead&&(!this.catalog||!refresh||this.refreshingAll)){
+      if(this.catalog&&(!waitForRefresh||!refresh&&Date.now()-this.catalog.at>=300000))return this.catalog.models;
+      return this.catalogRead;
     }
-    // Keep the last loaded picker usable while CLI catalogs refresh in the background.
-    if(this.catalog&&(!refresh||!waitForRefresh)){void this.catalogRead.catch(()=>{});return this.catalog.models;}
-    const models=await this.catalogRead;
-    if(this.catalog&&this.catalog.opencodeStamp!==opencodeConfigStamp())return this.models();
-    if(this.catalog&&this.catalog.customStamp!==customAcpStamp())return this.models();
-    return models;
+    const now=Date.now(),expired=!this.catalog||now-this.catalog.at>=300000;
+    const enabled=process.env.CODEX_MOBILE_CONTROL_AGENTS?.split(',').filter(Boolean);
+    const reads:Promise<void>[]=[];
+    let changed=false,removed=false;
+    for(const agent of Object.keys(commands) as CliAgent[]){
+      if(enabled?.length&&!enabled.includes(agent)){
+        if(this.pickerChecks.delete(agent))removed=true;
+        this.pickerSources.delete(agent);this.pickerStamps.delete(agent);
+        continue;
+      }
+      const check=this.pickerChecks.get(agent);
+      // ZCode already has a five-minute entitlement clock. A slot crossing
+      // must not launch unrelated CLIs or reset the other sources' TTL.
+      const stale=!check||check.stamp!==(agent==='zcode'?zcodeConfigStamp(now):this.agentStamp(agent))||
+        agent==='zcode'&&this.protocolErrors.has(agent)&&now-check.at>=30000;
+      if(stale)changed=true;
+      if(refresh||stale||expired&&agent!=='zcode')reads.push(this.refreshAgentSource(agent,refresh));
+    }
+    if(!reads.length&&!removed&&this.catalog)return this.catalog.models;
+    const pending=Promise.all(reads).then(async()=>{
+      // OpenCode can update its own model file during discovery. Reconcile
+      // once; further edits belong to the next read or bounded validation.
+      const retry=(['opencode','acp'] as const).filter(agent=>{
+        const checked=this.pickerChecks.get(agent);
+        return checked&&checked.stamp!==this.agentStamp(agent);
+      });
+      if(retry.length)await Promise.all(retry.map(agent=>this.refreshAgentSource(agent,false)));
+      const models=sortAgentModels([...this.pickerSources.values()].flat());
+      this.catalog={at:expired||refresh?Date.now():this.catalog!.at,models};
+      return models;
+    }).finally(()=>{
+      if(this.catalogRead===pending){this.catalogRead=undefined;this.refreshingAll=false;}
+    });
+    this.refreshingAll=refresh;
+    this.catalogRead=pending;
+    if(this.catalog&&(!waitForRefresh||!refresh&&!changed&&!removed)){
+      void pending.catch(()=>{});return this.catalog.models;
+    }
+    return pending;
   }
   // Only these harnesses read a user-editable config that a stamp tracks; other
   // catalogs have no per-agent configuration to wait for.
   private agentStamp(agent:CliAgent):string|undefined{
-    return agent==='deepseek'?deepseekConfigStamp():agent==='opencode'?opencodeConfigStamp():agent==='acp'?customAcpStamp():agent==='zcode'?zcodeConfigFilesStamp():agent==='pi'?piConfigStamp():undefined;
+    return agent==='deepseek'?deepseekConfigStamp():agent==='opencode'?opencodeConfigStamp():agent==='acp'?customAcpStamp():agent==='zcode'?zcodeConfigFilesStamp():agent==='pi'?piPickerStamp():undefined;
   }
   private async modelsForAgent(agent:CliAgent):Promise<PickerModel[]>{
-    const all=this.models();void all.catch(()=>{});
     const retryable=(message:string)=>Object.assign(new Error(message),{retryable:true});
+    if(agent==='pi'){
+      if(!hostEnabled(agent))throw retryable('该助手未参与本次模型目录发现，请稍后重试');
+      // An exact Pi lookup and the subsequent validation share the same
+      // registry. Do not start a full ACP discovery just to check one id.
+      const check=this.pickerChecks.get(agent);
+      if(!check||Date.now()-check.at>=300000||check.stamp!==this.agentStamp(agent)){
+        await this.refreshAgentSource(agent,false);
+        if(this.catalog)this.catalog.models=sortAgentModels([...this.pickerSources.values()].flat());
+      }
+    }else{
+      const all=this.models();void all.catch(()=>{});
+    }
     // A ready harness must not wait for another harness's CLI discovery timeout.
     if(!this.catalog){
       const own=this.pickerReads.get(agent);
@@ -513,46 +694,23 @@ export class AgentSessions {
         // it is a real "model unavailable" result, handled by the normal return.
         // Awaiting the whole round here would stall validation behind unrelated
         // harnesses, so fail fast with a retryable error instead.
-        const included=!process.env.CODEX_MOBILE_CONTROL_AGENTS||process.env.CODEX_MOBILE_CONTROL_AGENTS.split(',').includes(agent);
+        const included=hostEnabled(agent);
         throw retryable(included?'模型目录验证尚未就绪，请稍后重试':'该助手未参与本次模型目录发现，请稍后重试');
       }
     }
     for(let extra=0;;){
-      // A config change (deepseek/OpenCode stamp) makes this agent's cached picker
-      // list stale: wait for its own refresh and validate against the new source
-      // instead of silently trusting the old one.
       const stamp=this.agentStamp(agent);
       if(stamp===undefined||this.pickerStamps.get(agent)===stamp)break;
       const own=this.pickerReads.get(agent);
-      // Only this agent's own read is awaited; other harnesses' discovery must
-      // never delay this validation.
       if(own){await own.catch(()=>{});continue;}
-      // No in-flight read covers the new stamp: the previous round settled
-      // without a successful read for this agent (its source and stamp were
-      // left untouched) or the config changed mid-round. A plain models() call
-      // would now spin on its cache — the catalog stamps already match the
-      // current config even though this agent's read failed — so start an
-      // explicit refresh round and wait only for this agent's read inside it.
       if(++extra>3){
-        // Only the generic message reaches the phone; the stamp and the harness's own
-        // read error have to be visible somewhere, or a stuck catalog can only be
-        // diagnosed by rerunning discovery outside the gateway.
-        process.stderr.write(`[catalog] ${agent} validation gave up: stamp=${stamp} cached=${this.pickerStamps.get(agent)} error=${this.protocolErrors.get(agent)||'none'}\n`);
+        process.stderr.write(`[catalog] ${agent} validation gave up: ${this.protocolErrors.get(agent)||'config changed'}\n`);
         throw retryable('模型目录验证未能在新配置下完成（配置持续变化或刷新失败），请稍后重试');
       }
-      if(this.catalogRead){
-        // A full round is already running, but this agent's own read in it has
-        // settled (possibly against a config that has since changed — the ZCode
-        // stamp also rolls with five-minute slots). Failing the dispatch here
-        // made a ready harness wait on unrelated harnesses or retry blindly;
-        // re-read only this agent against the current config instead.
-        await this.refreshAgentSource(agent);
-        continue;
-      }
-      void this.models(true).catch(()=>{});
-      const started=this.pickerReads.get(agent);
-      if(!started)throw retryable('该助手未参与本次模型目录发现，请稍后重试');
-      await started.catch(()=>{});
+      if(!hostEnabled(agent))
+        throw retryable('该助手未参与本次模型目录发现，请稍后重试');
+      await this.refreshAgentSource(agent);
+      if(this.catalog)this.catalog.models=sortAgentModels([...this.pickerSources.values()].flat());
     }
     return this.pickerSources.get(agent)||this.catalog?.models.filter(model=>modelAgent(model.model)===agent)||[];
   }
@@ -567,16 +725,13 @@ export class AgentSessions {
     // read against the current config. Failure keeps both untouched so the
     // next round can retry and revalidate.
     let succeeded=false;
-    const deepseekStamp=deepseekConfigStamp();
-    let opencodeStamp=opencodeConfigStamp();
-    const customStamp=customAcpStamp();
-    const piStamp=piConfigStamp();
+    let stamp=this.agentStamp(agent);
     try{
       const engine=agent as Exclude<Agent,'codex'>;
       if(engine==='acp'){
         const configurations=readCustomAcp();
         const commands=new Set<string>();
-        if(!configurations.length){this.commandCapabilities.delete(agent);this.executables.delete(agent);this.discoveryErrors.set(agent,'尚未添加 ACP 助手');succeeded=true;return {models,stamp:customStamp,succeeded};}
+        if(!configurations.length){this.commandCapabilities.delete(agent);this.executables.delete(agent);this.discoveryErrors.set(agent,'尚未添加 ACP 助手');succeeded=true;return {models,stamp,succeeded};}
         let firstError='';
         for(const entry of configurations){
           try{
@@ -588,7 +743,7 @@ export class AgentSessions {
         if(models.length){this.executables.set(agent,{command:configurations[0].command,source:'configured'});this.discoveryErrors.delete(agent);this.protocolErrors.delete(agent);}
         else{this.executables.delete(agent);this.discoveryErrors.set(agent,firstError||'ACP 助手暂不可用');}
         this.commandCapabilities.set(agent,[...commands]);
-        succeeded=true;return {models,stamp:customStamp,succeeded};
+        succeeded=true;return {models,stamp,succeeded};
       }
       const command=(await this.executable(agent)).command;
       if(engine==='deepseek'){
@@ -596,18 +751,17 @@ export class AgentSessions {
           models.push(...await this.dshBridge.models());
           this.protocolErrors.delete(agent);this.imageCapabilities.set(agent,true);this.planCapabilities.set(agent,false);succeeded=true;
         }catch(error){this.protocolErrors.set(agent,(error as Error).message);}
-        return {models,stamp:deepseekStamp,succeeded};
+        return {models,stamp,succeeded};
       }
       if(engine==='zcode'){
         try{const catalog=await readZcodeCatalog(this.executables.get(agent)!,process.cwd(),this.launch);this.protocolErrors.delete(agent);this.imageCapabilities.set(agent,catalog.supportsImages);this.planCapabilities.set(agent,true);models.push(...catalog.models);succeeded=true;}
         catch(error){this.protocolErrors.set(agent,(error as Error).message);}
-        // Validation waits on this stamp, so it carries only real file edits;
-        // the slot-rolling zcodeStamp above still drives picker refreshes.
-        return {models,stamp:zcodeConfigFilesStamp(),succeeded};
+        // An edit during the RPC must invalidate the result, not re-date it.
+        return {models,stamp,succeeded};
       }
       if(engine==='hermes'||engine==='opencode'||engine==='pi'||engine==='commandcode'){
         try{
-          if(engine==='opencode'){await refreshOpencodeModels(command,process.cwd(),this.discover,refresh);opencodeStamp=opencodeConfigStamp();}
+          if(engine==='opencode'){await refreshOpencodeModels(command,process.cwd(),this.discover,refresh);stamp=opencodeConfigStamp();}
           // Pi's model list comes from its native RPC client: pi-acp returned an
           // empty catalog here (222 picker entries, zero of them pi::), so Pi
           // never appeared as a selectable harness at all.
@@ -620,7 +774,7 @@ export class AgentSessions {
           if(engine==='pi')process.stderr.write(`[pi-catalog] ${message}\n${(error as Error).stack||''}\n`);
           this.protocolErrors.set(agent,message);
         }
-        return {models,stamp:engine==='opencode'?opencodeStamp:engine==='pi'?piStamp:undefined,succeeded};
+        return {models,stamp,succeeded};
       }
       const add=(id:string,name:string)=>{
         const fixed=engine==='antigravity'?agyVariant.exec(id)?.[1]:undefined;
@@ -696,77 +850,49 @@ export class AgentSessions {
       return {models,stamp:undefined,succeeded};
     }catch(error){
       this.executables.delete(agent);this.discoveryErrors.set(agent,String((error as Error).message));
-      return {models,stamp:undefined,succeeded:false};
+      return {models,stamp,succeeded:false};
     }
   }
-  // Targeted single-agent refresh: re-reads one harness's catalog when its
-  // config stamp went stale while a full discovery round is already in flight.
-  // Registers itself in pickerReads so concurrent validations await the same
-  // read instead of each starting another one.
-  private refreshAgentSource(agent:CliAgent):Promise<void>{
-    const read=(async()=>{
-      const result=await this.readAgentModels(agent,true);
+  // Full refresh, settings edits and dispatch retries share one read per
+  // harness. A late failure leaves the last validated source intact.
+  private refreshAgentSource(agent:CliAgent,refresh=true):Promise<void>{
+    const existing=this.pickerReads.get(agent);
+    if(existing)return existing;
+    const started=Date.now();
+    this.pickerPending.add(agent);
+    const read=this.readAgentModels(agent,refresh).then(result=>{
+      const stamp=agent==='zcode'?zcodeConfigStamp(started,result.stamp):result.stamp;
+      this.pickerChecks.set(agent,{at:Date.now(),stamp});
       if(result.succeeded){
         this.pickerSources.set(agent,result.models);
         this.pickerStamps.set(agent,result.stamp);
       }
-    })();
+    }).finally(()=>{
+      this.pickerPending.delete(agent);
+      this.pickerReads.delete(agent);
+    });
     this.pickerReads.set(agent,read);
-    void read.finally(()=>{if(this.pickerReads.get(agent)===read)this.pickerReads.delete(agent);}).catch(()=>{});
     return read;
-  }
-  private async discoverModels(refresh=false):Promise<PickerModel[]>{
-    const deepseekStamp=deepseekConfigStamp();
-    let opencodeStamp=opencodeConfigStamp();
-    const customStamp=customAcpStamp();
-    const zcodeStamp=zcodeConfigStamp();
-    const piStamp=piConfigStamp();
-    const agents=(Object.keys(commands) as CliAgent[]).filter(agent=>!process.env.CODEX_MOBILE_CONTROL_AGENTS||process.env.CODEX_MOBILE_CONTROL_AGENTS.split(',').includes(agent));
-    for(const agent of Object.keys(commands) as CliAgent[]){
-      if(agents.includes(agent))this.pickerPending.add(agent);else this.pickerSources.delete(agent);
-    }
-    await Promise.all(Object.entries(commands).map(([engine])=>{
-      const read=(async()=>{
-        if(process.env.CODEX_MOBILE_CONTROL_AGENTS&&!process.env.CODEX_MOBILE_CONTROL_AGENTS.split(',').includes(engine))return;
-        let models:PickerModel[]=[];let stamp:string|undefined;let succeeded=false;
-        try{({models,stamp,succeeded}=await this.readAgentModels(engine as CliAgent,refresh));}
-        finally{
-          const agent=engine as CliAgent;
-          if(succeeded){
-            this.pickerSources.set(agent,models);
-            // Stamp each source with the config it was actually read against, so a
-            // later config change is visible to per-agent validation.
-            this.pickerStamps.set(agent,stamp);
-          }
-          // On failure the previous source and its stamp stay untouched: the source
-          // still belongs to the previous config and the round remains retryable.
-          this.pickerPending.delete(agent);
-        }
-      })();
-      this.pickerReads.set(engine as CliAgent,read);
-      void read.finally(()=>{if(this.pickerReads.get(engine as CliAgent)===read)this.pickerReads.delete(engine as CliAgent);}).catch(()=>{});
-      return read;
-    }));
-    const models=[...this.pickerSources.values()].flat();
-    sortAgentModels(models);this.catalog={at:Date.now(),models,deepseekStamp,opencodeStamp,customStamp,zcodeStamp,piStamp};return models;
   }
   async validate(model?:string,id?:string){
     if(model?.startsWith('deepseek::'))model='deepseek::'+canonicalDeepseekModel(model.slice('deepseek::'.length));
     const agent=id?threadAgent(id):modelAgent(model);
     if(model&&modelAgent(model)!==agent)throw Error('这个会话属于 '+agentNames[agent]+'，请在新会话中切换助手');
+    const meta:Meta|undefined=id&&(agent==='antigravity'||agent==='claude')
+      ?(await this.store.readAgentMetaBatch([id])).get(id):undefined;
     if(model?.startsWith('antigravity::desktop/')){
       // A desktop model only runs on a desktop-owned conversation: CLI and ACP
       // threads fail here, before the desktop catalog probe, so a cross-channel
       // pick never reaches the CLI as a raw model id.
-      if(id&&agent==='antigravity'&&!this.agyDesktopThread(id,this.store.readAgentMeta(id)))throw Error('桌面模型仅适用于 AGY 桌面会话；请为这个会话重新选择 CLI 模型');
+      if(id&&agent==='antigravity'&&!(await this.agyDesktopThreadAsync(id,meta)))throw Error('桌面模型仅适用于 AGY 桌面会话；请为这个会话重新选择 CLI 模型');
       if(!(await agyDesktopModels()).some(entry=>entry.model===model))throw Error('所选 AGY 桌面模型不可用，请刷新模型目录');
       return;
     }
-    if(id&&agent==='antigravity'&&this.agyDesktopThread(id,this.store.readAgentMeta(id))){
+    if(id&&agent==='antigravity'&&await this.agyDesktopThreadAsync(id,meta)){
       if(model&&!model.startsWith('antigravity::desktop/'))throw Error('这个 AGY 桌面会话只能选择 Antigravity 桌面模型');
       return;
     }
-    if((id&&this.store.readAgentMeta(id)?.transport==='acp'||model?.startsWith('antigravity::acp/'))&&(agent==='claude'||agent==='antigravity')){
+    if((id&&meta?.transport==='acp'||model?.startsWith('antigravity::acp/'))&&(agent==='claude'||agent==='antigravity')){
       const catalog=await this.officialModels(agent);
       if(!catalog.available)throw Error(catalog.reason);
       if(model&&!catalog.models.some(entry=>entry.model===model.replace('antigravity::acp/','antigravity::')))throw Error('该模型不在 ACP 目录中');
@@ -780,20 +906,22 @@ export class AgentSessions {
       if(!legacy||!models.some(m=>m.model===legacy[1]))throw Error(agent==='opencode'?'模型已不在当前可用目录，请重新选择':'此助手或模型不可用，请刷新模型列表');
     }
   }
-  async usage(id:string,agent:Agent=threadAgent(id),selectedModel?:string){
-    const meta:Meta=id?this.store.readAgentMeta(id)||{}:{};
+  async usage(id:string,agent:Agent=threadAgent(id),selectedModel?:string,metaSnapshot?:Meta|null){
+    // null means the gateway already checked and found no session.
+    const meta:Meta=metaSnapshot!==undefined?metaSnapshot||{}:id?(await this.store.readUsageMeta(id))||{}:{};
     // A Pi snapshot written before cache reads were folded into input keeps the
     // two counters apart, so the phone's hit rate can exceed 100%. Idle
     // sessions are repaired once here; live turns repair through the marker.
     if(agent==='pi')this.normalizePiTokens(meta);
-    const nativeTokens=agent==='deepseek'&&meta.session?await deepseekNativeSessions.usage(meta.session):agent==='antigravity'&&meta.transport!=='acp'&&meta.session?readAgySessionTokens(meta.session,undefined,meta.actualModel||meta.model):null;
+    const agySession=agent==='antigravity'&&meta.transport!=='acp'?(typeof meta.session==='string'&&meta.session?meta.session:/^antigravity-[a-f0-9-]{36}$/i.test(id)?id.slice('antigravity-'.length):''):'';
+    const nativeTokens=agent==='deepseek'&&meta.session?await deepseekNativeSessions.usage(meta.session):agySession?await agyWorkerCall<AgyTokens>('readAgySessionTokens',[agySession,undefined,meta.actualModel||meta.model]):null;
     let tokens:Record<string,number|string|null>|null=nativeTokens?{...meta.tokens,...nativeTokens}:meta.tokens||null;
     let contextSnapshot:{context:number;contextWindow:number;contextState:string}|undefined;
     if(agent==='zcode'&&meta.session){
       // Native session/usage mixes current input with cumulative output and can
       // omit cache reads. Per-request accounting is the cumulative source.
-      const disk=readZcodeSessionTokens(meta.session,meta.tokens);
-      const cwd=this.store.threads.find(thread=>thread.id===id)?.projectPath;
+      const disk=await readZcodeSessionTokensAsync(meta.session,meta.tokens);
+      const cwd=lookupStoreThread(this.store,id,true)?.projectPath;
       const live=cwd?await withZcodeRuntime(cwd,async request=>{
         const usage=disk?null:await request('session/usage',{sessionId:meta.session});
         const snapshot=await request('session/read',{sessionId:meta.session,contentProfile:'index'}).catch(()=>null);
@@ -826,9 +954,13 @@ export class AgentSessions {
     meta.tokensAccounting='cache-in-input';
     return Boolean(tokens);
   }
-  async steer(id:string,text:string,images:ImageAttachment[]=[],files:FileAttachment[]=[],requestId?:string,permission?:string,model?:string,effort?:string){
+  async steer(id:string,text:string,images:ImageAttachment[]=[],files:FileAttachment[]=[],requestId?:string,permission?:string,model?:string,effort?:string,options?:{noPreempt?:boolean;expectedTurnId?:string}){
     const meta:Meta=this.store.readAgentMeta(id)||{};
     const run=this.active.get(id);
+    const checkTurn=()=>{
+      if(options?.expectedTurnId&&(!run||run.stopped||run.turnId!==options.expectedTurnId||this.active.get(id)!==run))throw Error('子任务运行轮次已变化，未发送引导');
+    };
+    checkTurn();
     const bridgeSession=meta.session||(id.startsWith('deepseek-session-')?id.slice('deepseek-'.length):'');
     if(threadAgent(id)==='deepseek'&&!run&&bridgeSession&&!meta.subagentPolicy){
       if(!text.trim()&&!images.length&&!files.length)throw Error('引导消息不能为空');
@@ -841,14 +973,20 @@ export class AgentSessions {
       }
       throw Error('当前 DeepSeek 轮次不可引导，引导消息仍保留在队列中');
     }
-    if(threadAgent(id)==='pi'){
-      if(!run||run.stopped)throw Error('当前 Pi 轮次不可引导，消息仍保留在队列中');
+    const agyAcpGuide=threadAgent(id)==='antigravity'&&meta.transport==='acp';
+    if(threadAgent(id)==='pi'||agyAcpGuide){
+      if(!run||run.stopped)throw new SubmissionNotStartedError('当前轮次不可引导，请排队发送');
       const [resolvedFiles,imageBlocks]=await Promise.all([resolveFiles(files),imageInputs(images)]);
       const prompt=text+filePrompt(resolvedFiles);
       const nativeImages=imageBlocks.map(image=>{
         const match=/^data:([^;]+);base64,(.*)$/.exec(image.url)!;
         return {type:'image' as const,mimeType:match[1],data:match[2]};
       });
+      checkTurn();
+      if(agyAcpGuide){
+        if(this.active.get(id)!==run||run.stopped||!run.process.steer)throw new SubmissionNotStartedError('AGY 当前轮次不可引导，请排队发送');
+        this.streamBuffer.flush(id);
+      }
       await run.process.steer(prompt,nativeImages);
       this.hub.publish({type:'user.message',threadId:id,turnId:run.turnId,text,images,files,...(requestId?{requestId}:{}),steer:true});
       return {delivery:'guide'} as const;
@@ -858,13 +996,14 @@ export class AgentSessions {
       const [resolvedFiles,resolvedImages]=await Promise.all([resolveFiles(files),resolveImageFiles(images)]);
       const prompt=text+filePrompt(resolvedFiles);
       if(!prompt.trim()&&!resolvedImages.length)throw Error('引导消息不能为空');
-      const delivery=await run.process.steer(prompt,resolvedImages,requestId,model,effort);
+      checkTurn();
+      const delivery=await run.process.steer(prompt,resolvedImages,requestId,model,effort,options);
       const queued=delivery==='queue';
       this.hub.publish({type:'user.message',threadId:id,turnId:run.turnId,text,images,files,
         ...(requestId?{requestId}:{}),...(!queued?{steer:true as const}:{status:'queued'})});
       return {delivery:queued?'queue':'guide'} as const;
     }
-    if(threadAgent(id)==='antigravity'&&meta.transport!=='acp'&&this.agyDesktopThread(id,meta)){
+    if(threadAgent(id)==='antigravity'&&meta.transport!=='acp'&&await this.agyDesktopThreadAsync(id,meta)){
       // Desktop turns run in the desktop's language server, not in this process.
       // Guidance therefore has to go out over the same RPC the desktop composer
       // uses; the previous refusal left the phone's 引导 permanently unusable on
@@ -879,53 +1018,53 @@ export class AgentSessions {
       // the turn (the queue then starts it as the next message) instead of
       // pretending the guidance merged into a reply nobody is writing.
       if(await agyDesktopRunning(session,host)===false)throw new SubmissionFailure('writer_occupied','AGY 桌面本轮已结束，引导已保留，请重试发送');
+      checkTurn();
       await agyDesktopSteer(session,prompt,host,requestId,media);
       this.hub.publish({type:'user.message',threadId:id,text,images,files,...(requestId?{requestId}:{}),steer:true});
       return {delivery:'guide'} as const;
     }
-    if(threadAgent(id)!=='antigravity'||meta.transport==='acp'||!run||run.stopped)throw Error('当前 AGY 轮次不可引导，引导消息仍保留在队列中');
-    const [resolvedFiles,resolvedImages]=await Promise.all([resolveFiles(files),resolveImageFiles(images)]);
-    const prompt=text+filePrompt(resolvedFiles)+imageFilePrompt(resolvedImages);
-    if(!prompt.trim())throw Error('引导消息不能为空');
-    this.agyCli.steer(id,JSON.stringify({event:'user',message:{content:prompt}})+'\n');
-    this.hub.publish({type:'user.message',threadId:id,text,images,files});
+    // AGY --input-format stream-json runs one turn per line. A second line
+    // bypasses the durable queue and can outlive this turn's output reader.
+    throw new SubmissionNotStartedError('当前会话不可引导，请使用排队发送');
   }
   // Desktop-owned DSH sessions have no managed run here: the turn lives in the
   // desktop process, so "steer" means handing text to the bridge host that owns
   // it. Attachment is not required, only a live host.
-  private deepseekSteerableNow(id:string){
+  private deepseekSteerableNow(id:string,meta:Meta){
     if(threadAgent(id)!=='deepseek'||this.owns(id))return false;
-    const meta:Meta=this.store.readAgentMeta(id)||{};
     return !!(meta.session||id.startsWith('deepseek-session-'))&&this.dshBridge.available();
   }
   async deepseekSteerable(id:string){
-    if(this.deepseekSteerableNow(id))return true;
     if(threadAgent(id)!=='deepseek'||this.owns(id))return false;
-    const meta:Meta=this.store.readAgentMeta(id)||{};
+    const meta:Meta=(await this.store.readAgentMetaBatch([id])).get(id)||{};
     if(!meta.session&&!id.startsWith('deepseek-session-'))return false;
-    return await this.dshBridge.ensure();
+    return this.dshBridge.available()||await this.dshBridge.ensure();
   }
-  settings(id:string){
-    const meta:Meta=this.store.readAgentMeta(id)||{};
+  async settings(id:string){
+    const meta:Meta=(await this.store.readAgentMetaBatch([id])).get(id)||{};
     // Surface the real channel on read too: a polluted selection repaired here
     // lets the phone's picker offer only the conversation's own channel models.
-    if(threadAgent(id)==='antigravity')this.repairAgyCliMeta(id,meta);
-    const policy=meta.subagentPolicy?{...meta.subagentPolicy,...this.subagentContext(id)?.policy}:undefined;
+    const isAgy=threadAgent(id)==='antigravity';
+    const isAgyNonAcp=isAgy&&meta.transport!=='acp';
+    const summaryState=isAgyNonAcp?await agyDesktopSessions.summaryStateAsync(id):{isDesktop:false,summary:null};
+    const desktop=summaryState.summary;
+    const isDesktop=isAgyNonAcp&&(summaryState.isDesktop||(meta.transport!=='cli'&&!meta.session&&Boolean(meta.model?.startsWith('antigravity::desktop/'))));
+    if(isAgy&&!isDesktop)this.repairAgyCliMetaWithDesktop(id,meta,false);
+    const policy=meta.subagentPolicy?{...meta.subagentPolicy,...this.subagentContext(id,meta)?.policy}:undefined;
     const run=this.active.get(id);
     // A desktop AGY turn is steerable through the desktop's own RPC even though
     // this process holds no child run for it.
-    const canSteer=!!run&&!run.stopped&&(typeof run.process.steer==='function'||threadAgent(id)==='antigravity'&&meta.transport!=='acp')
-      ||threadAgent(id)==='antigravity'&&meta.transport!=='acp'&&this.agyDesktopThread(id,meta)
-      ||this.deepseekSteerableNow(id);
-    const legacy=threadAgent(id)==='antigravity'&&meta.transport!=='acp'&&meta.model&&!meta.model.startsWith('antigravity::desktop/')?agyVariant.exec(meta.model):null;
-    const desktop=threadAgent(id)==='antigravity'&&meta.transport!=='acp'&&this.agyDesktopThread(id,meta)?agyDesktopSessions.summary(id):null;
-    const desktopPicked=desktop?.model||desktop?.modelLabel?agyDesktopSummarySelection(desktop):null;
+    const canSteer=!!run&&!run.stopped&&typeof run.process.steer==='function'
+      ||isAgyNonAcp&&isDesktop
+      ||this.deepseekSteerableNow(id,meta);
+    const legacy=isAgyNonAcp&&meta.model&&!meta.model.startsWith('antigravity::desktop/')?agyVariant.exec(meta.model):null;
+    const desktopPicked=desktop?.model||desktop?.modelLabel?agyDesktopPageSelection(desktop,meta):null;
     const metaDesktop=meta.model?.startsWith('antigravity::desktop/')?agyDesktopModelSelection(meta.model):null;
     const selectedModel=desktopPicked?.model||metaDesktop?.model||(legacy?meta.model!.slice(0,-legacy[1].length-1):meta.model);
     // The level must belong to the model being reported. A level stored for a
     // different model (or a picker model without levels) must not be attached.
-    const selectedEffort=desktopPicked?.model===selectedModel
-      ?(desktop?.effort||desktopPicked?.effort||(metaDesktop?.model===selectedModel?metaDesktop?.effort:undefined)||(meta.model===selectedModel?meta.effort:undefined)||'')
+    const selectedEffort=desktopPicked?.model
+      ?desktopPicked.effort
       :metaDesktop?.model===selectedModel?(metaDesktop?.effort||meta.effort||'')
       :meta.model===selectedModel?(meta.effort||legacy?.[1]||''):(legacy?.[1]||'');
     // Extension status/widget state rides along so a client opening the thread
@@ -933,12 +1072,12 @@ export class AgentSessions {
     // intentionally absent — a late restore would overwrite the local draft.
     // Present-but-empty means "cleared"; absent means an older server or an
     // extension that never wrote state.
-    return {model:selectedModel,effort:selectedEffort,canSteer,permission:policy?.approval??meta.permission,...(policy?{subagentPolicy:policy}:{}),...(meta.actualModel?{actualModel:meta.actualModel}:{}),...(meta.extUi?{extUi:meta.extUi}:{})};
+    return {model:selectedModel,effort:selectedEffort,canSteer,...(canSteer&&threadAgent(id)==='antigravity'&&meta.transport==='acp'?{agyPromptSteer:true}:{}),permission:policy?.approval??meta.permission,...(policy?{subagentPolicy:policy}:{}),...(meta.actualModel?{actualModel:meta.actualModel}:{}),...(meta.extUi?{extUi:meta.extUi}:{})};
   }
   private async ensureNativeDeepSeekThread(id:string){
     if(!id.startsWith('deepseek-'))return null;
     const session=(await deepseekNativeSessions.list()).find(session=>session.thread.id===id);if(!session)return null;
-    if(!this.store.threads.some(thread=>thread.id===id)){
+    if(!lookupStoreThread(this.store,id)){
       await this.store.upsertThread({id,projectPath:session.thread.projectPath,title:session.thread.title,status:session.thread.status});
     }
     const meta:Meta=this.store.readAgentMeta(id)||{};
@@ -949,7 +1088,7 @@ export class AgentSessions {
     if(!id.startsWith('zcode-'))return null;
     const meta:Meta=this.store.readAgentMeta(id)||{};
     const session=(await zcodeNativeSessions.list()).find(session=>session.thread.id===id||session.sessionId===meta.session);if(!session)return null;
-    if(!this.store.threads.some(thread=>thread.id===id))await this.store.upsertThread({...session.thread,id});
+    if(!lookupStoreThread(this.store,id))await this.store.upsertThread({...session.thread,id});
     this.store.writeAgentMeta(id,{...meta,session:session.sessionId,model:session.model||meta.model,effort:session.effort||meta.effort});
     return session;
   }
@@ -958,20 +1097,21 @@ export class AgentSessions {
     const native=await this.ensureNativeDeepSeekThread(id);
     const meta:Meta=this.store.readAgentMeta(id)||{};
     if(native&&!this.active.has(id)&&!meta.subagentPolicy)await this.dshBridge.connect(native.sessionId);
-    await this.ensureNativeZcodeThread(id);const thread=this.store.threads.find(t=>t.id===id);if(!thread)throw Error('会话不存在');this.hub.publish({type:'thread.started',threadId:id,thread});
+    await this.ensureNativeZcodeThread(id);const thread=lookupStoreThread(this.store,id);if(!thread)throw Error('会话不存在');this.hub.publish({type:'thread.started',threadId:id,thread});
   }
   async control(id:string,operation:{kind:'compact'|'goal';objective?:string;status?:'active'|'paused'|'complete'}&ZcodeControlSettings){
     const agent=threadAgent(id);
     if(operation.objective!==undefined&&operation.status!==undefined&&operation.status!=='active')throw Error('请分别保存目标和更改目标状态');
-    const compactId=`manual-compact:${randomUUID()}`;
+    const compactInputId=randomUUID();
+    const compactId=`manual-compact:${compactInputId}`;
     const publishCompact=(status:'running'|'ok'|'error')=>this.hub.publish({type:'context.compaction',threadId:id,itemId:compactId,status,title:status==='running'?'正在压缩上下文':status==='ok'?'上下文已压缩':'上下文压缩失败'});
     if(agent==='zcode'){
       const native=await this.ensureNativeZcodeThread(id);
-      const thread=this.store.threads.find(row=>row.id===id),meta=this.store.readAgentMeta(id)||{};
+      const thread=lookupStoreThread(this.store,id,true),meta=this.store.readAgentMeta(id)||{};
       const sessionId=native?.sessionId??meta.session;
       if(!thread?.projectPath||!sessionId)throw Error('ZCode 会话尚未建立');
       const method=operation.kind==='compact'?'session/compact':'session/goal';
-      const params=operation.kind==='compact'?{inputId:randomUUID()}:
+      const params=operation.kind==='compact'?{inputId:compactInputId}:
         {...(operation.objective!==undefined?{action:'set',objective:operation.objective}:{action:operation.status==='active'?'resume':operation.status==='paused'?'pause':operation.status==='complete'?'clear':'show'}),inputId:randomUUID()};
       const settings={model:operation.model,effort:operation.effort,permission:operation.permission,mode:operation.mode};
       const invoke=async(request:(method:string,params:any)=>Promise<any>)=>{await configureZcodeControl(request,sessionId,settings);return request(method,{sessionId,...params});};
@@ -1016,10 +1156,14 @@ export class AgentSessions {
       this.hub.publish({type:'thread.history.changed',threadId:id});
       return {goal:goal??null};
     }
-    const compactCommand=this.commandCapabilities.get(agent as CliAgent)?.find(command=>command==='compact'||command==='compress');
+    // Pi's native RPC compact() is unconditional (piRpcAdapter), so it must not
+    // depend on a catalog read having populated commandCapabilities in this
+    // host process, nor on meta.session: start() derives the Pi session id
+    // from the thread id when none is stored yet.
+    const compactCommand=agent==='pi'&&operation.kind==='compact'?'compact':this.commandCapabilities.get(agent as CliAgent)?.find(command=>command==='compact'||command==='compress');
     if(operation.kind==='compact'&&compactCommand){
-      const meta=this.store.readAgentMeta(id)||{},thread=this.store.threads.find(row=>row.id===id);
-      if(!meta.session||!thread?.projectPath)throw Error('会话尚未建立');
+      const meta=this.store.readAgentMeta(id)||{},thread=lookupStoreThread(this.store,id,true);
+      if((agent!=='pi'&&!meta.session)||!thread?.projectPath)throw Error('会话尚未建立');
       if(this.owns(id))throw Error('任务仍在运行，请等待当前轮结束后压缩');
       if(meta.transport==='acp'&&(agent==='claude'||agent==='antigravity'))throw Error('此会话的 ACP 接入尚未提供手动压缩');
       await this.start({type:'turn.start',threadId:id,projectPath:thread.projectPath,text:'/'+compactCommand,model:meta.model,effort:meta.effort,permission:meta.permission||'ask',controlCommand:'compact'});
@@ -1034,7 +1178,15 @@ export class AgentSessions {
     if(!client)return false;
     if(permission){
       await client.setPermission(sessionId,permission);
-      const id=this.store.threads.find(thread=>thread.id==='deepseek-'+sessionId||this.store.readAgentMeta(thread.id)?.session===sessionId)?.id;
+      const canonicalId='deepseek-'+sessionId;
+      let id=lookupStoreThread(this.store,canonicalId,true)?.id;
+      if(!id){
+        const threads=this.store.threads;
+        if(threads.length){
+          const metas=await this.store.readAgentMetaBatch(threads.map(thread=>thread.id));
+          id=threads.find(thread=>metas.get(thread.id)?.session===sessionId)?.id;
+        }
+      }
       if(id)this.store.writeAgentMeta(id,{...this.store.readAgentMeta(id),permission});
     }
     if(model){
@@ -1058,6 +1210,7 @@ export class AgentSessions {
     if(command.type==='turn.interrupt'){
       const run=this.active.get(command.threadId);
       if(!run){
+      if(command.expectedTurnId&&threadAgent(command.threadId)!=='zcode')throw Error('无法确认当前运行轮次，未停止');
       if(threadAgent(command.threadId)==='zcode'){
         await zcodeDesktopSteer.stop(command.threadId,command.expectedTurnId);
         // 停止成功立即广播完成：ZCode 分支此前只发 history.changed，手机上的
@@ -1072,7 +1225,7 @@ export class AgentSessions {
         const meta:Meta=this.store.readAgentMeta(command.threadId)||{};
         const session=meta.session||(String(command.threadId).startsWith('deepseek-session-')?String(command.threadId).slice('deepseek-'.length):'');
         if(threadAgent(command.threadId)==='deepseek'&&session&&!meta.subagentPolicy&&(await deepseekNativeSessions.list()).find(row=>row.thread.id===command.threadId)?.thread.status==='running'&&await this.deepseekBridgeCancel(session))return;
-        if(threadAgent(command.threadId)==='antigravity'&&this.agyDesktopThread(command.threadId,meta)){
+        if(threadAgent(command.threadId)==='antigravity'&&await this.agyDesktopThreadAsync(command.threadId,meta)){
           // The summaries index lags the language server by seconds, so it can
           // still say running for a turn that already ended (Stop then returned
           // "stopped" while nothing changed) or say idle for one that just
@@ -1080,11 +1233,12 @@ export class AgentSessions {
           // the index when the host cannot answer.
           const host=agyDesktopHost();
           const live=host?await agyDesktopRunning(command.threadId.slice('antigravity-'.length),host):null;
-          const running=live??agyDesktopSessions.summary(command.threadId)?.status==='running';
+          const fallbackSummary=live===true?null:await agyDesktopSessions.summaryAsync(command.threadId);
+          const running=live??fallbackSummary?.status==='running';
           if(!running){
             // Nothing left to cancel: report the end so the phone leaves the
             // running state instead of waiting on a turn that no longer exists.
-            const st=agyDesktopSessions.summary(command.threadId)?.status;
+            const st=fallbackSummary?.status;
             if(st&&st!=='running')await this.store.upsertThread({id:command.threadId,status:st});
             this.hub.publish({type:'turn.completed',threadId:command.threadId,status:'interrupted'});
             this.hub.publish({type:'thread.history.changed',threadId:command.threadId});
@@ -1122,12 +1276,17 @@ export class AgentSessions {
       // and publishes its own turn.completed. Only the thread status has to be
       // written here, because the process outlives the call.
       if(threadAgent(command.threadId)==='pi'){
-        const existing=this.store.threads.find(row=>row.id===command.threadId);
+        const interruptMeta:Meta=this.store.readAgentMeta(command.threadId)||{};
+        const existing=lookupStoreThread(this.store,command.threadId,true)
+          ??((workflowPeerMarker(undefined,interruptMeta.workflowPeer)||workflowCoordinatorMarker(undefined,interruptMeta.workflowCoordinator))
+            ?this.findStoredWorkflowThread(command.threadId)
+            :undefined);
         if(existing)await this.store.upsertThread({...existing,status:'interrupted'});
       }
       return;
     }
     if(command.type==='thread.resume'){await this.resume(command.threadId);return;}
+    if(command.type==='huddle.wake'){await this.startHuddleWake(command);return;}
     if(!['thread.start','turn.start'].includes(command.type))throw Error('此助手暂不支持这个操作');
     const existing=command.threadId;
     if(existing&&this.starting.has(existing))throw Error('任务仍在运行，请将消息加入队列');
@@ -1140,19 +1299,14 @@ export class AgentSessions {
   // without a CLI trajectory is the desktop app's conversation. A gateway-created
   // desktop conversation carries the desktop selection but never a CLI session id
   // (CLI turns always record one); anything else is CLI-owned.
-  private agyDesktopThread(id:string,meta:Meta|undefined):boolean{
-    if(agyDesktopSessions.isDesktopSession(id))return true;
+  private async agyDesktopThreadAsync(id:string,meta:Meta|undefined):Promise<boolean>{
+    if(await agyDesktopSessions.isDesktopSessionAsync(id))return true;
     if(meta?.transport==='cli')return false;
     return !meta?.session&&Boolean(meta?.model?.startsWith('antigravity::desktop/'));
   }
-  // A pre-guard cross-channel pick wrote a desktop/ selection into a CLI
-  // conversation's meta. Native ownership says CLI here, so restore the last
-  // model the CLI itself reported; without one the polluted value stays so
-  // validation fails and asks for a fresh pick — never silently substitute
-  // another model or migrate the conversation to the desktop channel.
-  private repairAgyCliMeta(id:string,meta:Meta):boolean{
+  private repairAgyCliMetaWithDesktop(id:string,meta:Meta,isDesktop:boolean):boolean{
     if(meta.transport==='acp'||!meta.model?.startsWith('antigravity::desktop/'))return false;
-    if(this.agyDesktopThread(id,meta))return false;
+    if(isDesktop)return false;
     const actual=typeof meta.actualModel==='string'?meta.actualModel:'';
     if(!actual||actual.startsWith('desktop/')||!/^[\w.-]+$/.test(actual))return false;
     const variant=agyVariant.exec(actual)?.[1],base=variant?actual.slice(0,-variant.length-1):actual;
@@ -1166,24 +1320,48 @@ export class AgentSessions {
   // account and appends it to the same native trajectory the watcher reads.
   // Nothing here spawns a CLI child — the desktop app stays the single writer,
   // and the trajectory supplies the user message, reply and turn terminals.
+  // Internal wake entry for a peer message waiting on an idle Pi main
+  // session. Only a naturally completed main session qualifies: an active,
+  // paused/interrupted or otherwise unfinished thread, a workflow step or
+  // coordinator, and a subagent task are all refused before anything is
+  // sent. The wrapped turn reuses the stored model/effort/permission through
+  // the ordinary start path under the same starting mutex, but its prompt is
+  // only the /cmc-huddle <claim> extension command — no message body — and
+  // start() publishes no user.message for it. Dispatch, refusal and errors
+  // surface from that one attempt as bounded failures; nothing retries.
+  private async startHuddleWake(command:any){
+    const threadId=command.threadId,claim=command.claim;
+    if(typeof threadId!=='string'||!threadId)throw Error('Huddle 唤醒缺少会话');
+    if(typeof claim!=='string'||!/^native:[a-f0-9-]{36}$/.test(claim))throw Error('Huddle 唤醒 claim 无效');
+    if(threadAgent(threadId)!=='pi')throw Error('Huddle 唤醒仅支持 Pi 会话');
+    const thread=lookupStoreThread(this.store,threadId);
+    if(!thread)throw Error('会话不存在');
+    if(thread.status!=='completed')throw Error('Huddle 唤醒仅支持已自然完成的 Pi 会话');
+    if(this.active.has(threadId)||this.starting.has(threadId))throw Error('任务仍在运行，无法唤醒');
+    const meta:Meta=this.store.readAgentMeta(threadId)||{};
+    if(command.workflowPeer||command.workflowCoordinator||command.subagentPolicy||meta.subagentPolicy||meta.workflowPeer||meta.workflowCoordinator||this.subagentContext(threadId))
+      throw Error('Huddle 唤醒不支持工作流或子任务会话');
+    if(!thread.projectPath)throw Error('会话尚未建立');
+    this.starting.add(threadId);
+    try{
+      await this.start({type:'turn.start',threadId,projectPath:thread.projectPath,text:`/cmc-huddle ${claim}`,
+        model:meta.model,effort:meta.effort,permission:meta.permission||'ask',
+        ...(typeof command.requestId==='string'?{requestId:command.requestId}:{}),
+        huddleWake:{claim}});
+    }finally{this.starting.delete(threadId);}
+  }
   private async startAgyDesktopTurn(id:string,command:any){
     const session=id.slice('antigravity-'.length);
     const meta:Meta=this.store.readAgentMeta(id)||{};
     if(command.subagentPolicy||meta.subagentPolicy)throw Error('AGY 桌面会话不支持子代理任务');
-    const summary=agyDesktopSessions.summary(id);
-    const host=agyDesktopHost();
-    // The summaries index is written after the fact: it can still read running
-    // for a finished turn, which would refuse a legitimate send, and idle while
-    // the previous turn is genuinely executing, which would race two turns.
-    const live=host?await agyDesktopRunning(session,host):null;
-    if(live===true||live===null&&summary?.status==='running')throw new SubmissionFailure('writer_occupied','AGY 桌面会话仍在运行，请等待当前轮完成');
+    const {isDesktop:isNativeDesktop,summary}=await agyDesktopSessions.summaryStateAsync(id);
     if(command.mode==='plan')throw Error('AGY 桌面会话不支持在手机端切换计划模式，请沿用桌面端当前模式');
     if(command.fast===true)throw Error('当前助手未提供快速模式切换');
     if(command.permission==='ask')throw Error('AGY 桌面会话的工具审批在桌面端进行，手机端无法逐条审批；请选择自动或完全访问，或改用 AGY CLI 会话');
     // The desktop's language-server API accepts a per-message planner config.
     // Keep the stored selection authoritative; a legacy thread with no stored
     // model keeps following the desktop until the user chooses once.
-    const desktopOwned=this.agyDesktopThread(id,meta)||command.model?.startsWith('antigravity::desktop/');
+    const desktopOwned=isNativeDesktop||(meta.transport!=='cli'&&!meta.session&&Boolean(meta.model?.startsWith('antigravity::desktop/')))||command.model?.startsWith('antigravity::desktop/');
     const createdDesktop=desktopOwned||meta.model?.startsWith('antigravity::desktop/');
     if(!desktopOwned)throw Error('CLI 会话不能使用 AGY 桌面通道');
     const summarySelection=agyDesktopSummarySelection(summary);
@@ -1196,7 +1374,10 @@ export class AgentSessions {
     const media=await desktopMediaInputs(command.images);
     const prompt=text+filePrompt(files);
     if(!prompt.trim()&&!media.length)throw Error('请输入消息或添加附件');
-    if(!host)throw new SubmissionFailure('not_started','AGY 桌面端语言服务未运行：请打开 Antigravity 桌面端（进入任一会话）后重试；会话历史仍可查看');
+    // Prefer the live status; summaries may lag behind a completed turn.
+    const host=await ensureAgyDesktopHost();
+    const live=await agyDesktopRunning(session,host);
+    if(live===true||live===null&&summary?.status==='running')throw new SubmissionFailure('writer_occupied','AGY 桌面会话仍在运行，请等待当前轮完成');
     // Native metadata records internal model spellings (`…-tiered-high`) that
     // are not catalog ids. Resolve against the live picker catalog first; the
     // picker is exactly the set of models the desktop will accept.
@@ -1241,6 +1422,11 @@ export class AgentSessions {
       if(command.mode==='plan')throw Error('AGY 桌面会话的计划模式请在桌面端设置');
       if(command.permission==='ask')throw Error('AGY 桌面会话的工具审批在桌面端进行，请选择自动或完全访问');
       if(command.fast===true)throw Error('当前助手未提供快速模式切换');
+      // Creating a desktop conversation is a send: bring the desktop up
+      // before validating the selection against its live catalog. This runs
+      // before any thread row exists, so a failed launch leaves nothing
+      // phantom behind for a retry to trip over.
+      await ensureAgyDesktopHost();
       const selected=(await agyDesktopModels()).find(entry=>entry.model===command.model);
       if(!selected)throw Error('所选 AGY 桌面模型不可用，请刷新模型目录');
       const effort=command.effort||selected.defaultReasoningEffort;
@@ -1265,13 +1451,56 @@ export class AgentSessions {
     // Routing follows native ownership (agyDesktopThread), never the stored
     // model alone: a polluted desktop/ selection on a CLI conversation must
     // resume through the CLI, and an active run keeps its own channel.
-    if(id&&threadAgent(id)==='antigravity'&&!this.active.has(id)&&this.agyDesktopThread(id,this.store.readAgentMeta(id))){
+    if(id&&threadAgent(id)==='antigravity'&&!this.active.has(id)&&await this.agyDesktopThreadAsync(id,this.store.readAgentMeta(id))){
       await this.startAgyDesktopTurn(id,command);
       return;
     }
+    const tdbg=process.env.CODEX_MOBILE_CONTROL_ZCODE_SEND_TIMING==='1'&&((id&&threadAgent(id)==='zcode')||String(command.model||'').startsWith('zcode::'));
+    const t0=Date.now();const dbg=(label:string)=>{if(tdbg)try{appendFileSync(path.join(appHome(),'zcode-send-timing.log'),new Date().toISOString()+' '+label+' '+(Date.now()-t0)+'ms'+String.fromCharCode(10));}catch{}};
+    dbg('enter');
     const native=id?await this.ensureNativeDeepSeekThread(id):null;
-    const nativeZcode=id?await this.ensureNativeZcodeThread(id):null;
-    if(id&&!this.store.threads.some(t=>t.id===id))throw Error('会话不存在');
+    dbg('deepseek-lookup');
+    const nativeZcode=id?await this.ensureNativeZcodeThread(id):null;dbg('zcode-lookup');
+    const initialMeta:Meta=id?this.store.readAgentMeta(id)||{}:{};
+    const incomingWorkflowPeer=workflowPeerMarker(command.workflowPeer);
+    const incomingWorkflowCoordinator=workflowCoordinatorMarker(command.workflowCoordinator);
+    if(incomingWorkflowPeer&&incomingWorkflowCoordinator)throw Error('工作流步骤与规划会话不能混合使用');
+    const persistedWorkflowPeer=workflowPeerMarker(initialMeta.workflowPeer);
+    const persistedWorkflowCoordinator=workflowCoordinatorMarker(initialMeta.workflowCoordinator);
+    const matchedWorkflowNode=Boolean(
+      id
+      &&incomingWorkflowPeer
+      &&persistedWorkflowPeer
+      &&!persistedWorkflowCoordinator
+      &&incomingWorkflowPeer.runId===persistedWorkflowPeer.runId
+      &&incomingWorkflowPeer.nodeId===persistedWorkflowPeer.nodeId,
+    );
+    const matchedWorkflowCoordinator=Boolean(
+      id
+      &&incomingWorkflowCoordinator
+      &&!persistedWorkflowPeer
+      &&!initialMeta.subagentPolicy
+      &&(!persistedWorkflowCoordinator||persistedWorkflowCoordinator.workflowId===incomingWorkflowCoordinator.workflowId),
+    );
+    if(id&&(incomingWorkflowPeer||incomingWorkflowCoordinator)&&!matchedWorkflowNode&&!matchedWorkflowCoordinator){
+      throw Error('会话不存在');
+    }
+    const existingThread=id
+      ?(matchedWorkflowNode||matchedWorkflowCoordinator?this.findStoredWorkflowThread(id):lookupStoreThread(this.store,id))
+      :undefined;
+    if(id&&!existingThread)throw Error('会话不存在');
+    if(matchedWorkflowNode&&command.projectPath){
+      const normalize=(value:string)=>process.platform==='win32'?canonicalPath(value).toLowerCase():canonicalPath(value);
+      if(!existingThread?.projectPath||normalize(command.projectPath)!==normalize(existingThread.projectPath)){
+        throw Error('工作流步骤项目目录不匹配');
+      }
+    }
+    if(matchedWorkflowCoordinator){
+      const normalize=(value:string)=>process.platform==='win32'?canonicalPath(value).toLowerCase():canonicalPath(value);
+      if(!command.projectPath||!existingThread?.projectPath||normalize(command.projectPath)!==normalize(existingThread.projectPath)){
+        throw Error('工作流规划项目目录不匹配');
+      }
+    }
     if(this.active.has(id))throw Error('任务仍在运行，请将消息加入队列');
     if(native&&!command.subagentPolicy&&!this.store.readAgentMeta(id)?.subagentPolicy){
       const text=String(command.initialText??command.text??'');
@@ -1285,10 +1514,12 @@ export class AgentSessions {
     // only die with -32010 "A prompt is already running for this session".
     if(nativeZcode?.thread.status==='running'||nativeZcode&&await zcodeDesktopSteer.runtimeTurnActive(id))
       throw new SubmissionFailure('writer_occupied','ZCode 桌面会话仍在运行，请等待当前轮完成');
-    const meta:Meta=id?this.store.readAgentMeta(id)||{}:{};
+    const meta:Meta=id?{...this.store.readAgentMeta(id)}:{};
     // Restore the real CLI model before this turn resolves its own selection,
     // so a polluted meta cannot steer validation or the launch either.
-    if(id&&threadAgent(id)==='antigravity')this.repairAgyCliMeta(id,meta);
+    if(id&&threadAgent(id)==='antigravity'&&meta.transport!=='acp'&&meta.model?.startsWith('antigravity::desktop/')){
+      this.repairAgyCliMetaWithDesktop(id,meta,await this.agyDesktopThreadAsync(id,meta));
+    }
     // Policy travels with the trusted dispatch command, before any CLI can ask
     // for tools. SQLite child binding is only a recovery fallback.
     const taskPolicy:SubagentPolicy|undefined=command.subagentPolicy??meta.subagentPolicy;
@@ -1306,17 +1537,48 @@ export class AgentSessions {
     const customIdentity=custom?JSON.stringify([custom.config.id,custom.config.command,custom.config.args]):undefined;
     if(custom&&meta.customIdentity&&meta.customIdentity!==customIdentity)throw Error('此会话的 ACP 配置已更改，请恢复原配置或新建会话');
     if(custom&&id&&meta.model&&parseCustomAcpModel(meta.model).config.id!==custom.config.id)throw Error('当前会话属于另一个 ACP 助手，请新建会话');
-    const official=(command.agentTransport==='acp'||meta.transport==='acp'||model?.startsWith('antigravity::acp/'))&&(agent==='claude'||agent==='antigravity');
-    if(official&&meta.session&&meta.transport!=='acp')throw Error('原会话使用 CLI 协议，请创建新的 ACP 助理任务');
-    if(official){const catalog=await this.officialModels(agent);if(!catalog.available)throw Error(catalog.reason);if(model&&!catalog.models.some(entry=>entry.model===model.replace('antigravity::acp/','antigravity::')))throw Error('该模型不在 ACP 目录中');}
+    const explicitOfficial=(command.agentTransport==='acp'||meta.transport==='acp'||model?.startsWith('antigravity::acp/'))&&(agent==='claude'||agent==='antigravity');
+    if(explicitOfficial&&meta.session&&meta.transport!=='acp')throw Error('原会话使用 CLI 协议，请创建新的 ACP 助理任务');
+    if(explicitOfficial){const catalog=await this.officialModels(agent);if(!catalog.available)throw Error(catalog.reason);if(model&&!catalog.models.some(entry=>entry.model===model.replace('antigravity::acp/','antigravity::')))throw Error('该模型不在 ACP 目录中');}
     // Internal DSH delegates validate against their own ACP session; they must
     // not depend on the desktop process or inherit its capability cache.
-    else if(agent!=='deepseek')await this.validate(model,id);
+    else if(agent!=='deepseek')await this.validate(model,id);dbg('validate');
     if(['grok','hermes','opencode','pi','commandcode','acp'].includes(agent)&&command.mode==='plan'&&this.planCapabilities.get(agent)!==true)throw Error(`${agentNames[agent]} 当前配置未提供计划模式`);
     if(command.fast===true)throw Error('当前助手未提供快速模式切换');
-    if(!official&&command.images?.length&&agent!=='antigravity'&&agent!=='deepseek'&&this.imageCapabilities.get(agent)===false)throw Error(`当前 ${agentNames[agent]} CLI 不支持图片消息；请使用支持图片的后端，或作为文件附件发送。`);
+    if(!explicitOfficial&&command.images?.length&&agent!=='antigravity'&&agent!=='deepseek'&&this.imageCapabilities.get(agent)===false)throw Error(`当前 ${agentNames[agent]} CLI 不支持图片消息；请使用支持图片的后端，或作为文件附件发送。`);
     const text=command.initialText??command.text??'';
-    if((agent==='pi'||agent==='acp')&&(text.trim()||command.images?.length||command.files?.length)&&command.permission!=='full')throw Error(`${agentNames[agent]} 未保证逐项工具审批，请选择完全访问后使用`);
+    // A restricted Pi launch has no shell or unmediated write tools.
+    const piScoped=agent==='pi'&&taskPolicy&&(taskPolicy.geminiWorkspace||isScopedPolicy(taskPolicy));
+    if((agent==='pi'||agent==='acp')&&!piScoped&&(text.trim()||command.images?.length||command.files?.length)&&command.permission!=='full')throw Error(`${agentNames[agent]} 未保证逐项工具审批，请选择完全访问后使用`);
+    let effort=(command.effort||(model===meta.model?meta.effort:undefined)) as string|undefined;
+    let autoAcp=false;
+    if(agent==='antigravity'&&!explicitOfficial){
+      const legacy=model&&agyVariant.exec(model);
+      const base=legacy?model.slice(0,-legacy[1].length-1):model;
+      const oldBase=meta.model?.replace(agyVariant,'');
+      const entry=(await this.modelsForAgent(agent)).find(m=>m.model===base);
+      effort=effort||legacy?.[1]||(base===oldBase?meta.effort:undefined)||entry?.defaultReasoningEffort;
+      if(effort&&(!agyEfforts.includes(effort)||(entry?.supportedReasoningEfforts?.length&&!entry.supportedReasoningEfforts.some(e=>e.reasoningEffort===effort))))throw Error('此模型不支持所选推理强度，请刷新模型列表');
+      model=base;
+
+      // Select before submission. An active or ambiguous send must never be replayed on another transport.
+      const ownedCli=meta.transport==='cli'&&meta.hostScope===(process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE||'')&&
+        existingThread?.projectPath&&(!command.projectPath||canonicalPath(existingThread.projectPath)===canonicalPath(command.projectPath))&&
+        oldBase===model&&(!meta.session||/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(meta.session));
+      if(command.agentTransport==='auto'&&(!id||ownedCli)&&entry&&!taskPolicy&&!command.execution&&
+        !persistedWorkflowPeer&&!persistedWorkflowCoordinator&&!command.controlCommand&&!command.huddleWake&&
+        !process.env.CODEX_MOBILE_CONTROL_AGY_ACP_BIN){
+        const catalog=await this.officialModels('antigravity');
+        const target=catalog.models.find(m=>m.model===model);
+        if(catalog.available&&catalog.supportsSteer&&catalog.supportsResume&&target&&
+          (!effort||target.supportedReasoningEfforts.some(e=>e.reasoningEffort===effort))&&
+          (!command.images?.length||target.inputModalities?.includes('image'))&&
+          (command.mode!=='plan'||catalog.supportsPlan)){
+          autoAcp=!id||await this.agyCli.closeIdle(id);
+        }
+      }
+    }
+    const official=explicitOfficial||agent==='antigravity'&&autoAcp;
     if(agent==='antigravity'&&!official&&(text.trim()||command.images?.length||command.files?.length)&&!['auto','full'].includes(command.permission)){
       throw Error('Antigravity CLI 无逐条审批能力，不能执行“询问”权限任务；请选择自动审批或完全访问，或改用支持审批的后端。');
     }
@@ -1325,7 +1587,6 @@ export class AgentSessions {
     // image, so mobile camera/gallery attachments still reach the model.
     const imageFiles=agent==='antigravity'&&!official?await resolveImageFiles(command.images):[];
     const images=imageFiles.length?[]:await imageInputs(command.images);
-    let effort=(command.effort||(model===meta.model?meta.effort:undefined)) as string|undefined;
     if(agent==='deepseek'&&!taskPolicy||agent==='hermes'||agent==='opencode'||agent==='zcode'||agent==='pi'||agent==='commandcode'||agent==='acp'){
       const entry=(await this.modelsForAgent(agent)).find(m=>m.model===model);
       if(!command.effort&&effort&&!entry?.supportedReasoningEfforts.some(level=>level.reasoningEffort===effort))effort=entry?.defaultReasoningEffort;
@@ -1334,17 +1595,8 @@ export class AgentSessions {
         if(effort&&!entry?.supportedReasoningEfforts.some(level=>level.reasoningEffort===effort))throw Error('此 ZCode 模型不支持所选思考等级，请刷新模型列表');
       }
     }
-    if(agent==='antigravity'&&!official){
-      const legacy=model&&agyVariant.exec(model);
-      const base=legacy?model.slice(0,-legacy[1].length-1):model;
-      const oldBase=meta.model?.replace(agyVariant,'');
-      const entry=(await this.modelsForAgent(agent)).find(m=>m.model===base);
-      effort=effort||legacy?.[1]||(base===oldBase?meta.effort:undefined)||entry?.defaultReasoningEffort;
-      if(effort&&(!agyEfforts.includes(effort)||(entry?.supportedReasoningEfforts?.length&&!entry.supportedReasoningEfforts.some(e=>e.reasoningEffort===effort))))throw Error('此模型不支持所选推理强度，请刷新模型列表');
-      model=base;
-    }
     if(agent==='deepseek'&&!taskPolicy){
-      const cwd=command.projectPath||this.store.threads.find(t=>t.id===id)?.projectPath;
+      const cwd=command.projectPath||existingThread?.projectPath;
       const sessionId=native?.sessionId||meta.session||(command.type==='thread.start'?'session-'+randomUUID():undefined);
       const client=sessionId?(command.type==='thread.start'?await this.dshBridge.create(cwd,sessionId):await this.dshBridge.connect(sessionId)):null;
       if(client){
@@ -1376,7 +1628,7 @@ export class AgentSessions {
       this.starting.add(id);
       await this.onThreadCreated?.(command.requestId,id);
       const thread=await this.store.upsertThread({id,projectPath:command.projectPath,title:command.initialText?.trim().slice(0,60)||'新会话',status:'idle'});
-      this.store.writeAgentMeta(id,{model,effort,permission:command.permission,hostScope:process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE||'',...(taskPolicy?{subagentPolicy:taskPolicy}:{}),...(customIdentity?{customIdentity}:{}),...(official||agent==='opencode'||agent==='pi'?{transport:'acp'}:{...(agent==='antigravity'?{transport:'cli' as const}:{})})});
+      this.store.writeAgentMeta(id,{model,effort,permission:command.permission,hostScope:process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE||'',...(incomingWorkflowPeer?{workflowPeer:incomingWorkflowPeer}:{}),...(incomingWorkflowCoordinator?{workflowCoordinator:incomingWorkflowCoordinator}:{}),...(taskPolicy?{subagentPolicy:taskPolicy}:{}),...(customIdentity?{customIdentity}:{}),...(official||agent==='opencode'||agent==='pi'?{transport:'acp'}:{...(agent==='antigravity'?{transport:'cli' as const}:{})})});
       this.hub.publish({type:'thread.started',threadId:id,thread,requestId:command.requestId});
     }
     if(!text.trim()&&!command.images?.length&&!files.length)return;
@@ -1422,8 +1674,16 @@ export class AgentSessions {
     // fresh picks (base model + effort) and legacy variant ids mapped above.
     if(agent==='antigravity'&&!official){if(effort)args.push('--effort',effort);}
     else if(effort)args.push(agent==='grok'?'--reasoning-effort':'--effort',effort);
-    const cwd=command.projectPath||this.store.threads.find(t=>t.id===id)?.projectPath;
-    const acpOptions={command:executable.command,cwd,session:meta.session,model:rawModel,effort,mode:command.mode,permission:command.permission,content,parentThreadId:id,subagentMcp:Boolean(taskPolicy),controlCommand:command.controlCommand as 'compact'|undefined,approve:(params:any)=>this.approve(id,params),...(custom?{customArgs:custom.config.args}:{})};
+    const cwd=command.projectPath||existingThread?.projectPath;
+    // Gemini-managed tasks stay outside the general control channel: no global
+    // parent id is handed to the CLI, and only the direct ZCode child gets a
+    // per-session peer-only descriptor carrying its own child id. Everything
+    // else keeps the previous binding.
+    const binding=managedMcpBinding(agent,taskPolicy,id,command.execution);
+    const mcpParentThreadId=binding.parentThreadId;
+    const peerOnlyMcpThreadId=binding.peerOnlyMcpThreadId;
+    const acpOptions={command:executable.command,cwd,session:meta.session,model:rawModel,effort,mode:command.mode,permission:command.permission,content,parentThreadId:mcpParentThreadId,subagentMcp:Boolean(taskPolicy),controlCommand:command.controlCommand as 'compact'|undefined,approve:(params:any)=>this.approve(id,params),...(custom?{customArgs:custom.config.args}:{})};
+    dbg('pre-run');
     // Inherit the ZCode session's own model unless the user explicitly changed
     // the model (or the effort) in this command. session/send with a
     // modelSelection re-points the session persistently, so echoing the phone
@@ -1431,41 +1691,141 @@ export class AgentSessions {
     // provider (e.g. 5.3-flash → deepseek) without any desktop-side change.
     const zcodeInheritSessionModel=agent==='zcode'&&!!meta.session&&model===meta.model
       &&(command.effort===undefined||command.effort===meta.effort);
-    const child=agent==='zcode'?zcodeRun({executable,execution:command.execution,requestId:command.requestId,cwd:cwd||process.cwd(),session:meta.session,model:rawModel!,effort,mode:command.mode,permission:command.permission,prompt,images:await resolveImageFiles(command.images),parentThreadId:id,subagentMcp:acpOptions.subagentMcp,inheritSessionModel:zcodeInheritSessionModel,approve:acpOptions.approve,ask:params=>this.askQuestions(id,params)},this.launch,this.terminate):official?officialAcp({agent,cwd,session:meta.session,model:rawModel,effort,permission:command.permission,mode:command.mode,content,parentThreadId:id,subagentMcp:acpOptions.subagentMcp,approve:acpOptions.approve},this.launch,this.terminate,this.agyAcp):agent==='grok'?grokAcp(acpOptions,this.launch,this.terminate):agent==='pi'?piRpc({cwd:cwd||process.cwd(),session:meta.session||piSessionSeed(id),model:rawModel,effort,mode:command.mode,permission:command.permission,content,approve:acpOptions.approve,ask:params=>this.askQuestions(id,params),controlCommand:command.controlCommand as 'compact'|undefined}):agent==='deepseek'||agent==='hermes'||agent==='opencode'||agent==='commandcode'||agent==='acp'?harnessAcp({agent,...acpOptions,ask:params=>this.askQuestions(id,params)},this.launch,this.terminate):agent==='antigravity'?(await this.agyCli.run(id,executable.command,args,cwd,input!,id)).process:this.launch(executable.command,args,{cwd,env:agentChildEnvironment(agent,{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:id}),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
+    // Pi has no MCP injection in this gateway, so a sibling-messaging Pi child
+    // gets the peer tools from an extension loaded into its own process.
+    // The sender identity is the gateway THREAD id — `CrossHarnessTasks.peerSender`
+    // resolves it with linked(childId), an exact match against the task's stored
+    // childId, so the `pi-<uuid>` form is the only one that authorizes. The Pi
+    // session id is a different string (piSessionSeed strips the `pi-` prefix) and
+    // stays what it already was: the id Pi uses to resume its own session.
+    // A plain session and every Gemini-scoped task get no peer surface at all.
+    // An ordinary gateway-hosted Pi session DOES get the binding on its own
+    // thread id: the gateway is the trusted launcher, and peerSender then
+    // revalidates that this gateway still hosts that live session before any
+    // discovery, send or history read is authorized.
+    //
+    // A workflow step is the second way in. The marker travels in the gateway's own
+    // command for the first turn; the host persists it so later turns of the same
+    // step keep the tools instead of falling back to a general child session. The
+    // marker only PREPARES tools: whether a peer call is authorized is decided by
+    // the gateway, which binds the step from the host's `thread-created` message.
+    // A host process holds no binding of its own, so a marker alone can never
+    // grant a peer surface for a session the gateway did not bind.
+    const workflowPeer=workflowPeerMarker(command.workflowPeer,meta.workflowPeer);
+    const workflowCoordinator=workflowCoordinatorMarker(command.workflowCoordinator,meta.workflowCoordinator);
+    if(workflowPeer&&workflowCoordinator)throw Error('工作流步骤与规划会话不能混合使用');
+    const piSessionId=agent==='pi'?meta.session||piSessionSeed(id):undefined;
+    const issuePeerProof=async(childId:string)=>{try{return await this.peerProofIssuer?.(childId);}catch{return undefined;}};
+    const piPeerProof=agent==='pi'&&!binding.geminiScoped?await issuePeerProof(id):undefined;
+    const piPeer=agent==='pi'&&!binding.geminiScoped?{childId:id,...(piPeerProof?{proof:piPeerProof}:{}),askParent:Boolean(taskPolicy&&!workflowPeer)}:undefined;
+    const localPiWrites=agent==='pi'&&taskPolicy&&!taskPolicy.geminiWorkspace&&!taskPolicy.readOnly?taskPolicy.writablePaths:null;
+    if(localPiWrites&&!cwd)throw Error('Pi 受限写入需要项目目录');
+    const piWorkspace=localPiWrites?{
+      root:canonicalPath(cwd!),write:true,localWritablePaths:localPiWrites,
+    }:agent==='pi'&&taskPolicy?.geminiWorkspace?{
+      root:taskPolicy.geminiWorkspace,
+      write:!taskPolicy.readOnly&&taskPolicy.writablePaths?.includes(taskPolicy.geminiWorkspace)===true,
+    }:undefined;
+    // Local Pi read-only (non-remote): same session/peer binding as a full Pi
+    // child, but piRpc pools it separately and loads the read-only extension
+    // gate. Default (no explicit readOnly) stays full access, unchanged.
+    const piReadOnly=agent==='pi'&&!taskPolicy?.geminiWorkspace&&taskPolicy?.readOnly===true;
+    // ZCode reaches the same three peer actions through its peer-only MCP script,
+    // which is separate from the general control tools and from the step's own
+    // workflow permission. Native scheduling is not a conversation, so it keeps
+    // the tools off exactly as it already does for Gemini.
+    const workflowPeerOnly=Boolean(workflowPeer)&&agent==='zcode'&&!binding.geminiScoped&&command.execution!=='native-schedule'?id:undefined;
+    // An ordinary gateway-hosted ZCode session (no delegated policy, no
+    // workflow marker) gets the same peer-only descriptor under its own
+    // thread id, so Pi and ZCode ordinary sessions can reach each other.
+    // When the general MCP server is already injected for this session it
+    // carries the peer tools itself, so the peer-only descriptor is only
+    // added where it removes nothing.
+    const ordinaryZcodePeerOnly=agent==='zcode'&&!binding.geminiScoped&&!taskPolicy&&!workflowPeer&&command.execution!=='native-schedule'&&subagentMcpServers(id,false).length===0?id:undefined;
+    const zcodePeerOnlyThreadId=peerOnlyMcpThreadId??workflowPeerOnly??ordinaryZcodePeerOnly;
+    // The proof rides whichever descriptor this session gets (peer-only or
+    // general); the MCP script presents it as a header, never as tool input.
+    const zcodePeerProof=agent==='zcode'&&!binding.geminiScoped&&command.execution!=='native-schedule'?await issuePeerProof(id):undefined;
+    const agyAcpWorkflowPeerOnly=official&&agent==='antigravity'&&Boolean(workflowPeer)&&!binding.geminiScoped&&command.execution!=='native-schedule'?id:undefined;
+    // A workflow wake carries a task policy but resumes the same proof-bound peer.
+    const agyPeerProof=agent==='antigravity'&&(!taskPolicy||agyAcpWorkflowPeerOnly)&&!binding.geminiScoped&&command.execution!=='native-schedule'?await issuePeerProof(id):undefined;
+    const officialParentThreadId=agyAcpWorkflowPeerOnly?undefined:mcpParentThreadId;
+    const officialSubagentMcp=agyAcpWorkflowPeerOnly?false:acpOptions.subagentMcp;
+    const child=agent==='zcode'?zcodeRun({executable,execution:command.execution,requestId:command.requestId,cwd:cwd||process.cwd(),session:meta.session,model:rawModel!,effort,mode:command.mode,permission:command.permission,prompt,images:await resolveImageFiles(command.images),parentThreadId:mcpParentThreadId,subagentMcp:acpOptions.subagentMcp,peerOnlyMcpThreadId:zcodePeerOnlyThreadId,...(zcodePeerProof?{peerProof:zcodePeerProof}:{}),inheritSessionModel:zcodeInheritSessionModel,approve:acpOptions.approve,ask:params=>this.askQuestions(id,params)},this.launch,this.terminate):official?officialAcp({agent,cwd,session:meta.session,model:rawModel,effort,permission:command.permission,mode:command.mode,content,parentThreadId:officialParentThreadId,subagentMcp:officialSubagentMcp,peerProof:agyPeerProof,...(agyAcpWorkflowPeerOnly?{peerOnlyMcpThreadId:agyAcpWorkflowPeerOnly}:{}),approve:acpOptions.approve},this.launch,this.terminate,this.agyAcp):agent==='grok'?grokAcp(acpOptions,this.launch,this.terminate):agent==='pi'?piRpc({cwd:cwd||process.cwd(),session:piSessionId,model:rawModel,effort,mode:command.mode,permission:command.permission,content,approve:acpOptions.approve,ask:params=>this.askQuestions(id,params),peer:piPeer,workspace:piWorkspace,progress:Boolean(taskPolicy||workflowPeer),...(piReadOnly?{readOnly:true}:{}),...(command.huddleWake?{huddleWake:command.huddleWake}:{}),controlCommand:command.controlCommand as 'compact'|undefined}):agent==='deepseek'||agent==='hermes'||agent==='opencode'||agent==='commandcode'||agent==='acp'?harnessAcp({agent,...acpOptions,ask:params=>this.askQuestions(id,params)},this.launch,this.terminate):agent==='antigravity'?(await this.agyCli.run(id,executable.command,args,cwd,input!,id,agyPeerProof)).process:this.launch(executable.command,args,{cwd,env:agentChildEnvironment(agent,{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:id}),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
     if(agent==='claude'&&'stdin' in child)child.stdin?.write(input!);
     const turnId=randomUUID();
     const run={process:child,stopped:false,turnId,manualCompact:command.controlCommand==='compact'};this.active.set(id,run);
-    meta.execution=command.execution;meta.model=model;meta.effort=effort;meta.permission=command.permission;meta.hostScope=process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE||'';if(taskPolicy)meta.subagentPolicy=taskPolicy;if(customIdentity)meta.customIdentity=customIdentity;if(official||agent==='opencode'||agent==='pi')meta.transport='acp';else if(agent==='antigravity')meta.transport='cli';this.store.writeAgentMeta(id,meta);
+    let setupError:SubmissionFailure|undefined;
+    const recordSetupError=(error:unknown)=>{
+      if(setupError)return;
+      const detail=error instanceof Error?error.message:String(error);
+      setupError=new SubmissionFailure('uncertain',`发送结果待确认，请检查会话后再操作：${detail}`);
+    };
+    const migrating=autoAcp&&command.type==='turn.start';
+    const releaseWhenChildEnds=async()=>{
+      try{
+        const stream=child?.stdout;
+        if(stream&&!stream.destroyed&&!stream.readableEnded){
+          stream.on?.('error',()=>{});stream.on?.('data',()=>{});stream.resume?.();
+        }
+      }catch{}
+      try{await Promise.resolve(child);}catch{}
+      finally{if(this.active.get(id)===run)this.active.delete(id);}
+    };
+    try{
+      meta.execution=command.execution;meta.model=model;meta.effort=effort;meta.permission=command.permission;meta.hostScope=process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE||'';if(workflowPeer)meta.workflowPeer=workflowPeer;if(workflowCoordinator)meta.workflowCoordinator=workflowCoordinator;if(taskPolicy)meta.subagentPolicy=taskPolicy;if(customIdentity)meta.customIdentity=customIdentity;if(official||agent==='opencode'||agent==='pi')meta.transport='acp';else if(agent==='antigravity')meta.transport='cli';
+      // Preserve an existing CLI binding until ACP has actually accepted the turn.
+      if(!migrating)this.store.writeAgentMeta(id,meta);
+    }catch(error){recordSetupError(error);}
     if('promptDispatch' in child){
-      const dispatch=await child.promptDispatch;
-      if(dispatch.session)meta.session=dispatch.session;
-      if(dispatch.actualModel!==undefined)meta.actualModel=dispatch.actualModel;
-      this.store.writeAgentMeta(id,meta);
+      dbg('run-created');
+      let dispatch:{phase:'written'|'not_started'|'uncertain';error?:unknown;session?:string;actualModel?:string};
+      try{dispatch=await child.promptDispatch;}catch(error){
+        dbg('dispatched');
+        await releaseWhenChildEnds();
+        const detail=error instanceof Error?error.message:String(error||'任务在发送前已停止');
+        throw new SubmissionFailure('uncertain',`发送结果待确认，请检查会话后再操作：${detail}`);
+      }
+      dbg('dispatched');
       if(dispatch.phase!=='written'){
-        // The process is still closing after dispatch settles. Keep ownership until
-        // it finishes so another turn cannot race its native session cleanup.
-        try{await Promise.resolve(child);}catch{}
-        finally{if(this.active.get(id)===run)this.active.delete(id);}
+        if(!setupError)try{
+          if(dispatch.session)meta.session=dispatch.session;
+          if(dispatch.actualModel!==undefined)meta.actualModel=dispatch.actualModel;
+          if(!migrating||dispatch.phase!=='not_started')this.store.writeAgentMeta(id,meta);
+        }catch{}
+        // The process is still closing after dispatch settles. Keep draining and
+        // own it until it really ends so another turn cannot race native cleanup.
+        await releaseWhenChildEnds();
         const detail=dispatch.error instanceof Error?dispatch.error.message:String(dispatch.error||'任务在发送前已停止');
         if(dispatch.phase==='uncertain')throw new SubmissionFailure('uncertain',`发送结果待确认，请检查会话后再操作：${detail}`);
         throw new SubmissionFailure(submissionFailureKind(dispatch.error)==='writer_occupied'?'writer_occupied':'not_started',detail);
       }
+      if(!setupError)try{
+        if(dispatch.session)meta.session=dispatch.session;
+        if(dispatch.actualModel!==undefined)meta.actualModel=dispatch.actualModel;
+        this.store.writeAgentMeta(id,meta);
+      }catch(error){recordSetupError(error);}
     }
-    // The message is now in the engine. The gateway also publishes an
-    // acceptance after this call returns to it, but that round trip made the
-    // phone's send spinner wait for the whole chain; acknowledging here lets it
-    // clear as soon as delivery is real.
-    if(command.requestId)this.hub.publish({type:'command.accepted',threadId:id,requestId:command.requestId});
-    await this.store.upsertThread({id,status:'running'});
-    if(run.manualCompact)this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':manual-compact',status:'running',title:'正在压缩上下文'});
-    else this.hub.publish({type:'user.message',threadId:id,turnId,text,images:command.images,files:command.files,requestId:command.requestId});
-    this.hub.publish({type:'turn.started',threadId:id,turnId,requestId:command.requestId});
-    void this.consume(id,agent,child,run,meta,model,turnId);
+    // The message is now in the engine, or the child was already started without
+    // a dispatch handshake. From here failures keep ownership and hand off to the
+    // single normal consumer; never drop a running child from active.
+    if(!setupError)try{
+      // The gateway also publishes an acceptance after this call returns to it,
+      // but that round trip made the phone's send spinner wait for the whole
+      // chain; acknowledging here lets it clear as soon as delivery is real.
+      if(command.requestId)this.hub.publish({type:'command.accepted',threadId:id,requestId:command.requestId});
+      await this.store.upsertThread({id,status:'running'});
+      if(run.manualCompact)this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':manual-compact',status:'running',title:'正在压缩上下文'});
+      else if(!command.huddleWake)this.hub.publish({type:'user.message',threadId:id,turnId,text,images:command.images,files:command.files,requestId:command.requestId});
+      this.hub.publish({type:'turn.started',threadId:id,turnId,requestId:command.requestId});
+    }catch(error){recordSetupError(error);}
+    void this.consume(id,agent,child,run,meta,model,turnId,existingThread?.title);
+    if(setupError)throw setupError;
     }finally{if(command.type==='thread.start'&&id)this.starting.delete(id);}
   }
-  private async consume(id:string,agent:CliAgent,child:any,run:{stopped:boolean;manualCompact?:boolean},meta:Meta,model:string,turnId:string){
+  private async consume(id:string,agent:CliAgent,child:any,run:{stopped:boolean;manualCompact?:boolean},meta:Meta,model:string,turnId:string,initialTitle?:string){
     const legacyAgy=agent==='antigravity'&&meta.transport!=='acp';
-    let sessionTitle=this.store.threads?.find(thread=>thread.id===id)?.title;
+    let sessionTitle=initialTitle??lookupStoreThread(this.store,id,true)?.title;
     let stderr='',responded=false,resultSeen=false,failed=false,streamed=false,compacting=false;
     let agyFinal:string|undefined,agyIntegrityError='';
     const seenTools=new Set<string>(),completedTools=new Set<string>(),toolOutput=new Map<string,string>(),reasoningText=new Map<string,string>();
@@ -1475,6 +1835,24 @@ export class AgentSessions {
     const toolFiles=new Map<string,string[]>();
     const assistantTextIds=new Set<string>();
     child.stderr?.on('data',(data:Buffer)=>{stderr=(stderr+data.toString()).slice(-6000);});
+    let finalized=false;
+    const finalize=async()=>{
+      if(finalized)return;
+      finalized=true;
+      try{this.streamBuffer.flush(id);}catch{/* keep the remaining cleanup running */}
+      try{
+        for(const itemId of seenTools)if(!completedTools.has(itemId))this.hub.publish({type:'tool.completed',threadId:id,turnId,itemId,status:run.stopped?'cancelled':'error'});
+      }catch{/* tool cleanup must not block the terminal event */}
+      try{
+        for(const [approval,p] of this.permissions)if(p.threadId===id)await this.resolveApproval(approval,'decline').catch(()=>{});
+      }catch{/* permission cleanup is best effort */}
+      try{
+        for(const [question,p] of this.questions)if(p.threadId===id)await this.resolveApproval(question,'decline').catch(()=>{});
+      }catch{/* question cleanup is best effort */}
+      try{for(const key of this.nativePermissionDecisions.keys())if(key.startsWith(id+'\0'))this.nativePermissionDecisions.delete(key);}catch{}
+      try{if(this.active.get(id)===run)this.active.delete(id);}catch{}
+      try{if(legacyAgy)this.agyCli.release(id);}catch{}
+    };
     try{
       for await(const line of createInterface({input:child.stdout})){
         let record;try{record=JSON.parse(line);}catch{continue;}
@@ -1483,20 +1861,21 @@ export class AgentSessions {
           if(title&&title!==sessionTitle){
             sessionTitle=title;
             const thread=await this.store.upsertThread({id,title});
-            this.hub.publish({type:'thread.title.updated',threadId:id,title,updatedAt:thread.updatedAt},false);
+            this.streamBuffer.flush(id);this.hub.publish({type:'thread.title.updated',threadId:id,title,updatedAt:thread.updatedAt},false);
           }
         }
         if(agent==='claude'&&record.type==='system'){
           if(record.subtype==='status'&&record.status==='compacting'){
-            compacting=true;this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':compact',title:'正在压缩上下文',status:'running'});
+            compacting=true;this.streamBuffer.flush(id);this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':compact',title:'正在压缩上下文',status:'running'});
           }else if(compacting&&(record.subtype==='compact_boundary'||record.subtype==='status'&&record.status==null)){
-            compacting=false;this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':compact',title:'上下文已压缩',status:'ok'});
+            compacting=false;this.streamBuffer.flush(id);this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':compact',title:'上下文已压缩',status:'ok'});
           }
         }
         if(agent==='zcode'&&record.type==='system'&&record.subtype==='native_schedule'){meta.zcodeSchedule={automationId:record.automation_id,requestId:record.request_id,status:record.status,label:record.label,turnId:record.native_turn_id};if(['cancelled','skipped'].includes(record.status))run.stopped=true;this.store.writeAgentMeta(id,meta);}
         const actualModel=record.model||record.model_id||record.message?.model||record.result?.model;
         if(typeof actualModel==='string'&&actualModel.length<=200&&actualModel!==meta.actualModel){meta.actualModel=actualModel;this.store.writeAgentMeta(id,meta);}
         if(agent==='claude'&&record.type==='control_request'){
+          this.streamBuffer.flush(id);
           const request=record.request;
           if(request?.subtype==='can_use_tool'){
             if(request.tool_name==='AskUserQuestion'){
@@ -1511,16 +1890,21 @@ export class AgentSessions {
           continue;
         }
         if(record.type==='stream_event'&&record.event?.delta?.type==='text_delta'){
-          const text=record.event.delta.text;if(text){if(textAfterTool){textSegment++;textAfterTool=false;}streamed=true;responded=true;this.hub.publish({type:'message.delta',threadId:id,turnId,itemId:turnId+':reply:'+textSegment,text});}
+          const text=record.event.delta.text;if(text){if(textAfterTool){textSegment++;textAfterTool=false;}streamed=true;responded=true;this.streamBuffer.buffer({type:'message.delta',threadId:id,turnId,itemId:turnId+':reply:'+textSegment},text);}
         }
         // Claude repeats completed messages after text deltas; ACP messages are distinct chunks
         // of the same reply and must all reach the timeline.
         const assistantId=agent==='claude'&&record.type==='assistant'?record.message?.id:undefined;
         const repeatedAssistant=!!assistantId&&assistantTextIds.has(assistantId);
-        const updates=agentUpdates(meta.transport==='acp'?'claude':agent,record).filter(e=>!(record.type==='assistant'&&(streamed||repeatedAssistant)&&e.kind==='text'));
+        const parsed=agentUpdates(meta.transport==='acp'?'claude':agent,record);
+        const repeatedReasoning=repeatedAssistant&&reasoningText.get(turnId+':reasoning:'+assistantId)===
+          parsed.filter(e=>e.kind==='reasoning').map(e=>e.text).join('');
+        const updates=parsed.filter(e=>!(record.type==='assistant'&&(streamed||repeatedAssistant)&&e.kind==='text')
+          &&!(repeatedReasoning&&e.kind==='reasoning'));
         if(assistantId)assistantTextIds.add(assistantId);
         if(record.type==='assistant')streamed=false;
         for(const event of updates){
+          if(event.kind!=='text'&&!(event.kind==='reasoning'&&event.text))this.streamBuffer.flush(id);
           if(event.kind==='text'&&textAfterTool){textSegment++;textAfterTool=false;}
           const itemId=turnId+':'+(event.id||'reply')+(event.kind==='text'&&!legacyAgy?':'+textSegment:'');
           if(event.kind==='session'&&event.id){
@@ -1580,7 +1964,7 @@ export class AgentSessions {
               if(stepNum!==agyPostResultStep){agyPostResultStep=stepNum;agyPostResultText=event.text;}
               else agyPostResultText+=event.text;
             }
-            this.hub.publish({type:'message.delta',threadId:id,turnId,itemId,text:event.text,...(legacyAgy?{phase:'commentary' as const}:{})});
+            this.streamBuffer.buffer({type:'message.delta',threadId:id,turnId,itemId,...(legacyAgy?{phase:'commentary' as const}:{})},event.text);
           }
           // Reasoning stays a separate stream: the phone folds it into its own
           // row, and mixing it into message.delta would put thinking in the answer.
@@ -1593,14 +1977,14 @@ export class AgentSessions {
                 if(previous&&event.text.startsWith(previous)){
                   const delta=event.text.slice(previous.length);
                   reasoningText.set(reasoningId,event.text);
-                  if(delta)this.hub.publish({type:'reasoning.summary',threadId:id,turnId,itemId:reasoningId,text:delta});
+                  if(delta)this.streamBuffer.buffer({type:'reasoning.summary',threadId:id,turnId,itemId:reasoningId},delta);
                 }else{
                   reasoningText.set(reasoningId,event.text);
-                  this.hub.publish({type:'reasoning.summary',threadId:id,turnId,itemId:reasoningId,text:event.text,textSnapshot:true});
+                  this.streamBuffer.flush(id);this.hub.publish({type:'reasoning.summary',threadId:id,turnId,itemId:reasoningId,text:event.text,textSnapshot:true});
                 }
               }else{
                 reasoningText.set(reasoningId,previous+event.text);
-                this.hub.publish({type:'reasoning.summary',threadId:id,turnId,itemId:reasoningId,text:event.text});
+                this.streamBuffer.buffer({type:'reasoning.summary',threadId:id,turnId,itemId:reasoningId},event.text);
               }
             }else if(event.status||event.name){
               this.hub.publish({type:'reasoning.summary',threadId:id,turnId,itemId:reasoningId,text:'',...(event.name?{title:event.name}:{}),...(event.status?{status:event.status}:{})});
@@ -1611,7 +1995,7 @@ export class AgentSessions {
             if(legacyAgy&&resultSeen){agyResultStepCutoff=Math.max(agyResultStepCutoff,agyMaxTextStep);agyPostResultStep=-1;agyPostResultText='';}
             if(event.files?.length)toolFiles.set(itemId,event.files);
             const signature=JSON.stringify([event.name,event.text]);
-            if(!completedTools.has(itemId)&&toolSignatures.get(itemId)!==signature){seenTools.add(itemId);toolSignatures.set(itemId,signature);this.hub.publish({type:'tool.started',threadId:id,turnId,itemId,title:event.name||'执行工具',toolName:event.toolName||event.name,detail:event.text});}
+            if(!completedTools.has(itemId)&&toolSignatures.get(itemId)!==signature){seenTools.add(itemId);toolSignatures.set(itemId,signature);this.hub.publish({type:'tool.started',threadId:id,turnId,itemId,title:event.name||'执行工具',toolName:event.toolName||event.name,detail:event.text,editPaths:event.files});}
           }
           if(event.kind==='output'){
             const value=event.text||'',previous=toolOutput.get(itemId)||'';
@@ -1638,7 +2022,15 @@ export class AgentSessions {
             if(event.usage){
               const u=event.usage,old=meta.tokens||{};
               if(agent==='zcode'){
-                meta.tokens=zcodeSessionTokens(u,old,meta.session);this.store.writeAgentMeta(id,meta);this.hub.publish({type:'usage.updated',threadId:id});continue;
+                const session=meta.session;
+                const tokens=await zcodeSessionTokensAsync(u,old,session);
+                const latest:Meta|undefined=this.store.readAgentMeta(id);
+                if(!latest||latest.session!==session||this.active.get(id)!==run)continue;
+                const unchanged=JSON.stringify(latest.tokens??null)===JSON.stringify(meta.tokens??null);
+                Object.assign(meta,latest);
+                if(!unchanged)continue;
+                meta.tokens=tokens;
+                this.store.writeAgentMeta(id,{...latest,tokens});this.hub.publish({type:'usage.updated',threadId:id});continue;
               }
               const metric=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
               const cached=metric(u.cache_read_input_tokens??u.cache_read_tokens),rawOutput=metric(u.output_tokens),rawInput=metric(u.input_tokens);
@@ -1653,8 +2045,9 @@ export class AgentSessions {
               // Stream totals span multiple model calls and cannot measure context.
               // AGY context is read from the latest native generation instead.
               const observedStepContext=input!==null?input+(output??0):metric(u.context_used)??old.context??null;
-              const agyWindow=legacyAgy?agyContextWindow(meta.actualModel||meta.model||model,{observedContext:observedStepContext}):null;
-              const contextWindow=metric(u.context_window)??record.modelUsage?.[meta.actualModel||'']?.contextWindow??agyWindow??old.contextWindow??null;
+              const reportedWindow=metric(u.context_window)??record.modelUsage?.[meta.actualModel||'']?.contextWindow;
+              const agyWindow=legacyAgy&&reportedWindow==null?await agyWorkerCall<number|null>('agyContextWindow',[meta.actualModel||meta.model||model,{observedContext:observedStepContext}]):null;
+              const contextWindow=reportedWindow??agyWindow??old.contextWindow??null;
               const context=metric(u.context_used)??old.context??null;
               const last=metric(u.total_tokens)??old.last??(legacyAgy?null:total);
               if(agent==='pi'&&u.cumulative===true){
@@ -1693,14 +2086,17 @@ export class AgentSessions {
           // AGY's step stream contains progress notices as well as answer text.
           // A successful native result is the final answer; keep the step stream
           // in the process disclosure instead of comparing it to that answer.
-          if(!failed)this.hub.publish({type:'message.delta',threadId:id,turnId,itemId:turnId+':final',text:settledAgyFinal,textComplete:true,phase:'final_answer'});
+          if(!failed){this.streamBuffer.flush(id);this.hub.publish({type:'message.delta',threadId:id,turnId,itemId:turnId+':final',text:settledAgyFinal,textComplete:true,phase:'final_answer'});}
         }
       }
       await this.store.upsertThread({id,status:run.stopped?'interrupted':'completed'});
+      this.streamBuffer.flush(id);
       if(run.manualCompact)this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':manual-compact',status:run.stopped?'cancelled':'ok',title:run.stopped?'压缩已取消':'上下文已压缩'});
+      await finalize();
       this.hub.publish({type:'turn.completed',threadId:id,turnId,status:run.stopped?'interrupted':'completed'});
-    }catch(error){if(run.manualCompact)this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':manual-compact',status:run.stopped?'cancelled':'error',title:'上下文压缩未完成'});if(legacyAgy)try{await this.agyCli.forget(id);}catch(closeError){error=Error(String((error as Error).message)+'；'+String((closeError as Error).message));}await this.store.upsertThread({id,status:run.stopped?'interrupted':'error'});if(!run.stopped){this.lastFailures.set(agent,{message:String((error as Error).message).slice(0,500),at:new Date().toISOString()});this.hub.publish({type:'error',threadId:id,message:String((error as Error).message)});}this.hub.publish({type:'turn.completed',threadId:id,turnId,status:run.stopped?'interrupted':'error'});}
+    }catch(error){this.streamBuffer.flush(id);if(run.manualCompact)this.hub.publish({type:'context.compaction',threadId:id,itemId:turnId+':manual-compact',status:run.stopped?'cancelled':'error',title:'上下文压缩未完成'});if(legacyAgy)try{await this.agyCli.forget(id);}catch(closeError){error=Error(String((error as Error).message)+'；'+String((closeError as Error).message));}await this.store.upsertThread({id,status:run.stopped?'interrupted':'error'});if(!run.stopped){this.lastFailures.set(agent,{message:String((error as Error).message).slice(0,500),at:new Date().toISOString()});this.hub.publish({type:'error',threadId:id,message:String((error as Error).message)});}await finalize();this.hub.publish({type:'turn.completed',threadId:id,turnId,status:run.stopped?'interrupted':'error'});}
     finally{
+      this.streamBuffer.flush(id);
       if(agent==='deepseek'&&meta.session){
         try{
           deepseekNativeSessions.invalidate();const tokens=await deepseekNativeSessions.usage(meta.session);
@@ -1708,20 +2104,20 @@ export class AgentSessions {
         }catch{/* Keep ACP usage if the native log has not finished writing yet. */}
       }
       if(legacyAgy&&meta.session){
-        const tokens=readAgySessionTokens(meta.session,undefined,meta.actualModel||model);
-        if(tokens){const {contextState:_,...counts}=tokens;meta.tokens=counts;this.store.writeAgentMeta(id,meta);this.hub.publish({type:'usage.updated',threadId:id});}
+        const tokens=await agyWorkerCall<AgyTokens>('readAgySessionTokens',[meta.session,undefined,meta.actualModel||model]);
+        if(tokens){
+          const {contextState:_,...counts}=tokens;
+          const latest:Meta|undefined=this.store.readAgentMeta(id);
+          if(latest&&latest.session===meta.session){meta.tokens=counts;this.store.writeAgentMeta(id,{...latest,tokens:counts});this.hub.publish({type:'usage.updated',threadId:id});}
+        }
       }
-      for(const itemId of seenTools)if(!completedTools.has(itemId))this.hub.publish({type:'tool.completed',threadId:id,turnId,itemId,status:run.stopped?'cancelled':'error'});
-      for(const [approval,p] of this.permissions)if(p.threadId===id)await this.resolveApproval(approval,'decline');
-      for(const [question,p] of this.questions)if(p.threadId===id)await this.resolveApproval(question,'decline');
-      for(const key of this.nativePermissionDecisions.keys())if(key.startsWith(id+'\0'))this.nativePermissionDecisions.delete(key);
-      this.active.delete(id);if(legacyAgy)this.agyCli.release(id);
+      try{await finalize();}catch{/* finalize is an idempotent safety net; cleanup already ran before turn.completed */}
     }
   }
 }
 
-export type AgentSettings=ReturnType<AgentSessions['settings']>;
-export type AgentSessionPort=Omit<Pick<AgentSessions,'onThreadCreated'|'models'|'backends'|'pickerCatalog'|'officialModels'|'health'|'owns'|'resolveApproval'|'answerQuestions'|'validate'|'usage'|'steer'|'settings'|'resume'|'handle'|'forget'|'close'|'askQuestionsPublic'|'approveToolCallPublic'>,'settings'>&{control?:(id:string,operation:Parameters<AgentSessions['control']>[1])=>ReturnType<AgentSessions['control']>;settings:(id:string)=>AgentSettings|Promise<AgentSettings>;annotateApproval?:(threadId:string)=>SubagentApprovalAnnotation|undefined;pendingApprovals?:(threadId:string)=>number;deepseekSteerable?:(id:string)=>boolean|Promise<boolean>;interruptDesktop?:(id:string)=>Promise<void>;
+export type AgentSettings=Awaited<ReturnType<AgentSessions['settings']>>;
+export type AgentSessionPort=Omit<Pick<AgentSessions,'onThreadCreated'|'models'|'backends'|'pickerCatalog'|'officialModels'|'health'|'owns'|'resolveApproval'|'answerQuestions'|'validate'|'usage'|'steer'|'settings'|'resume'|'handle'|'forget'|'close'|'askQuestionsPublic'|'approveToolCallPublic'>,'settings'>&{control?:(id:string,operation:Parameters<AgentSessions['control']>[1])=>ReturnType<AgentSessions['control']>;settings:(id:string)=>AgentSettings|Promise<AgentSettings>;annotateApproval?:(threadId:string)=>SubagentApprovalAnnotation|undefined;peerProofIssuer?:AgentSessions['peerProofIssuer'];pendingApprovals?:(threadId:string)=>number;deepseekSteerable?:(id:string)=>boolean|Promise<boolean>;interruptDesktop?:(id:string)=>Promise<void>;ownedThreadIds?:()=>string[];
   /** Harness switches for scoped agent hosts; absent on the in-process port. */
   setScopeEnabled?:(scope:'zcode'|'opencode',enabled:boolean)=>void;scopeEnabled?:(scope:'zcode'|'opencode')=>boolean;scopeActive?:(scope:'zcode'|'opencode')=>number;releaseScope?:(scope:'zcode'|'opencode')=>boolean};
 

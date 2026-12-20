@@ -1,0 +1,31 @@
+{
+  "name": "@cmc/usage",
+  "version": "0.2.0",
+  "description": "Quota overview as a native DSH right-dock tab type (kind cmcQuota registered through sidebarRightTabs, body/title in the sidebar.right.pane.tab seats): per-source remaining quota windows from the gateway quota-overview projection, replacing the #usage management overlay and its role=dialog floating panel",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "external": [
+        "@deepseek-ai/dsh-client-ui-sidebar/client",
+        "@deepseek-ai/dsh-client-ui-sidebar-right/client"
+      ]
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

@@ -1,26 +1,31 @@
 import {threadAgent} from './agentProtocol.js';
 import {mobileDeferredActivityTypes} from './mobileActivityDetails.js';
-import { createReadStream, promises as fs } from "node:fs";
-import {isMainThread} from 'node:worker_threads';
+import {recentQuestionLines,recentQuestionLinesForThread} from './codexQuestionsRust.js';
+import {rustRead} from './rustRead.js';
+import { promises as fs } from "node:fs";
+import {isMainThread,threadId} from 'node:worker_threads';
+import {serialize,deserialize} from 'node:v8';
+import {isDeepStrictEqual} from 'node:util';
 import {historyWorkerCall,metadataWorkerCall} from './historyWorkers.js';
 import {HistoryOffsetIndex} from './historyOffsets.js';
 import os from "node:os";
 import path from "node:path";
 import type { GatewayEvent, PendingApproval, ThreadRecord } from "../types.js";
-import {desktopSidebar,desktopThreadRollout,resetDesktopSidebarCache} from './desktopSidebar.js';
+import {desktopSidebar,desktopThreadRollout,desktopThreadRollouts,resetDesktopSidebarCache} from './desktopSidebar.js';
 import {subagentMetadata} from './subagentThreads.js';
 import {delegatedMessage,subagentNotificationEvent} from './messageSource.js';
-import {summarizeFileChanges,confirmedToolChanges} from './fileChanges.js';
+import {confirmedToolChanges} from './fileChanges.js';
 import {deferMobileActivityDetails,isVisibleMobileThreadEvent} from './mobileActivityDetails.js';
-import {readTokenSnapshot} from './codexTokenUsage.js';
-import {canonicalRollout,resolveRollout,rolloutChunks,compressedRolloutTail} from './rolloutReader.js';
-import {deepseekNativeSessions} from './deepseekNativeSessions.js';
-import {zcodeNativeSessions} from './zcodeNativeSessions.js';
+import {readArchiveMetadata,readTokenSnapshot,readTokenSnapshots} from './codexTokenUsage.js';
+import {canonicalRollout,resolveRollout,compressedRolloutEvents} from './rolloutReader.js';
+import {deepseekAttachmentsRoot,deepseekNativeSessions} from './deepseekNativeSessions.js';
+import {zcodeNativeSessions,type ZcodeEventsByIdsResult} from './zcodeNativeSessions.js';
 import {claudeDesktopSessions} from './claudeDesktopSessions.js';
-import {agyDesktopSessions} from './agyDesktopSessions.js';
+import {agyDesktopSessions,agyDesktopRunningTaskCount,agyDesktopPageRevision,agyDesktopModelHint,type AgyPageSummaries} from './agyDesktopSessions.js';
 import {storedOutputMessage} from './threadOutputFiles.js';
 import {compactionSummary,foldCompactionSummaries} from './contextCompaction.js';
 import {resolveHistoryImage,isHistoryClipboardImage} from './historyImages.js';
+import {uploadedImageFormat} from './imageUploads.js';
 import {BoundedSourceCache,type BoundedSourceResult,type SourceState} from './sourceSnapshotCache.js';
 
 const threadSourcesCache=new BoundedSourceCache<any>();
@@ -36,8 +41,23 @@ type MergedThreadsMemo={
   sourceSig:string;
   result:{threads:ThreadRecord[];sourceStates:Record<string,SourceState>};
 };
-let mergedThreadsMemo:MergedThreadsMemo|undefined;
-export function resetThreadSourcesCache(){threadSourcesCache.clear();mergedThreadsMemo=undefined;resetDesktopSidebarCache();}
+// Multi-slot memo: callers for different harness subsets poll alternately, so
+// a single slot thrashed on every switch. Keyed by native subset + active ids;
+// each entry still revalidates every source reference/signature below, and
+// the map is bounded with LRU eviction. Family queries bypass it entirely.
+const MAX_MERGED_THREAD_MEMOS=8;
+const mergedThreadsMemo=new Map<string,MergedThreadsMemo>();
+// Compact [child,parent] edges extracted from one source batch, reused while
+// every source keeps its reference (the same identity convention the merged
+// memo above uses; loaders only keep a reference when their snapshot is
+// unchanged). Linked edges are never cached here: they are re-read through
+// the caller's callback on every request.
+type SidebarFamilyEdgeCacheEntry={rustKey:string;edges:[string,string][];ids:string[];lengths:number[];sentToRust:boolean};
+const sidebarFamilyEdgeCache=new Map<string,SidebarFamilyEdgeCacheEntry>();
+const sidebarFamilyRefIds=new WeakMap<object,number>();
+let sidebarFamilyRefSeq=0;
+let sidebarFamilyKeySeq=0;
+export function resetThreadSourcesCache(){threadSourcesCache.clear();mergedThreadsMemo.clear();sidebarFamilyEdgeCache.clear();resetDesktopSidebarCache();}
 const DEFAULT_THREAD_SOURCE_BUDGET_MS=Number(process.env.CODEX_MOBILE_CONTROL_SOURCE_BUDGET_MS)>0?Number(process.env.CODEX_MOBILE_CONTROL_SOURCE_BUDGET_MS):400;
 
 export type ThreadSourcesOverride={
@@ -48,7 +68,105 @@ export type ThreadSourcesOverride={
   zcode?:()=>Promise<{thread:ThreadRecord}[]>;
   claude?:()=>Promise<{thread:ThreadRecord}[]>;
   onBackgroundReady?:(source:string)=>void;
+  /** Merge only these conversations' families: each root, the ancestors above
+   * it and its descendant subagents (native `subagent` links, desktop
+   * thread_spawn edges and cross-harness `linkedTask` children). Sources are
+   * read and reported as for the full merge, so a refreshing source still
+   * reads as refreshing; only the merged rows narrow and the merged-list memo
+   * is bypassed. */
+  family?:{roots:Iterable<string>;linkedTask?:(id:string)=>{parentId:string}|undefined};
 };
+
+/** Families are computed by cmc-read (`sidebar_family`): TS sends only
+ * compact [child,parent] edges, never whole sessions, and the worker caches
+ * the built graph under a per-batch key so repeat polls over the same source
+ * batch send just roots plus fresh linked edges. The key carries this
+ * worker's threadId because the Rust graph cache is shared process-wide. */
+const MAX_SIDEBAR_FAMILY_EDGE_CACHE=4;
+function sidebarFamilyCacheKey(sourceRefs:readonly unknown[]):string|undefined{
+  const parts:string[]=[];
+  for(const ref of sourceRefs){
+    if(!ref||typeof ref!=='object')return undefined;
+    let id=sidebarFamilyRefIds.get(ref);
+    if(id===undefined){id=++sidebarFamilyRefSeq;sidebarFamilyRefIds.set(ref,id);}
+    parts.push(String(id));
+  }
+  return parts.join(':');
+}
+function buildSidebarFamilyEdges(
+  groups:readonly (readonly ThreadRecord[])[],
+  desktopRows:readonly Record<string,unknown>[],
+):{edges:[string,string][];ids:string[]}|undefined{
+  const ids=new Set<string>();
+  const edges:[string,string][]=[];
+  const connect=(id:string,parentId:unknown)=>{
+    if(!parentId||parentId===id)return true;
+    if(typeof parentId!=='string')return false;
+    edges.push([id,parentId]);
+    return true;
+  };
+  for(const group of groups)for(const thread of group){
+    const id=thread.id;
+    if(typeof id!=='string')return undefined;
+    ids.add(id);
+    if(!connect(id,thread.subagent?.parentThreadId))return undefined;
+  }
+  for(const row of desktopRows){
+    const id=String(row.id);
+    ids.add(id);
+    if(!connect(id,subagentMetadata(row)?.parentThreadId))return undefined;
+  }
+  return {edges,ids:[...ids]};
+}
+async function resolveThreadFamilyIds(
+  roots:Iterable<string>,
+  groups:readonly (readonly ThreadRecord[])[],
+  desktopRows:readonly Record<string,unknown>[],
+  linkedTask:((id:string)=>{parentId:string}|undefined)|undefined,
+  sourceRefs:readonly unknown[],
+):Promise<Set<string>>{
+  const rootsArr=[...roots];
+  const lengths=[...groups.map(group=>group.length),desktopRows.length];
+  const cacheKey=sidebarFamilyCacheKey(sourceRefs);
+  let entry=cacheKey?sidebarFamilyEdgeCache.get(cacheKey):undefined;
+  if(entry&&(entry.lengths.length!==lengths.length||entry.lengths.some((length,index)=>length!==lengths[index])))entry=undefined;
+  if(!entry){
+    const built=buildSidebarFamilyEdges(groups,desktopRows);
+    if(!built)throw Error('会话家族读取失败');
+    entry={rustKey:`sidebar-family-${threadId}-${++sidebarFamilyKeySeq}`,edges:built.edges,ids:built.ids,lengths,sentToRust:false};
+    if(cacheKey){
+      sidebarFamilyEdgeCache.delete(cacheKey);sidebarFamilyEdgeCache.set(cacheKey,entry);
+      while(sidebarFamilyEdgeCache.size>MAX_SIDEBAR_FAMILY_EDGE_CACHE)sidebarFamilyEdgeCache.delete(sidebarFamilyEdgeCache.keys().next().value!);
+    }
+  }else if(cacheKey){
+    sidebarFamilyEdgeCache.delete(cacheKey);sidebarFamilyEdgeCache.set(cacheKey,entry);
+  }
+  // Linked relations stay per-request: the callback (and the data behind
+  // it) may change while every source batch keeps its reference.
+  const linkedEdges:[string,string][]=[];
+  if(linkedTask)for(const id of entry.ids){
+    const parentId=linkedTask(id)?.parentId;
+    if(!parentId)continue;
+    if(typeof parentId!=='string')throw Error('会话家族读取失败');
+    if(parentId!==id)linkedEdges.push([id,parentId]);
+  }
+  const valid=(value:unknown):string[]|undefined=>{
+    if(!Array.isArray(value))return undefined;
+    const ids=new Set<string>();
+    for(const id of value){if(typeof id!=='string')return undefined;ids.add(id);}
+    for(const root of rootsArr)if(!ids.has(root))return undefined;
+    return [...ids];
+  };
+  const base={roots:rootsArr,key:entry.rustKey,linked:linkedEdges};
+  let reply:unknown=await rustRead('sidebar_family',entry.sentToRust?base:{...base,edges:entry.edges}).catch(()=>undefined);
+  // Only an explicit key-only cache miss resends the edges, exactly once;
+  // transport errors and malformed replies are never retried here.
+  const cacheMiss=typeof reply==='object'&&reply!==null&&!Array.isArray(reply)&&(reply as {cacheMiss?:unknown}).cacheMiss===true;
+  if(entry.sentToRust&&cacheMiss)reply=await rustRead('sidebar_family',{...base,edges:entry.edges}).catch(()=>undefined);
+  const result=valid(reply);
+  if(!result)throw Error('会话家族读取失败');
+  entry.sentToRust=true;return new Set(result);
+}
 
 type CodexSessionIndexEntry = {
   id?: string;
@@ -97,10 +215,31 @@ function sameCodexIndex(a:ThreadRecord[]|undefined,b:ThreadRecord[]|undefined):b
 function sameDesktopSnapshot(a:any,b:any):boolean{
   if(a===b)return true;
   if(!a||!b)return false;
-  return a.threadsLoaded===b.threadsLoaded&&a.pinsAuthoritative===b.pinsAuthoritative
-    &&JSON.stringify(a.pinned)===JSON.stringify(b.pinned)
-    &&JSON.stringify(a.archived)===JSON.stringify(b.archived)
-    &&JSON.stringify(a.threads)===JSON.stringify(b.threads);
+  if(a.threadsLoaded!==b.threadsLoaded||a.pinsAuthoritative!==b.pinsAuthoritative)return false;
+  for(const key of ['pinned','archived'] as const){
+    const left=a[key],right=b[key];
+    if(left===right)continue;
+    if(!Array.isArray(left)||!Array.isArray(right)||left.length!==right.length)return false;
+    for(let index=0;index<left.length;index++)if(left[index]!==right[index])return false;
+  }
+  const leftThreads=a.threads,rightThreads=b.threads;
+  if(leftThreads===rightThreads)return true;
+  if(!Array.isArray(leftThreads)||!Array.isArray(rightThreads)||leftThreads.length!==rightThreads.length)return false;
+  for(let index=0;index<leftThreads.length;index++){
+    const left=leftThreads[index],right=rightThreads[index];
+    if(left===right)continue;
+    if(!left||!right||typeof left!=='object'||typeof right!=='object')return false;
+    const keys=Object.keys(left);
+    if(keys.length!==Object.keys(right).length)return false;
+    for(const field of keys){
+      if(!Object.prototype.hasOwnProperty.call(right,field))return false;
+      const leftValue=left[field],rightValue=right[field];
+      if(leftValue===rightValue)continue;
+      if(leftValue&&rightValue&&typeof leftValue==='object'&&typeof rightValue==='object'&&isDeepStrictEqual(leftValue,rightValue))continue;
+      return false;
+    }
+  }
+  return true;
 }
 const memoStatus=(status:string)=>status==='fresh'||status==='stale'?'ready':status;
 
@@ -117,16 +256,35 @@ export async function listThreadsWithSources(
     indexedThreadsCache.clear();
   }
   const sourceStates:Record<string,SourceState>={};
-  const desktopLoader=override.desktop??(()=>desktopSidebar(budgetMs));
-  const [desktopRes,nativeDeepSeekRes,nativeZcodeRes,nativeClaudeRes]=await Promise.all([
-    threadSourcesCache.read('desktop',desktopLoader,{
+  // The outer budget can return a partial view. Let the real read finish
+  // and notify clients instead of caching an empty snapshot at that deadline.
+  const desktopLoader=override.desktop??(()=>desktopSidebar());
+  const stagesStartedAt=Date.now();
+  const desktopPromise=threadSourcesCache.read('desktop',desktopLoader,{
       fallbackEmpty:EMPTY_DESKTOP_SNAPSHOT,
       budgetMs,
-      ttlMs:refresh?0:2000,
+      // desktopSidebar owns file invalidation. A second TTL here hides pin edits.
+      ttlMs:!override.desktop||refresh?0:2000,
       force:refresh,
       reuse:sameDesktopSnapshot,
       onSettled:()=>override.onBackgroundReady?.('codex'),
-    }),
+    });
+  const indexLoader=override.codexIndex??((known,archived)=>listCodexIndexedThreads(known,archived));
+  // The index depends only on the desktop snapshot (its threads and archived
+  // set), so start it the moment desktop resolves and let it run alongside
+  // the native sources instead of waiting for the slowest of them. Its wait
+  // still ends at the caller's original deadline (stagesStartedAt+budgetMs):
+  // the budget handed to the cache is what remains of it at start time, not a
+  // second full window. Joining the same Promise.all below also subscribes to
+  // this derived promise immediately, so a desktop/index rejection is never
+  // unhandled even if a native source rejects first.
+  const codexIndexPromise=desktopPromise.then(desktopRes=>threadSourcesCache.read(
+    'codex-index',
+    ()=>indexLoader(desktopRes.value.threads,new Set(desktopRes.value.archived)),
+    {fallbackEmpty:[] as ThreadRecord[],budgetMs:Math.max(1,budgetMs-(Date.now()-stagesStartedAt)),ttlMs:refresh?0:2000,force:refresh,reuse:sameCodexIndex,onSettled:()=>override.onBackgroundReady?.('codex')},
+  ));
+  const [desktopRes,nativeDeepSeekRes,nativeZcodeRes,nativeClaudeRes,codexIndexRes]=await Promise.all([
+    desktopPromise,
     nativeAgents.includes('deepseek')
       ?threadSourcesCache.read('deepseek',override.deepseek??(()=>deepseekNativeSessions.list()),{
           fallbackEmpty:[] as {thread:ThreadRecord}[],
@@ -157,16 +315,10 @@ export async function listThreadsWithSources(
           onSettled:()=>override.onBackgroundReady?.('claude'),
         })
       :Promise.resolve({value:EMPTY_NATIVE_THREADS,status:'fresh' as const} as BoundedSourceResult<{thread:ThreadRecord}[]>),
+    codexIndexPromise,
   ]);
 
   const desktop=desktopRes.value;
-  const archivedSet=new Set(desktop.archived);
-  const indexLoader=override.codexIndex??((known,archived)=>listCodexIndexedThreads(known,archived));
-  const codexIndexRes:BoundedSourceResult<ThreadRecord[]>=await threadSourcesCache.read(
-    'codex-index',
-    ()=>indexLoader(desktop.threads,archivedSet),
-    {fallbackEmpty:[] as ThreadRecord[],budgetMs,ttlMs:refresh?0:2000,force:refresh,reuse:sameCodexIndex,onSettled:()=>override.onBackgroundReady?.('codex')},
-  );
 
   // Merge Codex desktop status (cold unavailable desktop leaves codex status refreshing unless index succeeded).
   const codexStatus=desktopRes.status==='fresh'||desktopRes.status==='stale'
@@ -180,17 +332,28 @@ export async function listThreadsWithSources(
   const activeKey=activeIds.join('\0');
   const nativeKey=nativeAgents.join(',');
   const sourceSig=`${memoStatus(codexStatus)}|${memoStatus(sourceStates.deepseek?.status||'')}|${memoStatus(sourceStates.zcode?.status||'')}|${memoStatus(sourceStates.claude?.status||'')}`;
-  if(!refresh&&mergedThreadsMemo
-    &&mergedThreadsMemo.storedRef===storedThreads
-    &&mergedThreadsMemo.activeKey===activeKey
-    &&mergedThreadsMemo.nativeKey===nativeKey
-    &&mergedThreadsMemo.desktopRef===desktopRes.value
-    &&mergedThreadsMemo.codexIndexRef===codexIndexRes.value
-    &&mergedThreadsMemo.deepseekRef===nativeDeepSeekRes.value
-    &&mergedThreadsMemo.zcodeRef===nativeZcodeRes.value
-    &&mergedThreadsMemo.claudeRef===nativeClaudeRes.value
-    &&mergedThreadsMemo.sourceSig===sourceSig){
-    return mergedThreadsMemo.result;
+  const familyGroups=override.family
+    ?[storedThreads,codexIndexRes.value,nativeDeepSeekRes.value.map(session=>session.thread),nativeZcodeRes.value.map(session=>session.thread),nativeClaudeRes.value.map(session=>session.thread)]
+    :undefined;
+  const familyIds=override.family&&familyGroups
+    ?await resolveThreadFamilyIds(override.family.roots,familyGroups,desktop.threads,override.family.linkedTask,
+      [storedThreads,codexIndexRes.value,nativeDeepSeekRes.value,nativeZcodeRes.value,nativeClaudeRes.value,desktopRes.value])
+    :undefined;
+  const memoKey=`${nativeKey}\0${activeKey}`;
+  const memo=mergedThreadsMemo.get(memoKey);
+  if(!refresh&&!familyIds&&memo
+    &&memo.storedRef===storedThreads
+    &&memo.activeKey===activeKey
+    &&memo.nativeKey===nativeKey
+    &&memo.desktopRef===desktopRes.value
+    &&memo.codexIndexRef===codexIndexRes.value
+    &&memo.deepseekRef===nativeDeepSeekRes.value
+    &&memo.zcodeRef===nativeZcodeRes.value
+    &&memo.claudeRef===nativeClaudeRes.value
+    &&memo.sourceSig===sourceSig){
+    // Refresh recency so alternating subsets keep their slots.
+    mergedThreadsMemo.delete(memoKey);mergedThreadsMemo.set(memoKey,memo);
+    return memo.result;
   }
 
   const indexedThreads=[...codexIndexRes.value];
@@ -204,6 +367,7 @@ export async function listThreadsWithSources(
   const indexedById=new Map<string,ThreadRecord>();
   const merged = new Map<string, ThreadRecord>();
   for (const thread of indexedThreads) {
+    if(familyIds&&!familyIds.has(thread.id))continue;
     if(!indexedById.has(thread.id))indexedById.set(thread.id,thread);
     merged.set(thread.id, thread);
   }
@@ -213,6 +377,7 @@ export async function listThreadsWithSources(
 
   for (const thread of storedThreads) {
     if (thread.ephemeral) continue;
+    if(familyIds&&!familyIds.has(thread.id))continue;
     const indexed = merged.get(thread.id);
     // Only prune cached SQLite rows when that native index finished loaded; cold/slow
     // sources fall back to SQLite pre-cache so lists never drop existing entries.
@@ -231,6 +396,7 @@ export async function listThreadsWithSources(
     });
   }
   for(const row of desktop.threads) {
+    if(familyIds&&!familyIds.has(row.id))continue;
     const existing=merged.get(row.id);
     const subagent=subagentMetadata(row)??existing?.subagent;
     const empty=row.has_user_event===0&&Number(row.tokens_used||0)===0&&!row.first_user_message?.trim()&&!row.name?.trim()&&!row.title?.trim()&&!subagent;
@@ -239,7 +405,7 @@ export async function listThreadsWithSources(
     if(empty&&!active.has(row.id)&&!pinned.has(row.id)&&!(!desktop.pinsAuthoritative&&row.is_pinned)){
       merged.delete(row.id);continue;
     }
-    const recency=Number(row.recency_at_ms||row.updated_at_ms||row.created_at_ms);
+    const recency=Number(row.recency_at_ms||row.updated_at_ms||row.created_at_ms)||0;
     merged.set(row.id,{
       id:row.id,title:row.name?.trim() || (subagent?(subagent.task||subagent.nickname||subagent.role||'子代理'):indexedById.get(row.id)?.title || row.title?.trim().slice(0,160) || (meaningfulStoredTitle(existing?.title??'')?existing?.title:undefined) || row.first_user_message?.trim().slice(0,100)) || '未命名会话',
       ...(subagent?{subagent}:{}),
@@ -270,8 +436,9 @@ export async function listThreadsWithSources(
   threads.sort((a,b)=>(b.updatedAt<a.updatedAt?-1:b.updatedAt>a.updatedAt?1:0));
 
   const result={threads,sourceStates};
-  if(!refresh){
-    mergedThreadsMemo={
+  if(!refresh&&!familyIds){
+    mergedThreadsMemo.delete(memoKey);
+    mergedThreadsMemo.set(memoKey,{
       storedRef:storedThreads,
       activeKey,
       nativeKey,
@@ -282,7 +449,8 @@ export async function listThreadsWithSources(
       claudeRef:nativeClaudeRes.value,
       sourceSig,
       result,
-    };
+    });
+    while(mergedThreadsMemo.size>MAX_MERGED_THREAD_MEMOS)mergedThreadsMemo.delete(mergedThreadsMemo.keys().next().value!);
   }
   return result;
 }
@@ -300,51 +468,46 @@ export function visibleThreadTitle(input:string):string {
   return isInjectedContext(text)?'未命名会话':text;
 }
 
-export async function listCodexSessionProjectPaths(): Promise<string[]> {
-  const threads = await listCodexIndexedThreads();
-  threads.push(...(await deepseekNativeSessions.list()).map(session=>session.thread));
-  threads.push(...(await zcodeNativeSessions.list()).map(session=>session.thread));
-  threads.push(...(await claudeDesktopSessions.list()).map(session=>session.thread));
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const thread of threads) {
-    const projectPath = thread.projectPath?.trim();
-    if (!projectPath) {
-      continue;
-    }
-    const key = path.resolve(projectPath).toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      result.push(path.resolve(projectPath));
-    }
-  }
-  return result;
-}
-
-type HistoryCache = {file:string;size:number;mtime:number;line:number;tail:string;limit:number;turns?:number;omittedThrough:number;events:GatewayEvent[];transcript:GatewayEvent[];fallback:GatewayEvent[];hasResponse:boolean;lifecycle?:GatewayEvent;usage?:{info:Record<string,unknown>;updatedAt:string}};
+type HistoryCache = {file:string;size:number;mtime:number;line:number;tail:string;tailStart?:number;limit:number;turns?:number;window?:{offset:number;line:number};omittedThrough:number;events:GatewayEvent[];transcript:GatewayEvent[];fallback:GatewayEvent[];hasResponse:boolean;lifecycle?:GatewayEvent;usage?:{info:Record<string,unknown>;updatedAt:string}};
 const historyCache=new Map<string,HistoryCache>();
 const historyReads=new Map<string,Promise<GatewayEvent[]>>();
-const completionCache=new Map<string,{size:number;mtime:number;completedAt:number|undefined}>();
+const completionCache=new Map<string,{size:number;mtime:number;ctime:number;ino:number;completedAt:number|undefined}>();
 export async function invalidateCodexHistory(threadId:string):Promise<void>{
   if(isMainThread)return historyWorkerCall('invalidateCodexHistory',[threadId]);
   await Promise.allSettled([...historyReads].filter(([key])=>key.startsWith(threadId+':')).map(([,read])=>read));
   for(const file of historyCache.keys())if(path.basename(file).includes(threadId))historyCache.delete(file);
   for(const file of completionCache.keys())if(path.basename(file).includes(threadId))completionCache.delete(file);
 }
+// Completion and token reads share the same durable archive projection.
+async function indexedArchiveCompletion(file:string):Promise<number|undefined>{
+  const resolved=await fs.realpath(file);
+  const archive=await readArchiveMetadata(resolved);
+  if(archive)return archive.completion===null?undefined:Date.parse(archive.completion)||0;
+  // Cache miss or transport fault only (archive_cache itself still scans
+  // when its DB is locked): reuse the archives projection op, whose null
+  // row is a damaged archive. Only the completion stamp crosses back.
+  const rows=await rustRead<({completion:string|null}|null)[]>('archives',{files:[file]}).catch(()=>undefined);
+  const projection=Array.isArray(rows)&&rows.length===1?rows[0]:undefined;
+  if(!projection||(projection.completion!==null&&typeof projection.completion!=='string'))throw Error('会话完成状态不可用');
+  return projection.completion===null?undefined:Date.parse(projection.completion)||0;
+}
 async function readCompletionFromFiles(files:string[]):Promise<number>{
   for(const file of files.slice(-2).reverse()){
     const stat=await fs.stat(file).catch(()=>null);
     if(!stat)continue;
     const cached=completionCache.get(file);
-    if(cached&&cached.size===stat.size&&cached.mtime===stat.mtimeMs){if(cached.completedAt!==undefined)return cached.completedAt;continue;}
+    if(cached&&cached.size===stat.size&&cached.mtime===stat.mtimeMs&&cached.ctime===stat.ctimeMs&&cached.ino===stat.ino){if(cached.completedAt!==undefined)return cached.completedAt;continue;}
     let completedAt:number|undefined;
     if(file.endsWith('.jsonl.zst')){
-      const text=(await compressedRolloutTail(file)).buffer.toString('utf8');
-      for(const line of text.split('\n').reverse()){
-        completedAt=completionFromLine(line);if(completedAt!==undefined)break;
-      }
-    }else completedAt=await readLatestCompletion(file,stat.size);
-    completionCache.set(file,{size:stat.size,mtime:stat.mtimeMs,completedAt});
+      completedAt=await indexedArchiveCompletion(file);
+    }else{
+      // String (incl. "") is a defined lifecycle result, null advances
+      // as undefined; anything else is a Rust fault: throw uncached.
+      const stamp=await rustRead<string|null>('completion',{file,size:stat.size}).catch(()=>undefined);
+      if(typeof stamp!=='string'&&stamp!==null)throw Error('会话完成状态不可用');
+      completedAt=stamp===null?undefined:Date.parse(stamp)||0;
+    }
+    completionCache.set(file,{size:stat.size,mtime:stat.mtimeMs,ctime:stat.ctimeMs,ino:stat.ino,completedAt});
     if(completionCache.size>4000)completionCache.delete(completionCache.keys().next().value!);
     if(completedAt!==undefined)return completedAt;
   }
@@ -361,11 +524,15 @@ export async function readCodexThreadCompletion(threadId:string):Promise<number>
     const latest=session?.events.slice().reverse().find(event=>event.type==='turn.started'||event.type==='turn.completed');
     return latest?.type==='turn.completed'&&latest.status==='completed'?Date.parse(latest.createdAt||'')||0:0;
   }
+  // Other harnesses publish their completion watermarks to the gateway.
+  // Their IDs do not identify a Codex rollout, even when they contain a UUID.
+  if(threadAgent(threadId)!=='codex')return 0;
   if(isMainThread)return metadataWorkerCall('readCodexThreadCompletion',[threadId]);
   const files=await findSessionFiles(process.env.CODEX_HOME||path.join(os.homedir(),'.codex'),threadId);
   return readCompletionFromFiles(files);
 }
 
+const threadCompletionFileIndexCache=new WeakMap<string[],{byUuid:Map<string,string[]>;basenames:string[]}>();
 export async function readCodexThreadCompletions(threadIds:readonly string[]):Promise<Record<string,number>> {
   const unique=[...new Set(threadIds)].filter(Boolean);
   const out:Record<string,number>={};
@@ -376,7 +543,8 @@ export async function readCodexThreadCompletions(threadIds:readonly string[]):Pr
   for(const id of unique){
     if(id.startsWith('zcode-'))zcodeIds.push(id);
     else if(id.startsWith('deepseek-'))deepseekIds.push(id);
-    else codexIds.push(id);
+    else if(threadAgent(id)==='codex')codexIds.push(id);
+    else out[id]=0;
   }
   if(isMainThread){
     const tasks:Promise<void>[]=[];
@@ -405,122 +573,183 @@ export async function readCodexThreadCompletions(threadIds:readonly string[]):Pr
     await Promise.all(tasks);
     return out;
   }
+  if(!codexIds.length)return out;
   const home=process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
   const allFiles=await listSessionFiles(path.join(home,'sessions'));
-  const byUuid=new Map<string,string[]>();
-  for(const file of allFiles){
-    const uuid=rolloutThreadId.exec(path.basename(file))?.[0]?.toLowerCase();
-    if(uuid){
-      let list=byUuid.get(uuid);
-      if(!list){list=[];byUuid.set(uuid,list);}
-      list.push(file);
+  // listSessionFiles returns the same array while its inventory is cached;
+  // reuse the index built from that exact array instead of rebuilding it
+  // (and rescanning basenames on every miss) per completions read.
+  let fileIndex=threadCompletionFileIndexCache.get(allFiles);
+  if(!fileIndex){
+    const byUuid=new Map<string,string[]>();
+    const basenames:string[]=[];
+    for(const file of allFiles){
+      const basename=path.basename(file);
+      basenames.push(basename);
+      const uuid=rolloutThreadId.exec(basename)?.[0]?.toLowerCase();
+      if(uuid){
+        let list=byUuid.get(uuid);
+        if(!list){list=[];byUuid.set(uuid,list);}
+        list.push(file);
+      }
     }
+    fileIndex={byUuid,basenames};
+    threadCompletionFileIndexCache.set(allFiles,fileIndex);
   }
+  const {byUuid,basenames}=fileIndex;
   const resolveMatches=async(id:string):Promise<string[]>=>{
-    const hit=byUuid.get(id.toLowerCase());
-    const matches=hit??allFiles.filter(file=>path.basename(file).includes(id));
+    let matches=byUuid.get(id.toLowerCase());
+    if(!matches){
+      matches=[];
+      for(let i=0;i<allFiles.length;i++)if(basenames[i].includes(id))matches.push(allFiles[i]);
+    }
     if(matches.length<=1)return matches;
     const dated=await Promise.all(matches.map(async file=>({file,mtime:(await fs.stat(file).catch(()=>null))?.mtimeMs??0})));
     return dated.sort((a,b)=>a.mtime-b.mtime).map(row=>row.file);
   };
-  for(let i=0;i<unique.length;i+=16){
-    const batch=unique.slice(i,i+16);
-    await Promise.all(batch.map(async id=>{
-      try{
-        const files=await resolveMatches(id);
-        out[id]=files.length?await readCompletionFromFiles(files):0;
-      }catch{out[id]=0;}
+  type CompletionStat={size:number;mtimeMs:number;ctimeMs:number;ino:number};
+  type PendingFile={file:string;stat:CompletionStat;ids:string[]};
+  type CompletionState={files:string[];index:number};
+  const states=new Map<string,CompletionState>();
+  for(let i=0;i<codexIds.length;i+=16){
+    const batch=codexIds.slice(i,i+16);
+    const resolved=await Promise.all(batch.map(async id=>{
+      try{return [id,await resolveMatches(id)] as const;}
+      catch{return [id,undefined] as const;}
     }));
+    for(const [id,files] of resolved){
+      if(!files?.length){out[id]=0;continue;}
+      // Preserve readCompletionFromFiles' newest-first scan of at most two files.
+      states.set(id,{files:files.slice(-2).reverse(),index:0});
+    }
+  }
+  const advance=(id:string,state:CompletionState)=>{
+    state.index++;
+    if(state.index>=state.files.length){out[id]=0;states.delete(id);}
+  };
+  while(states.size){
+    const stats=new Map<string,CompletionStat|null>();
+    const plain=new Map<string,PendingFile>();
+    const compressed=new Map<string,PendingFile>();
+    for(const [id,state] of states){
+      const file=state.files[state.index];
+      let stat=stats.get(file);
+      if(stat===undefined){
+        const found=await fs.stat(file).catch(()=>null);
+        stat=found?{size:found.size,mtimeMs:found.mtimeMs,ctimeMs:found.ctimeMs,ino:found.ino}:null;
+        stats.set(file,stat);
+      }
+      if(!stat){advance(id,state);continue;}
+      const cached=completionCache.get(file);
+      if(cached&&cached.size===stat.size&&cached.mtime===stat.mtimeMs&&cached.ctime===stat.ctimeMs&&cached.ino===stat.ino){
+        if(cached.completedAt!==undefined){out[id]=cached.completedAt;states.delete(id);}
+        else advance(id,state);
+        continue;
+      }
+      const groups=file.endsWith('.jsonl.zst')?compressed:plain;
+      let group=groups.get(file);
+      if(!group){group={file,stat,ids:[]};groups.set(file,group);}
+      group.ids.push(id);
+    }
+    const plainFiles=[...plain.values()];
+    for(let i=0;i<plainFiles.length;i+=64){
+      const chunk=plainFiles.slice(i,i+64);
+      // String (incl. "") is defined, null advances as undefined, false
+      // is the per-file `failed` branch below (uncached); a missing or
+      // malformed batch is a transport fault: throw before caching any.
+      const rust=await rustRead<(string|null|false)[]>('completion',{files:chunk.map(({file,stat})=>({file,size:stat.size}))}).catch(()=>undefined);
+      if(!Array.isArray(rust)||rust.length!==chunk.length||rust.some(raw=>typeof raw!=='string'&&raw!==null&&raw!==false))throw Error('会话完成状态不可用');
+      for(let j=0;j<chunk.length;j++){
+        const {file,stat,ids}=chunk[j],raw=rust[j];
+        let completedAt:number|undefined,failed=false;
+        if(typeof raw==='string')completedAt=Date.parse(raw)||0;
+        else if(raw===null)completedAt=undefined;
+        else failed=true;
+        if(failed){for(const id of ids){out[id]=0;states.delete(id);}continue;}
+        completionCache.set(file,{size:stat.size,mtime:stat.mtimeMs,ctime:stat.ctimeMs,ino:stat.ino,completedAt});
+        if(completionCache.size>4000)completionCache.delete(completionCache.keys().next().value!);
+        for(const id of ids){
+          if(completedAt!==undefined){out[id]=completedAt;states.delete(id);}
+          else{const state=states.get(id);if(state)advance(id,state);}
+        }
+      }
+    }
+    const compressedFiles=[...compressed.values()];
+    for(let i=0;i<compressedFiles.length;i+=16){
+      await Promise.all(compressedFiles.slice(i,i+16).map(async ({file,stat,ids})=>{
+        let completedAt:number|undefined;
+        try{completedAt=await indexedArchiveCompletion(file);}
+        catch{for(const id of ids){out[id]=0;states.delete(id);}return;}
+        completionCache.set(file,{size:stat.size,mtime:stat.mtimeMs,ctime:stat.ctimeMs,ino:stat.ino,completedAt});
+        if(completionCache.size>4000)completionCache.delete(completionCache.keys().next().value!);
+        for(const id of ids){
+          if(completedAt!==undefined){out[id]=completedAt;states.delete(id);}
+          else{const state=states.get(id);if(state)advance(id,state);}
+        }
+      }));
+    }
   }
   return out;
 }
-function completionFromLine(line:string):number|undefined{
-  if(!line.includes('event_msg')||!/"(?:task_started|task_complete|task_completed|turn_aborted)"/.test(line))return;
-  try{
-    const row=JSON.parse(line),type=row.payload?.type;
-    if(row.type==='event_msg'&&['task_started','task_complete','task_completed','turn_aborted'].includes(type))return type==='task_complete'||type==='task_completed'?Date.parse(row.timestamp)||0:0;
-  }catch{}
-}
-async function readLatestCompletion(file:string,size:number):Promise<number|undefined>{
-  const handle=await fs.open(file,'r');
-  const start=Math.max(0,size-2*1024*1024);
-  let end=size,sawNewline=false;
-  const tail:Buffer[]=[];
-  try{
-    while(end>start){
-      const position=Math.max(start,end-64*1024),buffer=Buffer.alloc(end-position);
-      const {bytesRead}=await handle.read(buffer,0,buffer.length,position);
-      let lineEnd=bytesRead;
-      while(lineEnd>0){
-        const newline=buffer.lastIndexOf(10,lineEnd-1);if(newline<0)break;
-        sawNewline=true;
-        const part=buffer.subarray(newline+1,lineEnd);
-        // Keep partial lines as bytes until complete, including split UTF-8.
-        const line=(tail.length?Buffer.concat([part,...tail]):part).toString('utf8');tail.length=0;
-        const completedAt=completionFromLine(line);if(completedAt!==undefined)return completedAt;
-        lineEnd=newline;
-      }
-      if(lineEnd)tail.unshift(buffer.subarray(0,lineEnd));
-      end=position;
-    }
-    // Match the existing window rule: discard its partial leading line, except
-    // at the start of the file or when the window contains no newline at all.
-    if(start===0||!sawNewline)return completionFromLine(Buffer.concat(tail).toString('utf8'));
-  }finally{await handle.close();}
-}
 // Search only recent text; a cold search must not parse entire multi-gigabyte rollouts.
 export async function readRecentSearchEvents(threadId:string,signal?:AbortSignal):Promise<GatewayEvent[]> {
-  if(threadId.startsWith('claude-desktop-'))return (await claudeDesktopSessions.read(threadId))?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[];
-  if(threadId.startsWith('zcode-'))return (await zcodeNativeSessions.read(threadId,{count:200}))?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[];
-  if(threadId.startsWith('antigravity-'))return Promise.resolve(agyDesktopSessions.read(threadId)).then(session=>session?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[]);
+  if(threadId.startsWith('claude-desktop-'))return (await claudeDesktopSessions.read(threadId,{recentSearch:true}))?.events||[];
+  if(threadId.startsWith('zcode-'))return zcodeNativeSessions.recentSearchEvents(threadId);
+  if(isMainThread&&threadId.startsWith('antigravity-'))return historyWorkerCall('readRecentSearchEvents',[threadId],'interactive',signal);
+  if(threadId.startsWith('antigravity-'))return agyDesktopSessions.recentSearchEvents(threadId);
   if(isMainThread&&!threadId.startsWith('deepseek-'))return historyWorkerCall('readRecentSearchEvents',[threadId],'interactive',signal);
-  if(threadId.startsWith('deepseek-'))return (await deepseekNativeSessions.read(threadId))?.events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200)||[];
+  if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.recentSearchEvents(threadId,signal);
   const files=await findSessionFiles(process.env.CODEX_HOME||path.join(os.homedir(),'.codex'),threadId);
   const events:GatewayEvent[]=[];
   for(const file of files.slice(-2)){
-    if(file.endsWith('.jsonl.zst')){
-      const tail=await compressedRolloutTail(file);
-      for(const line of tail.buffer.toString('utf8').split('\n')){
-        if(line.length>256*1024)continue;const event=eventFromCodexSessionLine(line,threadId);
-        if(event?.type==='user.message'||event?.type==='message.delta')events.push(event);
-      }
-      continue;
+    // Rust covers plain and .zst (validated frames) and returns slim parsed
+    // rows directly (unparseable lines skipped, the 256 KiB cap enforced on
+    // the original line in UTF-16 units); a malformed reply is a fault,
+    // never an empty result.
+    const candidates=await rustRead<unknown>('history',{kind:'recent_search',file}).catch(()=>undefined);
+    if(!Array.isArray(candidates))throw Error('历史读取失败');
+    for(const candidate of candidates){
+      if(!readRecord(candidate))throw Error('历史读取失败');
+      const event=eventFromCodexSessionLine('',threadId,candidate);
+      if(event?.type==='user.message'||event?.type==='message.delta')events.push(event);
     }
-    const handle=await fs.open(file,'r');
-    try{
-      const {size}=await handle.stat(),start=Math.max(0,size-2*1024*1024);
-      const buffer=Buffer.alloc(size-start);
-      const {bytesRead}=await handle.read(buffer,0,buffer.length,start);
-      const lines=buffer.subarray(0,bytesRead).toString('utf8').split('\n');
-      if(start)lines.shift();
-      for(const line of lines){
-        if(line.length>256*1024)continue;
-        const event=eventFromCodexSessionLine(line,threadId);
-        if(event?.type==='user.message'||event?.type==='message.delta')events.push(event);
-      }
-    }finally{await handle.close();}
   }
   return events;
+}
+// The durable family can also contain delegated Desktop threads whose
+// native source is "vscode". Resolve those alongside the native children,
+// without inferring a parent from the Desktop index.
+export async function readCodexUsageBatch(ids:string[],paths:(string|undefined)[]){
+  const unresolved=ids.filter((id,i)=>!paths[i]);
+  const indexed:Map<string,string>=unresolved.length?await desktopThreadRollouts([...new Set(unresolved)]):new Map();
+  const files=ids.map((id,i)=>paths[i]||indexed.get(id));
+  const rows=await readTokenSnapshots(files.filter((file):file is string=>!!file));
+  return files.map(file=>file?rows.get(file):undefined);
 }
 export async function readCodexThreadUsage(threadId:string){
   if(isMainThread)return metadataWorkerCall<import('./codexTokenUsage.js').TokenSnapshot|null>('readCodexThreadUsage',[threadId]);
   // The desktop index points at the current rollout. Routine quota polling must
   // not walk every active and archived conversation directory to find one file.
-  const indexed=desktopThreadRollout(threadId);
+  const indexed=await desktopThreadRollout(threadId);
   if(indexed){
-    const current=await Promise.resolve().then(()=>readTokenSnapshot(resolveRollout(indexed))).catch(()=>null);
+    const current=await readTokenSnapshot(indexed).catch(error=>{
+      if(error?.code==='ENOENT')return null;
+      throw error;
+    });
     if(current)return current;
   }
   const home=process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
   const files=[...await findSessionFiles(home,threadId),
     ...(await listSessionFiles(path.join(home,'archived_sessions'))).filter(file=>path.basename(file).includes(threadId))];
-  const snapshots=await Promise.all(files.map(file=>readTokenSnapshot(file).catch(()=>null)));
-  return snapshots.filter(value=>value!==null).sort((a,b)=>Date.parse(b.observedAt||b.updatedAt)-Date.parse(a.observedAt||a.updatedAt))[0]??null;
+  const remaining=indexed?files.filter(file=>canonicalRollout(file)!==canonicalRollout(indexed)):files;
+  const snapshots=await readTokenSnapshots(remaining);
+  return [...snapshots.values()].filter(value=>value!==null).sort((a,b)=>Date.parse(b.observedAt||b.updatedAt)-Date.parse(a.observedAt||a.updatedAt))[0]??null;
 }
 export function readCodexThreadEvents(threadId:string, count?:number,priority:'interactive'|'background'='interactive',signal?:AbortSignal):Promise<GatewayEvent[]> {
-  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.read(threadId).then(session=>count?session?.events.slice(-count)||[]:session?.events||[]);
+  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.read(threadId,count?{count}:undefined).then(session=>session?.events||[]);
   if(threadId.startsWith('zcode-'))return zcodeNativeSessions.read(threadId,count!==undefined?{count}:undefined).then(session=>count?session?.events.slice(-count)||[]:session?.events||[]);
-  if(threadId.startsWith('antigravity-'))return Promise.resolve(agyDesktopSessions.read(threadId,count)).then(session=>session?.events||[]);
+  if(isMainThread&&threadId.startsWith('antigravity-'))return historyWorkerCall('readCodexThreadEvents',[threadId,count],priority,signal);
+  if(threadId.startsWith('antigravity-'))return agyDesktopSessions.readAsync(threadId,count).then(session=>session?.events||[]);
   if(isMainThread&&!threadId.startsWith('deepseek-'))return historyWorkerCall('readCodexThreadEvents',[threadId,count],priority,signal);
   if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.read(threadId).then(session=>count?session?.events.slice(-count)||[]:session?.events||[]);
   const key=threadId+':'+(count??'default');
@@ -529,44 +758,176 @@ export function readCodexThreadEvents(threadId:string, count?:number,priority:'i
 }
 // Async questions live within the latest turn. Expand only when the retained
 // window omitted that turn's beginning, including after multiple steer messages.
+// pendingDesktopQuestions reacts only to turn boundaries, approval requests,
+// resolutions, and user messages carrying a questionReplyId, so returning
+// anything else would only make the worker serialize tool/message payloads
+// (including plain user texts and attachments) the callers discard.
+const questionEventsOnly=(events:GatewayEvent[]):GatewayEvent[]=>events.filter(event=>
+  event.type==='turn.started'||event.type==='turn.completed'||event.type==='approval.requested'||event.type==='approval.resolved'
+  ||(event.type==='user.message'&&Boolean(event.questionReplyId)));
+
+// Questions use call IDs, not history line numbers. The Rust approval probe
+// reads complete records backwards to the current turn without indexing the
+// prefix or parsing tool/image payloads; this converts its candidate lines.
+function questionEventsFromLines(lines:string[],threadId:string):GatewayEvent[]{
+  const events:GatewayEvent[]=[];
+  for(const line of lines){
+    let row;try{row=JSON.parse(line);}catch{continue;}
+    const event=eventFromCodexSessionLine(line,threadId,row);
+    if(!event||!questionEventsOnly([event]).length)continue;
+    events.push({...event,createdAt:row.timestamp});
+    if(event.type==='turn.started')break;
+  }
+  return events.reverse();
+}
+async function recentQuestionTurn(file:string,threadId:string):Promise<GatewayEvent[]|undefined>{
+  const lines=await recentQuestionLines(file);
+  // null (uncertain/over-window/over-bound) and undefined (fault) are both
+  // non-determined, never an empty result: the caller falls back to Rust
+  // history reads. Stat once so a moved file still surfaces as ENOENT.
+  if(lines===null||lines===undefined){await fs.stat(file);return;}
+  return questionEventsFromLines(lines,threadId);
+}
+// Concurrent polls for one thread share a single probe/fallback.
+const pendingQuestionPolls=new Map<string,Promise<GatewayEvent[]>>();
 export async function readCodexQuestionEvents(threadId:string):Promise<GatewayEvent[]> {
-  if(isMainThread&&!/^(deepseek|zcode)-/.test(threadId))return historyWorkerCall('readCodexQuestionEvents',[threadId],'background');
+  if(isMainThread&&!/^(deepseek|zcode)-/.test(threadId)){
+    const home=process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
+    const pollKey=home+'\0'+threadId;
+    const pending=pendingQuestionPolls.get(pollKey);if(pending)return pending;
+    const work=(async():Promise<GatewayEvent[]>=>{
+      try{
+        const lines=await recentQuestionLinesForThread(home,threadId);
+        if(lines)return questionEventsFromLines(lines,threadId);
+      }catch{/* non-determined: keep the original full worker read */}
+      return metadataWorkerCall('readCodexQuestionEvents',[threadId]);
+    })();
+    pendingQuestionPolls.set(pollKey,work);
+    return work.finally(()=>{if(pendingQuestionPolls.get(pollKey)===work)pendingQuestionPolls.delete(pollKey);});
+  }
   if(/^(deepseek|zcode)-/.test(threadId))return readCodexThreadEvents(threadId);
   const home=process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
   const files=await findSessionFiles(home,threadId);
-  const latestFile=files.at(-1);
-  if(!latestFile)return [];
-  if(latestFile.endsWith('.jsonl.zst'))return readCodexThreadEvents(threadId);
+  const latest=files.at(-1);
+  if(!latest)return [];
+  let latestFile=latest;
+  const compressedQuestionTurn=async(file:string):Promise<GatewayEvent[]>=>{
+    const recent=await recentQuestionTurn(file,threadId).catch(()=>undefined);
+    return recent??readCodexThreadEvents(threadId).then(questionEventsOnly);
+  };
+  if(latestFile.endsWith('.jsonl.zst'))return compressedQuestionTurn(latestFile);
+  const recent=await recentQuestionTurn(latestFile,threadId).catch(async error=>{
+    if(error.code!=='ENOENT')throw error;
+    const moved=(await findSessionFiles(home,threadId)).at(-1);
+    if(!moved)return [];
+    if(moved.endsWith('.jsonl.zst'))return compressedQuestionTurn(moved);
+    // If this probe is also non-determined, the history fallback below must
+    // read the moved file and judge its cursor, not the stale path.
+    latestFile=moved;
+    return recentQuestionTurn(moved,threadId);
+  });
+  if(recent)return recent;
+  const latestTurnStart=(events:GatewayEvent[]):number|undefined=>{
+    const start=events.slice().reverse().find(event=>event.type==='turn.started');
+    if(!start?.eventId)return undefined;
+    const prefix=`history:${threadId}:${path.basename(canonicalRollout(latestFile))}:`;
+    if(!start.eventId.startsWith(prefix))return undefined;
+    const line=Number(start.eventId.slice(prefix.length));
+    return Number.isSafeInteger(line)?line:undefined;
+  };
+  // An events read may already have built the append cursor for this file.
+  // Reuse it at its retained limit/turns when the latest turn still starts
+  // inside the retained window (line past omittedThrough, so nothing at or
+  // after the turn start was trimmed from any category). Escalating turns
+  // here would discard that cursor and rescan the rollout prefix, and the
+  // turns-trimmed replacement would then shrink later events reads.
+  const warm=historyCache.get(latestFile);
+  if(warm){
+    const events=await readHistoryFile(latestFile,threadId,warm.limit,warm.turns);
+    const startLine=latestTurnStart(events),cache=historyCache.get(latestFile);
+    if(startLine!==undefined&&cache&&startLine>cache.omittedThrough)return questionEventsOnly(events);
+  }
   for(let turns=1;turns<=1024;turns*=2){
     const events=await readHistoryFile(latestFile,threadId,Math.max(600,turns*4),turns+1);
-    const start=events.slice().reverse().find(event=>event.type==='turn.started');
-    if(start?.eventId){
-      const prefix=`history:${threadId}:${path.basename(canonicalRollout(latestFile))}:`;
-      const line=Number(start.eventId.slice(prefix.length)),cache=historyCache.get(latestFile);
-      if(start.eventId.startsWith(prefix)&&cache&&Number.isSafeInteger(line)&&line>cache.omittedThrough)return events;
-    }
+    const startLine=latestTurnStart(events),cache=historyCache.get(latestFile);
+    if(startLine!==undefined&&cache&&startLine>cache.omittedThrough)return questionEventsOnly(events);
     if(events.filter(event=>event.type==='user.message').length<turns+1)break;
   }
-  return readCodexThreadEvents(threadId);
+  return readCodexThreadEvents(threadId).then(questionEventsOnly);
 }
 export function selectConversationTurns(events:GatewayEvent[],turns:number):GatewayEvent[] {
   let remaining=turns;
   for(let i=events.length-1;i>=0;i--)if(events[i].type==='user.message'&&--remaining===0)return events.slice(i);
   return events;
 }
+type AgyPage={events:GatewayEvent[];model?:string;modelLabel?:string;effort?:string;indexed:boolean;runningTasks:number};
+// Serialized pages cannot pin the original transcript through sliced strings.
+// Keep the same 2 MiB per-worker budget when switching between conversations.
+const agyPreviews=new Map<string,{revision:string;data:Buffer;at:number}>();
+let agySummarySnapshot:{stamp:string;rows:AgyPageSummaries}|undefined;
+const agyPageModels=new Map<string,NonNullable<ReturnType<typeof agyDesktopModelHint>>>();
+const agyPreviewBudget=2*1024*1024;
+let agyPreviewBytes=0;
+export async function readAgyDesktopPage(threadId:string,turns?:number,count?:number,signal?:AbortSignal,snapshot?:ReturnType<typeof agyDesktopModelHint>):Promise<AgyPage|null>{
+  if(isMainThread)return historyWorkerCall('readAgyDesktopPage',[threadId,turns,count,undefined,agyDesktopModelHint(threadId)],'interactive',signal);
+  const revision=turns?await agyDesktopPageRevision(threadId):undefined;
+  const key=threadId+':'+turns;
+  const cached=agyPreviews.get(key);
+  if(cached){
+    agyPreviews.delete(key);
+    if(cached.revision===revision&&performance.now()-cached.at<30_000){
+      agyPreviews.set(key,cached);
+      return deserialize(cached.data) as AgyPage;
+    }
+    agyPreviewBytes-=cached.data.length;
+  }
+  // Older readers return one opaque page hash, never a shared DB stamp.
+  const [,stamp,trajectory]=/^([a-f0-9]{64}):([a-f0-9]{64})$/.exec(revision??'')??[];
+  // The trajectory stamp includes its path and SQLite change counter. A
+  // sibling's state change invalidates the page, but not the parent's model.
+  const modelSnapshot=(trajectory?agyPageModels.get(trajectory):undefined)??snapshot;
+  const pageSummaries=stamp?(agySummarySnapshot?.stamp===stamp?agySummarySnapshot.rows:new Map()):undefined;
+  const session=await agyDesktopSessions.readAsync(threadId,undefined,{turns:turns?turns+1:undefined,modelSnapshot,pageSummaries});
+  if(!session)return null;
+  const events=turns?confirmedToolChanges(selectConversationTurns(session.events,turns+1).filter(isVisibleMobileThreadEvent))
+    .map(event=>deferMobileActivityDetails(event) as GatewayEvent):count?session.events.slice(-count):session.events;
+  // Count before folding or slicing: a long turn may hide its active command.
+  const page={events,model:session.model,modelLabel:session.modelLabel,effort:session.effort,indexed:Boolean(session.revision),runningTasks:agyDesktopRunningTaskCount(session,'running')};
+  if(revision&&page.indexed&&session.thread.status!=='running'&&events.length&&events.length<=2000&&
+     revision===await agyDesktopPageRevision(threadId)){
+    if(stamp&&pageSummaries?.size)agySummarySnapshot={stamp,rows:pageSummaries};
+    if(trajectory&&session.modelSnapshot&&!agyPageModels.has(trajectory)){
+      if(agyPageModels.size>=8)agyPageModels.delete(agyPageModels.keys().next().value!);
+      agyPageModels.set(trajectory,session.modelSnapshot);
+    }
+    const data=serialize(page);
+    if(data.length<=agyPreviewBudget){
+      for(const [old,entry] of agyPreviews){
+        if(agyPreviews.size<8&&agyPreviewBytes+data.length<=agyPreviewBudget)break;
+        agyPreviews.delete(old);agyPreviewBytes-=entry.data.length;
+      }
+      agyPreviews.set(key,{revision,data,at:performance.now()});
+      agyPreviewBytes+=data.length;
+    }
+  }
+  return page;
+}
+
 export async function readCodexConversationPreview(threadId:string,turns:number,signal?:AbortSignal):Promise<GatewayEvent[]>{
+  if(threadId.startsWith('antigravity-'))return (await readAgyDesktopPage(threadId,turns,undefined,signal))?.events??[];
   // Resolve ZCode's gateway-to-native session alias on the main thread. The
   // native transcript itself is still read by the history worker.
-  if(isMainThread&&!threadId.startsWith('zcode-')&&!threadId.startsWith('claude-desktop-')&&!threadId.startsWith('antigravity-'))return historyWorkerCall('readCodexConversationPreview',[threadId,turns],'interactive',signal);
-  return confirmedToolChanges((await readCodexConversationEvents(threadId,turns)).filter(isVisibleMobileThreadEvent)).map(event=>deferMobileActivityDetails(event) as GatewayEvent);
+  if(isMainThread&&!threadId.startsWith('zcode-')&&!threadId.startsWith('claude-desktop-')&&!threadId.startsWith('deepseek-'))return historyWorkerCall('readCodexConversationPreview',[threadId,turns],'interactive',signal);
+  return confirmedToolChanges((await readCodexConversationEvents(threadId,turns,signal)).filter(isVisibleMobileThreadEvent)).map(event=>deferMobileActivityDetails(event) as GatewayEvent);
 }
 
 export function readCodexConversationEvents(threadId:string,turns:number,signal?:AbortSignal):Promise<GatewayEvent[]> {
-  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.read(threadId).then(session=>selectConversationTurns(session?.events||[],turns+1));
+  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.read(threadId,{turns:turns+1}).then(session=>session?.events||[]);
   if(threadId.startsWith('zcode-'))return zcodeNativeSessions.read(threadId,{turns:turns+1}).then(session=>selectConversationTurns(session?.events||[],turns+1));
-  if(threadId.startsWith('antigravity-'))return Promise.resolve(agyDesktopSessions.read(threadId)).then(session=>selectConversationTurns(session?.events||[],turns+1));
+  if(isMainThread&&threadId.startsWith('antigravity-'))return historyWorkerCall('readCodexConversationEvents',[threadId,turns],'interactive',signal);
+  if(threadId.startsWith('antigravity-'))return agyDesktopSessions.readAsync(threadId,undefined,{turns:turns+1}).then(session=>selectConversationTurns(session?.events||[],turns+1));
   if(isMainThread&&!threadId.startsWith('deepseek-'))return historyWorkerCall('readCodexConversationEvents',[threadId,turns],'interactive',signal);
-  if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.read(threadId,{turns:turns+1}).then(session=>selectConversationTurns(session?.events||[],turns+1));
+  if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.conversationEvents(threadId,turns,signal);
   const key=threadId+':turns:'+turns;
   const pending=historyReads.get(key);if(pending)return pending;
   const read=(async()=>{
@@ -591,7 +952,7 @@ export function readCodexConversationEvents(threadId:string,turns:number,signal?
   })().finally(()=>historyReads.delete(key));
   historyReads.set(key,read);return read;
 }
-async function readCodexThreadLineById(threadId:string,eventId:string):Promise<string|null> {
+async function resolveCodexHistoryTarget(threadId:string,eventId:string):Promise<{file:string;lineNumber:number}|null> {
   const prefix=`history:${threadId}:`;
   if(!eventId.startsWith(prefix))return null;
   const rest=eventId.slice(prefix.length),separator=rest.lastIndexOf(':');
@@ -600,24 +961,36 @@ async function readCodexThreadLineById(threadId:string,eventId:string):Promise<s
   if(!Number.isSafeInteger(lineNumber)||lineNumber<1)return null;
   const home=process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
   const file=(await findSessionFiles(home,threadId)).find(candidate=>path.basename(canonicalRollout(candidate))===filename);
-  if(!file)return null;
-  return (await readHistoryLines(file,[lineNumber])).get(lineNumber)??null;
+  return file?{file,lineNumber}:null;
+}
+async function readCodexThreadLineById(threadId:string,eventId:string,options?:{stripImages?:boolean}):Promise<string|null> {
+  const target=await resolveCodexHistoryTarget(threadId,eventId);
+  if(!target)return null;
+  return (await readHistoryLines(target.file,[target.lineNumber],options)).get(target.lineNumber)??null;
 }
 export async function readCodexThreadEventById(threadId:string,eventId:string,signal?:AbortSignal):Promise<GatewayEvent|null> {
-  if(threadId.startsWith('claude-desktop-'))return (await claudeDesktopSessions.read(threadId))?.events.find(event=>event.eventId===eventId&&event.type==='user.message')??null;
+  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.readEventById(threadId,eventId,'user.message');
   if(threadId.startsWith('zcode-'))return (await zcodeNativeSessions.read(threadId))?.events.find(event=>event.eventId===eventId&&event.type==='user.message')??null;
+  if(threadId.startsWith('deepseek-')){
+    const event=await deepseekNativeSessions.eventById(threadId,eventId,signal);
+    return event?.type==='user.message'?event:null;
+  }
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
   if(isMainThread)return historyWorkerCall('readCodexThreadEventById',[threadId,eventId],'interactive',signal);
-  const line=await readCodexThreadLineById(threadId,eventId);
+  const line=await readCodexThreadLineById(threadId,eventId,{stripImages:true});
   const event=line?eventFromCodexSessionLine(line,threadId):null;
   return event?.type==='user.message'?{...event,eventId}:null;
 }
 export async function readCodexOutputEventById(threadId:string,eventId:string,signal?:AbortSignal):Promise<GatewayEvent|null> {
-  if(threadId.startsWith('claude-desktop-'))return (await claudeDesktopSessions.read(threadId))?.events.find(event=>event.eventId===eventId&&event.type==='message.delta')??null;
+  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.readEventById(threadId,eventId,'message.delta');
   if(threadId.startsWith('zcode-'))return (await zcodeNativeSessions.read(threadId))?.events.find(event=>event.eventId===eventId&&event.type==='message.delta')??null;
+  if(threadId.startsWith('deepseek-')){
+    const event=await deepseekNativeSessions.eventById(threadId,eventId,signal);
+    return event?.type==='message.delta'?event:null;
+  }
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
   if(isMainThread)return historyWorkerCall('readCodexOutputEventById',[threadId,eventId],'interactive',signal);
-  const line=await readCodexThreadLineById(threadId,eventId);
+  const line=await readCodexThreadLineById(threadId,eventId,{stripImages:true});
   const event=line?eventFromCodexSessionLine(line,threadId):null;
   return event?.type==='message.delta'?{...event,eventId}:null;
 }
@@ -628,10 +1001,44 @@ export async function readCodexOutputSourceEventById(threadId:string,eventId:str
     const direct=events.find(event=>event.eventId===eventId);
     return (message&&direct?{...direct,text:message.text}:direct)??null;
   };
-  if(threadId.startsWith('claude-desktop-'))return resolveNative((await claudeDesktopSessions.read(threadId))?.events);
-  if(threadId.startsWith('zcode-'))return resolveNative((await zcodeNativeSessions.read(threadId))?.events);
-  if(threadId.startsWith('deepseek-'))return resolveNative((await deepseekNativeSessions.read(threadId))?.events);
-  if(threadId.startsWith('antigravity-'))return resolveNative(agyDesktopSessions.read(threadId)?.events);
+  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.readOutputSourceEventById(threadId,eventId);
+  if(threadId.startsWith('zcode-')){
+    const session=(await zcodeNativeSessions.list()).find(session=>session.thread.id===threadId);
+    if(!session)return null;
+    // A freshly loaded page already holds the full decoded transcript; keep
+    // serving it under the same TTL without touching the native reader.
+    const cached=zcodeNativeSessions.cachedFullEvents(session.sessionId);
+    if(cached)return resolveNative(cached);
+    if(!eventId.startsWith(`zcode-history:${session.sessionId}:`))return null;
+    const result=isMainThread
+      ?await historyWorkerCall<ZcodeEventsByIdsResult|(GatewayEvent|null)[]|undefined>('readZcodeEventsByIds',[threadId,session.sessionId,session.thread.status,[eventId],true],'interactive',signal)
+      :await zcodeNativeSessions.readEventsByIdsResult(threadId,session.sessionId,session.thread.status,[eventId]);
+    const events=Array.isArray(result)?result:result?.events??[];
+    const absent=!Array.isArray(result)&&(result?.absent?.includes(eventId)??false);
+    const event=events[0]??null;
+    // Converted ZCode history emits one complete text event per part id. A
+    // complete/snapshot delta is already the whole stored output message; a
+    // streaming fragment still needs the full read to join itemId continuations.
+    if(event&&(event.type!=='message.delta'||event.textComplete===true||event.textSnapshot===true))return resolveNative([event]);
+    if(event)return resolveNative((await zcodeNativeSessions.read(threadId))?.events);
+    // readEventsByIds already ran the full fallback for unresolved non-absent
+    // ids. Only an aliased thread can still need the main-instance mapping; a
+    // proven-absent id (no owning message/part row) stays a zero-replay null.
+    if(!absent&&zcodeNativeSessions.isAliasedThread(threadId))return resolveNative((await zcodeNativeSessions.read(threadId))?.events);
+    return null;
+  }
+  if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.outputSourceEventById(threadId,eventId,signal);
+  if(isMainThread&&threadId.startsWith('antigravity-'))return historyWorkerCall('readCodexOutputSourceEventById',[threadId,eventId],'interactive',signal);
+  if(threadId.startsWith('antigravity-')){
+    const events=await agyDesktopSessions.activityEventsByIds(threadId,[eventId]);
+    const event=events?.[0]??null;
+    // AGY selects only the owning turn and keeps the requested event; a
+    // converted text event is complete (one delta per assistant step itemId).
+    // Fall back to the full projection if a streaming fragment ever appears.
+    if(event&&(event.type!=='message.delta'||event.textComplete===true||event.textSnapshot===true))return resolveNative([event]);
+    if(!event)return null;
+    return resolveNative((await agyDesktopSessions.readAsync(threadId))?.events);
+  }
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
   if(isMainThread)return historyWorkerCall('readCodexOutputSourceEventById',[threadId,eventId],'interactive',signal);
   for(const cached of historyCache.values()){
@@ -639,7 +1046,7 @@ export async function readCodexOutputSourceEventById(threadId:string,eventId:str
     const event=[...cached.events,...cached.transcript,...cached.fallback].find(event=>event.eventId===eventId);
     if(event&&(event.type==='message.delta'||mobileDeferredActivityTypes.has(event.type)))return event;
   }
-  const line=await readCodexThreadLineById(threadId,eventId);if(!line)return null;
+  const line=await readCodexThreadLineById(threadId,eventId,{stripImages:true});if(!line)return null;
   let row:any;try{row=JSON.parse(line);}catch{return null;}
   const event=eventFromCodexSessionLine(line,threadId,row);
   if(event?.type==='message.delta')return {...event,eventId};
@@ -649,14 +1056,15 @@ export async function readCodexActivityEventById(threadId:string,eventId:string)
   return (await readCodexActivityEventsByIds(threadId,[eventId]))[0]??null;
 }
 export async function readCodexActivityEventsByIds(threadId:string,eventIds:string[],signal?:AbortSignal):Promise<(GatewayEvent|null)[]> {
-  if(threadId.startsWith('claude-desktop-')){const events=new Map((await claudeDesktopSessions.read(threadId))?.events.map(event=>[event.eventId,event]));return eventIds.map(id=>events.get(id)??null);}
-  if(threadId.startsWith('deepseek-')){const events=new Map((await deepseekNativeSessions.read(threadId))?.events.map(event=>[event.eventId,event]));return eventIds.map(id=>events.get(id)??null);}
+  if(threadId.startsWith('claude-desktop-'))return claudeDesktopSessions.readEventsByIds(threadId,eventIds);
+  if(threadId.startsWith('deepseek-'))return deepseekNativeSessions.eventsByIds(threadId,eventIds,signal);
+  if(isMainThread&&threadId.startsWith('antigravity-'))return historyWorkerCall('readCodexActivityEventsByIds',[threadId,eventIds],'interactive',signal);
   if(threadId.startsWith('antigravity-')){
-    const session=agyDesktopSessions.read(threadId);
-    if(session){const events=new Map(session.events.map(event=>[event.eventId,event]));return eventIds.map(id=>events.get(id)??null);}
+    const events=await agyDesktopSessions.activityEventsByIds(threadId,eventIds);
+    if(events)return events;
   }
   if(threadId.startsWith('zcode-')){
-    const session=zcodeNativeSessions.find(threadId);
+    const session=await zcodeNativeSessions.find(threadId);
     if(!session)return eventIds.map(()=>null);
     // Decode only the turns owning the requested parts. The old path decoded
     // the full transcript on the gateway thread, which cost ~1.2s the first
@@ -683,7 +1091,7 @@ export async function readCodexActivityEventsByIds(threadId:string,eventIds:stri
     const files=await findSessionFiles(process.env.CODEX_HOME||path.join(os.homedir(),'.codex'),threadId);
     for(const file of files){
       const lines=requests.get(path.basename(canonicalRollout(file)));if(!lines)continue;
-      const selected=await readHistoryLines(file,[...lines.keys()]);
+      const selected=await readHistoryLines(file,[...lines.keys()],{stripImages:true});
       for(const [lineNumber,line] of selected){
         let row:any;try{row=JSON.parse(line);}catch{continue;}
         const event=eventFromCodexSessionLine(line,threadId,row);if(!event||!mobileDeferredActivityTypes.has(event.type))continue;
@@ -693,75 +1101,187 @@ export async function readCodexActivityEventsByIds(threadId:string,eventIds:stri
   }
   return eventIds.map(id=>found.get(id)??null);
 }
-async function readHistoryLines(file:string,lines:number[]):Promise<Map<number,string>>{
-  const wanted=new Set(lines),first=Math.min(...lines),last=Math.max(...lines),result=new Map<number,string>();
+type RustHistoryLines=
+  |{error:'line_too_large'}
+  |{lines:Array<{line:number;text:string}>;checkpoints?:Array<{offset:number;line:number}>};
+type RustHistoryImage=
+  |{error:'line_too_large'}
+  |{found:false}
+  |{found:true;streamed:true}
+  |{found:true;image:{mime:string;data:string}|null};
+const MAX_HISTORY_LINE_BYTES=32*1024*1024;
+async function readHistoryLines(file:string,lines:number[],options?:{stripImages?:boolean;cacheImages?:boolean}):Promise<Map<number,string>>{
+  const wanted=new Set(lines),first=Math.min(...lines),result=new Map<number,string>();
   const stat=await fs.stat(file);if(!stat.size)return result;
   const compressed=file.endsWith('.jsonl.zst'),offsets=compressed?undefined:await HistoryOffsetIndex.open(file,stat);
   const start=offsets?.beforeLine(first)??{offset:0,line:0};
-  const stream=compressed?rolloutChunks(file,{signal:AbortSignal.timeout(15000)}):createReadStream(file,{start:start.offset,end:stat.size-1,highWaterMark:256*1024,signal:AbortSignal.timeout(15000)});
-  let current=start.line,position=start.offset,size=0,parts:Buffer[]=[];
-  const append=(part:Buffer)=>{size+=part.length;if(size>32*1024*1024)throw Error('历史消息过大');parts.push(part);};
-  try{
-    for await(const chunk of stream){
-      let begin=0,done=false;
-      for(let end=chunk.indexOf(10);end>=0;end=chunk.indexOf(10,begin)){
-        if(wanted.has(current+1)){append(chunk.subarray(begin,end));result.set(current+1,Buffer.concat(parts,size).toString('utf8'));}
-        current++;parts=[];size=0;begin=end+1;
-        if(current>=last){done=true;break;}
-      }
-      if(done)break;
-      if(wanted.has(current+1))append(chunk.subarray(begin));
-      position+=chunk.length;offsets?.record(position,current);
+  const rust=await rustRead<RustHistoryLines|null>('history',{
+    kind:'lines',file,lines:[...wanted],maxLineBytes:MAX_HISTORY_LINE_BYTES,
+    ...(start.offset?{fromOffset:start.offset,fromLine:start.line}:{}),
+    ...(options?.stripImages?{stripImages:true}:{}),
+    ...(options?.cacheImages?{cacheImages:true}:{}),
+  },chunk=>{
+    for(const item of chunk){
+      const row=item as {line:number;text:string};
+      if(!wanted.has(row.line)||typeof row.text!=='string')throw Error('历史行响应无效');
+      result.set(row.line,row.text);
     }
-    if(wanted.has(current+1)&&size)result.set(current+1,Buffer.concat(parts,size).toString('utf8'));
-  }finally{
-    if('destroy' in stream)stream.destroy();else await stream.return(undefined);
-    await offsets?.save();
+  });
+  if(rust){
+    if('error' in rust&&rust.error==='line_too_large')throw Error('历史消息过大');
+    if('lines' in rust&&Array.isArray(rust.lines)){
+      for(const item of rust.lines)result.set(item.line,item.text);
+      if(offsets&&Array.isArray(rust.checkpoints)){
+        for(const cp of rust.checkpoints)offsets.record(cp.offset,cp.line);
+        await offsets.save();
+      }
+      return result;
+    }
   }
-  return result;
+  // Rust null/undefined is a fault (over-limit total, damaged archive
+  // or transport), never an empty result.
+  throw Error('历史读取失败');
 }
 export {mobileDeferredActivityTypes,deferMobileActivityDetails,type DeferredActivityEvent} from './mobileActivityDetails.js';
 type EmbeddedHistoryImage={bytes:Buffer;mime:string};
-type HistoryImageSource={file?:{absolutePath:string;size:number};embedded?:EmbeddedHistoryImage};
+type HistoryImageSource={file?:{absolutePath:string;size:number;mime?:string};embedded?:EmbeddedHistoryImage};
 function embeddedImageBuffer(image:{bytes:Uint8Array;mime:string}|null):EmbeddedHistoryImage|null{
   return image?{mime:image.mime,bytes:Buffer.isBuffer(image.bytes)?image.bytes:Buffer.from(image.bytes.buffer,image.bytes.byteOffset,image.bytes.byteLength)}:null;
 }
-function embeddedImageFromRow(row:any,imageIndex:number):EmbeddedHistoryImage|null{
-  if(row?.type!=='response_item'||row.payload?.type!=='message'||row.payload?.role!=='user')return null;
-  const url=visibleEmbeddedImages(row.payload)[imageIndex]?.url;
-  if(!url)return null;
-  const match=/^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z\d+/=]+)$/.exec(url);
-  if(!match||match[2].length>28*1024*1024)return null;
-  const bytes=Buffer.from(match[2],'base64');
-  if(!bytes.length||bytes.length>20*1024*1024)return null;
-  return {bytes,mime:`image/${match[1]}`};
+async function readEmbeddedImageFromFile(file:string,lineNumber:number,imageIndex:number):Promise<EmbeddedHistoryImage|null> {
+  const stat=await fs.stat(file).catch(()=>null);
+  if(!stat?.size)return null;
+  const compressed=file.endsWith('.jsonl.zst'),offsets=compressed?undefined:await HistoryOffsetIndex.open(file,stat);
+  const start=offsets?.beforeLine(lineNumber)??{offset:0,line:0};
+  let streamedImage:{mime:string;data:string}|undefined;
+  let streamedCount=0;
+  const rust=await rustRead<RustHistoryImage|null>('history',{
+    kind:'image',file,line:lineNumber,imageIndex,maxLineBytes:MAX_HISTORY_LINE_BYTES,
+    ...(start.offset?{fromOffset:start.offset,fromLine:start.line}:{}),
+  },chunk=>{
+    for(const item of chunk){
+      streamedCount++;
+      const candidate=item as {mime?:unknown;data?:unknown}|null;
+      if(streamedCount===1&&typeof candidate?.mime==='string'&&typeof candidate?.data==='string'){
+        streamedImage={mime:candidate.mime,data:candidate.data};
+      }
+    }
+  });
+  if(rust){
+    if('error' in rust&&rust.error==='line_too_large')throw Error('历史消息过大');
+    if('found' in rust){
+      if(!rust.found)return null;
+      const payload='streamed' in rust
+        ?(streamedCount===1?streamedImage:undefined)
+        :rust.image;
+      if(payload===null)return null;
+      if(payload!==undefined){
+        if(payload.data.length>28*1024*1024)return null;
+        const bytes=Buffer.from(payload.data,'base64');
+        if(!bytes.length||bytes.length>20*1024*1024)return null;
+        return {mime:payload.mime,bytes};
+      }
+    }
+  }
+  throw Error('历史读取失败');
 }
 export async function readCodexThreadEmbeddedImage(threadId:string,eventId:string,imageIndex:number,signal?:AbortSignal):Promise<EmbeddedHistoryImage|null> {
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
   if(isMainThread)return embeddedImageBuffer(await historyWorkerCall<EmbeddedHistoryImage|null>('readCodexThreadEmbeddedImage',[threadId,eventId,imageIndex],'interactive',signal));
-  const line=await readCodexThreadLineById(threadId,eventId);
-  if(!line)return null;
-  try{return embeddedImageFromRow(JSON.parse(line),imageIndex);}catch{return null;}
+  const target=await resolveCodexHistoryTarget(threadId,eventId);
+  if(!target)return null;
+  return readEmbeddedImageFromFile(target.file,target.lineNumber,imageIndex);
 }
-export async function readCodexHistoryImageSource(threadId:string,eventId:string,index:number,projectPaths:string[],signal?:AbortSignal):Promise<HistoryImageSource|null>{
+async function readDeepseekHistoryImage(threadId:string,eventId:string,index:number,projectPaths:string[],signal?:AbortSignal,preferFile=false):Promise<HistoryImageSource|null>{
   if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+  const attachment=await deepseekNativeSessions.historyAttachment(threadId,eventId,index,signal);
+  if(!attachment)return null;
+  if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+  const root=await fs.realpath(path.resolve(deepseekAttachmentsRoot())).catch(()=>null);
+  if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+  const normalize=(value:string)=>process.platform==='win32'?value.toLowerCase():value;
+  const readHeader=async(file:string):Promise<Buffer|undefined>=>{
+    if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+    const handle=await fs.open(file,'r').catch(()=>null);
+    if(!handle)return undefined;
+    try{
+      const buffer=Buffer.alloc(16);
+      const {bytesRead}=await handle.read(buffer,0,buffer.length,0);
+      if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+      return buffer.subarray(0,bytesRead);
+    }catch{
+      if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+      return undefined;
+    }finally{
+      await handle.close().catch(()=>{});
+    }
+  };
+  const mimeFor=async(file:string,mediaType?:string,known?:Buffer):Promise<string|undefined>=>{
+    const header=known?known.subarray(0,16):await readHeader(file);
+    const format=header?uploadedImageFormat(header):undefined;
+    if(format)return `image/${format==='jpg'?'jpeg':format}`;
+    const ext=/\.(png|jpe?g|gif|webp|avif)$/i.exec(file)?.[1]?.toLowerCase();
+    const pathMime=ext==='png'?'image/png':ext==='gif'?'image/gif':ext==='webp'?'image/webp':ext==='jpg'||ext==='jpeg'?'image/jpeg':ext==='avif'?'image/avif':undefined;
+    if(pathMime)return pathMime;
+    const media=typeof mediaType==='string'?mediaType.trim().toLowerCase():'';
+    if(media==='image/jpg')return 'image/jpeg';
+    return /^image\/(?:png|jpeg|gif|webp|avif)$/.test(media)?media:undefined;
+  };
+  // Resolve both the DSH root and the candidate so a junction or symlink under
+  // attachments cannot escape the real attachment tree.
+  const resolved=root&&path.isAbsolute(attachment.path)?await fs.realpath(attachment.path).catch(()=>null):null;
+  if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+  if(root&&resolved&&normalize(resolved).startsWith(normalize(root)+path.sep)){
+    const stat=await fs.stat(resolved).catch(()=>null);
+    if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+    if(stat?.isFile()&&stat.size>0){
+      if(!preferFile&&stat.size<=20*1024*1024){
+        const bytes=await fs.readFile(resolved,{signal}).catch(error=>{
+          if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+          return null;
+        });
+        if(bytes?.length){
+          const mime=(await mimeFor(resolved,undefined,bytes))??'image/jpeg';
+          return {embedded:{bytes,mime}};
+        }
+      }else{
+        const mime=preferFile?await mimeFor(resolved,attachment.mediaType):undefined;
+        return {file:{absolutePath:resolved,size:stat.size,...(mime?{mime}: {})}};
+      }
+    }
+  }
+  const file=await resolveHistoryImage(attachment.projectedPath,projectPaths);
+  if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+  if(!file)return null;
+  if(!preferFile)return {file};
+  const mime=await mimeFor(file.absolutePath,attachment.mediaType);
+  if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+  return {file:{...file,...(mime?{mime}: {})}};
+}
+export async function readCodexHistoryImageSource(threadId:string,eventId:string,index:number,projectPaths:string[],signal?:AbortSignal,preferFile=false):Promise<HistoryImageSource|null>{
+  if(signal?.aborted)throw new DOMException('历史读取已取消','AbortError');
+  if(threadId.startsWith('deepseek-'))return readDeepseekHistoryImage(threadId,eventId,index,projectPaths,signal,preferFile);
   if(isMainThread){
     const source=await historyWorkerCall<HistoryImageSource|null>('readCodexHistoryImageSource',[threadId,eventId,index,projectPaths],'interactive',signal);
     return source?.embedded?{...source,embedded:embeddedImageBuffer(source.embedded)!}:source;
   }
-  const line=await readCodexThreadLineById(threadId,eventId);if(!line)return null;
+  const target=await resolveCodexHistoryTarget(threadId,eventId);if(!target)return null;
+  // Fetch metadata with base64 image payloads stripped while caching the row's
+  // image references in cmc-read so a follow-up embedded image read avoids a
+  // second scan or Zstd decompression.
+  const line=(await readHistoryLines(target.file,[target.lineNumber],{stripImages:true,cacheImages:true})).get(target.lineNumber);if(!line)return null;
   let row:any;try{row=JSON.parse(line);}catch{return null;}
   const event=eventFromCodexSessionLine(line,threadId,row);
   if(event?.type!=='user.message')return null;
   const attachment=event.attachments?.[index];if(!attachment)return null;
   const embeddedIndex=/^history-embedded-image:(\d+)\.(?:png|jpeg|webp|gif)$/.exec(attachment.path)?.[1];
   if(embeddedIndex!==undefined){
-    const embedded=embeddedImageFromRow(row,Number(embeddedIndex));return embedded?{embedded}:null;
+    const embedded=await readEmbeddedImageFromFile(target.file,target.lineNumber,Number(embeddedIndex));return embedded?{embedded}:null;
   }
   const file=await resolveHistoryImage(attachment.path,projectPaths);if(file)return {file};
   if(!isHistoryClipboardImage(attachment.path))return null;
   const imageIndex=event.attachments!.slice(0,index).filter(item=>/\.(png|jpe?g|webp|gif)$/i.test(item.path)).length;
-  const embedded=embeddedImageFromRow(row,imageIndex);return embedded?{embedded}:null;
+  const embedded=await readEmbeddedImageFromFile(target.file,target.lineNumber,imageIndex);return embedded?{embedded}:null;
 }
 async function readHistory(threadId:string,count?:number):Promise<GatewayEvent[]> {
   const home=process.env.CODEX_HOME||path.join(os.homedir(),'.codex');
@@ -786,17 +1306,28 @@ export function inferLegacyMessagePhases(events:GatewayEvent[]):GatewayEvent[] {
   let start=0;
   const finishTurn=(end:number)=>{
     const unphased:number[]=[];
-    let hasFinal=false;
+    let lastFinal=-1;
     for(let i=start;i<end;i++){
       const event=output[i];
       if(event.type!=='message.delta')continue;
-      if(event.phase==='final_answer'){hasFinal=true;continue;}
+      if(event.phase==='final_answer'){lastFinal=i;continue;}
       if(event.phase)continue;
       unphased.push(i);
     }
-    if(!unphased.length||!hasFinal&&unphased.length===1)return;
-    const limit=hasFinal?unphased.length:unphased.length-1;
-    for(let i=0;i<limit;i++)output[unphased[i]]={...output[unphased[i]],phase:'commentary'} as GatewayEvent;
+    if(!unphased.length)return;
+    if(lastFinal>=0){
+      // Unphased prose after the explicit final answer is real rollout text
+      // recorded without a phase, not a progress update to fold. Only the
+      // unphased messages before that final answer are commentary.
+      for(const index of unphased){
+        if(index>lastFinal)break;
+        output[index]={...output[index],phase:'commentary'} as GatewayEvent;
+        changed=true;
+      }
+      return;
+    }
+    if(unphased.length===1)return;
+    for(let i=0;i<unphased.length-1;i++)output[unphased[i]]={...output[unphased[i]],phase:'commentary'} as GatewayEvent;
     changed=true;
   };
   for(let i=0;i<events.length;i++){
@@ -853,29 +1384,95 @@ function ignoredHistoryLine(line:string):boolean{
   // types never produce timeline events; avoid decoding their large payloads.
   // Match only the canonical leading keys, falling back to JSON for other orderings.
   const header=line.slice(0,400);
-  return /^\s*\{\s*(?:"timestamp"\s*:\s*"[^"\\]*"\s*,\s*)?"type"\s*:\s*"(?:world_state|turn_context|token_usage_record|session_meta|model|item_completed|custom_tool_call|custom_tool_call_output)"\s*[,}]/.test(header)||
-    /^\s*\{\s*(?:"timestamp"\s*:\s*"[^"\\]*"\s*,\s*)?"type"\s*:\s*"event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(?:item_completed|thread_settings_applied|thread_goal_updated)"\s*[,}]/.test(header);
+  return /^\s*\{\s*(?:"timestamp"\s*:\s*"[^"\\]*"\s*,\s*)?(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"(?:world_state|turn_context|token_usage_record|session_meta|model|item_completed|custom_tool_call|custom_tool_call_output)"\s*[,}]/.test(header)||
+    /^\s*\{\s*(?:"timestamp"\s*:\s*"[^"\\]*"\s*,\s*)?(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(?:item_completed|thread_settings_applied|thread_goal_updated)"\s*[,}]/.test(header);
+}
+function contextCompactionCompletionLine(line:string):boolean {
+  const header=line.slice(0,400);
+  return /^\s*\{\s*(?:"timestamp"\s*:\s*"[^"\\]*"\s*,\s*)?(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"event_msg"\s*,\s*"payload"\s*:\s*\{/.test(header)&&
+    /"type"\s*:\s*"item_completed"/.test(header)&&/"type"\s*:\s*"contextCompaction"/.test(header);
+}
+function contextCompactionCompletionEvent(row:unknown,threadId:string):GatewayEvent|null {
+  const record=readRecord(row);
+  if(readString(record?.type)!=='event_msg')return null;
+  const payload=readRecord(record?.payload);
+  if(readString(payload?.type)!=='item_completed')return null;
+  const item=readRecord(payload?.item);
+  if(readString(item?.type)!=='contextCompaction')return null;
+  const itemId=readString(item?.id);
+  const raw=readString(item?.status)?.toLowerCase();
+  const status:'ok'|'error'|'cancelled'=raw?.includes('error')||raw?.includes('fail')?'error':raw?.includes('cancel')?'cancelled':'ok';
+  return {type:'context.compaction',threadId,title:'压缩上下文',status,...(itemId?{itemId}:{})};
+}
+function isHistoryCompactionSummary(event:GatewayEvent):boolean {
+  return event.type==='context.compaction'&&event.title==='上下文已自动压缩'&&
+    Boolean(event.eventId?.startsWith('history:'))&&(!event.itemId||event.itemId.startsWith('history:'));
+}
+function mergeHistoryCompactionEvent(summary:GatewayEvent,completion:GatewayEvent):GatewayEvent {
+  if(summary.type!=='context.compaction'||completion.type!=='context.compaction')return completion;
+  return {...summary,status:completion.status,
+    ...(completion.itemId?{itemId:completion.itemId}:{}),
+    ...(!summary.text&&completion.text?{text:completion.text}:{})};
+}
+// Only the incremental cache trims its window and tracks live usage.
+type HistoryLineSink=Pick<HistoryCache,'events'|'transcript'|'fallback'|'hasResponse'|'lifecycle'>;
+function processHistoryLine(sink:HistoryLineSink|HistoryCache,prefix:string,threadId:string,line:string,lineNumber:number):void{
+  if(contextCompactionCompletionLine(line)){
+    let row:any;try{row=JSON.parse(line);}catch{return;}
+    const completion=contextCompactionCompletionEvent(row,threadId);if(!completion)return;
+    const latest=latestCachedHistoryEvent(sink);
+    if(latest&&isHistoryCompactionSummary(latest.event))latest.target[latest.index]=mergeHistoryCompactionEvent(latest.event,completion);
+    return;
+  }
+  if(ignoredHistoryLine(line))return;
+  let row:any;try{row=JSON.parse(line);}catch{return;}
+  if('limit' in sink&&row.type==='event_msg'&&row.payload?.type==='token_count'&&row.payload.info)sink.usage={info:row.payload.info,updatedAt:row.timestamp};
+  const event=eventFromCodexSessionLine(line,threadId,row);if(!event)return;
+  const identified={...event,eventId:prefix+lineNumber,createdAt:row.timestamp,itemId:('itemId' in event?event.itemId:undefined)??row.payload?.id??'history:'+lineNumber};
+  const isMessage=event.type==='user.message'||event.type==='message.delta';
+  if(isMessage&&row.type==='response_item')sink.hasResponse=true;
+  if(event.type==='turn.started'||event.type==='turn.completed')sink.lifecycle=identified;
+  const target=isMessage?(row.type==='response_item'?sink.transcript:sink.fallback):sink.events;
+  target.push(identified);
+  if('limit' in sink){
+    const cache=sink;
+    if(target.length>cache.limit){const removed=target.shift();cache.omittedThrough=Math.max(cache.omittedThrough,Number(removed?.eventId?.split(':').at(-1))||0);}
+    if(cache.turns&&event.type==='user.message'&&(row.type==='response_item'||!cache.hasResponse)){
+      const first=selectConversationTurns(cache.hasResponse?cache.transcript:cache.fallback,cache.turns)[0];
+      const firstLine=Number(first?.eventId?.split(':').at(-1))||0;
+      const currentStart=cache.events.slice().reverse().find(item=>item.type==='turn.started');
+      const startLine=Number(currentStart?.eventId?.split(':').at(-1))||firstLine;
+      const keepFrom=Math.min(firstLine,startLine);
+      if(keepFrom>cache.omittedThrough){
+        const keep=(item:GatewayEvent)=>Number(item.eventId?.split(':').at(-1))>=keepFrom;
+        cache.events=cache.events.filter(keep);cache.transcript=cache.transcript.filter(keep);cache.fallback=cache.fallback.filter(keep);
+        cache.omittedThrough=keepFrom-1;
+      }
+    }
+  }
+}
+function latestCachedHistoryEvent(cached:Pick<HistoryCache,'events'|'transcript'|'fallback'>):{target:GatewayEvent[];index:number;event:GatewayEvent;line:number}|undefined {
+  let latest:{target:GatewayEvent[];index:number;event:GatewayEvent;line:number}|undefined;
+  for(const target of [cached.events,cached.transcript,cached.fallback]){
+    const index=target.length-1;if(index<0)continue;
+    const event=target[index],line=Number(event.eventId?.split(':').at(-1))||0;
+    if(!latest||line>latest.line)latest={target,index,event,line};
+  }
+  return latest;
 }
 async function readHistoryFile(file:string,threadId:string,limit:number,turns?:number):Promise<GatewayEvent[]> {
   if(file.endsWith('.jsonl.zst')){
     const checkpoint=historyTimeSlice();
-    const tail=await compressedRolloutTail(file),lines=tail.buffer.toString('utf8').split('\n');lines.pop();
-    const events:GatewayEvent[]=[],transcript:GatewayEvent[]=[],fallback:GatewayEvent[]=[];
-    let hasResponse=false,lifecycle:GatewayEvent|undefined;
-    for(let i=0;i<lines.length;i++){
+    const archived=await compressedRolloutEvents(file);
+    const sink:HistoryLineSink={events:[],transcript:[],fallback:[],hasResponse:false};
+    const prefix='history:'+threadId+':'+path.basename(canonicalRollout(file))+':';
+    for(const {line,text} of archived.rows){
       const pause=checkpoint();if(pause)await pause;
-      if(ignoredHistoryLine(lines[i]))continue;
-      let row:any;try{row=JSON.parse(lines[i]);}catch{continue;}
-      const event=eventFromCodexSessionLine(lines[i],threadId,row);if(!event)continue;
-      const identified={...event,eventId:'history:'+threadId+':'+path.basename(canonicalRollout(file))+':'+(tail.startLine+i+1),createdAt:row.timestamp,itemId:('itemId' in event?event.itemId:undefined)??row.payload?.id??'history:'+(tail.startLine+i+1)};
-      if(event.type==='turn.started'||event.type==='turn.completed')lifecycle=identified;
-      const message=['user.message','message.delta'].includes(event.type);
-      if(message&&row.type==='response_item')hasResponse=true;
-      (message?(row.type==='response_item'?transcript:fallback):events).push(identified);
+      processHistoryLine(sink,prefix,threadId,text,line);
     }
-    const result=[...events,...(hasResponse?transcript:fallback)].sort((a,b)=>Number(a.eventId?.split(':').at(-1))-Number(b.eventId?.split(':').at(-1))).slice(-limit);
-    if(lifecycle&&!result.includes(lifecycle))result.unshift(lifecycle);
-    historyCache.set(file,{file,size:(await fs.stat(file)).size,mtime:0,line:tail.totalLines,tail:'',limit,omittedThrough:tail.startLine,events:[],transcript:[],fallback:[],hasResponse,lifecycle});
+    const result=[...sink.events,...(sink.hasResponse?sink.transcript:sink.fallback)].sort((a,b)=>Number(a.eventId?.split(':').at(-1))-Number(b.eventId?.split(':').at(-1))).slice(-limit);
+    if(sink.lifecycle&&!result.includes(sink.lifecycle))result.unshift(sink.lifecycle);
+    historyCache.set(file,{file,size:(await fs.stat(file)).size,mtime:0,line:archived.totalLines,tail:'',limit,omittedThrough:archived.startLine,events:[],transcript:[],fallback:[],hasResponse:sink.hasResponse,lifecycle:sink.lifecycle});
     if(historyCache.size>24)historyCache.delete(historyCache.keys().next().value!);
     return inferLegacyMessagePhases(foldCompactionSummaries(result));
   }
@@ -885,33 +1482,43 @@ async function readHistoryFile(file:string,threadId:string,limit:number,turns?:n
   fileReads.set(file,pending);
   try{return await pending;}finally{fileReads.delete(file);}
 }
-async function readHistoryFileExclusive(file:string,threadId:string,limit:number,turns?:number):Promise<GatewayEvent[]> {
-  const checkpoint=historyTimeSlice();
-  const stat=await fs.stat(file).catch(()=>null);if(!stat)return [];
-  let cached=historyCache.get(file);
-  if(!cached||cached.file!==file||stat.size<cached.size||(stat.size===cached.size&&stat.mtimeMs!==cached.mtime)||cached.limit<limit||(turns??0)>(cached.turns??0)) {
-    cached={file,size:0,mtime:0,line:0,tail:'',limit:turns?Math.max(limit,32768):limit,turns,omittedThrough:0,events:[],transcript:[],fallback:[],hasResponse:false};historyCache.set(file,cached);
-    if(stat.size>8*1024*1024){
-      const handle=await fs.open(file,'r');
-      try{
-        let window=8*1024*1024,start=0,tailHasLifecycle=false;
-        while(true){
-          const offset=Math.max(0,stat.size-window),buffer=Buffer.alloc(stat.size-offset);
-          await handle.read(buffer,0,buffer.length,offset);
-          const boundary=offset?buffer.indexOf(10)+1:0;
-          start=offset+boundary;
-          let found=0,responseUsers=0,fallbackUsers=0,hasResponse=false,fallbackStart=start;
-          // Probe byte boundaries instead of decoding each expanding window.
-          // Only candidate messages need JSON; tool/image bodies stay as bytes.
-          let end=buffer.length;
-          if(end>boundary&&buffer[end-1]===10)end--;
-          while(end>=boundary){
-            const pause=checkpoint();if(pause)await pause;
-            const begin=Math.max(boundary,(end?buffer.lastIndexOf(10,end-1):-1)+1);
-            const header=buffer.subarray(begin,Math.min(end,begin+400)).toString('utf8');
-            const line=()=>buffer.subarray(begin,end).toString('utf8');
+type RustHistoryProbePage={size:number;firstLineStart:number;candidates:{o:number;k?:string;t?:string}[];nextBefore:number;exhausted:boolean};
+type RustHistoryPrefix={line:number;checkpoints:[number,number][];candidates:{line:number;text:string}[]};
+type RustHistoryForward={size:number;line:number;tailStart:number;candidates:unknown[]};
+const historyUnavailable=()=>Object.assign(Error('历史读取失败'),{statusCode:503});
+// Rust probes expanding tail windows and streams candidate lines newest
+// first. Standard lines arrive as compact flags (L lifecycle, A response
+// message) classified in Rust. All users and special or uncertain
+// shapes arrive as text and keep the original TS classification verbatim,
+// so window/start semantics are unchanged. The stat snapshot size is fixed
+// for every page and any fault or shrink is an explicit 503, never a rescan.
+async function rustHistoryWindow(file:string,threadId:string,limit:number,turns:number|undefined,statSize:number,end=statSize):Promise<{start:number;tailHasLifecycle:boolean}>{
+  let tailHasLifecycle=false,window=8*1024*1024,before=end;
+  let found=0,responseUsers=0,fallbackUsers=0,hasResponse=end<statSize,fallbackStart=0;
+  while(true){
+    const offset=Math.max(0,end-window);
+    let start=0,broke=false;
+    while(true){
+      let malformed=false,streamedCount=0,brokeOffset=0;
+      const page=await rustRead<RustHistoryProbePage|null>('history',{kind:'probe',file,from:offset,before,size:statSize,byTurn:!!turns},chunk=>{
+        if(!Array.isArray(chunk))return;
+        for(const item of chunk){
+          streamedCount++;
+          if(broke)continue;
+          const row=item as {o?:unknown;k?:unknown;t?:unknown}|null;
+          if(!row||typeof row.o!=='number'){malformed=true;continue;}
+          const offset=row.o;
+          try{
+            if(typeof row.k==='string'){
+              if(!turns||!['L','A'].includes(row.k)){malformed=true;continue;}
+              if(row.k==='L')tailHasLifecycle=true;
+              else hasResponse=true;
+              continue;
+            }
+            if(typeof row.t!=='string'){malformed=true;continue;}
+            const line=row.t,header=Buffer.from(line.slice(0,400)).subarray(0,400).toString('utf8');
             if(!tailHasLifecycle&&/"(?:task_started|task_complete|task_completed|turn_aborted)"/.test(header)){
-              const event=eventFromCodexSessionLine(line(),threadId);
+              const event=eventFromCodexSessionLine(line,threadId);
               tailHasLifecycle=event?.type==='turn.started'||event?.type==='turn.completed';
             }
             if(turns){
@@ -919,97 +1526,137 @@ async function readHistoryFileExclusive(file:string,threadId:string,limit:number
               // so hidden desktop page events do not count as visible turns.
               const response=/"type"\s*:\s*"response_item"/.test(header);
               if(response&&/"type"\s*:\s*"message"/.test(header))hasResponse=true;
-              if(response&&/"role"\s*:\s*"user"/.test(header)&&eventFromCodexSessionLine(line(),threadId)?.type==='user.message')responseUsers++;
-              else if(!response&&/"type"\s*:\s*"user_message"/.test(header)&&eventFromCodexSessionLine(line(),threadId)?.type==='user.message'){
-                fallbackUsers++;if(fallbackUsers===turns)fallbackStart=offset+begin;
+              if(response&&/"role"\s*:\s*"user"/.test(header)&&eventFromCodexSessionLine(line,threadId)?.type==='user.message')responseUsers++;
+              else if(!response&&/"type"\s*:\s*"user_message"/.test(header)&&eventFromCodexSessionLine(line,threadId)?.type==='user.message'){
+                fallbackUsers++;if(fallbackUsers===turns)fallbackStart=offset;
               }
-              if(responseUsers>=turns){start=offset+begin;break;}
-            }else if(eventFromCodexSessionLine(line(),threadId)&&++found>=limit)break;
-            if(begin===boundary)break;
-            end=begin-1;
-          }
-          if(turns&&!hasResponse&&fallbackUsers>=turns)start=fallbackStart;
-          if(!offset||(turns?(hasResponse?responseUsers:fallbackUsers)>=turns:found>=limit))break;
-          window*=2;
+              if(responseUsers>=turns){broke=true;brokeOffset=offset;}
+            }else if(eventFromCodexSessionLine(line,threadId)&&++found>=limit)broke=true;
+          }catch{malformed=true;}
         }
-        // Count bytes only in the skipped prefix to retain stable history IDs.
-        if(start){
-          const offsets=tailHasLifecycle?await HistoryOffsetIndex.open(file,stat):undefined;
-          const known=offsets?.before(start)??{offset:0,line:0};
-          cached.line=known.line;
-          let position=known.offset;
-          let head=Buffer.alloc(0),longLine=false;
-          if(position<start)for await(const chunk of createReadStream(file,{start:position,end:start-1,highWaterMark:1024*1024})){
-            if(tailHasLifecycle){
-              // The retained tail supersedes every older lifecycle event. The
-              // skipped prefix only needs a byte scan to keep stable line IDs.
-              const pause=checkpoint();if(pause)await pause;
-              for(let at=chunk.indexOf(10);at!==-1;at=chunk.indexOf(10,at+1))cached.line++;
-              position+=chunk.length;offsets?.record(position,cached.line);
-              continue;
-            }
-            let begin=0;
-            for(let p=chunk.indexOf(10);p!==-1;p=chunk.indexOf(10,p+1)){
-              const pause=checkpoint();if(pause)await pause;
-              cached.line++;
-              if(!longLine&&head.length+p-begin<16384){
-                const line=Buffer.concat([head,chunk.subarray(begin,p)]).toString('utf8');
-                if(/"(?:task_started|task_complete|task_completed|turn_aborted)"/.test(line)){
-                  const event=eventFromCodexSessionLine(line,threadId);
-                  if(event&&(event.type==='turn.started'||event.type==='turn.completed'))cached.lifecycle={...event,eventId:'history:'+threadId+':'+path.basename(file)+':'+cached.line,createdAt:JSON.parse(line).timestamp};
-                }
-              }
-              head=Buffer.alloc(0);longLine=false;begin=p+1;
-            }
-            if(head.length+chunk.length-begin<16384&&!longLine)head=Buffer.concat([head,chunk.subarray(begin)]);
-            else{head=Buffer.alloc(0);longLine=true;}
-          }
-          await offsets?.save();
-          cached.size=start;
-          cached.omittedThrough=cached.line;
+      }).catch(()=>undefined);
+      if(!page||typeof page!=='object'||page.size!==statSize||typeof page.firstLineStart!=='number'||typeof page.nextBefore!=='number'||typeof page.exhausted!=='boolean'||!Array.isArray(page.candidates)||malformed||(streamedCount===0&&page.candidates.length>0))throw historyUnavailable();
+      start=broke&&turns?brokeOffset:page.firstLineStart;
+      if(broke||page.exhausted)break;
+      if(page.nextBefore>=before)throw historyUnavailable();
+      before=page.nextBefore;
+    }
+    if(turns&&!hasResponse&&fallbackUsers>=turns)start=fallbackStart;
+    if(!offset||(turns?(hasResponse?responseUsers:fallbackUsers)>=turns:found>=limit))return{start,tailHasLifecycle};
+    // Resume at the first complete line, not the byte cut: a user message
+    // straddling the previous window still belongs to the next probe.
+    before=start;
+    window*=2;
+  }
+}
+// Prefix line numbers (and, when the tail window has no lifecycle, the last
+// lifecycle candidates) come from Rust, streamed per chunk: only the last
+// valid lifecycle is kept, never an aggregated candidate array. Lifecycle
+// event construction and last-wins selection stay exactly as before.
+async function rustHistoryPrefix(file:string,threadId:string,end:number,findLifecycle:boolean,offsets?:HistoryOffsetIndex):Promise<{line:number;lifecycle:GatewayEvent|undefined}>{
+  // A page starting with a steer can omit turn.started. Probe the previous
+  // indexed span before falling back to a scan from the physical file head.
+  const known=offsets?.before(findLifecycle?Math.max(0,end-8*1024*1024):end)??{offset:0,line:0};
+  let lifecycle:GatewayEvent|undefined,malformed=false,streamedCount=0;
+  const prefix=await rustRead<RustHistoryPrefix|null>('history',{kind:'prefix',file,end,from:known.offset,findLifecycle},chunk=>{
+    if(!findLifecycle||!Array.isArray(chunk))return;
+    for(const item of chunk){
+      streamedCount++;
+      try{
+        const candidate=item as {line?:unknown;text?:unknown}|null;
+        if(!candidate||typeof candidate.line!=='number'||typeof candidate.text!=='string'){malformed=true;continue;}
+        if(known.offset&&candidate.line===1)continue; // checkpoint may split a record
+        const event=eventFromCodexSessionLine(candidate.text,threadId);
+        if(event&&(event.type==='turn.started'||event.type==='turn.completed'))lifecycle={...event,eventId:'history:'+threadId+':'+path.basename(file)+':'+(known.line+candidate.line),createdAt:JSON.parse(candidate.text).timestamp};
+      }catch{malformed=true;}
+    }
+  }).catch(()=>undefined);
+  if(!prefix||typeof prefix!=='object'||typeof prefix.line!=='number'||!Array.isArray(prefix.candidates)||malformed||(findLifecycle&&streamedCount===0&&prefix.candidates.length>0))throw historyUnavailable();
+  if(findLifecycle&&known.offset&&!lifecycle)return rustHistoryPrefix(file,threadId,end,true);
+  const line=known.line+prefix.line;
+  if(!Array.isArray(prefix.checkpoints))throw historyUnavailable();
+  for(const [offset,count] of prefix.checkpoints)offsets?.record(offset,known.line+count);
+  offsets?.record(end,line);
+  await offsets?.save();
+  return{line,lifecycle};
+}
+async function readHistoryFileExclusive(file:string,threadId:string,limit:number,turns?:number):Promise<GatewayEvent[]> {
+  const stat=await fs.stat(file).catch(()=>null);if(!stat)return [];
+  let cached=historyCache.get(file);
+  let suffix:HistoryCache|undefined;
+  if(!cached||cached.file!==file||stat.size<cached.size||(stat.size===cached.size&&stat.mtimeMs!==cached.mtime)||cached.limit<limit||(turns??0)>(cached.turns??0)) {
+    // Grow only a complete, unchanged response window. Its first prompt
+    // starts at an exact byte/line boundary retained from the Rust probe.
+    const previous=cached?.window&&cached.turns&&turns&&turns>cached.turns&&
+      stat.size===cached.size&&stat.mtimeMs===cached.mtime&&cached.omittedThrough===cached.window.line&&
+      cached.transcript[0]?.type==='user.message'&&cached.transcript.filter(e=>e.type==='user.message').length===cached.turns
+      ?cached:undefined;
+    cached={file,size:0,mtime:0,line:0,tail:'',tailStart:0,limit:turns?Math.max(limit,32768):limit,turns,omittedThrough:0,events:[],transcript:[],fallback:[],hasResponse:false};historyCache.set(file,cached);
+    if(stat.size>8*1024*1024){
+      try{
+        const probed=await rustHistoryWindow(file,threadId,limit,previous?turns!-previous.turns!:turns,stat.size,previous?.window?.offset);
+        if(probed.start){
+          const offsets=await HistoryOffsetIndex.open(file,stat);
+          const prefix=await rustHistoryPrefix(file,threadId,probed.start,!probed.tailHasLifecycle,offsets);
+          cached.line=prefix.line;
+          if(prefix.lifecycle)cached.lifecycle=prefix.lifecycle;
+          cached.size=probed.start;cached.omittedThrough=cached.line;cached.tailStart=probed.start;
+          cached.window={offset:cached.size,line:cached.line};
+          suffix=previous;
         }
-      }finally{await handle.close();}
+      }catch(error){
+        // A fault or shrink must not leave the fresh entry behind: the
+        // next call re-probes instead of re-reading forward from 0.
+        if(historyCache.get(file)===cached)historyCache.delete(file);
+        throw error;
+      }
     }
     if(historyCache.size>24)historyCache.delete(historyCache.keys().next().value!);
   }
   if(stat.size>cached.size){
-    const stream=createReadStream(file,{start:cached.size,end:stat.size-1,encoding:'utf8',highWaterMark:1024*1024});
-    // Keep long unfinished lines in chunks, avoiding repeated scans/copies of
-    // the entire image/tool payload each time another stream chunk arrives.
-    let fragments=cached.tail?[cached.tail]:[];
-    for await(const chunk of stream){
-      const pause=checkpoint();if(pause)await pause;
-      const lines=(chunk as string).split('\n');
-      if(lines.length===1){fragments.push(lines[0]);continue;}
-      lines[0]=fragments.length?fragments.join('')+lines[0]:lines[0];
-      fragments=[lines.pop()||''];
-      for(const line of lines){cached.line++;
-        const pause=checkpoint();if(pause)await pause;
-        if(ignoredHistoryLine(line))continue;
-        let row:any;try{row=JSON.parse(line);}catch{continue;}
-        if(row.type==='event_msg'&&row.payload?.type==='token_count'&&row.payload.info)cached.usage={info:row.payload.info,updatedAt:row.timestamp};
-        const event=eventFromCodexSessionLine(line,threadId,row);if(!event)continue;
-        const identified={...event,eventId:'history:'+threadId+':'+path.basename(file)+':'+cached.line,createdAt:row.timestamp,itemId:('itemId' in event?event.itemId:undefined)??row.payload?.id??'history:'+cached.line};
-        if(row.type==='response_item'&&['user.message','message.delta'].includes(event.type))cached.hasResponse=true;
-        if(event.type==='turn.started'||event.type==='turn.completed')cached.lifecycle=identified;
-        const isMessage=['user.message','message.delta'].includes(event.type);
-        const target=isMessage?(row.type==='response_item'?cached.transcript:cached.fallback):cached.events;
-        target.push(identified);if(target.length>cached.limit){const removed=target.shift();cached.omittedThrough=Math.max(cached.omittedThrough,Number(removed?.eventId?.split(':').at(-1))||0);}
-        if(cached.turns&&event.type==='user.message'&&(row.type==='response_item'||!cached.hasResponse)){
-          const first=selectConversationTurns(cached.hasResponse?cached.transcript:cached.fallback,cached.turns)[0];
-          const firstLine=Number(first?.eventId?.split(':').at(-1))||0;
-          const currentStart=cached.events.slice().reverse().find(event=>event.type==='turn.started');
-          const startLine=Number(currentStart?.eventId?.split(':').at(-1))||firstLine;
-          const keepFrom=Math.min(firstLine,startLine);
-          if(keepFrom>cached.omittedThrough){
-            const keep=(event:GatewayEvent)=>Number(event.eventId?.split(':').at(-1))>=keepFrom;
-            cached.events=cached.events.filter(keep);cached.transcript=cached.transcript.filter(keep);cached.fallback=cached.fallback.filter(keep);
-            cached.omittedThrough=keepFrom-1;
-          }
+    const prefix='history:'+threadId+':'+path.basename(canonicalRollout(file))+':';
+    const end=suffix?.window?.offset??stat.size;
+    try{
+      const start=cached.tailStart??cached.size,startLine=cached.line;
+      let malformed=false,lastLine=startLine,incompleteLine=0,incompleteText='';
+      const reply=await rustRead<RustHistoryForward|null>('history',{kind:'forward',file,start,end,size:stat.size,baseLine:startLine},chunk=>{
+        if(!Array.isArray(chunk))return;
+        for(const item of chunk){
+          const candidate=item as {line?:unknown;text?:unknown;incomplete?:unknown}|null;
+          if(!candidate||typeof candidate.line!=='number'||typeof candidate.text!=='string'||candidate.line<=lastLine){malformed=true;continue;}
+          lastLine=candidate.line;
+          try{
+            if(candidate.incomplete===true){incompleteLine=candidate.line;incompleteText=candidate.text;}
+            else processHistoryLine(cached,prefix,threadId,candidate.text,candidate.line);
+          }catch{malformed=true;}
         }
-      }
+      }).catch(()=>undefined);
+      if(!reply||reply.size!==stat.size||!Number.isSafeInteger(reply.line)||reply.line<startLine||
+        !Number.isSafeInteger(reply.tailStart)||reply.tailStart<start||reply.tailStart>end||
+        !Array.isArray(reply.candidates)||reply.candidates.length||malformed||
+        (incompleteLine?incompleteLine!==reply.line+1||reply.tailStart===end:lastLine>reply.line))throw historyUnavailable();
+      cached.line=reply.line;
+      if(suffix){
+        for(const key of ['events','transcript','fallback'] as const){
+          const joined=cached[key].concat(suffix[key]);
+          if(joined.length>cached.limit){
+            const removed=joined[joined.length-cached.limit-1];
+            cached.omittedThrough=Math.max(cached.omittedThrough,Number(removed.eventId?.split(':').at(-1))||0);
+          }
+          cached[key]=joined.length>cached.limit?joined.slice(-cached.limit):joined;
+        }
+        cached.hasResponse=true;cached.line=suffix.line;cached.tail=suffix.tail;cached.tailStart=suffix.tailStart??suffix.size;
+        cached.lifecycle=suffix.lifecycle??cached.lifecycle;
+        cached.usage=suffix.usage??cached.usage;
+      }else{cached.tail=incompleteText;cached.tailStart=reply.tailStart;}
+      const current=await fs.stat(file).catch(()=>null);
+      if(!current||current.size<stat.size)throw historyUnavailable();
+    }catch(error){
+      // Partial appends must not stay cached: re-reading the same range
+      // next time would duplicate events and line numbers.
+      if(historyCache.get(file)===cached)historyCache.delete(file);
+      throw error;
     }
-    cached.tail=fragments.join('');
     cached.size=stat.size;cached.mtime=stat.mtimeMs;
   }
   const result=[...cached.events,...(cached.hasResponse?cached.transcript:cached.fallback)].sort((a,b)=>Number(a.eventId?.split(':').pop())-Number(b.eventId?.split(':').pop()));
@@ -1040,12 +1687,12 @@ async function listCodexIndexedThreads(knownThreads:any[]=[],archived:ReadonlySe
     const cached = indexedThreadsCache.get(codexHome);
     if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs) entries = cached.entries;
     else {
-      entries = latestIndexEntries(await fs.readFile(indexPath, "utf8"))
-        .sort((a, b) => normalizeIso(b.updated_at).localeCompare(normalizeIso(a.updated_at)));
+      entries = await readRustIndexEntries(indexPath, undefined, MAX_INDEXED_THREADS);
       indexedThreadsCache.set(codexHome, { size: stat.size, mtime: stat.mtimeMs, entries });
     }
-  } catch {
-    return [];
+  } catch(error:any) {
+    if(error?.code==='ENOENT')return [];
+    throw error;
   }
 
   const page = entries.slice(0, MAX_INDEXED_THREADS).filter(entry=>!entry.id||!archived.has(entry.id));
@@ -1055,7 +1702,7 @@ async function listCodexIndexedThreads(knownThreads:any[]=[],archived:ReadonlySe
   const metaById=new Map<string,CodexSessionMeta>(knownThreads.filter(row=>ids.has(row.id)).map(row=>[row.id,{
     ...row,timestamp:new Date(Number(row.created_at_ms||row.updated_at_ms||0)).toISOString(),
   }]));
-  for(const [id,meta] of await readSessionMetadata(codexHome,new Set([...ids].filter(id=>!metaById.has(id)))))metaById.set(id,meta);
+  for(const [id,meta] of await readMissingSessionMetadata(codexHome,new Set([...ids].filter(id=>!metaById.has(id)))))metaById.set(id,meta);
 
   return page
     .filter((entry): entry is CodexSessionIndexEntry & { id: string } => Boolean(entry.id))
@@ -1074,69 +1721,75 @@ async function listCodexIndexedThreads(knownThreads:any[]=[],archived:ReadonlySe
     });
 }
 
-export function latestIndexEntries(content: string): CodexSessionIndexEntry[] {
-  const byId = new Map<string, CodexSessionIndexEntry>();
-  for (const line of content.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
+type RankedIndexEntry=CodexSessionIndexEntry&{id:string;seq:number;firstSeq:number};
+// A standard index arrives in final order. For mixed dates, retain one
+// winner per id and use source order to resolve ties across chunk boundaries.
+export async function readRustIndexEntries(indexPath:string,ids?:string[],limit?:number):Promise<CodexSessionIndexEntry[]>{
+  const sorted:CodexSessionIndexEntry[]=[];
+  const winners=new Map<string,{entry:CodexSessionIndexEntry;updatedAt:string;seq:number;firstSeq:number}>();
+  let count=0;
+  const reply=await rustRead<{count:number}>('thread_index',{index:indexPath,ids,limit},chunk=>{
+    for(const row of chunk as (CodexSessionIndexEntry|RankedIndexEntry)[]){
+      count++;
+      if(!('seq' in row)){sorted.push(row);continue;}
+      const {seq,firstSeq,...entry}=row;
+      const key=entry.id.trim(),previous=winners.get(key),updatedAt=normalizeIso(entry.updated_at);
+      const order=previous?compareNormalizedIso(updatedAt,previous.updatedAt):1;
+      if(!previous||order>0||(order===0&&seq>previous.seq))winners.set(key,{entry,updatedAt,seq,firstSeq});
     }
-    try {
-      const entry = JSON.parse(trimmed) as CodexSessionIndexEntry;
-      const id = entry.id?.trim();
-      if (!id) {
-        continue;
-      }
-      const existing = byId.get(id);
-      if (!existing || normalizeIso(entry.updated_at).localeCompare(normalizeIso(existing.updated_at)) >= 0) {
-        byId.set(id, entry);
-      }
-    } catch {
-      // Ignore malformed rows left by partial writes.
-    }
-  }
-  return [...byId.values()];
+  });
+  if(reply?.count!==count)throw Error('Codex 会话索引暂不可用');
+  if(!winners.size)return sorted;
+  return [...winners.values()].sort((a,b)=>compareNormalizedIso(b.updatedAt,a.updatedAt)||a.firstSeq-b.firstSeq)
+    .slice(0,limit).map(winner=>winner.entry);
 }
 
-async function readSessionMetadata(codexHome: string, ids: Set<string>): Promise<Map<string, CodexSessionMeta>> {
+// Preserve inventory order across batches. Rust returns the first readable header for each id.
+async function readMissingSessionMetadata(codexHome: string, ids: Set<string>): Promise<Map<string, CodexSessionMeta>> {
   const result = new Map<string, CodexSessionMeta>();
-  if (ids.size === 0) {
-    return result;
-  }
-  // Rollout names embed the thread UUID, and most ids are UUIDs. Ids that do
-  // not look like one can still name a rollout file verbatim (older and
-  // fixture sessions), so they keep the substring lookup instead of being
-  // silently dropped from the index.
+  if (!ids.size) return result;
+  const files = await listSessionFiles(path.join(codexHome, "sessions"));
   const uuidIds = new Set([...ids].filter(id => rolloutThreadId.test(id)));
   const otherIds = [...ids].filter(id => !rolloutThreadId.test(id));
-  const files = await listSessionFiles(path.join(codexHome, "sessions"));
+  const matched: { id: string; file: string }[] = [];
   for (const file of files) {
-    if (result.size >= ids.size) {
-      break;
-    }
     const name = path.basename(file);
     const uuid = rolloutThreadId.exec(name)?.[0];
     const id = uuid && uuidIds.has(uuid) ? uuid : otherIds.find(candidate => name.includes(candidate));
-    if (!id || result.has(id)) {
-      continue;
-    }
-    const meta = await readSessionMetaLine(file);
-    if (meta) {
-      result.set(id, meta);
-    }
+    if (id) matched.push({ id, file });
+  }
+  for (let offset=0;offset<matched.length;offset+=128) {
+    const items=matched.slice(offset,offset+128).filter(({id})=>!result.has(id));
+    if(!items.length)continue;
+    const rows=await rustRead<Record<string,CodexSessionMeta>>('thread_index',{items});
+    if(!rows)throw Error('Codex 会话元数据暂不可用');
+    for(const [id,meta] of Object.entries(rows))result.set(id,meta);
   }
   return result;
 }
+
 const rolloutThreadId=/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 async function findSessionFiles(codexHome: string, threadId: string): Promise<string[]> {
   const files = await listSessionFiles(path.join(codexHome, "sessions"));
   const matches = files.filter((file) => path.basename(file).includes(threadId));
-  if (!matches.length) return [];
-  // A resumed desktop thread can have several rollout files with the same
-  // thread id. Directory traversal starts at the oldest one.
-  const dated = await Promise.all(matches.map(async file => ({file, mtime:(await fs.stat(file).catch(()=>null))?.mtimeMs ?? 0})));
-  return dated.sort((a,b)=>a.mtime-b.mtime).map(row=>row.file);
+  // Archiving moves the rollout while the active directory inventory is
+  // still warm. Follow the native index after expiry, and the same filename
+  // in archived_sessions while the index catches up with the move.
+  if(!matches.length&&rolloutThreadId.test(threadId)){
+    const indexed=await desktopThreadRollout(threadId);
+    if(indexed&&path.basename(indexed).includes(threadId))matches.push(indexed);
+  }
+  const dated=await Promise.all(matches.map(async file=>{
+    try{return {file,mtime:(await fs.stat(file)).mtimeMs};}
+    catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    for(const candidate of [file,path.join(codexHome,'archived_sessions',path.basename(file))]){
+      try{
+        return await resolveRollout(candidate);
+      }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    }
+  }));
+  return dated.filter(row=>row!==undefined).sort((a,b)=>a.mtime-b.mtime).map(row=>row.file);
 }
 
 const fileInventories = new Map<string, { expires: number; result: Promise<string[]> }>();
@@ -1144,68 +1797,48 @@ const fileInventories = new Map<string, { expires: number; result: Promise<strin
 async function listSessionFiles(root: string): Promise<string[]> {
   const cached = fileInventories.get(root);
   if (cached && cached.expires > Date.now()) return cached.result;
-  const result = scanSessionFiles(root);
+  const result = scanSessionFiles(root, !cached);
+  result.catch(()=>{if(fileInventories.get(root)?.result===result)fileInventories.delete(root);});
   fileInventories.set(root, { expires: Date.now() + 5000, result });
   return result;
 }
 
-async function scanSessionFiles(root: string): Promise<string[]> {
-  const files: string[] = [];
-  async function walk(dir: string): Promise<void> {
-    let entries: import("node:fs").Dirent[];
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walk(fullPath);
-      } else if (entry.isFile() && /\.jsonl(?:\.zst)?$/.test(entry.name)) {
-        files.push(fullPath);
-      }
-    }
-  }
-  await walk(root);
+async function scanSessionFiles(root: string, refresh: boolean): Promise<string[]> {
+  const inventory = await rustRead<string[]>('session_files', {root,refresh});
+  if (!inventory) throw Object.assign(new Error('会话文件列表暂不可用'), {statusCode:503});
+  return uniqueRollouts(inventory);
+}
+
+function uniqueRollouts(files: Iterable<string>): string[] {
   const unique=new Map<string,string>();
-  for(const file of files){const key=canonicalRollout(file);if(!unique.has(key)||!file.endsWith('.zst'))unique.set(key,file);}
+  for (const file of files) {
+    const key=canonicalRollout(file);
+    if(!unique.has(key)||!file.endsWith('.zst'))unique.set(key,file);
+  }
   return [...unique.values()];
 }
 
-async function readSessionMetaLine(file: string): Promise<CodexSessionMeta | null> {
-  try {
-    if(file.endsWith('.jsonl.zst')){
-      let first='';for await(const chunk of rolloutChunks(file,{signal:AbortSignal.timeout(5000)})){
-        first+=chunk.toString('utf8');if(first.includes('\n')||first.length>=512*1024)break;
-      }
-      const row=JSON.parse(first.split('\n',1)[0]);return row.type==='session_meta'?row.payload:null;
-    }
-    const handle = await fs.open(file, "r");
-    try {
-      const buffer = Buffer.alloc(512 * 1024);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      const firstLine = buffer.subarray(0, bytesRead).toString("utf8").split(/\r?\n/, 1)[0];
-      const parsed = JSON.parse(firstLine) as { type?: string; payload?: CodexSessionMeta };
-      if (parsed.type === "session_meta" && parsed.payload) {
-        return parsed.payload;
-      }
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
+const EPOCH_ISO = new Date(0).toISOString();
 
 function normalizeIso(value?: string): string {
   const timestamp = Date.parse(value || "");
-  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : new Date(0).toISOString();
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : EPOCH_ISO;
+}
+
+function compareNormalizedIso(a: string, b: string): number {
+  // Ordinary normalised years are fixed-width (YYYY-...), so code-unit order
+  // matches chronological order. Extended years (+010000-..., -000001-...)
+  // are not fixed-width against them, so keep localeCompare for those.
+  if (a.charCodeAt(4) === 45 && b.charCodeAt(4) === 45) return a < b ? -1 : a > b ? 1 : 0;
+  return a.localeCompare(b);
 }
 
 function latestIso(left: string, right?: string): string {
-  return normalizeIso(left).localeCompare(normalizeIso(right)) >= 0 ? normalizeIso(left) : normalizeIso(right);
+  const leftIso = normalizeIso(left);
+  // No right still compares against the epoch, preserving the pre-epoch
+  // (negative timestamp) behaviour instead of always keeping left.
+  const rightIso = right === undefined ? EPOCH_ISO : normalizeIso(right);
+  return compareNormalizedIso(leftIso, rightIso) >= 0 ? leftIso : rightIso;
 }
 
 function meaningfulStoredTitle(title: string): boolean {
@@ -1279,6 +1912,8 @@ function eventFromCodexSessionLine(line: string, threadId: string, parsedRow?:un
     const name=readString(payload.name)||'执行工具';
     if(name.split(/[.:/]/).at(-1)==='request_user_input_async')return desktopAsyncQuestionEvent(threadId,payload)??null;
     const raw=readString(payload.arguments)||readString(payload.input)||'';
+    const collab=collabHistoryCallPresentation(readString(payload.name),readString(payload.namespace),raw);
+    if(collab)return {type:'tool.started',threadId,itemId:readString(payload.call_id),toolName:collab.action,toolKind:'collabAgentToolCall',subagent:true,title:collab.title,detail:collab.detail};
     const activity=historyToolPresentation(name,raw);
     return {type:'tool.started',threadId,itemId:readString(payload.call_id),toolName:name,...activity};
   }
@@ -1286,6 +1921,8 @@ function eventFromCodexSessionLine(line: string, threadId: string, parsedRow?:un
     const notification=subagentNotificationEvent(payload.output,threadId);if(notification)return notification;
     const delegated=delegatedMessage(payload.output);
     if(delegated)return {type:'user.message',threadId,...delegated,userVisible:true};
+    const collabOutput=collabHistoryOutputPresentation(readString(payload.output)||'');
+    if(collabOutput)return {type:'tool.completed',threadId,itemId:readString(payload.call_id),toolName:collabOutput.action,toolKind:'collabAgentToolCall',subagent:true,title:collabOutput.title,status:'ok',detail:collabOutput.detail};
     return {type:'tool.completed',threadId,itemId:readString(payload.call_id),status:'ok',detail:(readString(payload.output)||'').slice(-12000)};
   }
   if(readString(payload.type)==='reasoning') {
@@ -1335,6 +1972,115 @@ function eventFromCodexSessionLine(line: string, threadId: string, parsedRow?:un
   return null;
 }
 
+/** Native Codex collaboration actions, unified across surfaces: app-server
+ * `collabAgentToolCall` items carry camelCase `tool` values (spawnAgent,
+ * sendInput, wait, closeAgent, resumeAgent, sendMessage, followupTask,
+ * interruptAgent, listAgents); rollout history carries snake_case function
+ * names under the `collaboration` namespace (spawn_agent, send_message,
+ * wait_agent, list_agents, and older send_input/close_agent/resume_agent). */
+const COLLAB_ACTIONS: Record<string, string> = {
+  spawnAgent: 'spawn_agent', spawn_agent: 'spawn_agent',
+  sendInput: 'send_input', send_input: 'send_input',
+  sendMessage: 'send_message', send_message: 'send_message',
+  wait: 'wait_agent', waitAgent: 'wait_agent', wait_agent: 'wait_agent',
+  closeAgent: 'close_agent', close_agent: 'close_agent',
+  resumeAgent: 'resume_agent', resume_agent: 'resume_agent',
+  followupTask: 'followup_task', followup_task: 'followup_task',
+  interruptAgent: 'interrupt_agent', interrupt_agent: 'interrupt_agent',
+  listAgents: 'list_agents', list_agents: 'list_agents',
+};
+const COLLAB_TITLES: Record<string, string> = {
+  spawn_agent: '启动子代理',
+  send_input: '发送给子代理',
+  send_message: '发送子代理消息',
+  wait_agent: '等待子代理',
+  close_agent: '关闭子代理',
+  resume_agent: '恢复子代理',
+  followup_task: '跟进子代理任务',
+  interrupt_agent: '中断子代理',
+  list_agents: '列出子代理',
+};
+export function collabActionName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const tail = raw.split(/[.:/]/).at(-1) ?? '';
+  return COLLAB_ACTIONS[raw] ?? COLLAB_ACTIONS[tail];
+}
+function truncatedCollabValue(value: unknown): unknown {
+  if (typeof value === 'string') return value.slice(0, 4000);
+  if (Array.isArray(value)) return value.map(truncatedCollabValue);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, truncatedCollabValue(v)]));
+  return value;
+}
+function collabDetailString(value: unknown): string {
+  return JSON.stringify(value)?.slice(0, 12000) ?? '';
+}
+/**
+ * Presentation for a live app-server collaboration item. Only fields the
+ * item actually carries are copied into detail (sender/receiver thread ids,
+ * prompt, model, reasoning effort, per-agent states); nothing is synthesized.
+ */
+export function collabItemPresentation(item: Record<string, unknown>): { action: string; title: string; detail: string } | undefined {
+  const detail: Record<string, unknown> = {};
+  const put = (key: string, value: unknown) => { if (value !== undefined && value !== null) detail[key] = truncatedCollabValue(value); };
+  if (readString(item.type) === 'collabAgentToolCall') {
+    const action = collabActionName(item.tool) ?? collabActionName(item.name);
+    if (!action) return undefined;
+    detail.action = action;
+    put('tool', item.tool); put('status', item.status);
+    put('senderThreadId', item.senderThreadId);
+    if (Array.isArray(item.receiverThreadIds)) put('receiverThreadIds', item.receiverThreadIds.filter((v): v is string => typeof v === 'string'));
+    else put('receiverThreadIds', item.receiverThreadIds);
+    put('prompt', item.prompt); put('model', item.model); put('reasoningEffort', item.reasoningEffort);
+    put('agentsStates', item.agentsStates);
+    return { action, title: COLLAB_TITLES[action] ?? action, detail: collabDetailString(detail) };
+  }
+  if (readString(item.type) === 'subAgentActivity') {
+    const kind = readString(item.kind);
+    detail.action = 'subagent_activity';
+    put('kind', item.kind); put('status', item.status);
+    put('agentThreadId', item.agentThreadId); put('agentPath', item.agentPath);
+    put('senderThreadId', item.senderThreadId); put('receiverThreadIds', item.receiverThreadIds);
+    put('model', item.model); put('prompt', item.prompt);
+    const title = kind === 'started' ? '子代理已启动' : kind === 'completed' ? '子代理已完成' : '子代理活动';
+    return { action: 'subagent_activity', title, detail: collabDetailString(detail) };
+  }
+  return undefined;
+}
+/** Rollout `function_call` in the collaboration namespace (or a plain native
+ * collab function name): concrete action plus the parsed argument fields. */
+export function collabHistoryCallPresentation(name: string | undefined, namespace: string | undefined, raw: string): { action: string; title: string; detail: string } | undefined {
+  const action = collabActionName(name);
+  if (!action) return undefined;
+  const namespaced = namespace === 'collaboration' || (name?.startsWith('collaboration.') ?? false);
+  // A plain collab function name is native vocabulary; MCP bridges use
+  // distinct cross_harness_* / mcp__ names and never collide here.
+  if (!namespaced && namespace !== undefined) return undefined;
+  const detail: Record<string, unknown> = { action, ...(namespace ? { namespace } : {}) };
+  let args: Record<string, unknown> | undefined;
+  try { const parsed = JSON.parse(raw); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>; } catch { /* keep raw below */ }
+  if (args) for (const [k, v] of Object.entries(args)) detail[k] = truncatedCollabValue(v);
+  else detail.arguments = raw.slice(0, 4000);
+  return { action, title: COLLAB_TITLES[action] ?? action, detail: collabDetailString(detail) };
+}
+/** Completed rollout outputs whose JSON shape identifies the collab action
+ * (spawn_agent -> {task_name}, list_agents -> {agents}, wait_agent ->
+ * {message, timed_out}). Ambiguous outputs (e.g. empty send_message output)
+ * stay generic instead of inventing an action; the started event already
+ * carries the concrete action for the same call_id. */
+export function collabHistoryOutputPresentation(output: string): { action: string; title: string; detail: string } | undefined {
+  // Ordinary command output isn't a collaboration record.
+  if(!output.trimStart().startsWith('{'))return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(output); } catch { return undefined; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const record = parsed as Record<string, unknown>;
+  const action = typeof record.task_name === 'string' && Object.keys(record).length === 1 ? 'spawn_agent'
+    : Array.isArray(record.agents) ? 'list_agents'
+    : typeof record.timed_out === 'boolean' && typeof record.message === 'string' ? 'wait_agent' : undefined;
+  if (!action) return undefined;
+  return { action, title: COLLAB_TITLES[action] ?? action, detail: collabDetailString({ action, ...(truncatedCollabValue(record) as Record<string, unknown>) }) };
+}
+
 export function historyToolPresentation(name:string,raw:string):{title:string;detail:string} {
   let command='';
   let patch='';
@@ -1346,21 +2092,23 @@ export function historyToolPresentation(name:string,raw:string):{title:string;de
   }
   const imagePaths:string[]=[];
   const literal=(value:string):string=>value[0]==='"'?JSON.parse(value):value.slice(1,-1).replace(/\\'/g,"'").replace(/\\\\/g,'\\');
-  try{const args=JSON.parse(raw);if(/view_image|imageview/i.test(name)&&typeof args.path==='string')imagePaths.push(args.path);}catch{}
+  // A wrapper may contain raw JS or a patch instead of JSON arguments.
+  let args:Record<string,unknown>|undefined;
+  if(raw.trimStart().startsWith('{'))try{args=JSON.parse(raw);}catch{}
+  if(/view_image|imageview/i.test(name)&&typeof args?.path==='string')imagePaths.push(args.path);
   for(const match of raw.matchAll(/tools\.view_image\s*\(\s*\{\s*path\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g)){
     try{imagePaths.push(literal(match[1]));}catch{}
   }
-  try {
-    const args=JSON.parse(raw);
+  if(args){
     command=typeof args.cmd==='string'?args.cmd:typeof args.command==='string'?args.command:'';
     if(/apply_patch|edit_file|write_file/i.test(name)) {
-      patch=[args.patch,args.input,args.content].find((value:unknown)=>typeof value==='string'&&value.includes('*** Begin Patch'))??patch;
+      patch=[args.patch,args.input,args.content].find((value):value is string=>typeof value==='string'&&value.includes('*** Begin Patch'))??patch;
     }
     if(wrapper&&typeof args.code==='string'){
       const call=/tools\.apply_patch\(\s*("(?:\\.|[^"\\])*")\s*\)/s.exec(args.code);
-      if(call)patch=JSON.parse(call[1]);
+      if(call)try{patch=JSON.parse(call[1]);}catch{}
     }
-  }catch{}
+  }
   if(wrapper){
     const commands=[...raw.matchAll(/\bcmd\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g)].flatMap(match=>{
       try{return [match[1][0]==='"'?JSON.parse(match[1]):match[1].slice(1,-1).replace(/\\'/g,"'").replace(/\\n/g,'\n')];}catch{return [];}

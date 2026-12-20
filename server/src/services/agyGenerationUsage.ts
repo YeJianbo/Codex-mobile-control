@@ -1,6 +1,6 @@
 // Minimal native wire reader shared by usage and current-turn reconciliation.
 export function agyNativeFields(bytes:Uint8Array):Map<number,number|Buffer>{
-  const data=Buffer.from(bytes),values=new Map<number,number|Buffer>();let offset=0;
+  const data=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength),values=new Map<number,number|Buffer>();let offset=0;
   const integer=()=>{
     let value=0,shift=0;
     for(let count=0;count<10&&offset<data.length;count++){

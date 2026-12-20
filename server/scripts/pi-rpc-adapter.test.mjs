@@ -5,11 +5,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {pathToFileURL,fileURLToPath} from 'node:url';
 import {piRpc} from '../src/services/piRpcAdapter.ts';
 import {AgentSessions} from '../src/services/agentSessions.ts';
 import {SessionManager} from '../src/services/sessionManager.ts';
 import piTimingExtension from '../src/services/piTimingExtension.ts';
 import piShellTimeoutExtension from '../src/services/piShellTimeoutExtension.ts';
+import piPeerExtension,{peerIdentity} from '../src/services/piPeerExtension.ts';
+import {CrossHarnessTasks} from '../src/services/crossHarnessTasks.ts';
 
 test('ECNU Responses omits empty assistant placeholders and retains encrypted reasoning and tool identities',()=>{
   const hooks=new Map();piTimingExtension({on:(name,fn)=>hooks.set(name,fn)});
@@ -61,13 +68,16 @@ function harness(options={}){
     ...options.client,
   };
   let listener=null;
+  let acquired;
   const acquire=async(options)=>{
+    acquired=options;
     listener=options.onEvent;
     return {client,idleFor:0,exited:false,close:async()=>{}};
   };
   const run=piRpc({
     cwd:'F:/fixture',model:'ecnu/ecnu-plus',content:[{type:'text',text:'hi'}],
     approve:options.approve??(async()=>true),ask:options.ask??(async()=>null),acquire,
+    ...(options.peer?{peer:options.peer}:{}),
     ...(options.controlCommand?{controlCommand:options.controlCommand}:{}),
     ...(options.effort?{effort:options.effort}:{}),
   });
@@ -75,7 +85,7 @@ function harness(options={}){
     for(const line of chunk.toString('utf8').split('\n'))if(line.trim())records.push(JSON.parse(line));
   });
   const emit=(event)=>listener?.(event);
-  return {run,records,emit,prompts,client};
+  return {run,records,emit,prompts,client,acquired:()=>acquired};
 }
 
 test('model and thinking-setting failures stop before sending instead of silently using old settings',async()=>{
@@ -224,9 +234,9 @@ test('a state probe failure never changes the native guidance delivery receipt',
 test('gateway routes Pi guidance to its live process and publishes one guided receipt',async()=>{
   const events=[],calls=[];
   const id='pi-fixture';
-  const manager=new AgentSessions({readAgentMeta:()=>({session:'fixture'})},{publish:event=>events.push(event)});
+  const manager=new AgentSessions({readAgentMeta:()=>({session:'fixture'}),readAgentMetaBatch:async ids=>new Map(ids.map(id=>[id,{session:'fixture'}]))},{publish:event=>events.push(event)});
   manager.active.set(id,{process:{steer:async(...args)=>calls.push(args)},stopped:false,turnId:'pi-turn'});
-  assert.equal(manager.settings(id).canSteer,true);
+  assert.equal((await manager.settings(id)).canSteer,true);
   assert.deepEqual(await manager.steer(id,'继续查',[],[],'guide-request'),{delivery:'guide'});
   assert.deepEqual(calls,[['继续查',[]]]);
   assert.equal(events.length,1);assert.equal(events[0].steer,true);assert.equal(events[0].requestId,'guide-request');assert.equal(events[0].turnId,'pi-turn');
@@ -241,7 +251,7 @@ test('session manager exposes Pi guidance and forwards it through AgentHost rath
   const manager=new SessionManager(codex,{publish:()=>{}},{threads:[],approvals:[]},()=>new Map(),undefined,agents);
   assert.equal(manager.canSteer('pi-fixture'),true);
   assert.deepEqual(await manager.steer('pi-fixture','hi',[],[],undefined,'request','full'),{delivery:'guide'});
-  assert.deepEqual(calls,[['pi-fixture','hi',[],[],'request','full']]);
+  assert.deepEqual(calls[0].slice(0,6),['pi-fixture','hi',[],[],'request','full']);
   manager.closeCapacityRetries();
 });
 
@@ -255,6 +265,18 @@ test('thinking and text deltas reach the unified stream as separate content kind
   assert.deepEqual(assistant.map(part=>part.type),['thinking','text']);
   assert.equal(assistant[0].thinking,'想一想');
   assert.equal(assistant[1].text,'答案是');
+});
+
+test('each Pi thinking block keeps its contentIndex id while its token deltas share one',async()=>{
+  const {run,records,emit}=harness();
+  await run.promptDispatch;
+  emit({type:'message_start',message:{role:'assistant',id:'m1'}});
+  emit({type:'message_update',assistantMessageEvent:{type:'thinking_delta',contentIndex:0,delta:'**Assessing '}});
+  emit({type:'message_update',assistantMessageEvent:{type:'thinking_delta',contentIndex:0,delta:'root status**'}});
+  emit({type:'message_update',assistantMessageEvent:{type:'thinking_delta',contentIndex:1,delta:'**Preparing the full gateway**'}});
+  const thinking=records.filter(r=>r.type==='assistant'&&r.message.content[0]?.type==='thinking');
+  assert.deepEqual(thinking.map(r=>r.message.id),['m1:thinking:0','m1:thinking:0','m1:thinking:1']);
+  assert.equal(thinking.map(r=>r.message.content[0].thinking).join(''),'**Assessing root status****Preparing the full gateway**');
 });
 
 test('tool lifecycle maps to tool_use, streamed output and tool_result',async()=>{
@@ -461,4 +483,338 @@ test('shell timeout extension adds the search-scope guidelines once per session'
   // duplicates.
   before({systemPromptOptions:options});
   assert.equal(options.promptGuidelines.length,once,'re-runs are idempotent');
+});
+
+// ---- Pi sibling-messaging extension -------------------------------------
+// The gateway binds the sender; the model never names it. These tests run the
+// real extension against a loopback fake gateway, and the real Pi extension
+// runtime loads the file to prove what the model actually gets.
+
+function fakeGateway(handler){
+  const seen=[];
+  const server=http.createServer((request,response)=>{
+    const chunks=[];
+    request.on('data',chunk=>chunks.push(chunk));
+    request.on('end',async()=>{
+      const body=chunks.length?JSON.parse(Buffer.concat(chunks).toString('utf8')):undefined;
+      seen.push({method:request.method,url:request.url,authorization:request.headers.authorization,body});
+      // The handler may be async: it delegates to the real task service here.
+      const {status=200,payload}=await handler({method:request.method,url:request.url,body});
+      response.writeHead(status,{'content-type':'application/json'});
+      response.end(JSON.stringify(payload));
+    });
+  });
+  return new Promise(resolve=>server.listen(0,'127.0.0.1',()=>resolve({server,seen,port:server.address().port})));
+}
+
+async function withGateway(home,handler,run){
+  const gateway=await fakeGateway(handler);
+  fs.mkdirSync(home,{recursive:true});
+  fs.writeFileSync(path.join(home,'server.json'),JSON.stringify({port:gateway.port,token:'test-token-0123456789'}));
+  const previousHome=process.env.CODEX_MOBILE_CONTROL_HOME;
+  process.env.CODEX_MOBILE_CONTROL_HOME=home;
+  try{
+    return await run(gateway);
+  }finally{
+    if(previousHome===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;
+    else process.env.CODEX_MOBILE_CONTROL_HOME=previousHome;
+    await new Promise(resolve=>gateway.server.close(resolve));
+  }
+}
+
+async function withIdentity(value,run){
+  const key='CODEX_MOBILE_CONTROL_PEER_CHILD_ID';
+  const previous=process.env[key];
+  if(value===undefined)delete process.env[key];
+  else process.env[key]=value;
+  try{return await run();}
+  finally{
+    if(previous===undefined)delete process.env[key];
+    else process.env[key]=previous;
+  }
+}
+
+// Collects what the extension registered, without needing a Pi runtime.
+function registeringPi(){
+  const tools=new Map();
+  return {tools,pi:{registerTool:definition=>tools.set(definition.name,definition)}};
+}
+
+test('the peer extension registers nothing without a host-injected child binding',()=>{
+  assert.equal(peerIdentity({}),undefined);
+  assert.equal(peerIdentity({CODEX_MOBILE_CONTROL_PEER_CHILD_ID:'   '}),undefined);
+  assert.equal(peerIdentity({CODEX_MOBILE_CONTROL_PEER_CHILD_ID:'bad id with spaces'}),undefined);
+  assert.equal(peerIdentity({CODEX_MOBILE_CONTROL_PEER_CHILD_ID:'9f1c0a5e-1111-4222-8333-abcdefabcdef'}),
+    '9f1c0a5e-1111-4222-8333-abcdefabcdef');
+  return withIdentity(undefined,async()=>{
+    const pi=registeringPi();
+    piPeerExtension(pi.pi);
+    assert.equal(pi.tools.size,0,'an ordinary Pi session keeps its plain tool set');
+  });
+});
+
+test('the peer extension exposes the bound sibling and Huddle actions',async()=>{
+  await withIdentity('child-from-host',async()=>{
+    const pi=registeringPi();
+    piPeerExtension(pi.pi);
+    assert.deepEqual([...pi.tools.keys()].sort(),
+      ['cross_harness_peer_history','cross_harness_peer_send','cross_harness_peers','declare_role','discover_agents','huddle_me','publish_event','read_handoff','send_peer_message']);
+    for(const [name,definition] of pi.tools){
+      assert.equal(typeof definition.execute,'function');
+      assert.ok(definition.description?.length>0);
+      // The sender is host state, so no tool declares a parameter for it and
+      // unknown fields are rejected before execute runs.
+      assert.equal(definition.parameters.additionalProperties,false);
+      assert.deepEqual(Object.keys(definition.parameters.properties).filter(key=>/child|sender|parent/i.test(key)),[]);
+    }
+    // cross_harness_peers carries exactly the three optional discovery
+    // filters, no required field, and still no sender parameter (checked
+    // generically above for every tool).
+    const peersParameters=pi.tools.get('cross_harness_peers').parameters;
+    assert.deepEqual(peersParameters.properties,{
+      query:{type:'string',minLength:1,maxLength:256},
+      limit:{type:'number',minimum:1,maximum:500},
+      includeIdle:{type:'boolean'},
+    });
+    assert.equal(peersParameters.required,undefined,'every peers filter is optional');
+  });
+});
+
+// One fixture from the host payload down to the real authorization: the gateway
+// thread id the host injects, a real CrossHarnessTasks record, and the same three
+// peer routes index.ts serves. Without this, a scalar fake would happily accept
+// an identity the real `peerSender` refuses.
+function peerRecordFixture(){
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'pi-peer-home-'));
+  const project=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'pi-peer-project-')));
+  const receipts=new Map(),histories=new Map();
+  // Pi child sessions: the gateway stores the harness session id as childId, and
+  // for Pi that id is the `pi-<uuid>` thread id, not the bare uuid.
+  const threadIds=['pi-bc53725a-de68-45b9-a072-c12c99455515','pi-5f5f5f5f-2222-4333-8444-555555555555'];
+  let submits=0;
+  const port={
+    submit:async command=>{
+      const child=command.threadId||threadIds[submits]||`child-${++submits}`;
+      submits++;
+      receipts.set(command.requestId,{state:'accepted',threadId:child});
+      histories.set(child,[{type:'turn.started',threadId:child,turnId:`turn-${submits}`,requestId:command.requestId,createdAt:new Date(Date.now()+10).toISOString()}]);
+    },
+    receipt:async id=>receipts.get(id),
+    requestThread:id=>[...histories].find(([,events])=>events.some(event=>event.requestId===id))?.[0],
+    events:async id=>histories.get(id)||[],
+    running:()=>false,interrupt:async()=>{},relate:()=>{},allowsUnattributedStart:()=>true,
+  };
+  const tasks=new CrossHarnessTasks(path.join(home,'tasks.sqlite'),port);
+  // index.ts routes are thin: parse, then delegate. The authorization tested here
+  // is the real one — linked(childId) plus the peerSender parent/project checks.
+  const route=async({method,url,body})=>{
+    const parsed=new URL(url,'http://127.0.0.1');
+    try{
+      if(parsed.pathname==='/api/cross-harness/peer/targets'){
+        // Mirrors the real route's parsing: only present parameters become
+        // peerTargets options, includeIdle is the '0'/'1' enum.
+        const options={};
+        if(parsed.searchParams.has('query'))options.query=parsed.searchParams.get('query');
+        if(parsed.searchParams.has('limit'))options.limit=Number(parsed.searchParams.get('limit'));
+        if(parsed.searchParams.has('includeIdle'))options.includeIdle=parsed.searchParams.get('includeIdle')==='1';
+        return {payload:{targets:await tasks.peerTargets(parsed.searchParams.get('childId'),options)}};
+      }
+      if(parsed.pathname==='/api/cross-harness/peer/history'){
+        return {payload:{messages:await tasks.peerHistory(parsed.searchParams.get('childId'),Number(parsed.searchParams.get('limit')||20))}};
+      }
+      if(parsed.pathname==='/api/cross-harness/peer/send'&&method==='POST'){
+        return {status:202,payload:await tasks.peerSend(body.childId,body)};
+      }
+    }catch(error){return {status:400,payload:{error:error.message}};}
+    return {status:404,payload:{error:'not found'}};
+  };
+  return {home,project,tasks,route,threadIds};
+}
+
+test('peer tools authorize through the real peerSender with the gateway thread id',async()=>{
+  const fixture=peerRecordFixture();
+  const [agentThreadId,siblingThreadId]=fixture.threadIds;
+  const seed=agentThreadId.replace(/^pi-/,'');
+  try{
+    const agentTask=await fixture.tasks.create({
+      id:'11111111-1111-4111-8111-111111111111',parentId:'pi-parent-session',projectPath:fixture.project,
+      model:'zcode::ecnu-max',text:'核对字段',name:'本地任务',
+    });
+    const sibling=await fixture.tasks.create({
+      id:'22222222-2222-4222-8222-222222222222',parentId:'pi-parent-session',projectPath:fixture.project,
+      model:'zcode::ecnu-max',text:'兄弟任务',name:'兄弟',
+    });
+    assert.equal(fixture.tasks.linked(agentThreadId)?.id,agentTask.id,'the record is keyed by the thread id');
+    // The bug this fix addresses: the bare uuid is NOT an identity the gateway
+    // knows, so a session that announced the seed form could never read a peer.
+    assert.equal(fixture.tasks.linked(seed),undefined);
+    assert.equal((await fixture.tasks.peerTargets(agentThreadId)).some(row=>row.taskId===sibling.id),true);
+    await assert.rejects(fixture.tasks.peerTargets(seed),/不是由网关管理的子任务/);
+
+    await withGateway(fixture.home,fixture.route,async gateway=>{
+      // Host binding = the thread id. Everything the model sees must come from it.
+      await withIdentity(agentThreadId,async()=>{
+        const pi=registeringPi();
+        piPeerExtension(pi.pi);
+        const peers=await pi.tools.get('cross_harness_peers').execute('call-1',{},undefined,undefined,{});
+        const listed=JSON.parse(peers.content[0].text).targets;
+        assert.equal(listed.some(row=>row.taskId===sibling.id),true,'the sibling is discoverable');
+        assert.equal(listed.some(row=>row.taskId===agentTask.id),false,'a task is never its own peer');
+        // A model-supplied identity cannot replace the host binding: the request
+        // still carries the injected thread id, which is what authorized above.
+        await pi.tools.get('cross_harness_peers').execute('call-2',{childId:seed,sender:seed,parentId:'x'},undefined,undefined,{});
+        const history=await pi.tools.get('cross_harness_peer_history').execute('call-3',{limit:5},undefined,undefined,{});
+        assert.ok(Array.isArray(JSON.parse(history.content[0].text).messages));
+        const siblingRoundsBefore=(await fixture.tasks.inspect(sibling.id)).rounds.length;
+        assert.equal(siblingRoundsBefore,1,'the fixture sibling starts from its creation round');
+        const sent=await pi.tools.get('cross_harness_peer_send').execute('call-4',{targetTaskId:sibling.id,text:'请核对'},undefined,undefined,{});
+        const sentMessage=JSON.parse(sent.content[0].text).message;
+        // An ordinary tell is mailbox delivery: it lands in the sibling's
+        // inbox (inboxed) without creating a round or starting a turn.
+        assert.equal(sentMessage.state,'inboxed');
+        assert.equal(sentMessage.deliveryMode,'mailbox');
+        assert.equal(sentMessage.targetTaskId,sibling.id);
+        await new Promise(resolve=>setTimeout(resolve,20));
+        assert.equal((await fixture.tasks.inspect(sibling.id)).rounds.length,siblingRoundsBefore,'mailbox delivery starts no turn on the sibling');
+        // query/limit/includeIdle are genuine peerTargets options on this
+        // tool, forwarded under the same host binding (gateway.seen[4]/[5]).
+        const filtered=await pi.tools.get('cross_harness_peers').execute('call-4b',{query:'兄弟',limit:7},undefined,undefined,{});
+        assert.equal(JSON.parse(filtered.content[0].text).targets.some(row=>row.taskId===sibling.id),true,'query keeps the named sibling');
+        const runningOnly=await pi.tools.get('cross_harness_peers').execute('call-4c',{includeIdle:false},undefined,undefined,{});
+        assert.equal(JSON.parse(runningOnly.content[0].text).targets.some(row=>row.taskId===sibling.id),false,'includeIdle:false drops the idle sibling');
+      });
+      const urls=gateway.seen.map(call=>call.url);
+      assert.equal(urls[0],`/api/cross-harness/peer/targets?childId=${agentThreadId}`);
+      assert.equal(urls[1],`/api/cross-harness/peer/targets?childId=${agentThreadId}`,'the model cannot swap the sender');
+      assert.equal(gateway.seen[3].body.childId,agentThreadId);
+      assert.equal(gateway.seen[3].body.childId===seed,false);
+      const filteredUrl=new URL(gateway.seen[4].url,'http://127.0.0.1');
+      assert.equal(filteredUrl.searchParams.get('childId'),agentThreadId,'filtered peers still carry the host-bound sender');
+      assert.equal(filteredUrl.searchParams.get('query'),'兄弟');
+      assert.equal(filteredUrl.searchParams.get('limit'),'7');
+      assert.equal(new URL(gateway.seen[5].url,'http://127.0.0.1').searchParams.get('includeIdle'),'0');
+      assert.ok(gateway.seen.every(call=>call.authorization==='Bearer test-token-0123456789'));
+
+      // The same three tools under the seed identity are refused by the real
+      // peerSender, which is exactly what production reported.
+      await withIdentity(seed,async()=>{
+        const pi=registeringPi();
+        piPeerExtension(pi.pi);
+        await assert.rejects(
+          pi.tools.get('cross_harness_peers').execute('call-5',{},undefined,undefined,{}),
+          /不是由网关管理的子任务/,
+        );
+        await assert.rejects(
+          pi.tools.get('cross_harness_peer_send').execute('call-6',{targetTaskId:'22222222-2222-4222-8222-222222222222',text:'x'},undefined,undefined,{}),
+          /不是由网关管理的子任务/,
+        );
+      });
+    });
+  }finally{
+    await fixture.tasks.close();
+    fs.rmSync(fixture.home,{recursive:true,force:true});
+    fs.rmSync(fixture.project,{recursive:true,force:true});
+  }
+});
+
+test('the Pi adapter forwards the gateway thread id to the pool unchanged',async()=>{
+  const threadId='pi-bc53725a-de68-45b9-a072-c12c99455515';
+  const bound=harness({peer:{childId:threadId}});
+  await bound.run.promptDispatch;
+  // The extension is told the same string the task record carries — not the
+  // `pi-` stripped seed Pi uses for its own session resume.
+  assert.deepEqual(bound.acquired().peer,{childId:threadId});
+  assert.equal(bound.acquired().peer.childId===threadId.replace(/^pi-/,''),false);
+  bound.emit({type:'agent_settled'});await bound.run;
+  // A plain Pi session acquires with no peer binding at all.
+  const plain=harness();
+  await plain.run.promptDispatch;
+  assert.equal(plain.acquired().peer,undefined);
+  plain.emit({type:'agent_settled'});await plain.run;
+});
+
+test('the host binds the raw thread id and never a Gemini-scoped task',()=>{
+  // AgentSessions has no seam for the Pi adapter, so the binding contract is
+  // pinned at its source: the peer identity is `id` (the stored childId), the
+  // Pi resume id stays separate, and a Gemini-scoped task is excluded.
+  const source=fs.readFileSync(new URL('../src/services/agentSessions.ts',import.meta.url),'utf8');
+  assert.match(source,/const piSessionId=agent==='pi'\?meta\.session\|\|piSessionSeed\(id\):undefined;/);
+  // The peer surface is for a Pi child that got one (a subagent task or a
+  // workflow step) and for an ordinary gateway-hosted Pi session under its
+  // own thread id, never a Gemini-scoped session. Authorization stays with
+  // the gateway's task-link / hosted-session registry check on every call.
+  assert.match(source,/const piPeer=agent==='pi'&&!binding\.geminiScoped\?\{childId:id,\.\.\.\(piPeerProof\?\{proof:piPeerProof\}:\{\}\),askParent:Boolean\(taskPolicy&&!workflowPeer\)\}:undefined;/);
+  // The launcher mints the per-session proof through the host wiring point;
+  // without an issuer (agent-host process) no proof is invented.
+  assert.match(source,/const issuePeerProof=async\(childId:string\)=>\{try\{return await this\.peerProofIssuer\?\.\(childId\);\}catch\{return undefined;\}\};/);
+  // An ordinary gateway-hosted ZCode session reaches the same peer surface
+  // through the peer-only descriptor under its own thread id.
+  assert.match(source,/const ordinaryZcodePeerOnly=agent==='zcode'&&!binding\.geminiScoped&&!taskPolicy&&!workflowPeer&&command\.execution!=='native-schedule'&&subagentMcpServers\(id,false\)\.length===0\?id:undefined;/);
+  assert.equal(/childId:piSessionId/.test(source),false,'the seed/session id must never be the sender');
+});
+
+test('the peer extension enforces the shared absolute request deadline',async()=>{
+  // The previous version re-implemented the loopback request and lost the
+  // deadline, so a gateway that never answered could pin a tool call forever.
+  // These assertions run against the shared module the extension imports.
+  const shared=await import('../scripts/cross-harness-gateway.mjs');
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'pi-peer-deadline-'));
+  const hanging=http.createServer(()=>{/* never responds */});
+  await new Promise(resolve=>hanging.listen(0,'127.0.0.1',resolve));
+  fs.writeFileSync(path.join(home,'server.json'),JSON.stringify({port:hanging.address().port,token:'test-token-0123456789'}));
+  const previousHome=process.env.CODEX_MOBILE_CONTROL_HOME;
+  process.env.CODEX_MOBILE_CONTROL_HOME=home;
+  try{
+    assert.equal(shared.defaultRequestTimeoutMs,45000);
+    // An absolute deadline applies even when the caller passes no signal at all.
+    await assert.rejects(shared.requestGateway('GET','/api/cross-harness/tasks',undefined,150),/超时或已取消/);
+    // A caller's own signal still cancels immediately (before the request starts
+    // it surfaces as the abort itself, mid-flight as the timeout/cancel message).
+    const controller=new AbortController();
+    const pending=shared.requestGateway('GET','/api/cross-harness/tasks',undefined,45000,controller.signal);
+    controller.abort();
+    await assert.rejects(pending,/超时或已取消|aborted/);
+  }finally{
+    if(previousHome===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;
+    else process.env.CODEX_MOBILE_CONTROL_HOME=previousHome;
+    await new Promise(resolve=>hanging.close(resolve));
+    fs.rmSync(home,{recursive:true,force:true});
+  }
+});
+
+test('the installed Pi runtime loads the peer extension and registers the three tools',async()=>{
+  // No model request: the session is created only so Pi builds its real
+  // extension runtime and reports the tool set the model would see.
+  const piRoot=path.join(process.env.USERPROFILE||os.homedir(),'.codex','tools','harnesses','pi','node_modules',
+    '@earendil-works','pi-coding-agent','dist','index.js');
+  if(!fs.existsSync(piRoot)){
+    assert.ok(true,'Pi is not installed on this machine; the runtime check is skipped');
+    return;
+  }
+  const sdk=await import(pathToFileURL(piRoot).href);
+  const extension=fileURLToPath(new URL('../src/services/piPeerExtension.ts',import.meta.url));
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'pi-peer-runtime-'));
+  const agentDir=path.join(directory,'agent');
+  fs.mkdirSync(agentDir,{recursive:true});
+  const toolNames=async identity=>withIdentity(identity,async()=>{
+    // The extension factories run while the loader reloads, so the binding has to
+    // be in the environment before that, exactly as the host sets it at spawn.
+    const loader=new sdk.DefaultResourceLoader({cwd:directory,agentDir,additionalExtensionPaths:[extension]});
+    await loader.reload();
+    const {session}=await sdk.createAgentSession({resourceLoader:loader,sessionManager:sdk.SessionManager.inMemory()});
+    try{return session.getAllTools().map(tool=>tool.name);}
+    finally{session.dispose();}
+  });
+  try{
+    const bound=await toolNames('child-from-host');
+    for(const name of ['cross_harness_peers','cross_harness_peer_history','cross_harness_peer_send']){
+      assert.ok(bound.includes(name),`${name} is declared to the model`);
+    }
+    const plain=await toolNames(undefined);
+    for(const name of ['cross_harness_peers','cross_harness_peer_history','cross_harness_peer_send']){
+      assert.equal(plain.includes(name),false,`${name} stays out of an ordinary Pi session`);
+    }
+  }finally{
+    fs.rmSync(directory,{recursive:true,force:true});
+  }
 });

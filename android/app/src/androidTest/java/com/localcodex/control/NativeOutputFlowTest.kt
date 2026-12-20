@@ -357,11 +357,13 @@ class NativeOutputFlowTest {
             ui.onNodeWithTag("questionAnswer:choice").performTextReplacement("可以继续")
             ui.onNodeWithText("提交回答").assertIsEnabled().performClick()
             Assert.assertTrue(newEntered.await(10,java.util.concurrent.TimeUnit.SECONDS))
-            ui.onNodeWithText("提交回答").assertIsNotEnabled()
+            val questionKey=vm.questionDraftKey("other","new-question")
+            ui.onNodeWithText("提交中…").assertIsNotEnabled()
+            ui.onNodeWithTag("questionAnswer:choice").assertIsNotEnabled()
             oldRelease.countDown();ui.waitUntil(10000){oldJob.isCompleted}
-            ui.runOnIdle{Assert.assertTrue(vm.currentWorkBusy())}
-            ui.onNodeWithText("提交回答").assertIsNotEnabled()
-            newRelease.countDown();ui.waitUntil(10000){!vm.state.workBusy}
+            ui.runOnIdle{Assert.assertFalse(vm.currentWorkBusy());Assert.assertTrue(vm.questionSubmitting(questionKey))}
+            ui.onNodeWithText("提交中…").assertIsNotEnabled()
+            newRelease.countDown();ui.waitUntil(10000){!vm.questionSubmitting(questionKey)}
             ui.runOnIdle{Assert.assertFalse(vm.currentWorkBusy());Assert.assertTrue("new-question" in vm.state.approvals)}
         }finally{oldRelease.countDown();newRelease.countDown();ui.runOnUiThread{vm.disconnect()};second.shutdown()}
     }

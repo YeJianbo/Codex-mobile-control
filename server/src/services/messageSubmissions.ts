@@ -1,7 +1,7 @@
 import type {GatewayEvent} from '../types.js';
 import type {CommandReceipts} from './commandReceipts.js';
 
-export type SubmissionStatus={state:'processing'|'accepted'|'failed'|'unknown'|'uncertain';threadId?:string;error?:string;retryAllowed?:boolean};
+export type SubmissionStatus={state:'processing'|'accepted'|'failed'|'unknown'|'uncertain';threadId?:string;error?:string;retryAllowed?:boolean;replacementApplied?:boolean};
 
 // A protocol view of the execution ledger, not a second submission state machine.
 export async function readSubmissionStatus(id:string,events:GatewayEvent[],receipts:CommandReceipts,threadId?:string):Promise<SubmissionStatus>{
@@ -10,6 +10,6 @@ export async function readSubmissionStatus(id:string,events:GatewayEvent[],recei
     if(event.requestId===id&&event.type==='user.message'&&(!threadId||threadId===event.threadId))return {state:'accepted',threadId:event.threadId};
   }
   const receipt=await receipts.get(id);
-  if(receipt&&(!threadId||!receipt.threadId||threadId===receipt.threadId))return {state:receipt.state==='starting'?'processing':receipt.state,threadId:receipt.threadId,error:receipt.error,retryAllowed:receipt.retryAllowed};
+  if(receipt&&(!threadId||!receipt.threadId||threadId===receipt.threadId))return {state:receipt.state==='starting'?'processing':receipt.state,threadId:receipt.threadId,error:receipt.error,retryAllowed:receipt.retryAllowed,...(receipt.replacement?{replacementApplied:true}:{})};
   return {state:'unknown'};
 }

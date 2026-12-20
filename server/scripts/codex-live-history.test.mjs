@@ -116,7 +116,7 @@ test('Codex history keeps a whole long reply across other threads, saves and res
     await store.appendEvent({type:'diff.updated',threadId:'attachments',eventId:'old-diff',turnId:'turn',diff:'old patch'});
     await store.appendEvent({type:'diff.updated',threadId:'attachments',eventId:'new-diff',turnId:'turn',diff:'new patch'});
     assert.deepEqual(store.eventsForThread('attachments').filter(e=>e.type==='diff.updated').map(e=>e.eventId),['new-diff'],'the replay ring cannot restore superseded snapshots');
-    assert.equal(store.eventsForIds('attachments',['old-diff'])[0].diff,'old patch');
+    assert.equal((await store.eventsForIds('attachments',['old-diff']))[0].diff,'old patch');
   }finally{store.close();await rm(home,{recursive:true,force:true});}
 });
 
@@ -149,18 +149,49 @@ test('desktop-only turns without gateway user messages still have a complete two
   }finally{db.close();}
 });
 
-test('restart seeding cannot append previously pruned turn fragments after a newer answer',()=>{
-  const db=new DatabaseSync(':memory:'),history=new CodexLiveHistory(db);
+test('restart seeding only rebuilds missing Codex windows and preserves pruned turns',async()=>{
+  const home=await mkdtemp(path.join(os.tmpdir(),'codex-window-restart-'));
+  const previous=process.env.CODEX_MOBILE_CONTROL_HOME;
+  process.env.CODEX_MOBILE_CONTROL_HOME=home;
+  const {StateStore}=await import('../dist/services/stateStore.js');
+  let store=StateStore.forGateway(),db;
   try{
-    const events=[];
-    for(let i=0;i<3;i++){
-      const user={type:'user.message',threadId:'t',eventId:`u${i}`,text:`question${i}`};
-      const answer={type:'message.delta',threadId:'t',eventId:`a${i}`,text:`answer${i}`};
-      events.push(user,answer);history.append(user);history.append(answer);
+    await store.load();
+    db=new DatabaseSync(path.join(home,'state.sqlite'));
+    const rows=id=>db.prepare('SELECT event_key,payload FROM codex_live_events WHERE thread_id=? ORDER BY seq').all(id);
+    const existing=new CodexLiveHistory(db);
+    const insert=db.prepare('INSERT INTO events(type,thread_id,payload) VALUES(?,?,?)');
+    for(const threadId of ['kept','missing','pi-other']){
+      for(let i=0;i<3;i++){
+        for(const event of [
+          {type:'user.message',threadId,eventId:threadId+'-u'+i,text:'question'+i},
+          {type:'message.delta',threadId,eventId:threadId+'-a'+i,text:'answer'+i},
+        ]){
+          insert.run(event.type,threadId,JSON.stringify(event));
+          if(threadId==='kept')existing.append(event);
+        }
+      }
     }
-    const before=history.read('t');history.seed(events);
-    assert.deepEqual(history.read('t'),before);
-  }finally{db.close();}
+    const tail={type:'message.delta',threadId:'missing',text:'正文🙂'};
+    insert.run(tail.type,tail.threadId,JSON.stringify(tail));
+    // A replay ring may retain fragments which were already trimmed from live history.
+    const before=rows('kept');
+    assert.deepEqual(before.map(r=>r.event_key),['kept-u1','kept-a1','kept-u2','kept-a2']);
+    for(let pass=0;pass<2;pass++){
+      store.close();store=StateStore.forGateway();await store.load();
+      assert.deepEqual(rows('kept'),before);
+      const rebuilt=rows('missing');
+      assert.deepEqual(rebuilt.map(r=>r.event_key),['missing-u1','missing-a1','missing-u2','missing-a2',JSON.stringify(tail)]);
+      assert.equal(db.prepare("SELECT bytes FROM codex_live_windows WHERE thread_id='missing'").get().bytes,
+        rebuilt.reduce((n,r)=>n+Buffer.byteLength(r.payload),0));
+      assert.deepEqual(rows('pi-other'),[]);
+      assert.equal(db.prepare('SELECT count(*) AS n FROM events').get().n,19);
+    }
+  }finally{
+    db?.close();store.close();
+    if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;
+    await rm(home,{recursive:true,force:true,maxRetries:4});
+  }
 });
 
 test('automatic goal turns do not keep every prior reply just because they share one initial prompt',()=>{

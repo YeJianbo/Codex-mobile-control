@@ -26,7 +26,7 @@ const row=(model,cost={usd:null})=>({model,provider:'meta',input:1e6,cacheRead:2
 test('gateway reference pricing covers every Muse family',async()=>{
   const body=await tokenRows([row('meta/muse-spark-1.3'),row('meta/muse-ember-1.0'),row('meta/muse-wonder-1.0')]);
   const usd=Object.fromEntries(body.models.map(model=>[model.id,model.usd]));
-  assert.deepEqual(usd,{'meta/muse-spark-1.3':1.455,'meta/muse-ember-1.0':.1308,'meta/muse-wonder-1.0':5.24});
+  assert.deepEqual(usd,{'muse-spark-1.3':1.455,'muse-ember-1.0':.1308,'muse-wonder-1.0':5.24});
   assert.equal(body.cost.usd,1.455+.1308+5.24);
 });
 

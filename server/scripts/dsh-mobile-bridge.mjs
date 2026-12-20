@@ -28,7 +28,7 @@ import path from 'node:path';
 export const name='cmc-dsh-bridge';
 export const inject=['webServer'];
 
-const BRIDGE_VERSION=8;
+const BRIDGE_VERSION=9;
 const LOOPBACK=new Set(['127.0.0.1','::1','::ffff:127.0.0.1']);
 const MAX_BODY=128*1024*1024;
 // Bounded per-client SSE queue: durable events are small, assistant deltas are
@@ -55,11 +55,58 @@ export function apply(ctx){
   let permissionPresets=null;
   let commands=null;
   let goals=null;
+  let settingsSvc=null;
+  let settingsControllerSvc=null;
   const requireController=()=>{
     if(!controller)throw new BridgeUnavailable('sessionController service is unavailable in this host profile; the bridge requires a web/desktop profile host');
     return controller;
   };
-  const capabilities=()=>controller?['sessions','models','create','page','follow','prompt','cancel','approval','questions',...(commands?['compact']:[]),...(goals?['goal']:[])]:[];
+  const capabilities=()=>controller?['sessions','models','create','page','follow','prompt','cancel','approval','questions',...(commands?['compact']:[]),...(goals?['goal']:[]),...(settingsSvc?['settings']:[])]:[];
+  const requireSettings=()=>{
+    if(!settingsSvc)throw new BridgeUnavailable('settings service is unavailable in this host profile');
+    return settingsSvc;
+  };
+  // Field-by-field projection of one redacted descriptor, mirroring the
+  // settings-controller's namespaceView: nothing beyond the declared
+  // facts rides the wire, and secret values never do (redactSecrets).
+  const settingsView=(descriptor)=>({
+    ns:String(descriptor.ns),
+    autoGenerate:descriptor.autoGenerate,
+    schema:descriptor.schema,
+    value:descriptor.value,
+    ...(descriptor.base===undefined?{}:{base:descriptor.base}),
+    ...(descriptor.user===undefined?{}:{user:descriptor.user}),
+    applies:descriptor.applies,
+    secrets:(descriptor.secrets??[]).map(secret=>({path:[...secret.path],set:secret.set})),
+    revision:descriptor.revision,
+  });
+  const settingsViews=()=>requireSettings().describe({redactSecrets:true}).map(settingsView);
+  // Real document availability: the Host's own prepareDocument path must
+  // resolve to an existing file. The upstream controller hardcodes
+  // hasDocument:true because its provider always owns the profile patch;
+  // through this bridge the honest answer additionally requires the
+  // patch file to actually be there — otherwise the header action would
+  // offer an open that can only fail.
+  const settingsDocumentAvailable=async()=>{
+    try{
+      const svc=requireSettings();
+      const docPath=typeof svc.prepareDocument==='function'?await svc.prepareDocument():svc.documentPath;
+      return typeof docPath==='string'&&docPath.length>0&&fs.statSync(docPath).isFile();
+    }catch{return false;}
+  };
+  const settingsWriteError=(error)=>{
+    if(error&&typeof error==='object'&&error.code==='SETTINGS_CONFLICT'){
+      return Object.assign(new Error(error.message),{status:409,code:'settings/conflict',expected:error.expected,actual:error.actual});
+    }
+    return Object.assign(new Error(error instanceof Error?error.message:String(error)),{status:400,code:'settings/rejected'});
+  };
+  const validSettingsOps=(ops)=>{
+    if(!Array.isArray(ops)||!ops.length||ops.length>50)return false;
+    return ops.every(op=>op&&typeof op==='object'&&!Array.isArray(op)
+      &&(op.op==='set'||op.op==='unset')
+      &&Array.isArray(op.path)&&op.path.length<=8&&op.path.every(part=>typeof part==='string'&&part.length<=128)
+      &&(op.op==='unset'||'value' in op));
+  };
 
   const clients=new Map(); // clientId -> client
   const pendingApprovals=new Map();
@@ -293,6 +340,49 @@ export function apply(ctx){
         if(actual!==preset)throw Error('DSH did not confirm permission preset '+preset);
         json(res,200,{ok:true,permission:input.permission,preset:actual});return;
       }
+      if(route==='/settings/describe'&&req.method==='GET'){
+        json(res,200,{ok:true,writable:requireSettings().writable!==false,hasDocument:await settingsDocumentAvailable(),namespaces:settingsViews()});
+        return;
+      }
+      if(route==='/settings/mutate'&&req.method==='POST'){
+        const input=await readBody(req);
+        if(typeof input.ns!=='string'||!input.ns||input.ns.length>128||!validSettingsOps(input.ops)
+          ||input.expectedRevision!==undefined&&input.expectedRevision!==null&&(!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<0)){
+          json(res,400,{ok:false,error:'invalid settings mutation',code:'gateway/bad-request'});return;
+        }
+        try{
+          await requireSettings().mutate(input.ns,input.ops,input.expectedRevision??undefined);
+        }catch(error){throw settingsWriteError(error);}
+        const view=settingsViews().find(candidate=>candidate.ns===input.ns);
+        if(!view)throw Object.assign(new Error(`settings namespace "${input.ns}" was disposed after the mutate`),{status:500,code:'gateway/internal'});
+        json(res,200,{ok:true,...view});
+        return;
+      }
+      if(route==='/settings/update'&&req.method==='POST'){
+        const input=await readBody(req);
+        if(typeof input.ns!=='string'||!input.ns||input.ns.length>128||!input.patch||typeof input.patch!=='object'||Array.isArray(input.patch)
+          ||input.expectedRevision!==undefined&&input.expectedRevision!==null&&(!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<0)){
+          json(res,400,{ok:false,error:'invalid settings update',code:'gateway/bad-request'});return;
+        }
+        try{
+          await requireSettings().update(input.ns,input.patch,input.expectedRevision??undefined);
+        }catch(error){throw settingsWriteError(error);}
+        const view=settingsViews().find(candidate=>candidate.ns===input.ns);
+        if(!view)throw Object.assign(new Error(`settings namespace "${input.ns}" was disposed after the update`),{status:500,code:'gateway/internal'});
+        json(res,200,{ok:true,...view});
+        return;
+      }
+      if(route==='/settings/openSettingsDocument'&&req.method==='POST'){
+        // The request body is deliberately ignored: the document opened
+        // is always the Host's own profile patch (the settings
+        // controller's prepareDocument), never a renderer-supplied path.
+        await readBody(req).catch(()=>({}));
+        if(!settingsControllerSvc)throw new BridgeUnavailable('settingsController service is unavailable in this host profile');
+        if(!await settingsDocumentAvailable())throw Object.assign(new Error('settings document is unavailable'),{status:404,code:'settings/document-unavailable'});
+        const result=await settingsControllerSvc.openSettingsDocument(AbortSignal.timeout(30000));
+        json(res,200,{ok:true,...result});
+        return;
+      }
       if(route==='/events'){
         res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive'});
         const client=makeClient(req,res);
@@ -387,7 +477,7 @@ export function apply(ctx){
     }catch(error){
       if(error instanceof SyntaxError){json(res,400,{ok:false,error:'invalid JSON body'});return;}
       const status=error?.status??remoteStatus(error);
-      json(res,status,{ok:false,error:error instanceof Error?error.message:String(error),code:error?.code||error?.name||undefined});
+      json(res,status,{ok:false,error:error instanceof Error?error.message:String(error),code:error?.code||error?.name||undefined,...(error?.expected!==undefined?{expected:error.expected,actual:error.actual}:{})});
     }
   };
 
@@ -422,6 +512,15 @@ export function apply(ctx){
   ctx.inject(['goals'],scope=>{
     goals=scope.goals;
     scope.effect(()=>()=>{goals=null;},'dsh mobile bridge goal handle');
+  });
+  ctx.inject(['settings'],scope=>{
+    settingsSvc=scope.settings;
+    broadcast('capabilities',{capabilities:capabilities()});
+    scope.effect(()=>()=>{settingsSvc=null;},'dsh mobile bridge settings handle');
+  });
+  ctx.inject(['settingsController'],scope=>{
+    settingsControllerSvc=scope.settingsController;
+    scope.effect(()=>()=>{settingsControllerSvc=null;},'dsh mobile bridge settings controller handle');
   });
 
   // The listening port is only known after the webserver service initializes.

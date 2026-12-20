@@ -53,6 +53,52 @@ test('streaming timestamps keep the five-second status-check interval',async t=>
   await tick();assert.equal(reads,3,'A lifecycle transition still rechecks immediately');
 });
 
+test('recheck revision signals each due entry once per five-second cycle',async t=>{
+  let now=10000,reads=0;
+  t.mock.method(Date,'now',()=>now);
+  const cache=new SidebarStatusCache(),thread={id:'due',status:'running',updatedAt:'one'};
+  const refresh=async()=>{reads++;return 'running';};
+  cache.read(thread,refresh);await tick();
+  assert.equal(cache.recheckRevision(),0);
+  now=14999;assert.equal(cache.recheckRevision(),0,'not due before the real 5s expiry');
+  now=15000;const due=cache.recheckRevision();
+  assert.ok(due>0,'a due entry signals the sidebar view to rebuild');
+  assert.equal(cache.recheckRevision(),due,'a signalled entry does not bump again');
+  assert.equal(cache.revision,0,'status itself never changed');
+  cache.read(thread,refresh);await tick();assert.equal(reads,2,'the rebuild rechecks the due entry');
+  assert.equal(cache.recheckRevision(),due,'a freshly rechecked entry is not due');
+  now=20000;assert.ok(cache.recheckRevision()>due,'the next due cycle signals again even though the status is unchanged');
+});
+
+test('recheck revision never signals an entry whose refresh is pending',async t=>{
+  let now=10000;
+  t.mock.method(Date,'now',()=>now);
+  const cache=new SidebarStatusCache(),pending=deferred(),thread={id:'pending',status:'running',updatedAt:'one'};
+  cache.read(thread,()=>pending.promise);await tick();
+  now=100000;
+  assert.equal(cache.recheckRevision(),0,'pending work is already rechecking');
+  pending.resolve('running');await tick();
+  assert.equal(cache.recheckRevision(),0,'completion restarts the 5s interval');
+  now=105000;assert.ok(cache.recheckRevision()>0,'due again one interval after completion');
+});
+
+test('a discarded pending result signals at the next due check instead of freezing',async t=>{
+  let now=10000;
+  t.mock.method(Date,'now',()=>now);
+  const cache=new SidebarStatusCache(),first=deferred(),thread={id:'discarded',status:'running',updatedAt:'one'};
+  cache.read(thread,()=>first.promise);await tick();
+  const latest={...thread,status:'completed',updatedAt:'two'};
+  assert.equal(cache.read(latest,()=>first.promise),'completed');
+  first.resolve('interrupted');await tick();
+  assert.equal(cache.revision,0,'the discarded result must not bump the status revision');
+  assert.equal(cache.read(latest,async()=>'completed'),'completed','the discarded result does not overwrite the newer source');
+  await tick();
+  const before=cache.recheckRevision();
+  assert.equal(cache.recheckRevision(),before,'not due immediately after the fresh recheck');
+  now=15000;
+  assert.ok(cache.recheckRevision()>before,'the entry signals again at its next due time, so the view cannot freeze on the old response');
+});
+
 test('timestamp changes during a pending lookup discard its result without bypassing the interval',async t=>{
   let now=10000,reads=0;
   t.mock.method(Date,'now',()=>now);

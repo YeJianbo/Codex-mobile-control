@@ -12,6 +12,7 @@
     [switch]$KeepRollbackSnapshot,
     [int]$LockRetryCount = 8,
     [int]$LockRetryDelayMs = 200,
+    [ValidateRange(1,3600)][int]$DeploymentWaitSeconds = 300,
     [int]$HealthTimeoutMs = 15000
 )
 
@@ -94,6 +95,20 @@ function Invoke-WithLockRetry([scriptblock]$Action, [string]$Description) {
 function Copy-FileTransactional([string]$SourceFile, [string]$DestinationFile) {
     $destParent = Split-Path $DestinationFile -Parent
     if ($destParent) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
+    # Windows keeps running launchers mapped. Replace their directory entry
+    # instead of opening the live image for writing, including during rollback.
+    if ($DestinationFile.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase) -and
+        (Test-Path -LiteralPath $DestinationFile -PathType Leaf)) {
+        if ((Get-FileHashHex $SourceFile) -eq (Get-FileHashHex $DestinationFile)) { return }
+        $images = Join-Path $rollbackRoot 'images'
+        New-Item -ItemType Directory -Path $images -Force | Out-Null
+        $swap = Join-Path $images ([Guid]::NewGuid().ToString('N'))
+        [IO.File]::Copy($SourceFile, "$swap.next")
+        Invoke-WithLockRetry -Description "更新程序 $DestinationFile" -Action {
+            [IO.File]::Replace("$swap.next", $DestinationFile, "$swap.previous")
+        }
+        return
+    }
     Invoke-WithLockRetry -Description "写入文件 $DestinationFile" -Action {
         $in = [IO.File]::Open($SourceFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
         try {
@@ -214,10 +229,14 @@ function Get-GatewayOwnerProcess([int]$Port, [string]$GatewayRoot) {
     foreach ($listener in $listeners) {
         $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener.OwningProcess)" -ErrorAction SilentlyContinue
         if ($proc -and $proc.CommandLine) {
+            if ($proc.ExecutablePath -eq "$normalizedRoot\dist\services\cmc-gateway.exe") {
+                $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($proc.ParentProcessId)" -ErrorAction Stop
+                if (!$proc -or $proc.Name -ne 'node.exe') { continue }
+            }
             $cmdNorm = $proc.CommandLine.Replace('/', '\')
             if ($cmdNorm -like "*$normalizedRoot\dist\index.js*") {
                 return [pscustomobject]@{
-                    Pid = [int]$listener.OwningProcess
+                    Pid = [int]$proc.ProcessId
                     CommandLine = $proc.CommandLine
                 }
             }
@@ -236,17 +255,49 @@ function Assert-GatewayNoBlockingWork([string]$ProbeScript, [string]$HostInfoFil
     # Shared desktop Codex owns its process and turns; reconnecting the gateway does
     # not stop them. Managed CLI turns and other harnesses depend on this gateway.
     $blockingThreads = @($threads | Where-Object {
-        $_.status -eq 'running' -and ($runtime.transport -ne 'desktop' -or $_.id -match '^(claude|antigravity|grok|deepseek|hermes)-')
+        $_.status -eq 'running' -and ($runtime.transport -ne 'desktop' -or $_.id -match '^(claude|antigravity|grok|deepseek|hermes|opencode|zcode|pi|commandcode|acp)-')
     })
-    $hostedAgents = $false
-    if (Test-Path -LiteralPath $HostInfoFile) {
-        try {
-            $hostInfo = Get-Content -LiteralPath $HostInfoFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            $hostedAgents = [bool]($hostInfo.pid -and (Get-Process -Id $hostInfo.pid -ErrorAction SilentlyContinue))
-        } catch { }
-    }
-    if (-not $hostedAgents -and $blockingThreads.Count -gt 0) {
-        throw ('网关承载的任务仍在执行：' + (($blockingThreads | ForEach-Object title) -join '、'))
+    if ($blockingThreads.Count -gt 0) {
+        # A PID alone can be recycled. Match the installed worker and its
+        # loopback listener, then ask that worker which turns it still owns.
+        $owners = @{}
+        $workerPath = [IO.Path]::GetFullPath((Join-Path $installed 'dist\agentHost.js'))
+        $workerIds = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object {
+            $_.CommandLine -and $_.CommandLine.Replace('/', '\').IndexOf($workerPath, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        } | ForEach-Object ProcessId)
+        $listeners = @{}
+        Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -ErrorAction SilentlyContinue | Where-Object {
+            $_.OwningProcess -in $workerIds
+        } | ForEach-Object { $listeners[[int]$_.LocalPort] = $_.OwningProcess }
+        $descriptors = Get-ChildItem -LiteralPath (Split-Path $HostInfoFile -Parent) -File -Filter 'agent-host*.json'
+        foreach ($file in $descriptors) {
+            if ($file.Name -notmatch '^agent-host(?:-[a-z][a-z0-9-]{0,40})?\.json$') { continue }
+            $socket = $null
+            try {
+                $info = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                if (!$info.pid -or !$info.token -or $listeners[[int]$info.port] -ne $info.pid) { continue }
+                $socket = [Net.Sockets.TcpClient]::new()
+                if (!$socket.ConnectAsync('127.0.0.1', [int]$info.port).Wait(1200)) { continue }
+                $stream = $socket.GetStream()
+                $stream.WriteTimeout = 1200
+                $hello = [Text.Encoding]::UTF8.GetBytes((@{type='hello';token=$info.token} | ConvertTo-Json -Compress) + [char]10)
+                $stream.Write($hello, 0, $hello.Length)
+                $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8)
+                $frame = $reader.ReadLineAsync()
+                if (!$frame.Wait(1500)) { continue }
+                $ready = $frame.Result | ConvertFrom-Json
+                if ($ready.type -ne 'ready' -or $ready.pid -ne $info.pid -or $ready.revision -ne $info.revision) { continue }
+                foreach ($threadId in $ready.running) { $owners[$threadId] = $true }
+            } catch {
+                # A missing, busy or vanished owner leaves its tasks blocking.
+            } finally {
+                if ($socket) { $socket.Dispose() }
+            }
+        }
+        $unowned = @($blockingThreads | Where-Object { !$owners.ContainsKey($_.id) })
+        if ($unowned.Count -gt 0) {
+            throw ('网关承载的任务仍在执行：' + (($unowned | ForEach-Object title) -join '、'))
+        }
     }
     if ($runtime.pendingRequests -gt 0) {
         throw '网关有尚未完成的请求，请稍后再更新。'
@@ -269,22 +320,70 @@ function Stop-VerifiedGatewayProcess([int]$PidToStop, [int]$Port) {
     }
     $waitPortDeadline = [DateTime]::UtcNow.AddMilliseconds(3000)
     while ([DateTime]::UtcNow -lt $waitPortDeadline) {
-        $stillListening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        $stillListening = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $Port
         if (-not $stillListening) { break }
         Start-Sleep -Milliseconds 100
     }
 }
 
+function Get-LaunchingGateway([string]$Entry) {
+    $pattern = '^(?:"[^"]+"|\S+)\s+"?' + [regex]::Escape($Entry) + '"?(?:\s|$)'
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object {
+        $_.CommandLine -and $_.CommandLine.Replace('/', '\') -match $pattern
+    } | Select-Object -First 1
+}
+
 function Start-AndVerifyGateway([string]$GatewayRoot, [string]$ProbeScript, [string]$ExpectedVersion, [string]$StdoutLog, [string]$StderrLog, [int]$TimeoutMs) {
     $nodeExe = (Get-Command node.exe).Source
     $entry = Join-Path $GatewayRoot 'dist\index.js'
-    $proc = Start-Process -FilePath $nodeExe -ArgumentList $entry -WorkingDirectory $GatewayRoot -WindowStyle Hidden -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -PassThru
+    $configPath = Join-Path $env:CODEX_MOBILE_CONTROL_HOME 'server.json'
+    $port = [int](Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json).port
+    # A rollback may launch an older gateway that still trusts the caller's AgentHost scope.
+    $workerScope = $env:CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE
+    $workerAgents = $env:CODEX_MOBILE_CONTROL_AGENTS
+    $workerPath = $env:Path
+    try {
+        if ($workerScope) {
+            $env:CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE = $null
+            if ($workerAgents -eq $workerScope -or $workerAgents -eq 'none') {
+                $configuredAgents = [Environment]::GetEnvironmentVariable('CODEX_MOBILE_CONTROL_AGENTS', 'User')
+                if (!$configuredAgents) { $configuredAgents = [Environment]::GetEnvironmentVariable('CODEX_MOBILE_CONTROL_AGENTS', 'Machine') }
+                $env:CODEX_MOBILE_CONTROL_AGENTS = $configuredAgents
+            }
+        }
+        # The installed supervisor may already be bringing this same worker up.
+        $launching = Get-LaunchingGateway -Entry $entry
+        if ($launching) {
+            $proc = Get-Process -Id $launching.ProcessId
+        } else {
+            # A maintenance shell can have a narrower PATH than the installed service.
+            if (-not (Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+                $gitRoot = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\GitForWindows' -Name InstallPath -ErrorAction SilentlyContinue
+                if ($gitRoot -and (Test-Path -LiteralPath (Join-Path $gitRoot 'cmd\git.exe') -PathType Leaf)) {
+                    $env:Path = "$workerPath;$(Join-Path $gitRoot 'cmd')"
+                }
+            }
+            $proc = Start-Process -FilePath $nodeExe -ArgumentList ('"' + $entry + '"') -WorkingDirectory $GatewayRoot -WindowStyle Hidden -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -PassThru
+        }
+    } finally {
+        $env:Path = $workerPath
+        $env:CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE = $workerScope
+        $env:CODEX_MOBILE_CONTROL_AGENTS = $workerAgents
+    }
     $pollStepMs = 250
     $maxAttempts = [Math]::Max(4, [int][Math]::Ceiling($TimeoutMs / $pollStepMs))
     $lastError = ''
     for ($i = 0; $i -lt $maxAttempts; $i++) {
         Start-Sleep -Milliseconds $pollStepMs
-        if ($proc.HasExited) {
+        if ($proc.HasExited -and !([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port)) {
+            # A supervisor launch can win ownership between detection and Start-Process.
+            # Its HTTP listener comes up only after recovery. Still require the same
+            # health, version and installed-directory checks before accepting it.
+            $successor = Get-LaunchingGateway -Entry $entry
+            if ($successor -and $successor.ProcessId -ne $proc.Id) {
+                $proc = Get-Process -Id $successor.ProcessId
+                continue
+            }
             $errText = if (Test-Path -LiteralPath $StderrLog) { (Get-Content -LiteralPath $StderrLog -Raw -ErrorAction SilentlyContinue) } else { '' }
             throw "网关进程启动后提前退出（退出码 $($proc.ExitCode)）：$errText"
         }
@@ -296,8 +395,9 @@ function Start-AndVerifyGateway([string]$GatewayRoot, [string]$ProbeScript, [str
                     if ($ExpectedVersion -and $health.version -and ($health.version -ne $ExpectedVersion)) {
                         throw "健康检查版本不匹配：期望 $ExpectedVersion，实际 $($health.version)"
                     }
+                    $owner = Get-GatewayOwnerProcess -Port $port -GatewayRoot $GatewayRoot
                     return [pscustomobject]@{
-                        Pid = $proc.Id
+                        Pid = $owner.Pid
                         Health = $health
                     }
                 }
@@ -345,6 +445,76 @@ function Restore-FromOperations($Operations, [System.Collections.Generic.List[ob
     }
 }
 
+function Get-ManifestValue($Manifest, [string]$Name) {
+    if ($null -eq $Manifest) { return @{ Present = $false; Value = $null } }
+    if ($Manifest -is [System.Collections.IDictionary]) {
+        if ($Manifest.Contains($Name)) { return @{ Present = $true; Value = $Manifest[$Name] } }
+        return @{ Present = $false; Value = $null }
+    }
+    $prop = $Manifest.PSObject.Properties[$Name]
+    if ($null -ne $prop) { return @{ Present = $true; Value = $prop.Value } }
+    return @{ Present = $false; Value = $null }
+}
+
+function Restore-DesktopBridgeState($Manifest, $Actions) {
+    if ($null -eq $Manifest) { return }
+    $cli = Get-ManifestValue $Manifest 'codexCliPathBefore'
+    if ($cli.Present) {
+        $value = if ($null -eq $cli.Value) { $null } else { [string]$cli.Value }
+        $current = [Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User')
+        if ($current -ne $value) {
+            [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH',$value,'User')
+            $env:CODEX_CLI_PATH = $value
+            if (-not ('CodexUpdateEnvironmentBroadcast' -as [type])) {
+                Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class CodexUpdateEnvironmentBroadcast {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
+}
+'@
+            }
+            $result = [UIntPtr]::Zero
+            [void][CodexUpdateEnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,'Environment',2,5000,[ref]$result)
+            if ($null -ne $Actions) { $Actions.Add('restored CODEX_CLI_PATH') }
+        }
+    }
+    $installation = Get-ManifestValue $Manifest 'installationJson'
+    if ($installation.Present -and $null -ne $installation.Value) {
+        $pathEntry = Get-ManifestValue $installation.Value 'path'
+        if ($pathEntry.Present -and $pathEntry.Value) {
+            $targetPath = [string]$pathEntry.Value
+            $existed = (Get-ManifestValue $installation.Value 'existed').Value -eq $true
+            if ($existed) {
+                $content = (Get-ManifestValue $installation.Value 'content').Value
+                if ($content -is [string]) {
+                    $bytes = [Convert]::FromBase64String($content)
+                    $same = $false
+                    if (Test-Path -LiteralPath $targetPath) {
+                        $currentBytes = [IO.File]::ReadAllBytes($targetPath)
+                        if ($currentBytes.Length -eq $bytes.Length) {
+                            $same = $true
+                            for ($i = 0; $i -lt $bytes.Length; $i++) {
+                                if ($currentBytes[$i] -ne $bytes[$i]) { $same = $false; break }
+                            }
+                        }
+                    }
+                    if (-not $same) {
+                        $parent = Split-Path -Path $targetPath -Parent
+                        if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+                        [IO.File]::WriteAllBytes($targetPath, $bytes)
+                        if ($null -ne $Actions) { $Actions.Add('restored installation.json') }
+                    }
+                }
+            } elseif (Test-Path -LiteralPath $targetPath) {
+                Remove-Item -LiteralPath $targetPath -Force
+                if ($null -ne $Actions) { $Actions.Add('removed installation.json') }
+            }
+        }
+    }
+}
+
 function Resolve-RecoveryManifestPath([string]$Target) {
     $resolved = [IO.Path]::GetFullPath($Target)
     if (Test-Path -LiteralPath $resolved -PathType Container) {
@@ -369,10 +539,46 @@ function Resolve-RecoveryManifestPath([string]$Target) {
     throw "事务日志尚未进入可回滚切换或未关联恢复清单：$resolved"
 }
 
+function Enter-GatewayDeploymentWindow([string]$Directory, [int]$TimeoutSeconds, [scriptblock]$OnQueued) {
+    # A kernel mutex survives a gateway restart and is abandoned if the installer dies.
+    $pathKey = [IO.Path]::GetFullPath($Directory).TrimEnd([char[]]'\/').ToUpperInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($pathKey))).Replace('-', '') }
+    finally { $sha.Dispose() }
+    $mutex = [Threading.Mutex]::new($false, "Global\CMC-Gateway-Deploy-$key")
+    $owned = $false
+    $queued = $false
+    try {
+        try {
+            $owned = $mutex.WaitOne(0)
+            if (-not $owned) {
+                $queued = $true
+                Write-Host "部署窗口占用中，排队等待 $Directory（最多 $TimeoutSeconds 秒）"
+                if ($OnQueued) { & $OnQueued }
+                $owned = $mutex.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))
+            }
+        } catch [Threading.AbandonedMutexException] {
+            $owned = $true
+            $queued = $true
+            Write-Warning '上一部署进程已退出，已接管窗口，将重新检查安装状态。'
+        }
+        if (-not $owned) { throw "部署排队超时，未改动安装目录 $Directory" }
+        Write-Host "已获得部署窗口 $Directory"
+        return [pscustomobject]@{ Mutex = $mutex; Queued = $queued; Directory = $Directory }
+    } catch {
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+        throw
+    }
+}
+
+$deploymentWindow = $null
+try {
 if ($RecoverFrom) {
     $manifestPath = Resolve-RecoveryManifestPath -Target $RecoverFrom
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $recInstalled = [string]$manifest.installed
+    $deploymentWindow = Enter-GatewayDeploymentWindow $recInstalled $DeploymentWaitSeconds
     $recDataDir = [string]$manifest.dataDir
     $recProbe = if ($manifest.probe -and (Test-Path -LiteralPath $manifest.probe)) { [string]$manifest.probe } else { Join-Path $source 'scripts\local-gateway-check.mjs' }
     $recOldVersion = [string]$manifest.oldGatewayVersion
@@ -394,10 +600,12 @@ if ($RecoverFrom) {
         # Ensure no stray partially-upgraded process is still holding the port or installed files.
         $listener = Get-NetTCPConnection -LocalPort ([int]$recConfig.port) -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($listener) {
-            Stop-VerifiedGatewayProcess -PidToStop ([int]$listener.OwningProcess) -Port ([int]$recConfig.port)
-            $transactionLog.rollbackActions.Add("stopped residual pid $($listener.OwningProcess)")
+            $owner = Get-GatewayOwnerProcess -Port ([int]$recConfig.port) -GatewayRoot $recInstalled
+            Stop-VerifiedGatewayProcess -PidToStop $owner.Pid -Port ([int]$recConfig.port)
+            $transactionLog.rollbackActions.Add("stopped residual pid $($owner.Pid)")
         }
         Restore-FromOperations -Operations $manifest.operations -Actions $transactionLog.rollbackActions
+        Restore-DesktopBridgeState -Manifest $manifest -Actions $transactionLog.rollbackActions
         Add-TransactionStep 'recover-files' 'done' "actions=$($transactionLog.rollbackActions.Count)"
 
         $env:CODEX_MOBILE_CONTROL_AGENT_HOST = '1'
@@ -424,17 +632,72 @@ if ($RecoverFrom) {
 
 $moduleFiles = @{}
 $Modules = @($Modules | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$requestedModules = @($Modules)
+# The public listener and route handoff change together. Stage and roll back
+# the same set even when the caller selects just the shell or native binary.
+# The Huddle reader, writer and host share the mailbox and conversation
+# protocols. Selecting either binary must also stage their callers.
+$entryModules = @(
+    'index', 'rustGateway', 'rustGatewayBinary', 'rustRead', 'rustTransport', 'rustReadBinary', 'rustWriteBinary', 'huddleSubagents', 'agentBus', 'shell', 'httpsConfig',
+    'gatewayPolicy', 'gatewayPolicyWasm', 'dispatchRetryPolicy', 'subagentPolicy', 'eventHub', 'eventSocketWriter', 'huddleDelivery', 'rustSubagentsBinary', 'agyCli', 'agyTurnResult', 'agySessionTokens',
+    'auth', 'roleAuth', 'deviceProof', 'gatewayTransport', 'threadReading', 'threadToolsRoutes', 'modelDirectory', 'stateStore', 'sidebarRoutes', 'sidebarPage', 'nativeSessionAliases', 'zcodeNativeSessions', 'zcodeModelContext', 'agyDesktopSessions',
+    'claudeDesktopSessions', 'agyDesktopSend', 'desktopLocalAgentProviders', 'desktopLocalIpc', 'desktopLocalAgentTransport',
+    'gatewaySettings', 'agentInstructions', 'channelRoutes', 'consoleManagement', 'desktopControl',
+    # These exports and their callers switch from synchronous to async together.
+    'desktopSidebar', 'codexSessions', 'modelCatalog', 'desktopLocalTransport', 'huddle', 'codexGoals', 'codexGoalSnapshot', 'sessionManager', 'historyWorker', 'historyWorkers', 'uploadStorage', 'fileUploads', 'imageUploads', 'followupQueue', 'geminiWebAdvisor', 'crossHarnessTasks', 'crossHarnessTaskListing', 'crossHarnessTaskRoutes', 'assistantModelCatalog', 'concurrencyScheduler', 'dagScheduler', 'deterministicNodes', 'workflowDagStudio', 'workflowDagStudioRoutes', 'deepseekNativeSessions', 'dshDesktopBridge', 'codexTokenUsage',
+    'commandReceipts', 'receiptStore', 'storedThreadHistory', 'rolloutReader', 'subagentRetention', 'piSessionTokens', 'piSessionFork',
+    'usage', 'usageRoutes', 'usageTrends', 'mobileStatistics', 'localConsole', 'zcodeDesktopSteer', 'rustEventWriter',
+    'workspaceRoutes', 'workspaceFiles', 'workspaceGit', 'projects', 'previewProxy', 'threadOutputFiles', 'sessionTokenLedger',
+    'agentHost', 'agentHostProtocol', 'agentSessions', 'remoteAgentSessions', 'agentExecutable', 'piRpc'
+)
+if ($Modules | Where-Object { $_ -in $entryModules }) {
+    $Modules = @($Modules | Where-Object { $_ -notin $entryModules }) + $entryModules
+    foreach ($dependency in @('configStore')) {
+        if ($dependency -notin $Modules) { $Modules += $dependency }
+    }
+    $transactionLog.modules = $Modules
+}
+# The two discovery catalogs are generated from this exact SDK script.
+$mcpModules = @('rustMcpBinary','mcpCatalog','mcpAgyCatalog','crossHarnessMcp','harnessAcp')
+if ($Modules | Where-Object { $_ -in $mcpModules }) {
+    $Modules = @($Modules | Where-Object { $_ -notin $mcpModules }) + $mcpModules
+    $transactionLog.modules = $Modules
+}
 foreach ($module in $Modules) {
     if ($module -notmatch '^[A-Za-z][A-Za-z0-9_-]*$') { throw "无效的网关模块：$module" }
     $relativeModulePath = switch ($module) {
         'index' { 'dist\index.js' }
+        'rustGateway' { 'dist\transport\rustGateway.js' }
+        'gatewayPolicyWasm' { 'dist\services\gateway-policy.wasm' }
+        'rustGatewayBinary' { 'dist\services\cmc-gateway.exe' }
+        'rustMcpBinary' { 'dist\services\cmc-mcp-stdio.exe' }
+        'mcpCatalog' { 'dist\services\mcp-catalog.json' }
+        'mcpAgyCatalog' { 'dist\services\mcp-agy-catalog.json' }
+        'rustReadBinary' { 'dist\services\cmc-read.exe' }
+        'rustSubagentsBinary' { 'dist\services\cmc-subagents.exe' }
+        'rustWriteBinary' { 'dist\services\cmc-write-v2.exe' }
+        'channelService' { 'dist\channels\service.js' }
+        'channelRoutes' { 'dist\channels\routes.js' }
+        'threadReading' { 'dist\routes\threadReading.js' }
+        'workspaceRoutes' { 'dist\routes\workspace.js' }
+        'sidebarRoutes' { 'dist\routes\sidebar.js' }
         'agentHost' { 'dist\agentHost.js' }
+        'codexHost' { 'dist\codexHost.js' }
         'protocol' { 'dist\protocol.js' }
         'appServerClient' { 'dist\codex\appServerClient.js' }
+        'remoteAppServerClient' { 'dist\codex\remoteAppServerClient.js' }
+        'desktopLocalTransport' { 'dist\codex\desktopLocalTransport.js' }
         'console' { 'public\console.js' }
         'consoleHtml' { 'public\console.html' }
+        'consoleSettings' { 'public\settings-controller.js' }
         'consoleCore' { 'public\console-core.js' }
+        'consoleDshModel' { 'public\console-dsh-model.js' }
+        'consoleThreadPanels' { 'public\console-thread-panels.js' }
+        'consoleThreadTools' { 'public\console-thread-tools.js' }
+        'consoleWorkflows' { 'public\console-workflows.js' }
+        'consoleMath' { 'public\math.js' }
         'consoleStyle' { 'public\console.css' }
+        'consoleDshProcessStyle' { 'public\console-dsh-process.css' }
         'threadFamily' { 'public\thread-family.js' }
         'customControls' { 'public\custom-controls.js' }
         'modelConfigUi' { 'public\model-config\render.js' }
@@ -449,10 +712,22 @@ foreach ($module in $Modules) {
         'opencodePolicyV2' { 'scripts\opencode-mobile-policy-v2\index.mjs' }
         'zcodeSharedBackend' { 'scripts\zcode-shared-backend.mjs' }
         'crossHarnessMcp' { 'scripts\cross-harness-mcp.mjs' }
+        'crossHarnessTaskRoutes' { 'dist\routes\crossHarnessTasks.js' }
+        'usageRoutes' { 'dist\routes\usage.js' }
+        'workflowDagStudioRoutes' { 'dist\routes\workflowDagStudio.js' }
+        'crossHarnessGateway' { 'scripts\cross-harness-gateway.mjs' }
+        'crossHarnessPeerMcp' { 'scripts\cross-harness-peer-mcp.mjs' }
         'crossHarnessPanel' { 'scripts\cross-harness-panel.mjs' }
         'modelDirectory' { 'dist\routes\modelDirectory.js' }
+        'geminiWebAdvisor' { 'dist\routes\geminiWebAdvisor.js' }
+        'huddle' { 'dist\routes\huddle.js' }
+        'crossHandoffRoute' { 'dist\routes\crossHandoff.js' }
+        'gatewayTransport' { 'dist\transport\gateway.js' }
+        'clientCommands' { 'dist\transport\clientCommands.js' }
         'auth' { 'dist\routes\auth.js' }
+        'roleAuth' { 'dist\routes\roleAuth.js' }
         'network' { 'dist\routes\network.js' }
+        'shell' { 'dist\routes\shell.js' }
         'gatewaySettings' { 'dist\routes\gatewaySettings.js' }
         'publicEntry' { 'scripts\public-entry.mjs' }
         'desktopControlBinary' { 'dist\services\vncfree-server.exe' }
@@ -465,6 +740,30 @@ foreach ($module in $Modules) {
     $moduleFiles[$module] = $relativeModulePath
 }
 
+# Only an overlapping, prebuilt module update needs a baseline. The previous
+# installer owns any implicit dependency it is already replacing.
+$queuedDependencies = @{}
+$deploymentWindow = Enter-GatewayDeploymentWindow $installed $DeploymentWaitSeconds {
+    if ($SkipBuild -and $requestedModules.Count) {
+        foreach ($name in $Modules) {
+            if ($name -in $requestedModules) { continue }
+            $live = Join-Path $installed $moduleFiles[$name]
+            $queuedDependencies[$name] = $null
+            if (Test-Path -LiteralPath $live -PathType Leaf) {
+                try { $queuedDependencies[$name] = Get-FileHashHex $live }
+                catch [System.IO.IOException] { continue }
+            }
+        }
+    }
+}
+if ($queuedDependencies.Count) {
+    $Modules = @($Modules | Where-Object {
+        $live = Join-Path $installed $moduleFiles[$_]
+        -not $queuedDependencies.ContainsKey($_) -or -not (Test-Path -LiteralPath $live -PathType Leaf) -or
+            $queuedDependencies[$_] -eq (Get-FileHashHex $live)
+    })
+    $transactionLog.modules = $Modules
+}
 if (-not (Test-Path -LiteralPath (Join-Path $installed 'dist\index.js'))) { throw "未找到电脑控制台安装目录：$installed" }
 $serverConfigPath = Join-Path $dataDir 'server.json'
 if (-not (Test-Path -LiteralPath $serverConfigPath)) { throw "未找到网关配置文件：$serverConfigPath" }
@@ -486,9 +785,17 @@ try {
     Assert-GatewayNoBlockingWork -ProbeScript $probe -HostInfoFile $hostInfoFile
     Add-TransactionStep 'preflight' 'done' "ownerPid=$($initialOwner.Pid), oldVersion=$oldGatewayVersion"
 
-    $publicRoutesSource = Join-Path $source 'scripts\public-routes.mjs'
-    $publicRoutesInstalled = Join-Path $installed 'scripts\public-routes.mjs'
-    $publicRoutesChanged = ($Modules.Count -eq 0 -or 'publicRoutes' -in $Modules) -and (Test-Path -LiteralPath $publicRoutesInstalled) -and ([Convert]::ToBase64String([IO.File]::ReadAllBytes($publicRoutesSource)) -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($publicRoutesInstalled)))
+    $publicEntryChanged = $false
+    foreach ($publicModule in @('publicRoutes','publicEntry')) {
+        if ($Modules.Count -gt 0 -and $publicModule -notin $Modules) { continue }
+        $scriptPath = if ($publicModule -eq 'publicEntry') { 'scripts\public-entry.mjs' } else { 'scripts\public-routes.mjs' }
+        $oldEntry = Join-Path $installed $scriptPath
+        $newEntry = Join-Path $source $scriptPath
+        if ((Test-Path -LiteralPath $oldEntry) -and ([IO.File]::ReadAllText($newEntry) -cne [IO.File]::ReadAllText($oldEntry))) {
+            $publicEntryChanged = $true
+            break
+        }
+    }
 
     if (-not $SkipBuild) {
         Push-Location $source
@@ -560,7 +867,8 @@ console.log(JSON.stringify(Object.entries(lock.packages||{}).filter(([name,p])=>
             'background-service.vbs', 'start-shared-desktop.ps1', 'deepseek-mobile-policy.mjs',
             'opencode-mobile-policy.mjs', 'opencode-mobile-policy-shared.mjs',
             'zcode-shared-backend.mjs', 'zcode-shared-proxy.mjs', 'zcode-shared-install.mjs', 'zcode-desktop-entry.cjs',
-            'cross-harness-mcp.mjs', 'cross-harness-panel.mjs', 'cross-harness-panel-launcher.mjs'
+            'cross-harness-mcp.mjs', 'cross-harness-gateway.mjs', 'cross-harness-peer-mcp.mjs', 'cross-harness-panel.mjs', 'cross-harness-panel-launcher.mjs', 'cross-harness-panel-host.mjs',
+            'dsh-bridge-client.mjs', 'dsh-mobile-bridge.mjs'
         )) {
             $srcScript = Join-Path $source ("scripts\$scriptFile")
             if (-not (Test-Path -LiteralPath $srcScript)) { throw "缺少必需运行脚本：scripts\$scriptFile" }
@@ -601,7 +909,16 @@ console.log(JSON.stringify(Object.entries(lock.packages||{}).filter(([name,p])=>
     # --- Staging verification checks ---
     Add-TransactionStep 'staging-verify' 'started'
     $expectedReleaseVersion = (Get-Content -LiteralPath (Join-Path $stagingGateway 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
-    foreach ($requiredEntry in @('dist\index.js', 'package.json', 'public\console.html', 'public\console.js')) {
+    $requiredEntries = @('dist\index.js', 'package.json', 'public\console.html', 'public\console.js')
+    if (Test-Path -LiteralPath (Join-Path $stagingGateway 'dist\transport\rustGateway.js')) {
+        $requiredEntries += @('dist\services\cmc-gateway.exe', 'dist\services\cmc-read.exe', 'dist\services\cmc-write-v2.exe')
+    }
+    if ($Modules.Count -eq 0 -or 'harnessAcp' -in $Modules) {
+        if (Test-Path -LiteralPath (Join-Path $stagingGateway 'dist\services\harnessAcp.js')) {
+            $requiredEntries += @('dist\services\cmc-mcp-stdio.exe', 'dist\services\mcp-catalog.json', 'dist\services\mcp-agy-catalog.json')
+        }
+    }
+    foreach ($requiredEntry in $requiredEntries) {
         $reqPath = Join-Path $stagingGateway $requiredEntry
         if (-not (Test-Path -LiteralPath $reqPath)) { throw "Staging 缺少核心入口或静态资源：$requiredEntry" }
         if ((Get-Item -LiteralPath $reqPath).Length -le 0) { throw "Staging 核心文件为空：$requiredEntry" }
@@ -611,7 +928,7 @@ console.log(JSON.stringify(Object.entries(lock.packages||{}).filter(([name,p])=>
     if ($LASTEXITCODE -ne 0) { throw 'Staging 主入口语法校验失败，未替换程序。' }
 
     $closureTargets = @((Join-Path $stagingGateway 'dist'))
-    foreach ($scriptName in @('public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs','cross-harness-mcp.mjs','cross-harness-panel.mjs','cross-harness-panel-launcher.mjs','deepseek-mobile-policy.mjs','opencode-mobile-policy.mjs','opencode-mobile-policy-shared.mjs','zcode-shared-backend.mjs','zcode-shared-proxy.mjs','zcode-shared-install.mjs','zcode-desktop-entry.cjs')) {
+    foreach ($scriptName in @('public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs','cross-harness-mcp.mjs','cross-harness-gateway.mjs','cross-harness-peer-mcp.mjs','cross-harness-panel.mjs','cross-harness-panel-launcher.mjs','cross-harness-panel-host.mjs','dsh-bridge-client.mjs','dsh-mobile-bridge.mjs','deepseek-mobile-policy.mjs','opencode-mobile-policy.mjs','opencode-mobile-policy-shared.mjs','zcode-shared-backend.mjs','zcode-shared-proxy.mjs','zcode-shared-install.mjs','zcode-desktop-entry.cjs')) {
         $scriptPath = Join-Path $stagingGateway ("scripts\$scriptName")
         if (Test-Path -LiteralPath $scriptPath) { $closureTargets += $scriptPath }
     }
@@ -634,7 +951,8 @@ const installed = process.argv[3];
 const deployedScripts = ['public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs','deepseek-mobile-policy.mjs',
   'opencode-mobile-policy.mjs','opencode-mobile-policy-shared.mjs','zcode-shared-backend.mjs',
   'zcode-shared-proxy.mjs','zcode-shared-install.mjs','zcode-desktop-entry.cjs','cross-harness-mcp.mjs',
-  'cross-harness-panel.mjs','cross-harness-panel-launcher.mjs'];
+  'cross-harness-gateway.mjs','cross-harness-peer-mcp.mjs','cross-harness-panel.mjs','cross-harness-panel-launcher.mjs','cross-harness-panel-host.mjs',
+  'dsh-bridge-client.mjs','dsh-mobile-bridge.mjs'];
 const roots = [path.join(staging, 'dist'),
   ...deployedScripts.map(name => path.join(staging, 'scripts', name)),
   path.join(staging, 'scripts', 'opencode-mobile-policy-v2'),
@@ -764,6 +1082,20 @@ if (missing.length) {
         expectedReleaseVersion = $expectedReleaseVersion
         operations = $allManifestOps
     }
+    if ($bridgeOp) {
+        $manifestPayload.codexCliPathBefore = [Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User')
+        $installationManifestPath = Join-Path (Split-Path $installed -Parent) 'installation.json'
+        $installationManifestExisted = Test-Path -LiteralPath $installationManifestPath
+        $installationManifestContent = $null
+        if ($installationManifestExisted) {
+            $installationManifestContent = [Convert]::ToBase64String([IO.File]::ReadAllBytes($installationManifestPath))
+        }
+        $manifestPayload.installationJson = [ordered]@{
+            path = $installationManifestPath
+            existed = $installationManifestExisted
+            content = $installationManifestContent
+        }
+    }
     [IO.File]::WriteAllText($rollbackManifestPath, ($manifestPayload | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
     $transactionLog.rollbackManifest = $rollbackManifestPath
     $transactionLog.status = 'ready-for-cutover'
@@ -806,7 +1138,7 @@ if (missing.length) {
     $startedNewPid = $started.Pid
     Add-TransactionStep 'start-new-gateway' 'done' "pid=$($started.Pid), version=$($started.Health.version)"
 
-    if ($publicRoutesChanged) {
+    if ($publicEntryChanged) {
         Add-TransactionStep 'public-routes-restart' 'started'
         $publicConfigFile = Join-Path $dataDir 'public-access.json'
         if (Test-Path -LiteralPath $publicConfigFile) {
@@ -854,6 +1186,7 @@ if (missing.length) {
                 $transactionLog.rollbackActions.Add("stopped new pid $startedNewPid")
             }
             Restore-FromOperations -Operations $committedOps -Actions $transactionLog.rollbackActions
+            Restore-DesktopBridgeState -Manifest $manifestPayload -Actions $transactionLog.rollbackActions
             $env:CODEX_MOBILE_CONTROL_AGENT_HOST = '1'
             $restored = Start-AndVerifyGateway -GatewayRoot $installed -ProbeScript $probe -ExpectedVersion $oldGatewayVersion -StdoutLog (Join-Path $artifactsDir 'installed-gateway.log') -StderrLog (Join-Path $artifactsDir 'installed-gateway.err.log') -TimeoutMs $HealthTimeoutMs
             $transactionLog.rollbackActions.Add("restarted old gateway pid=$($restored.Pid) version=$($restored.Health.version)")
@@ -881,4 +1214,11 @@ if (missing.length) {
     else { $env:CODEX_MOBILE_CONTROL_HOME = $prevEnvHome }
     if ($null -eq $prevEnvAgentHost) { Remove-Item Env:CODEX_MOBILE_CONTROL_AGENT_HOST -ErrorAction SilentlyContinue }
     else { $env:CODEX_MOBILE_CONTROL_AGENT_HOST = $prevEnvAgentHost }
+}
+} finally {
+    if ($deploymentWindow) {
+        try { $deploymentWindow.Mutex.ReleaseMutex() }
+        finally { $deploymentWindow.Mutex.Dispose() }
+        Write-Host "已释放部署窗口 $($deploymentWindow.Directory)"
+    }
 }

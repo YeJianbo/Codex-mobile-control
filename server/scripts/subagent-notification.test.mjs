@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {subagentNotificationEvent,enrichMessageSources,resumedSubagentNotification} from '../dist/services/messageSource.js';
-import {EventHub} from '../dist/services/eventHub.js';
+import {subagentNotificationEvent,enrichMessageSources,resumedSubagentNotification} from '../src/services/messageSource.ts';
+import {EventHub} from '../src/services/eventHub.ts';
 
 const wrap=value=>`<subagent_notification>\n${JSON.stringify(value)}\n</subagent_notification>`;
 
@@ -54,4 +54,59 @@ test('already persisted raw notification bubbles are normalized while retaining 
  assert.equal(events[0].type,'tool.completed');assert.equal(events[0].eventId,'saved');
  assert.equal(events[0].detail,'done\nnext');assert.equal(events[0].messageSource.name,'Sol 子代理');
  assert.equal(events[0].text,undefined);
+});
+
+// New short delivery format: labeled lines only, never the result body.
+const shortCallback=({title='子代理已完成：界面修复',error,child='child-1',resumed=false}={})=>[
+ title,
+ '模型：deepseek::ecnu',
+ '子任务：task-1',
+ '轮次：round-1',
+ ...(child?[`子任务会话：${child}`]:[]),
+ ...(error?[`错误：${error}`]:[]),
+ ...(resumed?['已自动接续父任务']:[]),
+ '完整结果不在本消息中。请用状态/读取工具按任务 ID task-1 查看完整结果后接续父任务，不要重复派发已完成的工作。',
+].join('\n');
+
+test('short callbacks parse to the same structured receipt as the legacy envelope',()=>{
+ const result=subagentNotificationEvent(shortCallback(),'parent');
+ assert.equal(result.type,'tool.completed');assert.equal(result.title,'子代理已完成');assert.equal(result.status,'ok');
+ assert.equal(result.itemId,'subagent-notification:child-1');
+ assert.equal(result.messageSource.threadId,'child-1');assert.equal(result.messageSource.name,'界面修复');
+ assert.equal(result.messageSource.resumed,undefined);
+ assert.match(result.detail,/轮次：round-1/);assert.match(result.detail,/按任务 ID task-1 查看/);
+ // Dedupe parity: the legacy envelope for the same child keys identically.
+ assert.equal(subagentNotificationEvent(wrap({agent_id:'child-1',status:{completed:'done'}}),'parent').itemId,result.itemId);
+ // The notification state machine resolves legacy rounds by the 轮次： line.
+ assert.equal(/(?:^|\n)轮次：([^\s\n]+)/.exec(shortCallback())?.[1],'round-1');
+});
+
+test('short callbacks keep failure/stopped status and default naming without a child session',()=>{
+ const failed=subagentNotificationEvent(shortCallback({title:'子代理执行失败',error:'boom',child:''}),'parent');
+ assert.equal(failed.status,'error');assert.equal(failed.title,'子代理执行失败');
+ assert.equal(failed.itemId,'subagent-notification:task-1');assert.equal(failed.messageSource.name,'子代理');
+ assert.match(failed.detail,/错误：boom/);
+ const stopped=subagentNotificationEvent(shortCallback({title:'子代理已停止'}),'parent');
+ assert.equal(stopped.status,'cancelled');
+});
+
+test('short callbacks mark only idle-parent delivery as resumed, idempotently',async()=>{
+ const input=shortCallback();
+ assert.equal(subagentNotificationEvent(input,'parent').messageSource.resumed,undefined);
+ const resumed=resumedSubagentNotification(input);
+ assert.equal(subagentNotificationEvent(resumed,'parent').messageSource.resumed,true);
+ assert.equal(resumedSubagentNotification(resumed),resumed);
+ const events=await enrichMessageSources([{type:'user.message',threadId:'parent',eventId:'short-saved',turnId:'new-turn',text:resumed}]);
+ assert.equal(events[0].type,'tool.completed');assert.equal(events[0].eventId,'short-saved');
+ assert.equal(events[0].messageSource.resumed,true);assert.equal(events[0].text,undefined);
+});
+
+test('quoted or incomplete short text is not a notification',()=>{
+ assert.equal(subagentNotificationEvent(shortCallback()+'\n请解释这条结果','parent'),undefined);
+ assert.equal(subagentNotificationEvent('请看：\n'+shortCallback(),'parent'),undefined);
+ const noInstruction=shortCallback().split('\n').slice(0,-1).join('\n');
+ assert.equal(subagentNotificationEvent(noInstruction,'parent'),undefined);
+ const wrongTask=shortCallback().replace('按任务 ID task-1 查看','按任务 ID task-2 查看');
+ assert.equal(subagentNotificationEvent(wrongTask,'parent'),undefined);
+ assert.equal(resumedSubagentNotification(shortCallback()+'\n用户的问题'),shortCallback()+'\n用户的问题');
 });

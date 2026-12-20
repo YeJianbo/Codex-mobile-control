@@ -3,6 +3,23 @@ main > [data-acct-hidden],
   display: none !important;
 }
 
+.acct-shell [hidden],
+.acct-config-dialog [hidden] {
+  display: none !important;
+}
+
+.acct-shell .visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .acct-shell {
   display: flex;
   flex-direction: column;
@@ -95,14 +112,15 @@ main > [data-acct-hidden],
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 0;
-  padding: 9px 12px;
+  margin: 0 0 4px;
+  padding: 11px 14px;
   border-radius: 10px;
   font-size: 13px;
   line-height: 1.45;
   background: #f4f7f3;
   color: #31533b;
   border: 1px solid var(--border);
+  border-left: 3px solid #478a68;
 }
 
 .acct-status.is-neutral {
@@ -167,9 +185,17 @@ main > [data-acct-hidden],
   flex-wrap: wrap;
 }
 
+.acct-search {
+  display: block;
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 340px;
+}
+
 .acct-search input {
+  width: 100%;
   min-block-size: 34px;
-  min-inline-size: min(260px, 100%);
+  min-inline-size: 0;
   padding: 0 12px;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -180,8 +206,12 @@ main > [data-acct-hidden],
 
 .acct-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
   gap: 12px;
+}
+
+.acct-grid > .acct-empty {
+  grid-column: 1 / -1;
 }
 
 .acct-card {
@@ -291,18 +321,21 @@ main > [data-acct-hidden],
 
 .acct-quotas {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
-  gap: 8px;
-  padding: 9px 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  padding: 11px 12px;
   border-radius: 10px;
   background: #f7f9f6;
   border: 1px solid #ebefe9;
+}
+@media (max-width: 520px) {
+  .acct-quotas { grid-template-columns: minmax(0, 1fr); }
 }
 
 .acct-qitem {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -317,9 +350,8 @@ main > [data-acct-hidden],
 
 .acct-qhead > span {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  color: #5a665a;
 }
 
 .acct-qhead > b {
@@ -417,6 +449,7 @@ main > [data-acct-hidden],
   font-size: 12.5px;
   font-weight: 550;
   text-decoration: none;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -494,6 +527,7 @@ main > [data-acct-hidden],
   font-size: 13px;
   color: #20261c;
   flex: 1 1 280px;
+  min-width: 0;
 }
 
 .acct-iso-toggle input {
@@ -510,6 +544,7 @@ main > [data-acct-hidden],
   color: #4d574c;
   margin-top: 2px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .acct-iso-toggle code {
@@ -518,6 +553,7 @@ main > [data-acct-hidden],
   background: #eef1ec;
   padding: 1px 5px;
   border-radius: 4px;
+  overflow-wrap: anywhere;
 }
 
 .acct-iso-advanced {
@@ -563,10 +599,18 @@ main > [data-acct-hidden],
   font-size: 12px;
   color: #3a4137;
   cursor: pointer;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .acct-model-pill input {
+  flex: none;
   accent-color: #285c46;
+}
+
+.acct-model-pill span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .acct-model-pill.is-pinned {
@@ -603,6 +647,7 @@ main > [data-acct-hidden],
 
 .acct-field-row input {
   flex: 1 1 220px;
+  min-width: 0;
   min-block-size: 36px;
   padding: 0 11px;
   border-radius: 8px;
@@ -637,14 +682,29 @@ main > [data-acct-hidden],
   text-align: center;
 }
 
+.acct-empty > p {
+  margin: 0;
+}
+
+.acct-empty-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 .cm-confirm-dialog {
   width: min(440px, calc(100vw - 28px));
+  max-height: calc(100dvh - 28px);
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 16px;
   background: #fff;
   color: #1f261b;
   box-shadow: 0 20px 50px rgba(15, 30, 22, 0.22);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 dialog:modal {
@@ -811,7 +871,7 @@ dialog.acct-config-dialog {
 
 .acct-config-kv {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
   gap: 8px 14px;
   margin: 0;
 }
@@ -841,6 +901,7 @@ dialog.acct-config-dialog {
 
 .acct-config-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -851,6 +912,11 @@ dialog.acct-config-dialog {
   min-inline-size: 0;
 }
 
+.acct-config-row > .acct-btn,
+.acct-config-row > .acct-badge {
+  flex: none;
+}
+
 .acct-config-row.is-active {
   border-color: #9cc0a4;
   background: #f3faf4;
@@ -858,7 +924,7 @@ dialog.acct-config-dialog {
 
 .acct-config-row-info {
   min-inline-size: 0;
-  flex: 1 1 auto;
+  flex: 1 1 160px;
 }
 
 .acct-config-row-title {
@@ -1066,18 +1132,22 @@ dialog.acct-config-dialog {
   align-items: center;
   gap: 8px;
   min-block-size: 36px;
+  max-width: 100%;
   padding: 6px 12px;
   border: 1px solid var(--border);
   border-radius: 9px;
   background: #fff;
   color: #263024;
   font-size: 12.5px;
+  text-align: left;
   cursor: pointer;
 }
 
 .acct-inactive-chip span {
+  min-width: 0;
   color: #606d5e;
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .acct-inactive-chip:hover {
@@ -1092,6 +1162,153 @@ dialog.acct-config-dialog {
 
 @media (pointer: coarse), (max-width: 760px) {
   .acct-inactive-chip {
+    min-block-size: 44px;
+  }
+}
+
+/* 账号页的分类标签与统计页、模型与供应商页共用一套形态：
+   白底胶囊、16px 服务图标、13px 名称、右侧计数。 */
+.acct-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+.acct-tabs [role="tab"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  min-block-size: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #fff;
+  color: #4a4d43;
+  font-size: 13px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+.acct-tabs [role="tab"]:hover:not([aria-selected="true"]) {
+  background: #f4f6f4;
+  border-color: #c9d3cb;
+}
+.acct-tabs [role="tab"] > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  opacity: .85;
+}
+.acct-tabs [role="tab"][aria-selected="true"] {
+  background: #eef4ef;
+  border-color: #b6c9bd;
+  color: #1f2a24;
+  font-weight: 400;
+}
+.acct-tabs [role="tab"][aria-selected="true"] > svg { opacity: 1; }
+.acct-tabs [role="tab"][aria-selected="true"]::after { content: none; }
+.acct-tabs .acct-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, .045);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #5d675e;
+}
+.acct-tabs [role="tab"][aria-selected="true"] .acct-count {
+  background: rgba(40, 92, 70, .12);
+  color: #285c46;
+}
+
+/* 三处切换条统一成同一尺寸：32px 高、12px 内边距、9px 圆角、16px 图标。
+   统计页与账号页此前已经一致，模型与供应商页的 rail 还被
+   `console-management-ui.css` 里的 !important 规则压成 10px/8px，
+   这里用同级特异性写回，三处视觉才能对上。 */
+main .harness-rail .harness-chip{
+  padding:0 12px!important;
+  border-radius:9px!important;
+  gap:7px!important;
+  font-size:13px!important;
+}
+main .harness-rail .harness-chip svg{
+  width:16px!important;
+  height:16px!important;
+}
+
+
+/* ---- 卡片按服务着色 ----
+   之前 9 张卡长得完全一样，扫读时只能逐张读标题。现在每张卡带一个
+   按服务名哈希出来的强调色：左缘 3px 色条 + 头像同色浅底，
+   同一家的多个账号同色，不同服务之间颜色分得开。 */
+.acct-card {
+  position: relative;
+  border-left: 3px solid var(--accent, #10b981);
+  padding-left: 14px;
+}
+.acct-card[data-accent] { --accent: #10b981; }
+.acct-card[data-accent="#3b82f6"] { --accent: #3b82f6; }
+.acct-card[data-accent="#a855f7"] { --accent: #a855f7; }
+.acct-card[data-accent="#f59e0b"] { --accent: #f59e0b; }
+.acct-card[data-accent="#f43f5e"] { --accent: #f43f5e; }
+.acct-card[data-accent="#14b8a6"] { --accent: #14b8a6; }
+.acct-card[data-accent="#8b5cf6"] { --accent: #8b5cf6; }
+.acct-card[data-accent="#ec4899"] { --accent: #ec4899; }
+.acct-card[data-accent="#0ea5e9"] { --accent: #0ea5e9; }
+
+.acct-avatar {
+  background: color-mix(in srgb, var(--accent, #10b981) 16%, #fff) !important;
+  color: color-mix(in srgb, var(--accent, #10b981) 88%, #10231a) !important;
+  border-color: color-mix(in srgb, var(--accent, #10b981) 34%, transparent) !important;
+}
+
+.acct-card.is-active {
+  border-left-color: var(--accent, #10b981);border-color: color-mix(in srgb, var(--accent, #10b981) 45%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #10b981) 22%, transparent),
+              0 6px 20px -12px color-mix(in srgb, var(--accent, #10b981) 55%, transparent);
+}
+
+
+/* ---- 卡片按内容紧凑排列 ----
+   网格默认把同一行的卡片拉到等高，而操作区是 margin-top:auto 顶到卡片
+   底部，于是内容少的卡（只有一行提示）在中间空出两百多像素。
+   改成 align-items:start 让每张卡按自己的内容高度结束；
+   操作区不再推开，紧跟正文。 */
+/* 同一行的卡片等高，操作区沉到底部——按钮在每张卡里落在同一条基线上，
+   比「各自按内容高度结束」整齐得多。内容少的卡空白留在正文和按钮之间，
+   而不是让卡片整体变矮、把下一行的起始位置带得参差。 */
+.account-grid { align-items: stretch; }
+.acct-card { align-self: stretch; }
+.acct-card .acct-actions { margin-top: auto !important; padding-top: 12px; }
+
+
+/* 同一行里内容少的卡（只有一行提示、没有额度条）被动拉高后，
+   提示文字和按钮之间会空出两百多像素，看起来像没渲染完。
+   给卡片正文区加一档自适应的最小高度，让内容在卡内垂直分布，
+   而不是全部挤在顶部。 */
+.acct-card { justify-content: flex-start; }
+.acct-card > .acct-meta { margin-top: 2px; }
+.acct-card .acct-actions { margin-top: auto !important; }
+
+/* 触控与窄屏：上面的基础规则把标签压到 32px，这里在同一断点内恢复 44px 目标。 */
+@media (pointer: coarse), (max-width: 760px) {
+  .acct-tabs [role="tab"] {
+    height: auto;
+    min-block-size: 44px;
+  }
+  .acct-model-pill {
+    min-block-size: 44px;
+  }
+  .acct-config-row > .acct-btn {
     min-block-size: 44px;
   }
 }

@@ -22,6 +22,9 @@ object Rfb {
     /** What the last update changed, as opaque ARGB; everything when [full]. */
     external fun copy(h: Long, px: IntArray, full: Boolean)
 
+    /** The last update's rectangles as `[x, y, w, h, ...]`, for copying only those. */
+    external fun dirty(h: Long): IntArray
+
     external fun takeClipboard(h: Long): String?
 
     /** `[shared, w1, h1, w2, h2, ...]`, shared being 0 for all; empty if the server can't switch. */

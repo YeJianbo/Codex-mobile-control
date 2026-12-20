@@ -86,6 +86,32 @@ test('OpenCode accepts Codex freeform tools as functions and restores nonstream 
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
+test('OpenCode receives one result when a yielded Codex exec also reports progress',async()=>{
+ const dir=temporary('relay-yielded-exec-','');
+ const running='Script running with cell ID g4:65\nWall time 31.0 seconds\nOutput:\n';
+ const progress='iter 0 state=running len=801';
+ const body={model:'relay-one::muse',input:[
+  {type:'custom_tool_call',name:'exec',call_id:'yielded',input:'waitForJob()'},
+  {type:'custom_tool_call_output',call_id:'yielded',output:running},
+  {type:'custom_tool_call_output',name:'exec',call_id:'yielded',output:progress},
+  {type:'function_call',name:'wait',call_id:'next',arguments:'{"cell_id":"g4:65"}'},
+  {type:'function_call_output',call_id:'next',output:'completed'},
+ ]};
+ const original=structuredClone(body);
+ try{
+  await upstream(relayStore(dir,{model:'muse'}),body,undefined,{fetchImpl:async(_url,options)=>{
+   const sent=JSON.parse(options.body);
+   const outputs=sent.input.filter(item=>item.type==='function_call_output');
+   assert.deepEqual(outputs.map(({call_id,output})=>({call_id,output})),[
+    {call_id:'yielded',output:running+progress},
+    {call_id:'next',output:'completed'},
+   ]);
+   return new Response('{}');
+  }});
+  assert.deepEqual(body,original);
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('OpenCode omits issuer-only reasoning references while preserving encrypted reasoning and tool history',async()=>{
  const dir=temporary('relay-reasoning-','');
  const body={model:'relay-one::muse',store:false,input:[

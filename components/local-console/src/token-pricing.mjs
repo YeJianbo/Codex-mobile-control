@@ -1,47 +1,13 @@
-export const PRICE_DATE='2026-11-13';
-export const PRICE_SOURCE='https://developers.openai.com/api/docs/pricing';
-export const DEEPSEEK_PRICE_SOURCE='https://api-docs.deepseek.com/quick_start/pricing/';
-export const GROK_PRICE_SOURCE='https://docs.x.ai/docs/models';
-export const GEMINI_PRICE_SOURCE='https://aistudio.google.com/docs/pricing';
-// USD per million tokens; current list prices, not historical billing or reseller charges.
-// Output rates include thinking/reasoning tokens.
-const BASE_TOKEN_PRICES={
-  'gpt-6-astra':{input:10,cached:1,output:50,fast:2},
-  'gpt-6.1-sol':{input:2,cached:.1,output:10,fast:2},
-  'gpt-6.1-terra':{input:1,cached:.05,output:5,fast:2},
-  'gpt-6-sol':{input:2,cached:.2,output:10,fast:2},
-  'gpt-6-luna':{input:.1,cached:.01,output:.5,fast:2},
-  'gpt-5.6-sol':{input:4,cached:.4,output:20,fast:2},
-  'gpt-5.6-terra':{input:2,cached:.2,output:12,fast:2},
-  'gpt-5.6-luna':{input:.2,cached:.02,output:1.2,fast:2},
-  'gpt-5.5':{input:5,cached:.5,output:30,sessionLong:true},
-  'gpt-5.4':{input:2.5,cached:.25,output:15,sessionLong:true},
-  // DeepSeek 官方价（高峰价；北京时间 00:30-08:30 按 50% 计，这里按列表价估算）。
-  'deepseek-v4.1-flash':{input:.3,cached:.006,output:1.2,source:DEEPSEEK_PRICE_SOURCE},
-  'deepseek-v4.1-flash-1017':{input:.3,cached:.006,output:1.2,source:DEEPSEEK_PRICE_SOURCE},
-  'deepseek-v4-flash':{input:.3,cached:.006,output:1.2,source:DEEPSEEK_PRICE_SOURCE},
-  'deepseek-v4-pro':{input:1.32,cached:.044,output:3.96,source:DEEPSEEK_PRICE_SOURCE},
-  // ECNU 中转把 ecnu-max 映射到 DeepSeek flash 价格（见 harness-usage.mjs）。
-  'ecnu-max':{input:.3,cached:.006,output:1.2,source:DEEPSEEK_PRICE_SOURCE},
-  // xAI 参考价；中转实际结算价可能不同。
-  'grok-4.7':{input:3,cached:.75,output:15,source:GROK_PRICE_SOURCE},
-  'grok-4.6':{input:3,cached:.75,output:15,source:GROK_PRICE_SOURCE},
-  'grok-4.5':{input:3,cached:.75,output:15,source:GROK_PRICE_SOURCE},
-};
-// Scheduled Gemini price transitions take effect at 00:00:00 UTC on `from`.
-export const GEMINI_PRICE_SCHEDULES={
-  'gemini-4-hydrogen':[
-    {from:'0000-01-01',rate:{input:1.5,cached:.075,output:7.5,source:GEMINI_PRICE_SOURCE}},
-  ],
-  'gemini-4-argon':[
-    {from:'0000-01-01',rate:{input:2,cached:.1,output:10,source:GEMINI_PRICE_SOURCE}},
-    {from:'2026-12-01',rate:{input:4,cached:.2,output:20,source:GEMINI_PRICE_SOURCE}},
-  ],
-  'gemini-3.8-flash':[
-    {from:'0000-01-01',rate:{input:.75,cached:.075,output:3.75,source:GEMINI_PRICE_SOURCE}},
-    {from:'2027-01-01',rate:{input:1.5,cached:.15,output:7.5,source:GEMINI_PRICE_SOURCE}},
-  ],
-};
+import {GEMINI_PRICE_SCHEDULES, PRICE_DATE, PRICE_SOURCES, TOKEN_RATES} from './model-prices.mjs';
+
+export {GEMINI_PRICE_SCHEDULES, PRICE_DATE};
+export const PRICE_SOURCE = PRICE_SOURCES.openai;
+export const DEEPSEEK_PRICE_SOURCE = PRICE_SOURCES.deepseek;
+export const GROK_PRICE_SOURCE = PRICE_SOURCES.xai;
+export const GEMINI_PRICE_SOURCE = PRICE_SOURCES.gemini;
+
+// 费率本身在 model-prices.mjs 统一定义，这里只负责「模型 ID → 费率」的匹配。
+// 快照名（如 -1017）与 effort 后缀在 matchRateByModelId 里逐层剥掉回落。
 export function priceEffectiveDate(at=Date.now()){
   if(typeof at==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(at))return at;
   const ms=typeof at==='number'?at:Date.parse(at);
@@ -63,7 +29,8 @@ export function pricingVersion(at=Date.now()){
 }
 export function tokenPrices(at=Date.now()){
   const scheduled=Object.fromEntries(Object.entries(GEMINI_PRICE_SCHEDULES).map(([model,schedule])=>[model,resolveScheduledRate(schedule,at)]));
-  return {...BASE_TOKEN_PRICES,...scheduled};
+  // ecnu-max 走 credits 计费，这里的美元值是统计面板的折算近似。
+  return {...TOKEN_RATES, 'ecnu-max': TOKEN_RATES['deepseek-flash'], ...scheduled};
 }
 export const TOKEN_PRICES=tokenPrices();
 const EFFORT_OR_THINKING=/-(?:low|medium|high|xhigh|max|minimal|thinking)$/i;
@@ -113,11 +80,11 @@ export function estimateTokenCost(row,basis='api',at=Date.now()){
   return {usd:input+cached+output,inputUsd:input,cachedUsd:cached,outputUsd:output,assumedStandard:!tier||tier==='auto',longContext:long,pricingModel:model,codex,exemption};
 }
 export function tokenCosts(db,where,params,basis='api',at=Date.now()){
-  const oldLong=new Set(db.prepare("SELECT session,model FROM events WHERE kind='token' AND input>272000 AND (model LIKE '%gpt-5.4' OR model LIKE '%gpt-5.5') GROUP BY session,model").all().map(r=>JSON.stringify([r.session,r.model])));
-  const rows=db.prepare(`SELECT session,model,tier,effort,CASE WHEN dim_version<2 THEN 1 ELSE 0 END pending,CASE WHEN input>272000 THEN 1 ELSE 0 END longContext,CASE WHEN cached>input THEN 1 ELSE 0 END invalid,COUNT(*) samples,SUM(input) input,SUM(cached) cached,SUM(output) output FROM events WHERE ${where} GROUP BY session,model,tier,effort,pending,longContext,invalid`).all(...params);
+  const rows=db.prepare(`SELECT session,model,tier,effort,CASE WHEN dim_version<2 THEN 1 ELSE 0 END pending,long_context longContext,invalid,SUM(samples) samples,SUM(input) input,SUM(cached) cached,SUM(output) output FROM token_usage WHERE ${where} GROUP BY session,model,tier,effort,pending,longContext,invalid`).all(...params);
+  let oldLong=null;
   const empty=()=>({usd:0,inputUsd:0,cachedUsd:0,outputUsd:0,pricedSamples:0,unpricedSamples:0,pricedTokens:0,unpricedTokens:0,assumedStandardSamples:0,longContextSamples:0,astraExemptSamples:0,solExemptSamples:0,codexSamples:0,apiSamples:0});
   const total=empty(),groups=new Map(),prices=tokenPrices(at);
-  for(const row of rows){if(priceRate(row.model,at)?.rate.sessionLong)row.longContext=oldLong.has(JSON.stringify([row.session,row.model]));const key=priceGroupKey(row),group=groups.get(key)||empty();groups.set(key,group);const price=estimateTokenCost(row,basis,at),tokens=row.input+row.output;
+  for(const row of rows){if(priceRate(row.model,at)?.rate.sessionLong){oldLong??=new Set(db.prepare("SELECT session,model FROM token_usage WHERE kind='token' AND long_context=1 AND (model LIKE '%gpt-5.4' OR model LIKE '%gpt-5.5') GROUP BY session,model").all().map(r=>JSON.stringify([r.session,r.model])));row.longContext=oldLong.has(JSON.stringify([row.session,row.model]));}const key=priceGroupKey(row),group=groups.get(key)||empty();groups.set(key,group);const price=estimateTokenCost(row,basis,at),tokens=row.input+row.output;
     for(const target of [total,group]){if(!price){target.unpricedSamples+=row.samples;target.unpricedTokens+=tokens;continue;}for(const k of ['usd','inputUsd','cachedUsd','outputUsd'])target[k]+=price[k];target.pricedSamples+=row.samples;target.pricedTokens+=tokens;if(price.assumedStandard)target.assumedStandardSamples+=row.samples;if(price.longContext)target.longContextSamples+=row.samples;if(price.exemption){if(price.pricingModel==='gpt-6-astra')target.astraExemptSamples+=row.samples;else if(price.pricingModel==='gpt-6.1-sol')target.solExemptSamples+=row.samples;}if(price.codex)target.codexSamples+=row.samples;else target.apiSamples+=row.samples;}
   }
   for(const r of [total,...groups.values()])if(!r.pricedSamples)r.usd=null;

@@ -66,6 +66,7 @@ export class BoundedSourceCache<T = unknown> {
       budgetMs?: number;
       ttlMs?: number;
       force?: boolean;
+      waitForFresh?: boolean;
       /** Return true when the refreshed value is structurally identical to the
        * cached one. Keeping the old reference (and skipping onSettled) stops a
        * periodic poll from waking every client and rebuilding the merged list. */
@@ -133,7 +134,7 @@ export class BoundedSourceCache<T = unknown> {
     // it back immediately and let the refresh land in the background; the
     // source's onSettled callback publishes thread.read-state.changed for the
     // clients that need the new rows. Cold reads still wait for the budget.
-    if (!options.force && ttlMs > 0 && slot.value !== undefined) {
+    if (!options.force && !options.waitForFresh && ttlMs > 0 && slot.value !== undefined) {
       return {
         value: slot.value,
         status: "stale",
@@ -147,16 +148,18 @@ export class BoundedSourceCache<T = unknown> {
     const remaining = slot.coldSince === undefined
       ? budgetMs
       : Math.max(1, budgetMs - (Date.now() - slot.coldSince));
-    await Promise.race([
-      pending,
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          timedOut = true;
-          resolve();
-        }, remaining);
-        timer.unref?.();
-      }),
-    ]);
+    let timer:NodeJS.Timeout|undefined;
+    try{
+      await Promise.race([
+        pending,
+        new Promise<void>((resolve)=>{
+          timer=setTimeout(()=>{timedOut=true;resolve();},remaining);
+          timer.unref?.();
+        }),
+      ]);
+    }finally{
+      if(timer)clearTimeout(timer);
+    }
 
     if (!timedOut && slot.error === undefined && slot.value !== undefined) {
       return { value: slot.value, status: "fresh", updatedAt: slot.updatedAt };

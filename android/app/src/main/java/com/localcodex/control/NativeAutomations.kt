@@ -4,11 +4,11 @@ import androidx.compose.foundation.background
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
@@ -66,7 +66,7 @@ internal fun nativeScheduledMessage(event:ChatEvent):Pair<String,String>?{
 }
 private fun ruleLabel(value:String)=nativeAutomationRuleLabel(value)
 internal typealias NativeAutomationFrame = @Composable (String,String,()->Unit,@Composable RowScope.()->Unit,@Composable ColumnScope.()->Unit,@Composable ColumnScope.()->Unit)->Unit
-private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actions,pinned,body->NativeManagementPage(title,subtitle,back,modifier=Modifier.testTag("automationsPage"),actions=actions,pinnedContent=pinned,content=body)}
+private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actions,pinned,body->NativeManagementPage(title,subtitle,back,modifier=Modifier.testTag("automationsPage"),actions=actions,pinnedContent=pinned,stackedHeader=true,content=body)}
 
 @Composable internal fun NativeAutomationsSheet(vm:NativeViewModel,threadId:String,onClose:()->Unit){
     NativeAutomations(vm,onClose,threadId){title,subtitle,back,actions,pinned,body->
@@ -105,33 +105,52 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
     var creatingThreadId by rememberSaveable{mutableStateOf<String?>(null)}
     val creating=creatingThreadId!=null
     var filter by rememberSaveable{mutableStateOf("all")}
+    var expandedId by rememberSaveable{mutableStateOf<String?>(null)}
+    var confirmingDeleteId by rememberSaveable{mutableStateOf<String?>(null)}
     // The list leaves composition while editing; keep its position at this owner.
-    val listState=rememberLazyGridState()
+    val listState=rememberLazyListState()
     val scope=rememberCoroutineScope()
     val current=tasks.find{it.id==editing}
     val editor=creating||current!=null
     val back={if(!busy){if(editor){creatingThreadId=null;editing=null}else onClose()}}
-    frame(if(creating)"新建任务" else if(editor)"编辑任务" else title,
-        if(editor)"定时执行任务" else "${tasks.count{it.status=="ACTIVE"}} 个已启用 · ${tasks.size} 个任务",back,
+    val enabledCount=tasks.count{it.status=="ACTIVE"}
+    val runningCount=tasks.count{it.executionStatus in automationActiveExecution}
+    val subtitle=when{
+        editor->"定时执行任务"
+        runningCount>0->"${tasks.size} 个任务 · $enabledCount 个已启用 · $runningCount 个运行中"
+        else->"${tasks.size} 个任务 · $enabledCount 个已启用"
+    }
+    frame(if(creating)"新建任务" else if(editor)"编辑任务" else title,subtitle,back,
         {
             if(!editor){
-                IconButton(onClick=onRefresh,enabled=connected&&!loading&&!busy){Icon(painterResource(R.drawable.ic_lucide_rotate_cw),"刷新定时任务",Modifier.size(20.dp))}
-                IconButton(onClick={creatingThreadId=newThreadId},enabled=canCreate&&!busy,modifier=Modifier.padding(start=4.dp).clip(Radius.Control).background(if(canCreate&&!busy)MaterialTheme.colors.primary else MaterialTheme.colors.onSurface.copy(alpha=.06f))){
+                // Both toolbar actions are 48dp tall, matching the back button and title frame.
+                ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新定时任务",onRefresh,enabled=connected&&!loading&&!busy)
+                IconButton(onClick={creatingThreadId=newThreadId},enabled=canCreate&&!busy,modifier=Modifier.padding(start=4.dp).size(48.dp).clip(Radius.Control).background(if(canCreate&&!busy)MaterialTheme.colors.primary else MaterialTheme.colors.onSurface.copy(alpha=.06f))){
                     Icon(painterResource(R.drawable.ic_lucide_plus),"新建定时任务",Modifier.size(22.dp),tint=if(canCreate&&!busy)MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface.copy(alpha=.35f))
                 }
             }
         },{
-        if(error.isNotBlank())Text(error,Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=8.dp),fontSize=13.sp,color=MaterialTheme.colors.error)
+        if(error.isNotBlank())Text(error,Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp),fontSize=13.sp,color=MaterialTheme.colors.error)
         Box(Modifier.fillMaxWidth().height(2.dp)){
             if(loading||busy)LinearProgressIndicator(Modifier.fillMaxSize())
         }
         if(!editor){
-            Column(Modifier.padding(horizontal=4.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-                if(!connected)Text("连接电脑后可编辑与启用任务",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                else if(!canCreate)Text("打开一个可编辑的会话后新建任务",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                DashboardTabs(listOf("all" to "全部","active" to "已启用","paused" to "已暂停","ended" to "已结束"),filter,{next->
-                    if(filter!=next){filter=next;scope.launch{listState.scrollToItem(0)}}
-                })
+            val allCount=tasks.size
+            val activeCount=tasks.count{it.status=="ACTIVE"}
+            val pausedCount=tasks.count{it.status!="ACTIVE"&&!it.ended}
+            val endedCount=tasks.count{it.ended}
+            val tabs=listOf(
+                Triple("all","全部",allCount),
+                Triple("active","已启用",activeCount),
+                Triple("paused","已暂停",pausedCount),
+                Triple("ended","已结束",endedCount),
+            )
+            Column(Modifier.padding(horizontal=16.dp,vertical=2.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){
+                if(!connected)Text("连接电脑后可编辑与启用任务",fontSize=12.sp,color=NativeMuted)
+                else if(!canCreate)Text("打开一个可编辑的会话后新建任务",fontSize=12.sp,color=NativeMuted)
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(2.dp),verticalAlignment=Alignment.CenterVertically){
+                    tabs.forEach{(value,label,count)->AutomationFilterChip(label,count,selected=value==filter,onClick={if(filter!=value){filter=value;expandedId=null;confirmingDeleteId=null;scope.launch{listState.scrollToItem(0)}}},key=value)}
+                }
             }
         }
         }){
@@ -142,44 +161,160 @@ private val automationPageFrame:NativeAutomationFrame={title,subtitle,back,actio
             },Modifier.weight(1f).align(Alignment.CenterHorizontally),targetId,threadInfo(targetId),loadTargets,onDelete?.let{remove->{id->remove(id){creatingThreadId=null;editing=null}}},models,harness)
         }else{
             NativeBackdropScrollMotion{31*listState.firstVisibleItemIndex+listState.firstVisibleItemScrollOffset}
-            val filtered=tasks.filter{filter=="all"||when(filter){"ended"->it.ended;"active"->it.status=="ACTIVE";else->it.status!="ACTIVE"&&!it.ended}}
-            LazyVerticalGrid(columns=GridCells.Adaptive(300.dp),state=listState,modifier=Modifier.weight(1f).clipToBounds().testTag("automationList"),
-                contentPadding=nativeManagementPadding(PaddingValues(horizontal=4.dp,vertical=12.dp)),horizontalArrangement=Arrangement.spacedBy(12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-                if(!loading&&filtered.isEmpty())item(span={GridItemSpan(maxLineSpan)}){
+            val filtered=tasks.filter{filter=="all"||when(filter){"ended"->it.ended;"active"->it.status=="ACTIVE";"paused"->it.status!="ACTIVE"&&!it.ended;else->true}}
+            LazyColumn(state=listState,modifier=Modifier.weight(1f).fillMaxWidth().clipToBounds().testTag("automationList"),
+                contentPadding=nativeManagementPadding(PaddingValues(start=16.dp,end=16.dp,top=4.dp,bottom=24.dp))){
+                if(!loading&&filtered.isEmpty())item{
                     Column(Modifier.fillMaxWidth().padding(vertical=48.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
                         Icon(painterResource(R.drawable.ic_lucide_clock_3),null,Modifier.size(32.dp),tint=MaterialTheme.colors.onSurface.copy(alpha=.4f))
                         Text(if(filter=="all")"还没有定时任务" else if(filter=="active")"没有启用的任务" else if(filter=="ended")"没有结束的任务" else "没有暂停的任务",fontSize=15.sp)
                         if(filter=="all")Text("安排一次定时检查，结果会留在原会话里",fontSize=13.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
                     }
                 }
-                items(filtered,key={it.id}){task->DashboardCard(color=MaterialTheme.colors.surface,modifier=Modifier.testTag("automation:${task.id}").clip(Radius.Card).clickable(enabled=!busy,role=androidx.compose.ui.semantics.Role.Button){editing=task.id}){
-                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                        Column(Modifier.weight(1f).padding(end=10.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
-                            Text(task.name,fontSize=16.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
-                            Text(nativeAgentName(task.harness)+" · "+if(task.scheduler=="gateway")"控制台调度" else "原生调度",fontSize=11.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.55f))
-                            Text(ruleLabel(task.rrule),fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                        }
-                        if(task.canPause&&!task.ended)DashboardSwitch(task.status=="ACTIVE",{checked->onSave(task.id,JSONObject().put("status",if(checked)"ACTIVE" else "PAUSED"),{})},enabled=connected&&!busy,
-                            modifier=Modifier.semantics{contentDescription="${task.name}，启用定时任务"})
-                    }
-                    NativeAutomationTarget(task,task.threadId,threadInfo(task.threadId))
-                    if(task.model.isNotBlank())Text("执行模型 · "+(models.find{it.id==task.model}?.let{automationModelName(it)}?:task.model.substringAfterLast('/')),fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                    Text(task.prompt,fontSize=14.sp,lineHeight=21.sp,maxLines=2,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colors.onSurface.copy(alpha=.75f))
-                    if(task.lastError.isNotBlank())Text(task.lastError,fontSize=12.sp,color=MaterialTheme.colors.error)
-                    if(task.executionLabel.isNotBlank())Text("本次执行 · "+task.executionLabel,fontSize=12.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.75f))
-                    if(onRun!=null)TextButton(onClick={onRun(task)},enabled=connected&&!busy&&!task.ended&&(task.threadId.isNotBlank()||task.harness=="zcode")&&task.executionStatus !in setOf("queued","started","dispatched"),modifier=Modifier.testTag("automationRun:${task.id}")){Text("立即执行")}
-                    Divider(color=MaterialTheme.colors.onSurface.copy(alpha=.07f))
-                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        Icon(painterResource(R.drawable.ic_lucide_clock_3),null,Modifier.size(14.dp),tint=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                        Text(if(task.status=="ACTIVE")"下次运行 · "+(task.nextRunAt?.let{java.text.SimpleDateFormat("M月d日 HH:mm",java.util.Locale.getDefault()).format(java.util.Date(it))}?:"等待安排") else if(task.ended)"调度已结束" else "已暂停",
-                            Modifier.weight(1f),fontSize=12.sp,lineHeight=18.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
-                        Icon(painterResource(R.drawable.ic_lucide_chevron_right),null,Modifier.size(16.dp),tint=MaterialTheme.colors.onSurface.copy(alpha=.5f))
-                    }
-                }}
+                itemsIndexed(filtered,key={_,task->task.id}){index,task->
+                    AutomationTaskRow(task,threadInfo(task.threadId),connected,busy,models,onRun,
+                        onToggle={checked->onSave(task.id,JSONObject().put("status",if(checked)"ACTIVE" else "PAUSED"),{})},
+                        onEdit={editing=task.id},
+                        expanded=expandedId==task.id,
+                        onExpandedChange={open->expandedId=if(open)task.id else null;confirmingDeleteId=null},
+                        confirmingDelete=confirmingDeleteId==task.id,
+                        onConfirmDeleteChange={confirm->confirmingDeleteId=if(confirm)task.id else null},
+                        showDelete=onDelete!=null,
+                        onDeleteConfirmed={onDelete?.invoke(task.id){expandedId=null;confirmingDeleteId=null}})
+                    if(index<filtered.lastIndex)Divider(color=MaterialTheme.colors.onSurface.copy(alpha=.08f),thickness=1.dp)
+                }
             }
         }
     }
 }
+
+private val automationActiveExecution=setOf("queued","started","dispatched")
+
+private fun automationStatusLabel(task:NativeAutomation)=when{
+    task.ended->"已结束"
+    task.executionStatus in automationActiveExecution->"运行中"
+    task.status=="ACTIVE"->"已启用"
+    else->"已暂停"
+}
+
+private fun automationDateLabel(value:Long)=java.text.SimpleDateFormat("M月d日 HH:mm",java.util.Locale.getDefault()).format(java.util.Date(value))
+
+private fun automationNextLabel(task:NativeAutomation):String=when{
+    task.status=="ACTIVE"->task.nextRunAt?.let{"下次运行 · "+automationDateLabel(it)}?:"下次运行 · 等待安排"
+    task.ended->"调度已结束"
+    else->"已暂停"
+}
+
+private fun automationTargetPath(task:NativeAutomation,thread:ThreadRecord?)=nativeDisplayPath(thread?.projectPath?.takeIf{it.isNotBlank()}?:task.threadPath)
+
+private fun automationTargetTitle(task:NativeAutomation,thread:ThreadRecord?):String{
+    val fallback=when{
+        task.threadId.isNotBlank()->"会话 ${task.threadId.take(8)}"
+        task.kind=="cron"->"每次新建会话"
+        else->"未绑定会话"
+    }
+    return nativeDisplayThreadTitle(task.threadTitle.takeIf{it.isNotBlank()}?:thread?.title.orEmpty(),fallback)
+}
+
+private fun automationTargetShort(task:NativeAutomation,thread:ThreadRecord?):String{
+    val short=automationTargetPath(task,thread).trim().trimEnd('\\','/').split('\\','/').lastOrNull{it.isNotBlank()}
+        ?.takeIf{!(it.length==2&&it[1]==':'&&it[0].isLetter())}
+    return short?:automationTargetTitle(task,thread)
+}
+
+@Composable private fun AutomationFilterChip(label:String,count:Int,selected:Boolean,onClick:()->Unit,key:String){
+    Box(Modifier.clip(Radius.Chip).background(if(selected)MaterialTheme.colors.primary.copy(alpha=.12f) else Color.Transparent)
+        .selectable(selected=selected,role=Role.Tab,onClick=onClick)
+        .heightIn(min=36.dp).padding(horizontal=12.dp,vertical=8.dp).testTag("automationFilter:$key"),contentAlignment=Alignment.Center){
+        Text("$label · $count",fontSize=13.sp,lineHeight=18.sp,fontWeight=if(selected)FontWeight.SemiBold else FontWeight.Medium,
+            color=if(selected)MaterialTheme.colors.primary else NativeMuted,maxLines=1)
+    }
+}
+
+@Composable private fun AutomationDetailLine(label:String,value:String,alert:Boolean=false){
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){
+        Text(label,Modifier.width(64.dp).padding(top=1.dp),fontSize=12.sp,lineHeight=17.sp,color=NativeMuted,maxLines=1)
+        Text(value,Modifier.weight(1f),fontSize=13.sp,lineHeight=19.sp,color=if(alert)MaterialTheme.colors.error else MaterialTheme.colors.onSurface.copy(alpha=.85f))
+    }
+}
+
+@Composable private fun AutomationTaskRow(task:NativeAutomation,thread:ThreadRecord?,connected:Boolean,busy:Boolean,models:List<NativeModel>,onRun:((NativeAutomation)->Unit)?,onToggle:(Boolean)->Unit,onEdit:()->Unit,expanded:Boolean,onExpandedChange:(Boolean)->Unit,confirmingDelete:Boolean,onConfirmDeleteChange:(Boolean)->Unit,showDelete:Boolean,onDeleteConfirmed:()->Unit){
+    val muted=NativeMuted
+    val running=task.executionStatus in automationActiveExecution
+    val canRun=connected&&!busy&&!task.ended&&!running&&(task.threadId.isNotBlank()||task.harness=="zcode")
+    val frequency=ruleLabel(task.rrule)
+    val metaLine=listOf(frequency,automationTargetShort(task,thread)).filter{it.isNotBlank()}.joinToString(" · ")
+    val secondaryLine=when{
+        task.lastError.isNotBlank()->null
+        running->task.executionLabel.takeIf{it.isNotBlank()}?.let{"本次执行 · $it"}?:"运行中"
+        task.status=="ACTIVE"&&!task.ended->automationNextLabel(task)
+        else->null
+    }
+    Column(Modifier.fillMaxWidth()){
+        Row(Modifier.fillMaxWidth().testTag("automation:${task.id}").clip(Radius.Control).clickable(enabled=!busy,role=Role.Button,onClick=onEdit).padding(top=12.dp,bottom=12.dp),
+            verticalAlignment=Alignment.Top,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
+                Text(task.name.ifBlank{"定时任务"},fontSize=15.sp,lineHeight=20.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
+                Text(metaLine,Modifier.testTag("automationTarget:${task.id}"),fontSize=12.sp,lineHeight=17.sp,color=muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                if(task.lastError.isNotBlank())Text(task.lastError,fontSize=12.sp,lineHeight=17.sp,color=MaterialTheme.colors.error,maxLines=1,overflow=TextOverflow.Ellipsis)
+                else if(secondaryLine!=null)Text(secondaryLine,fontSize=12.sp,lineHeight=17.sp,color=muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+            }
+            Column(Modifier.width(52.dp),horizontalAlignment=Alignment.CenterHorizontally){
+                when{
+                    task.ended->Box(Modifier.heightIn(min=48.dp),contentAlignment=Alignment.Center){Text("已结束",fontSize=12.sp,color=muted,maxLines=1)}
+                    task.canPause->DashboardSwitch(task.status=="ACTIVE",onToggle,enabled=connected&&!busy,
+                        modifier=Modifier.semantics{contentDescription="${task.name}，启用定时任务"})
+                    else->Box(Modifier.heightIn(min=48.dp),contentAlignment=Alignment.Center){Text(automationStatusLabel(task),fontSize=12.sp,color=muted,maxLines=1)}
+                }
+                Box(Modifier.size(width=48.dp,height=36.dp).clip(Radius.Control)
+                    .semantics{contentDescription=if(expanded)"收起${task.name}详情" else "展开${task.name}详情"}
+                    .clickable(role=Role.Button){onExpandedChange(!expanded)},contentAlignment=Alignment.Center){
+                    Icon(painterResource(if(expanded)R.drawable.ic_lucide_chevron_up else R.drawable.ic_lucide_chevron_down),null,Modifier.size(18.dp),tint=muted)
+                }
+            }
+        }
+        if(expanded){
+            val targetTitle=automationTargetTitle(task,thread)
+            val targetPath=automationTargetPath(task,thread)
+            val scheduler=if(task.scheduler=="gateway")"控制台调度" else "原生调度"
+            Column(Modifier.fillMaxWidth().padding(bottom=14.dp,end=4.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                if(task.prompt.isNotBlank()){
+                    Text("任务指令",fontSize=11.sp,lineHeight=16.sp,fontWeight=FontWeight.Medium,color=muted)
+                    SelectionContainer{Text(task.prompt,fontSize=13.sp,lineHeight=19.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.88f))}
+                }
+                AutomationDetailLine("执行会话",targetTitle)
+                if(targetPath.isNotBlank())Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){
+                    Text("项目路径",Modifier.width(64.dp).padding(top=1.dp),fontSize=12.sp,lineHeight=17.sp,color=muted,maxLines=1)
+                    SelectionContainer(Modifier.weight(1f)){Text(targetPath,fontSize=13.sp,lineHeight=19.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.85f))}
+                }
+                AutomationDetailLine("调度",listOf(nativeAgentName(task.harness),scheduler,frequency).filter{it.isNotBlank()}.joinToString(" · "))
+                AutomationDetailLine("状态",automationStatusLabel(task))
+                if(task.model.isNotBlank())AutomationDetailLine("模型",models.find{it.id==task.model}?.let{automationModelName(it)}?:task.model.substringAfterLast('/'))
+                if(task.status=="ACTIVE")AutomationDetailLine("下次运行",automationNextLabel(task))
+                task.lastRunAt?.let{AutomationDetailLine("上次运行",automationDateLabel(it))}
+                if(task.executionLabel.isNotBlank())AutomationDetailLine("本次执行",task.executionLabel)
+                if(task.lastError.isNotBlank())AutomationDetailLine("异常",task.lastError,alert=true)
+                Row(Modifier.fillMaxWidth().padding(top=2.dp),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
+                    if(confirmingDelete){
+                        Text("删除后无法恢复",Modifier.weight(1f),fontSize=12.sp,color=MaterialTheme.colors.error,maxLines=1)
+                        TextButton(onClick={onConfirmDeleteChange(false)},enabled=!busy){Text("取消",fontSize=13.sp)}
+                        TextButton(onClick=onDeleteConfirmed,enabled=!busy,modifier=Modifier.testTag("automationDelete:${task.id}"),
+                            colors=ButtonDefaults.textButtonColors(contentColor=MaterialTheme.colors.error)){Text("删除",fontSize=13.sp,fontWeight=FontWeight.Medium)}
+                    }else{
+                        if(onRun!=null)Button(onClick={onRun(task)},enabled=canRun,modifier=Modifier.testTag("automationRun:${task.id}").heightIn(min=40.dp),
+                            shape=Radius.Button,contentPadding=PaddingValues(horizontal=14.dp,vertical=8.dp)){Text(if(running)"执行中…" else "立即执行",fontSize=13.sp,fontWeight=FontWeight.Medium,maxLines=1)}
+                        OutlinedButton(onClick=onEdit,enabled=!busy,modifier=Modifier.testTag("automationEdit:${task.id}").heightIn(min=40.dp),
+                            shape=Radius.Button,contentPadding=PaddingValues(horizontal=14.dp,vertical=8.dp)){Text("编辑",fontSize=13.sp,fontWeight=FontWeight.Medium,maxLines=1)}
+                        if(showDelete)TextButton(onClick={onConfirmDeleteChange(true)},enabled=connected&&!busy,modifier=Modifier.testTag("automationDelete:${task.id}").heightIn(min=40.dp),
+                            colors=ButtonDefaults.textButtonColors(contentColor=MaterialTheme.colors.error)){Text("删除",fontSize=13.sp,fontWeight=FontWeight.Medium,maxLines=1)}
+                    }
+                }
+            }
+        }
+    }
+}
+
+
 @Composable private fun NativeAutomationTarget(task:NativeAutomation?,threadId:String,thread:ThreadRecord?){
     val fallback=when{
         threadId.isNotBlank()->"会话 ${threadId.take(8)}"
@@ -238,7 +373,7 @@ private fun automationModelName(model:NativeModel)=(model.providerName.takeIf{it
     BackHandler(enabled=choosing&&!busy){choosing=false}
     val fieldColors=TextFieldDefaults.textFieldColors(backgroundColor=MaterialTheme.colors.onSurface.copy(alpha=.04f),focusedIndicatorColor=Color.Transparent,unfocusedIndicatorColor=Color.Transparent,disabledIndicatorColor=Color.Transparent)
     Column(modifier.widthIn(max=720.dp).fillMaxWidth().testTag("automationEditor")){
-        Column(Modifier.weight(1f).clipToBounds().nativeManagementScroll(rememberScrollState()).padding(horizontal=4.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
+        key(task?.id) { Column(Modifier.weight(1f).clipToBounds().nativeManagementScroll(rememberScrollState()).padding(horizontal=4.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
             DashboardCard(color=MaterialTheme.colors.surface){
                 NativeAutomationTarget(task?.takeIf{selectedId==task.threadId},selectedId,if(selectedTitle.isNotBlank())ThreadRecord(selectedId,selectedPath,selectedTitle)else targetThread?.takeIf{it.id==selectedId})
                 if(task?.kind!="cron"&&(task==null||task.harness !in listOf("zcode","deepseek"))){
@@ -306,7 +441,7 @@ private fun automationModelName(model:NativeModel)=(model.providerName.takeIf{it
                     }
                 }else Text(ruleLabel(task?.rrule.orEmpty()),fontSize=14.sp,color=MaterialTheme.colors.onSurface.copy(alpha=.65f))
             }
-        }
+        } }
         if(task!=null&&onDelete!=null)TextButton(onClick={deleting=true},enabled=connected&&!busy,modifier=Modifier.fillMaxWidth()){Text("删除任务",color=MaterialTheme.colors.error)}
         DashboardAction(if(busy)"正在保存…" else "保存任务",{
             val body=JSONObject().put("name",name.trim()).put("prompt",prompt.trim())

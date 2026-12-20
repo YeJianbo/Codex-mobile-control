@@ -18,13 +18,13 @@ internal fun isModelSubsequence(needle:String,haystack:String):Boolean{
 
 /** 返回相关度分数；-1 表示至少一个关键词在所有字段都未命中。查询为空返回 0（全部保留）。 */
 internal fun fuzzyModelScore(query:String,id:String,name:String,provider:String):Int{
-    val queryKey=normalizeModelKey(query)
-    if(queryKey.isEmpty())return 0
+    val terms=query.trim().split(Regex("\\s+")).map(::normalizeModelKey).filter{it.isNotEmpty()}
+    if(terms.isEmpty())return 0
     val idKey=normalizeModelKey(id)
     val nameKey=normalizeModelKey(name)
     val providerKey=normalizeModelKey(provider)
     var total=0
-    for(term in queryKey.split(Regex("\\s+")).filter{it.isNotEmpty()}){
+    for(term in terms){
         var best=-1
         when{
             idKey==term->best=1000

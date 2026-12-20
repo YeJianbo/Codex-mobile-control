@@ -59,6 +59,10 @@ import kotlin.math.roundToInt
     var regions by remember(pdf.path){mutableStateOf<Map<Int,NativePdfRegion>>(emptyMap())}
     var document by remember(pdf.path){mutableStateOf<NativePdfPages?>(null)}
     var failure by remember(pdf.path){mutableStateOf("")}
+    val share=rememberNativeShareAction{output->
+        File(pdf.path).inputStream().use{it.copyTo(output)}
+        pdf.name to "application/pdf"
+    }
     val save=rememberNativeSaveAction{
         nativeSavePublicFile(context,pdf.name,"application/pdf"){output->File(pdf.path).inputStream().use{it.copyTo(output)}}
         "已保存到下载/Codex"
@@ -82,6 +86,8 @@ import kotlin.math.roundToInt
     }
     NativeReaderDialog(close=close,overlay=overlay,header={
         NativeReaderToolbar(pdf.name,"关闭 PDF 预览",close,subtitle=document?.let{"$currentPage / ${it.ratios.size}"}.orEmpty()){
+            ChromeButton(R.drawable.ic_lucide_external_link,"用其他应用打开",share.openWith,enabled=!share.saving)
+            ChromeButton(R.drawable.ic_lucide_share_2,"分享文件",share.share,enabled=!share.saving)
             ChromeButton(R.drawable.ic_lucide_arrow_down_to_line,"保存 PDF",save.save,enabled=!save.saving)
         }
     }){topInset->

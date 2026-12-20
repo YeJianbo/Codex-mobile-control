@@ -49,10 +49,11 @@ class NativeSettingsUiTest{
         val toolbar=ui.onNodeWithTag("managementToolbar").fetchSemanticsNode().boundsInRoot
         assertTrue(toolbar.height<=ui.activity.resources.displayMetrics.density*57)
         ui.mainClock.autoAdvance=false
-        ui.onNodeWithTag("settings:quota").performClick()
+        ui.onNodeWithTag("settings:all-quotas").performClick()
         ui.mainClock.advanceTimeByFrame()
         ui.mainClock.advanceTimeBy(80)
-        ui.onNodeWithTag("settingsHome").assertExists()
+        ui.onNodeWithTag("settingsFrame:home").assertExists()
+        ui.onNodeWithTag("settingsHome").assertDoesNotExist()
         ui.onNodeWithTag("quotaPage").assertExists()
         ui.mainClock.advanceTimeBy(400)
         ui.mainClock.autoAdvance=true
@@ -74,8 +75,8 @@ class NativeSettingsUiTest{
     }
 
     @Test fun sessionUsageIsAvailableWithoutSettingsAndMetadataStartsCollapsed(){
-        val state=NativeState(threadId="018f0000-0001-7001-8000-000000000001",model="gpt-6-astra",effort="high",connected=true,
-            threads=listOf(ThreadRecord(id="018f0000-0001-7001-8000-000000000001",title="优化控制台体验",projectPath="C:/TestWorkspaces/Codex-mobile-control")),
+        val state=NativeState(threadId="01a07e7c-8f28-7a53-9825-0152b461a685",model="gpt-6-astra",effort="high",connected=true,
+            threads=listOf(ThreadRecord(id="01a07e7c-8f28-7a53-9825-0152b461a685",title="优化控制台体验",projectPath="F:/Code/Codex-mobile-control")),
             usage=JSONObject("""{"tokens":{"context":142000,"contextWindow":1000000,"total":12345678,"input":10000000,"output":2345678,"cached":9000000,"reasoning":1200000,"last":160000}}"""))
         ui.setContent{MaterialTheme(colors=colors){NativeManagementPage("会话状态","",{}){Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp)){
             NativeSessionOverview(state,true,{})

@@ -44,6 +44,8 @@ export function permittedPublicRequest(method,rawUrl) {
   if(pathname==='/api/mobile-management/statistics/quotas'||pathname==='/api/mobile-management/statistics/quotas/history')return method==='GET';
   if(pathname==='/api/mobile-management/statistics/quotas/refresh')return method==='POST';
   if(pathname==='/api/mobile-management/statistics/quota/warmup')return method==='GET'||method==='POST';
+  if(pathname==='/api/mobile-management/huddle/settings')return method==='GET'||method==='POST';
+  if(pathname==='/api/mobile-management/statistics/subagent-retention')return method==='GET'||method==='POST';
   if(pathname==='/api/local-console/actions')return method==='POST';
   if(pathname==='/api/agents/health'||pathname==='/api/agents/updates')return method==='GET';
   if(['/api/mobile-management/statistics/tokens','/api/mobile-management/statistics/activity','/api/mobile-management/statistics/speed','/api/mobile-management/statistics/quota','/api/mobile-management/statistics/accounts','/api/mobile-management/statistics/requests','/api/mobile-management/sessions','/api/mobile-management/channels'].includes(pathname))return method==='GET';
@@ -66,16 +68,16 @@ export function permittedPublicRequest(method,rawUrl) {
   if(['/api/threads/archived','/api/thread-sections'].includes(pathname))return method==='GET';
   if(/^\/api\/threads\/[^/]+\/close-preview$/.test(pathname))return method==='GET';
   if(/^\/api\/threads\/[^/]+\/close$/.test(pathname))return method==='POST';
-  if(/^\/api\/threads\/[^/]+\/(archive|unarchive|unread|read|move)$/.test(pathname))return method==='POST';
+  if(/^\/api\/threads\/[^/]+\/(archive|unarchive|open-workflow|unread|read|move)$/.test(pathname))return method==='POST';
   if(['/api/local-console/backend/restart-preview','/api/local-console/backend/restart'].includes(pathname))return method==='POST';
-  if(pathname==='/api/codex/start')return method==='POST';
+  if(pathname==='/api/codex/start'||pathname==='/api/harnesses/agy-desktop/start')return method==='POST';
   if(['/api/uploads/images','/api/uploads/files'].includes(pathname))return method==='POST';
   if(pathname==='/api/uploads/storage')return method==='GET';
   if(pathname==='/api/uploads/drafts')return method==='PUT';
   if(pathname==='/api/uploads/cleanup')return method==='POST';
   if(/^\/api\/uploads\/(images|files)\/[^/]+$/.test(pathname))return method==='GET';
   if(/^\/api\/threads\/[^/]+$/.test(pathname))return method==='PATCH';
-  if(/^\/api\/threads\/[^/]+\/branch-entries$/.test(pathname))return method==='GET';
+  if(/^\/api\/threads\/[^/]+\/(branch-entries|huddle\/conversations)$/.test(pathname))return method==='GET';
   if(/^\/api\/threads\/[^/]+\/side$/.test(pathname))return method==='POST';
   if(/^\/api\/threads\/[^/]+\/(events|history-image|activity|submission|queue)$/.test(pathname))return method==='GET'||(pathname.endsWith('/queue')&&method==='POST');
   if(/^\/api\/threads\/[^/]+\/output-file\/[^/]+\.(png|jpe?g|webp|gif)$/i.test(pathname))return method==='GET';

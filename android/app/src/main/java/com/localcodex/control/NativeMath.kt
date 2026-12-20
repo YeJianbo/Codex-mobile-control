@@ -11,9 +11,11 @@ fun nativeMathMarkdown(text:String):String {
     fun convert(part:String):String {
         if('$' !in part && '\\' !in part)return part
         val delimiters="$"+"$"
-        return part.replace(displayMathPattern){"\n$delimiters\n"+it.groupValues[1]+"\n$delimiters\n"}
-            .replace(parenthesizedMathPattern){delimiters+it.groupValues[1]+delimiters}
-            .replace(inlineMathPattern){delimiters+it.groupValues[1]+delimiters}
+        var out=part
+        if(out.contains("\\["))out=displayMathPattern.replace(out){"\n$delimiters\n"+it.groupValues[1]+"\n$delimiters\n"}
+        if(out.contains("\\("))out=parenthesizedMathPattern.replace(out){delimiters+it.groupValues[1]+delimiters}
+        if('$' in out)out=inlineMathPattern.replace(out){delimiters+it.groupValues[1]+delimiters}
+        return out
     }
     var result:StringBuilder?=null
     var start=0

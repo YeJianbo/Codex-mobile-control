@@ -82,32 +82,41 @@ internal val NativeConversationTextInset=38.dp
     }
 }
 
+internal fun Modifier.nativeChatTextClick(enabled:Boolean=true,onClick:()->Unit):Modifier =
+    clickable(interactionSource=null,indication=null,enabled=enabled,onClick=onClick)
+
 @Composable internal fun NativeActivityHeader(
     title:String,expanded:Boolean,onClick:()->Unit,modifier:Modifier=Modifier,running:Boolean=false,
-    endNote:String="",
+    endedAt:String="",
 ){
     val angle=animateFloatAsState(if(expanded)90f else 0f,nativeChevronMotion(),label="activityChevron")
-    var menu by remember(title){mutableStateOf(false)}
-    Row(modifier.fillMaxWidth().heightIn(min=36.dp).clip(Radius.Card).clickable(onClick=onClick)
+    Row(modifier.fillMaxWidth().heightIn(min=36.dp).clip(Radius.Card)
+        .semantics{contentDescription=if(expanded)"收起详情" else "展开详情"}.clickable(onClick=onClick)
         .padding(horizontal=6.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically){
         ModernIcon(R.drawable.ic_lucide_chevron_right,null,Modifier.size(15.dp).graphicsLayer{rotationZ=angle.value},NativeMuted)
         StatusPulseText(title,running,Modifier.weight(1f).padding(start=5.dp))
-        // 结束时间不占正文：收进这一行的“…”菜单，需要时展开查看。
-        if(endNote.isNotBlank())Box{
-            IconButton(onClick={menu=!menu},modifier=Modifier.size(32.dp)){
-                ModernIcon(R.drawable.ic_lucide_ellipsis,if(menu)"关闭过程菜单" else "过程菜单",Modifier.size(16.dp),NativeMuted)
-            }
-            ModernDropdown(menu,{menu=false},184.dp,edgeMargin=20.dp){
-                Text(endNote,Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp),fontSize=12.sp,lineHeight=18.sp,color=NativeMuted)
-            }
+        NativeEndTimeMenu(endedAt)
+    }
+}
+
+@Composable internal fun NativeEndTimeMenu(endedAt:String){
+    if(endedAt.isBlank())return
+    var menu by remember(endedAt){mutableStateOf(false)}
+    Box{
+        IconButton(onClick={menu=!menu},modifier=Modifier.size(32.dp)){
+            ModernIcon(R.drawable.ic_lucide_ellipsis,if(menu)"关闭过程菜单" else "过程菜单",Modifier.size(16.dp),NativeMuted)
+        }
+        ModernDropdown(menu,{menu=false},192.dp,edgeMargin=20.dp){
+            Text("结束于 ${nativeRunEndLabel(endedAt)}",Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp),fontSize=12.sp,lineHeight=18.sp,color=NativeMuted)
         }
     }
 }
 
-@Composable internal fun NativeProcessHeader(title:String,expanded:Boolean,onClick:()->Unit,modifier:Modifier=Modifier){
+@Composable internal fun NativeProcessHeader(title:String,expanded:Boolean,onClick:()->Unit,modifier:Modifier=Modifier,endedAt:String=""){
     val angle=animateFloatAsState(if(expanded)90f else 0f,nativeChevronMotion(),label="completedTurnChevron")
     Row(modifier.fillMaxWidth().clickable(onClick=onClick).padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
         ModernIcon(R.drawable.ic_lucide_chevron_right,null,Modifier.size(17.dp).graphicsLayer{rotationZ=angle.value},NativeMuted)
         Text(title,Modifier.weight(1f).padding(start=6.dp),color=NativeMuted,fontSize=13.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+        NativeEndTimeMenu(endedAt)
     }
 }

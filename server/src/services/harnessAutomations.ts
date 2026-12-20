@@ -14,7 +14,7 @@ import type {ThreadRecord} from '../types.js';
 export type AutomationHarness=Agent|'agy-desktop';
 type ManagedTask={id:string;name:string;prompt:string;status:'ACTIVE'|'PAUSED'|'COMPLETED';threadId:string;harness:string;schedule:AutomationSchedule;anchor:number;nextRunAt:number;lastRunAt:number|null;updatedAt:number;lastError?:string;pendingRunAt?:number;nativeId?:string};
 type Target=ThreadRecord&{model?:string;effort?:string;sessionId?:string};
-type Options={threads:()=>ThreadRecord[];harnessOf?:(id:string)=>string;target:(id:string)=>Promise<Target|undefined>;run:(task:ManagedTask,requestId:string)=>Promise<void>;recoverNativeZcode?:(task:ZcodeFailedDispatch,requestId:string)=>Promise<void>};
+type Options={threads:()=>ThreadRecord[]|Promise<ThreadRecord[]>;harnessOf?:(id:string)=>string;target:(id:string)=>Promise<Target|undefined>;run:(task:ManagedTask,requestId:string)=>Promise<void>;recoverNativeZcode?:(task:ZcodeFailedDispatch,requestId:string)=>Promise<void>};
 export class HarnessAutomations{
   private tasks:ManagedTask[]=[];
   private timer?:ReturnType<typeof setInterval>;
@@ -35,7 +35,11 @@ export class HarnessAutomations{
     }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')this.loadError=error instanceof Error?error.message:String(error);}
     this.syncTimer();
     // Restore only a DSH Host explicitly set up by a previous task creation.
-    void deepseekAutomationRequest('list').catch(error=>console.warn('DSH native scheduler restore failed:',String(error)));
+    // CODEX_MOBILE_CONTROL_DSH_SCHEDULER_RESTORE=0 skips it: profiling an
+    // isolated copy must not wake the real DeepSeek host.
+    if(process.env.CODEX_MOBILE_CONTROL_DSH_SCHEDULER_RESTORE!=='0'){
+      void deepseekAutomationRequest('list').catch(error=>console.warn('DSH native scheduler restore failed:',String(error)));
+    }
   }
   private syncTimer(){
     if(!this.options.recoverNativeZcode&&!this.tasks.some(task=>task.status==='ACTIVE')){clearInterval(this.timer);this.timer=undefined;return;}
@@ -48,21 +52,22 @@ export class HarnessAutomations{
     await fs.mkdir(path.dirname(this.file),{recursive:true});const temporary=this.file+'.'+randomUUID()+'.tmp';
     try{await fs.writeFile(temporary,JSON.stringify(this.tasks),{mode:0o600});await fs.rename(temporary,this.file);}finally{await fs.unlink(temporary).catch(()=>{});}
   }
-  private view(task:ManagedTask){const target=this.options.threads().find(thread=>thread.id===task.threadId);return {...task,harness:this.effectiveHarness(task),ended:task.status==='COMPLETED',nextRunAt:task.status==='ACTIVE'?task.nextRunAt:null,kind:'heartbeat',rrule:automationRule(task.schedule),scheduler:'gateway',threadTitle:target?.title||'',threadPath:target?.projectPath||'',timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone};}
+  private view(task:ManagedTask,target:ThreadRecord|undefined){return {...task,harness:this.effectiveHarness(task),ended:task.status==='COMPLETED',nextRunAt:task.status==='ACTIVE'?task.nextRunAt:null,kind:'heartbeat',rrule:automationRule(task.schedule),scheduler:'gateway',threadTitle:target?.title||'',threadPath:target?.projectPath||'',timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone};}
   async list(harness?:AutomationHarness){
     const sources=await Promise.allSettled([
       !harness||harness==='codex'?listAutomations():Promise.resolve([]),
       !harness||harness==='zcode'?zcodeAutomationRequest('list'):Promise.resolve([]),
       !harness||harness==='deepseek'?deepseekAutomationRequest('list'):Promise.resolve([]),
     ]);
-    const rows:any[]=this.tasks.filter(task=>!harness||this.effectiveHarness(task)===harness).map(task=>this.view(task)),errors:{harness:string;message:string}[]=this.loadError?[{harness:'gateway',message:this.loadError}]:[];
+    const targets=new Map((await this.options.threads()).map(thread=>[thread.id,thread]));
+    const rows:any[]=this.tasks.filter(task=>!harness||this.effectiveHarness(task)===harness).map(task=>this.view(task,targets.get(task.threadId))),errors:{harness:string;message:string}[]=this.loadError?[{harness:'gateway',message:this.loadError}]:[];
     for(const [index,result] of sources.entries()){
       const sourceHarness=['codex','zcode','deepseek'][index];
       if(result.status==='rejected'){errors.push({harness:sourceHarness,message:result.reason instanceof Error?result.reason.message:String(result.reason)});continue;}
       const nativeThreads=result.value.length&&index>0?await (index===1?zcodeNativeSessions.list():deepseekNativeSessions.list()).catch(()=>[]):[];
       for(const value of result.value){if(index===0&&this.tasks.some(task=>task.nativeId===value.id))continue;const row=index===0?{...value,harness:'codex',scheduler:'native'}:index===1?zcodeAutomationView(value):deepseekAutomationView(value);
         if(index>0){const sourceId=index===1?value.targetTaskId:value.sessionId;const alias=nativeThreads.find(session=>session.sessionId===sourceId);if(alias)row.threadId=alias.thread.id;}
-        const target=this.options.threads().find(thread=>thread.id===row.threadId);rows.push({...row,threadTitle:target?.title||row.threadTitle,threadPath:target?.projectPath||row.threadPath});}
+        const target=targets.get(row.threadId);rows.push({...row,threadTitle:target?.title||row.threadTitle,threadPath:target?.projectPath||row.threadPath});}
     }
     const models=harness==='zcode'?await zcodeAutomationModels().catch(error=>{errors.push({harness:'zcode',message:error.message});return [];}):[];
     return {automations:rows.sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0)),errors,models};
@@ -70,7 +75,7 @@ export class HarnessAutomations{
   async targets(query='',limit=60,harness?:AutomationHarness){
     const native=!harness||harness==='codex'?await listAutomationTargets(query,limit).catch(()=>({threads:[],hasMore:false})):{threads:[],hasMore:false};
     const needle=query.trim().toLocaleLowerCase().replaceAll('\\','/');
-    const external=this.options.threads().filter(row=>threadAgent(row.id)!=='codex'&&(!harness||this.harnessForThread(row.id)===harness)&&!row.subagent&&!row.readOnly&&!row.ephemeral&&row.source!=='cloudCodex')
+    const external=(await this.options.threads()).filter(row=>threadAgent(row.id)!=='codex'&&(!harness||this.harnessForThread(row.id)===harness)&&!row.subagent&&!row.readOnly&&!row.ephemeral&&row.source!=='cloudCodex')
       .filter(row=>!needle||[row.title,row.projectPath,row.id].some(value=>value?.replaceAll('\\','/').toLocaleLowerCase().includes(needle)))
       .map(row=>({id:row.id,title:row.title,projectPath:row.projectPath||'',harness:this.harnessForThread(row.id),updatedAt:row.updatedAt}));
     const rows=[...external,...native.threads.map(row=>({...row,harness:'codex',updatedAt:''}))].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
@@ -123,7 +128,8 @@ export class HarnessAutomations{
       if(edit.schedule){task.schedule=edit.schedule;task.anchor=Date.now();task.nextRunAt=nextAutomationAt(task.schedule,task.anchor,task.anchor);task.pendingRunAt=undefined;}
       else if(edit.status==='ACTIVE'&&task.schedule.frequency==='ONCE'&&task.nextRunAt<=Date.now())throw Error('运行时间已过，请重新设置日期和时间');
       else if(edit.status==='ACTIVE'&&task.nextRunAt<Date.now())task.nextRunAt=nextAutomationAt(task.schedule,task.anchor);
-      task.updatedAt=Date.now();await this.persist();this.syncTimer();return this.view(task);
+      const target=(await this.options.threads()).find(thread=>thread.id===task.threadId);
+      task.updatedAt=Date.now();await this.persist();this.syncTimer();return this.view(task,target);
       }catch(error){this.tasks=previous;if(original)await saveAutomation(original.id,{status:original.status}).catch(restore=>console.error('原生定时任务恢复失败',String(restore)));throw error;}
     });
   }
@@ -168,12 +174,13 @@ export class HarnessAutomations{
       if(target.status==='running')continue;
       const scheduledAt=task.pendingRunAt||task.nextRunAt;
       task.pendingRunAt=scheduledAt;await this.persist();
+      let succeeded=false;
       try{
         await this.options.run(task,`schedule:${task.id}:${scheduledAt}`);
-        task.lastRunAt=Date.now();task.lastError=undefined;
+        task.lastRunAt=Date.now();task.lastError=undefined;succeeded=true;
       }catch(error){task.lastError=error instanceof Error?error.message:String(error);}
       task.pendingRunAt=undefined;
-      if(task.schedule.frequency==='ONCE')task.status='COMPLETED';
+      if(task.schedule.frequency==='ONCE')task.status=succeeded?'COMPLETED':'PAUSED';
       else task.nextRunAt=nextAutomationAt(task.schedule,task.anchor);
       task.updatedAt=Date.now();await this.persist();
     }
@@ -183,7 +190,7 @@ export class HarnessAutomations{
         if(this.nativeRecoveryAttempts.has(task.runId))continue;
         const key=(value:string)=>process.platform==='win32'?path.resolve(value).toLowerCase():path.resolve(value);
         // A desktop or manual direct turn may already be working on this scope.
-        if(this.options.threads().some(thread=>thread.projectPath&&key(thread.projectPath)===key(task.workspacePath)&&thread.status==='running'))continue;
+        if((await this.options.threads()).some(thread=>thread.projectPath&&key(thread.projectPath)===key(task.workspacePath)&&thread.status==='running'))continue;
         this.nativeRecoveryAttempts.add(task.runId);
         try{await this.options.recoverNativeZcode(task,`zcode-recovery:${task.runId}`);}
         catch(error){console.warn('ZCode native dispatch recovery failed:',String(error));}

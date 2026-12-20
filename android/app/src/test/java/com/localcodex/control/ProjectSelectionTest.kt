@@ -33,20 +33,20 @@ class ProjectSelectionTest {
     fun workspacePathResolvesToDeepestMatchingProject() {
         val projects = listOf(
             Project(id = "root", name = "Root", path = "F:/Code", trusted = true),
-            Project(id = "app", name = "App", path = "C:/TestWorkspaces/Codex-mobile-control", trusted = true),
+            Project(id = "app", name = "App", path = "F:/Code/Codex-mobile-control", trusted = true),
         )
 
-        assertEquals("app", projectForWorkspacePath(projects, "C:/TestWorkspaces/Codex-mobile-control/android/app")?.id)
+        assertEquals("app", projectForWorkspacePath(projects, "F:/Code/Codex-mobile-control/android/app")?.id)
     }
 
     @Test
     fun terminalCommandsCanBeScopedToActiveProject() {
         val projects = listOf(
-            Project(id = "app", name = "App", path = "C:/TestWorkspaces/Codex-mobile-control", trusted = true),
+            Project(id = "app", name = "App", path = "F:/Code/Codex-mobile-control", trusted = true),
             Project(id = "other", name = "Other", path = "F:/Code/Other", trusted = true),
         )
         val commands = listOf(
-            TerminalCommandRecord(commandId = "1", threadId = "terminal:1", cwd = "C:/TestWorkspaces/Codex-mobile-control", command = "npm test"),
+            TerminalCommandRecord(commandId = "1", threadId = "terminal:1", cwd = "F:/Code/Codex-mobile-control", command = "npm test"),
             TerminalCommandRecord(commandId = "2", threadId = "terminal:2", cwd = "F:/Code/Other", command = "pnpm lint"),
             TerminalCommandRecord(commandId = "3", threadId = "terminal:3", cwd = "", command = "unknown"),
         )

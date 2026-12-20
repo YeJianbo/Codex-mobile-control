@@ -48,6 +48,7 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='11' fill='%23212c28'/%3E%3Cpath d='m15 12-8 8 8 8m10-16 8 8-8 8m-3-18-4 20' fill='none' stroke='white' stroke-width='2.4'/%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/console/assets/console.css" />
+    <link rel="stylesheet" href="/console/assets/console-dsh-process.css" />
     <link rel="stylesheet" href="/console/assets/xterm.css" media="print" data-deferred-css="1" />
     <link rel="stylesheet" href="/console/assets/katex.css" media="print" data-deferred-css="1" />
     <script defer src="/console/assets/xterm.js"></script>
@@ -451,6 +452,7 @@
             <button type="button" data-settings-nav="sec-pi-providers">Pi 供应商</button>
             <button type="button" data-settings-nav="customAcpSettings">自定义 ACP</button>
             <button type="button" data-settings-nav="sec-permissions">权限</button>
+            <button type="button" data-settings-nav="sec-huddle">Huddle</button>
             <button type="button" data-settings-nav="sec-public">公网访问</button>
             <button type="button" data-settings-nav="sec-projects">项目目录</button>
             <button type="button" data-settings-nav="sec-storage">会话与存储</button>
@@ -509,6 +511,29 @@
                 <button id="piProviderAdd" class="button secondary compact" type="button">新增供应商</button>
               </div>
               <p class="muted" id="piProviderStatus">正在读取 Pi 配置…</p>
+              <div id="piOpenAIAuth" class="pi-openai-auth" hidden>
+                <div class="pi-openai-auth-head">
+                  <strong>ChatGPT 授权</strong>
+                  <span id="piOpenAIAuthBadge" class="pi-provider-badge">读取中</span>
+                </div>
+                <p class="muted" id="piOpenAIAuthStatus"></p>
+                <div class="pi-provider-actions">
+                  <button id="piOpenAISignIn" class="button compact" type="button">使用 ChatGPT 登录</button>
+                  <button id="piOpenAISwitch" class="button secondary compact" type="button" hidden>改用 ChatGPT 登录</button>
+                  <button id="piOpenAICheck" class="button secondary compact" type="button" hidden>检查授权</button>
+                  <button id="piOpenAIRefresh" class="button secondary compact" type="button">刷新模型</button>
+                  <button id="piOpenAISignOut" class="button secondary compact" type="button">退出授权</button>
+                </div>
+                <div id="piOpenAIAuthLink" class="pi-openai-auth-rows" hidden>
+                  <a id="piOpenAIAuthAnchor" class="button compact" target="_blank" rel="noopener noreferrer">在 OpenAI 完成授权</a>
+                  <button id="piOpenAICallbackToggle" class="button secondary compact" type="button">粘贴跳转地址</button>
+                  <button id="piOpenAICancel" class="button secondary compact" type="button">取消授权</button>
+                </div>
+                <div id="piOpenAIAuthCallback" class="pi-openai-auth-rows" hidden>
+                  <label>浏览器最终跳转地址<input id="piOpenAICallbackUrl" type="url" autocomplete="off" spellcheck="false" placeholder="粘贴地址栏里的完整跳转地址" /></label>
+                  <button id="piOpenAICallbackSubmit" class="button secondary compact" type="button">提交跳转地址</button>
+                </div>
+              </div>
               <div id="piProviderList" class="pi-provider-list"></div>
               <form id="piProviderForm" class="pi-provider-form" hidden>
                 <h3 id="piProviderFormTitle">新增供应商</h3>
@@ -595,6 +620,23 @@
                   ></span
                 ><input type="checkbox" id="settingStorage" role="switch"
               /></label>
+            </section>
+            <section class="settings-section" id="sec-huddle">
+              <h2>Huddle</h2>
+              <p class="settings-summary muted">Codex 和 Pi 主会话空闲时，告知消息攒够条数再合并唤醒。提问和有效回复不受条数限制。</p>
+              <form id="huddleSettings">
+                <fieldset disabled style="border:0;margin:0;padding:0;min-width:0">
+                  <div class="form-grid">
+                    <label>告知唤醒阈值（条）<input name="tellWakeThreshold" type="number" required min="1" max="16" /></label>
+                    <label>合并等待（毫秒）<input name="mergeDelayMs" type="number" required min="100" max="5000" /></label>
+                    <label>提问提醒间隔（秒）<input name="askReminderSeconds" type="number" required min="10" max="3600" /></label>
+                    <label>提问有效期（小时）<input name="askTtlHours" type="number" required min="1" max="168" /></label>
+                  </div>
+                  <label class="switch-row"><span>自动已读<small>告知和回复送达后，接收方在新回合产生输出时标为已读。</small></span><input name="autoRead" type="checkbox" role="switch" /></label>
+                  <button type="submit" class="button secondary compact">保存 Huddle 设置</button>
+                </fieldset>
+                <small id="huddleStatus" role="status"></small>
+              </form>
             </section>
             <section class="settings-section" id="sec-public">
               <div class="section-heading"><h2>公网访问</h2></div>
@@ -723,7 +765,7 @@
         <label class="form-label"
           >电脑上的项目路径<input
             id="projectPath"
-            placeholder="例如 C:\Projects\my-project"
+            placeholder="例如 F:\Code\my-project"
             autocomplete="off"
             required
         /></label>

@@ -114,6 +114,8 @@ const quotaUi = {
   sourceWarmupBusy: false,
   sourceWarmupError: '',
   sourceWarmupRev: 0,
+  sourceWarmupLastFetch: 0,
+  sourceWarmupPlanDirty: false,
 };
 
 let historyDialog = null;
@@ -238,7 +240,7 @@ function renderPlatformChart(points) {
 
   const min = times[0];
   const max = times.at(-1);
-  const x = (t) => (times.length === 1 ? 580 : 60 + ((t - min) / Math.max(1, max - min)) * 1040);
+  const x = (t) => (times.length === 1 ? 580 : 88 + ((t - min) / Math.max(1, max - min)) * 1012);
   const y = (v) => 250 - v * 2.1;
   quotaUi.trendChartState = { series, snapshots, times, x, y };
 
@@ -247,7 +249,7 @@ function renderPlatformChart(points) {
     new Date(t).toLocaleString('zh-CN', max - min < 86400000 ? { hour: '2-digit', minute: '2-digit', hour12: false } : { month: 'numeric', day: 'numeric' });
   const grid =
     [0, 25, 50, 75, 100]
-      .map((v) => `<line x1="60" x2="1100" y1="${y(v)}" y2="${y(v)}" class="chart-grid"/><text x="47" y="${y(v) + 4}" text-anchor="end" class="chart-label">${v}%</text>`)
+      .map((v) => `<line x1="88" x2="1100" y1="${y(v)}" y2="${y(v)}" class="chart-grid"/><text x="76" y="${y(v) + 4}" text-anchor="end" class="chart-label">${v}%</text>`)
       .join('') +
     ticks.map((t) => `<line x1="${x(t)}" x2="${x(t)}" y1="40" y2="250" class="chart-grid vertical"/><text x="${x(t)}" y="292" text-anchor="middle" class="chart-label">${esc(tickLabel(t))}</text>`).join('');
 
@@ -296,7 +298,7 @@ function renderPlatformChart(points) {
         .join(' ');
       const gapLine = gaps.map((d) => `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" stroke-dasharray="4 4" stroke-opacity=".55" stroke-linecap="round"/>`).join('');
       const single = sampled.length === 1 ? sampled[0] : null;
-      const guide = single ? `<line x1="60" x2="1100" y1="${y(single.value).toFixed(2)}" y2="${y(single.value).toFixed(2)}" stroke="${s.color}" stroke-opacity=".35" stroke-width="1.5" stroke-dasharray="5 5"/>` : '';
+      const guide = single ? `<line x1="88" x2="1100" y1="${y(single.value).toFixed(2)}" y2="${y(single.value).toFixed(2)}" stroke="${s.color}" stroke-opacity=".35" stroke-width="1.5" stroke-dasharray="5 5"/>` : '';
       const last = sampled.at(-1);
       return `${guide}${area ? `<path d="${area}" fill="${s.color}" fill-opacity=".045"/>` : ''}<path d="${line}" fill="none" stroke="${s.color}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${gapLine}<circle cx="${x(last.time)}" cy="${y(last.value)}" r="${single ? 5 : 3.5}" fill="${s.color}" stroke="#fff" stroke-width="1.5"/>`;
     })
@@ -439,7 +441,7 @@ function renderCreditsCard(host) {
   const end = timeline.at(-1).timestamp;
   const span = Math.max(1, end - start);
   const w = 1140, h = 315;
-  const x = (t) => (timeline.length === 1 ? 580 : 60 + ((t - start) / span) * 1040);
+  const x = (t) => (timeline.length === 1 ? 580 : 88 + ((t - start) / span) * 1012);
   const y = (b) => 250 - ((b - low) / (high - low)) * 210;
   const xy = (p) => [x(p.timestamp), y(p.credits.balance)];
   let drawing = '';
@@ -455,7 +457,7 @@ function renderCreditsCard(host) {
   }
   const ticks = timeline.length === 1 ? [start] : Array.from({ length: 6 }, (_, i) => start + ((end - start) * i) / 5);
   const tLabel = (t) => new Date(t * 1000).toLocaleString('zh-CN', end - start < 3600 ? { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false } : end - start < 86400 ? { hour: '2-digit', minute: '2-digit', hour12: false } : { month: 'numeric', day: 'numeric' });
-  stage.innerHTML = `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Credits 余额曲线"><title>Credits 余额走势</title>${[low, (low + high) / 2, high].map((b) => `<line x1="60" x2="1100" y1="${y(b)}" y2="${y(b)}" class="chart-grid"/><text x="47" y="${y(b) + 4}" text-anchor="end" class="chart-label">${creditNumber(b)}</text>`).join('')}${ticks.map((t) => `<line x1="${x(t)}" x2="${x(t)}" y1="40" y2="250" class="chart-grid vertical"/><text x="${x(t)}" y="292" text-anchor="middle" class="chart-label">${esc(tLabel(t))}</text>`).join('')}<path class="credit-line" d="${drawing}"/>${points.length === 1 ? `<circle class="credit-dot" cx="${xy(points[0])[0]}" cy="${xy(points[0])[1]}" r="4"/>` : ''}<line class="credit-crosshair" data-credit-cursor y1="40" y2="250" hidden/><circle class="credit-dot credit-selected" r="4" hidden/></svg><output hidden class="credit-tooltip"></output>`;
+  stage.innerHTML = `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Credits 余额曲线"><title>Credits 余额走势</title>${[low, (low + high) / 2, high].map((b) => `<line x1="88" x2="1100" y1="${y(b)}" y2="${y(b)}" class="chart-grid"/><text x="76" y="${y(b) + 4}" text-anchor="end" class="chart-label">${creditNumber(b)}</text>`).join('')}${ticks.map((t) => `<line x1="${x(t)}" x2="${x(t)}" y1="40" y2="250" class="chart-grid vertical"/><text x="${x(t)}" y="292" text-anchor="middle" class="chart-label">${esc(tLabel(t))}</text>`).join('')}<path class="credit-line" d="${drawing}"/>${points.length === 1 ? `<circle class="credit-dot" cx="${xy(points[0])[0]}" cy="${xy(points[0])[1]}" r="4"/>` : ''}<line class="credit-crosshair" data-credit-cursor y1="40" y2="250" hidden/><circle class="credit-dot credit-selected" r="4" hidden/></svg><output hidden class="credit-tooltip"></output>`;
 
   const svg = stage.querySelector('svg');
   const tip = stage.querySelector('output');
@@ -534,7 +536,14 @@ function renderWarmupCard(host) {
   // 所以弹窗里任何服务都要能看到这块，只是各自内容不同。
   const visible = currentHostTarget().mode === 'dialog';
   host.hidden = !visible;
-  if (!visible) return;
+  if (!visible) {
+    // Source warmups live outside the Codex details: keep them built and
+    // refreshing even while this card is not the visible dialog target, so
+    // first entry into a non-Codex dialog never starts from stale state.
+    renderSourceWarmup(host);
+    void refreshSourceWarmup(host, false);
+    return;
+  }
   const codexOnly = quotaUi.platform === 'codex';
   host.querySelector('.qc-warmup-details')?.toggleAttribute('hidden', !codexOnly);
 
@@ -699,9 +708,44 @@ const SOURCE_WARMUP_LABELS = {
   'no-account': '未找到可用凭据',
 };
 const SOURCE_WARMUP_HINTS = {
+  ecnu: '直连 ECNU API，不创建会话。每天定时最多发送一次。',
   opencode: '额度窗口重置后，空闲时自动发一次最小请求开启新周期。直接走 OpenCode Go 接口，不写会话记录。',
   agy: '额度窗口重置后，空闲时自动发一次最小请求开启新周期。经 AGY CLI 发送，会在 AGY 中留下一次会话记录，约 12 秒。',
 };
+
+function agyWarmupPlan(row) {
+  return row?.fiveHourSchedule || { enabled: false, times: WARMUP_DEFAULTS, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+}
+
+function renderAgyWarmupTimeRows(host, times) {
+  const box = host.querySelector('[data-source-times]');
+  if (!box) return;
+  box.dataset.times = JSON.stringify(times);
+  box.replaceChildren(...times.map((time, index) => {
+    const row = document.createElement('label');
+    row.textContent = '暖机 ' + (index + 1);
+    const input = document.createElement('input');
+    input.type = 'time';
+    input.name = 'agyWarmupTime_' + index;
+    input.required = true;
+    input.value = time;
+    input.disabled = quotaUi.sourceWarmupBusy;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', `删除第 ${index + 1} 个暖机时间`);
+    remove.disabled = times.length === 1 || quotaUi.sourceWarmupBusy;
+    remove.addEventListener('click', () => {
+      if (quotaUi.sourceWarmupBusy) return;
+      quotaUi.sourceWarmupPlanDirty = true;
+      const remaining = [...box.querySelectorAll('input')].map((el) => el.value).filter((_, i) => i !== index);
+      renderAgyWarmupTimeRows(host, remaining);
+      renderSourceWarmup(host);
+    });
+    row.append(input, remove);
+    return row;
+  }));
+}
 
 function renderSourceWarmup(host) {
   let box = host.querySelector('[data-source-warmup]');
@@ -711,7 +755,7 @@ function renderSourceWarmup(host) {
     box.dataset.sourceWarmup = '1';
     box.innerHTML = `
       <div class="quota-warmup-heading">
-        <div><h4>其他服务预热</h4><p>每个服务独立开关，只在该服务的额度窗口重置后、且系统空闲时发送。</p></div>
+        <div><h4>其他服务预热</h4><p>每项服务单独设置，系统空闲时发送。</p></div>
       </div>
       <div data-source-warmup-list></div>
       <p class="qc-source-warmup-error" data-source-warmup-error role="status"></p>`;
@@ -723,8 +767,85 @@ function renderSourceWarmup(host) {
         if (row && !quotaUi.sourceWarmupBusy) void saveSourceWarmup(host, sourceId, {enabled: !row.enabled});
         return;
       }
+      if (quotaUi.sourceWarmupBusy) return;
+      const mode = event.target.closest('[data-ecnu-mode]');
+      if (mode) {
+        const dailySchedule = sourceRow('ecnu').dailySchedule;
+        const enabled = mode.dataset.ecnuMode === 'daily';
+        if (enabled !== dailySchedule.enabled) void saveSourceWarmup(host, 'ecnu', {dailySchedule: {...dailySchedule, enabled}});
+        return;
+      }
+      const winBtn = event.target.closest('[data-source-warmup-window]');
+      if (winBtn) {
+        const row = sourceRow('agy');
+        if (!row) return;
+        const win = winBtn.dataset.sourceWarmupWindow;
+        if (!row.enabled) {
+          void saveSourceWarmup(host, 'agy', { windows: [win], enabled: true });
+          return;
+        }
+        const sel = new Set(row.windows || ['fiveHour', 'weekly']);
+        if (sel.has(win)) sel.delete(win);
+        else sel.add(win);
+        const windows = ['fiveHour', 'weekly'].filter((w) => sel.has(w));
+        // Backend rejects an empty windows list: closing the last window
+        // only disables the master switch; the saved selection is retained
+        // and restored when the master switch is turned back on.
+        if (!windows.length) void saveSourceWarmup(host, 'agy', { enabled: false });
+        else void saveSourceWarmup(host, 'agy', { windows });
+        return;
+      }
+      if (event.target.closest('[data-source-plan-toggle]')) {
+        const row = sourceRow('agy');
+        if (row) void saveSourceWarmup(host, 'agy', { fiveHourSchedule: { ...agyWarmupPlan(row), enabled: !agyWarmupPlan(row).enabled } });
+        return;
+      }
+      if (event.target.closest('[data-source-defaults]')) {
+        quotaUi.sourceWarmupPlanDirty = true;
+        renderAgyWarmupTimeRows(host, WARMUP_DEFAULTS);
+        renderSourceWarmup(host);
+        return;
+      }
+      if (event.target.closest('[data-source-add]')) {
+        const times = [...box.querySelectorAll('[data-source-times] input')].map((i) => i.value);
+        const last = times.at(-1);
+        const mins = /^\d{2}:\d{2}$/.test(last) ? (Number(last.slice(0, 2)) * 60 + Number(last.slice(3)) + 300) % 1440 : 0;
+        const next = String(Math.floor(mins / 60)).padStart(2, '0') + ':' + String(mins % 60).padStart(2, '0');
+        const avail = !times.includes(next) ? next : Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0') + ':00').find((t) => !times.includes(t));
+        if (times.length < 24 && avail) {
+          quotaUi.sourceWarmupPlanDirty = true;
+          renderAgyWarmupTimeRows(host, [...times, avail]);
+          renderSourceWarmup(host);
+        }
+      }
+    });
+    box.addEventListener('input', (event) => {
+      if (!event.target.closest('[data-source-plan-form]')) return;
+      quotaUi.sourceWarmupPlanDirty = true;
+      renderSourceWarmup(host);
+    });
+    box.addEventListener('submit', (event) => {
+      const form = event.target.closest('[data-source-plan-form]');
+      if (!form) return;
+      event.preventDefault();
+      if (quotaUi.sourceWarmupBusy) return;
+      const row = sourceRow('agy');
+      if (!row) return;
+      const times = [...box.querySelectorAll('[data-source-times] input')].map((i) => i.value);
+      if (!times.length || times.length > 24 || new Set(times).size !== times.length || times.some((t) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(t))) {
+        quotaUi.sourceWarmupError = '请输入不重复的有效时间（HH:MM）';
+        renderSourceWarmup(host);
+        return;
+      }
+      void saveSourceWarmup(host, 'agy', { fiveHourSchedule: { ...agyWarmupPlan(row), times } });
     });
     box.addEventListener('change', (event) => {
+      if (event.target.matches('[data-ecnu-time]') && !quotaUi.sourceWarmupBusy) {
+        const dailySchedule = sourceRow('ecnu').dailySchedule;
+        if (!event.target.value) event.target.value = dailySchedule.times[0];
+        else void saveSourceWarmup(host, 'ecnu', {dailySchedule: {...dailySchedule, times: [event.target.value]}});
+        return;
+      }
       const model = event.target.closest('[data-source-warmup-model]');
       if (!model || quotaUi.sourceWarmupBusy) return;
       void saveSourceWarmup(host, model.dataset.sourceWarmupModel, {model: model.value});
@@ -752,28 +873,61 @@ function renderSourceWarmup(host) {
     if (row.model && !items.includes(row.model)) items.unshift(row.model);
     return items;
   };
-  const stamp = JSON.stringify(sources.map((row) => [row.sourceId, row.enabled, row.model, row.status, row.defaultModel, row.lastAttempt?.at || null]));
+  const stamp = JSON.stringify(sources.map((row) => [row.sourceId, row.enabled, row.model, row.status, row.defaultModel, row.lastAttempt?.at || null, row.windows || null, row.fiveHourSchedule || null, row.dailySchedule, row.error]));
   if (list.dataset.stamp === stamp) {
-    for (const el of box.querySelectorAll('[data-source-warmup-toggle]')) el.disabled = quotaUi.sourceWarmupBusy;
+    for (const el of box.querySelectorAll('[data-source-warmup-toggle],[data-source-warmup-window],[data-source-plan-toggle],[data-source-warmup-model],[data-ecnu-time],[data-ecnu-mode]')) el.disabled = quotaUi.sourceWarmupBusy;
+    const planSave = box.querySelector('[data-source-plan-save]');
+    if (planSave) planSave.disabled = quotaUi.sourceWarmupBusy || !quotaUi.sourceWarmupPlanDirty;
     return;
   }
   list.dataset.stamp = stamp;
+  const dirtyTimes = quotaUi.sourceWarmupPlanDirty ? [...box.querySelectorAll('[data-source-times] input')].map((i) => i.value) : null;
   list.innerHTML = sources.map((row) => {
     const stateLabel = SOURCE_WARMUP_LABELS[row.status] || row.status || '待命中';
     const choices = modelChoices(row);
     const options = choices.map((model) => `<option value="${esc(model)}" ${model === row.model ? 'selected' : ''}>${esc(model)}${model === row.defaultModel ? '（默认）' : ''}</option>`).join('');
     const last = row.lastAttempt?.at ? `最近：${formatShortTime(row.lastAttempt.at)} · ${stateLabel}` : stateLabel;
+    const agyWindows = row.windows || ['fiveHour', 'weekly'];
+    const agyPlan = agyWarmupPlan(row);
+    const agyControls = row.sourceId === 'agy' ? `
+      <div class="quota-warmup-windows" role="group" aria-label="预热窗口">
+        <button type="button" data-source-warmup-window="fiveHour" aria-pressed="${row.enabled && agyWindows.includes('fiveHour')}" ${quotaUi.sourceWarmupBusy ? 'disabled' : ''}>5 小时</button>
+        <button type="button" data-source-warmup-window="weekly" aria-pressed="${row.enabled && agyWindows.includes('weekly')}" ${quotaUi.sourceWarmupBusy ? 'disabled' : ''}>7 天</button>
+      </div>
+      ${agyWindows.includes('fiveHour') ? `
+      <div data-source-plan>
+        <div class="quota-warmup-heading">
+          <div><h4>5 小时定时暖机</h4></div>
+          <button type="button" class="access-switch" role="switch" aria-label="5 小时定时暖机" aria-checked="${agyPlan.enabled === true}" data-source-plan-toggle ${quotaUi.sourceWarmupBusy ? 'disabled' : ''}><span></span></button>
+        </div>
+        <form data-source-plan-form novalidate ${agyPlan.enabled ? '' : 'hidden'}>
+          <div data-source-times></div>
+          <div class="quota-warmup-actions">
+            <button type="button" data-source-add ${quotaUi.sourceWarmupBusy ? 'disabled' : ''}>添加时间</button>
+            <button type="button" data-source-defaults ${quotaUi.sourceWarmupBusy ? 'disabled' : ''}>使用 04 / 09 / 14 / 19</button>
+            <button type="submit" data-source-plan-save ${quotaUi.sourceWarmupBusy || !quotaUi.sourceWarmupPlanDirty ? 'disabled' : ''}>保存时间</button>
+          </div>
+          <small>${esc(agyPlan.timeZone || '')}</small>
+        </form>
+      </div>` : ''}` : '';
     return `<div class="qc-source-warmup-row">
       <div class="qc-source-warmup-main">
         <div><strong>${esc(row.label || row.sourceId)}</strong><small>${esc(SOURCE_WARMUP_HINTS[row.sourceId] || '')}</small></div>
         <button type="button" class="access-switch" role="switch" aria-label="${esc(row.label || row.sourceId)} 自动预热" aria-checked="${row.enabled}" data-source-warmup-toggle="${esc(row.sourceId)}" ${quotaUi.sourceWarmupBusy ? 'disabled' : ''}><span></span></button>
-      </div>
+      </div>${agyControls}
+      ${row.dailySchedule ? `<div class="quota-warmup-windows" role="group" aria-label="ECNU 预热方式">
+        <button type="button" data-ecnu-mode="reset" aria-pressed="${!row.dailySchedule.enabled}">额度重置后</button>
+        <button type="button" data-ecnu-mode="daily" aria-pressed="${row.dailySchedule.enabled}">每天定时</button>
+        ${row.dailySchedule.enabled ? `<label class="qc-control-field"><input type="time" aria-label="每日预热时间" data-ecnu-time value="${esc(row.dailySchedule.times[0])}" required> 北京时间</label>` : ''}
+      </div>` : ''}
       <div class="qc-source-warmup-foot">
         <label class="qc-control-field"><span>暖机模型</span><select data-source-warmup-model="${esc(row.sourceId)}" ${quotaUi.sourceWarmupBusy ? 'disabled' : ''}>${options}</select></label>
         <small>${esc(last)}${row.error ? ' · ' + esc(row.error) : ''}</small>
       </div>
     </div>`;
   }).join('');
+  const agyRow = sources.find((row) => row.sourceId === 'agy');
+  if (agyRow) renderAgyWarmupTimeRows(host, dirtyTimes?.length ? dirtyTimes : agyWarmupPlan(agyRow).times || WARMUP_DEFAULTS);
 }
 
 function sourceRow(sourceId) {
@@ -781,7 +935,8 @@ function sourceRow(sourceId) {
 }
 
 async function refreshSourceWarmup(host, force = false) {
-  if (document.hidden || quotaUi.sourceWarmupBusy || (!force && Date.now() - quotaUi.warmupLastFetch < 12000)) return;
+  if (document.hidden || quotaUi.sourceWarmupBusy || (!force && Date.now() - quotaUi.sourceWarmupLastFetch < 12000)) return;
+  quotaUi.sourceWarmupLastFetch = Date.now();
   const rev = quotaUi.sourceWarmupRev;
   try {
     const value = await api('usage/warmup-sources');
@@ -803,6 +958,7 @@ async function saveSourceWarmup(host, sourceId, patch) {
   try {
     const value = await api('usage/warmup-sources', {sourceId, ...patch});
     quotaUi.sourceWarmup = value;
+    if (patch.fiveHourSchedule) quotaUi.sourceWarmupPlanDirty = false;
   } catch (error) {
     quotaUi.sourceWarmupError = error.message;
   } finally {
@@ -1310,8 +1466,10 @@ document.addEventListener('click', (event) => {
 // ---- 3. #harnesses 版本更新卡片 ----
 
 (() => {
-  const updatable = new Set(['codex', 'claude', 'grok', 'deepseek', 'opencode', 'pi']);
+  const updatable = new Set(['codex', 'claude', 'grok', 'deepseek', 'opencode', 'pi', 'commandcode', 'antigravity', 'hermes']);
   let panel = null, appResult = null, jobs = {}, jobsAvailable = false, checking = false, checkStarted = false, poll = null;
+  const starting = new Set(), refreshedJobs = new Set();
+  let procInfo = {};
   const statusText = (value) => value?.state === 'available' ? `发现新版 · ${value.latestVersion}` : value?.state === 'current' ? `已是最新版本 · ${value.latestVersion}` : value?.error || '尚未检查';
 
   function draw() {
@@ -1343,17 +1501,18 @@ document.addEventListener('click', (event) => {
     for (const card of grid.querySelectorAll('[data-health-card]')) {
       const id = card.dataset.healthCard;
       if (id === 'app-release') continue;
+      renderProc(card, id);
       const available = !!card.querySelector('.harness-update-available');
       const job = jobs[id];
-      const source = card.querySelector('.harness-health-source>a');
+      const sourceCard = card.querySelector('.harness-health-source');
+      const source = sourceCard?.querySelector('a');
       let action = card.querySelector('.harness-update-action');
-      if (!available && !job) {
-        action?.remove();
-        continue;
-      }
-      const direct = updatable.has(id) && jobsAvailable;
+      // npm 卡不等新版检测：更新接口可用就直接给更新按钮；接口不可用或
+      // 非 npm 卡只在发现新版时给外部链接。后端再按固定包名与安装路径验来源。
+      const direct = updatable.has(id) && !!sourceCard && (jobsAvailable || !!job);
       const sourceUrl = source?.href || '';
-      if (!direct && !/^https:\/\//i.test(sourceUrl)) {
+      const showExternal = !direct && available && /^https:\/\//i.test(sourceUrl);
+      if (!direct && !job && !showExternal) {
         action?.remove();
         continue;
       }
@@ -1362,8 +1521,9 @@ document.addEventListener('click', (event) => {
         action.className = 'harness-update-action';
         card.append(action);
       }
-      const html = direct
-        ? `<button type="button" data-harness-update="${esc(id)}" ${job?.state === 'running' ? 'disabled' : ''}>${job?.state === 'running' ? '正在更新…' : '更新'}</button><span role="status">${esc(job?.message || '')}</span>`
+      const running = job?.state === 'running' || starting.has(id);
+      const html = direct || job
+        ? `<button type="button" data-harness-update="${esc(id)}" ${running ? 'disabled' : ''}>${running ? '正在更新…' : '更新到最新版'}</button><span role="status">${running ? '' : esc(job?.message || '')}</span>`
         : `<a class="harness-update-button" href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">获取更新</a>`;
       if (action._updateMarkup !== html) {
         action._updateMarkup = html;
@@ -1374,9 +1534,35 @@ document.addEventListener('click', (event) => {
       checkStarted = true;
       void checkApp(false);
       void loadJobs();
+      void loadProcInfo();
     }
   }
 
+  // 只显示 PID 与后台服务标记，不暴露进程命令参数。
+  function renderProc(card, id) {
+    const proc = procInfo[id] || (id === 'desktop' ? procInfo['codex-desktop'] : null);
+    let el = card.querySelector('.harness-health-proc');
+    const bg = proc?.backgroundPids || [], all = proc?.pids || [];
+    const text = bg.length ? `后台服务 PID ${bg.slice(0, 3).join('、')}` : all.length ? `PID ${all.slice(0, 3).join('、')}` : '';
+    if (!text) { el?.remove(); return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'harness-health-proc';
+      el.style.cssText = 'font-size:13px;color:var(--muted);margin-top:8px';
+      card.append(el);
+    }
+    if (el.textContent !== text) el.textContent = text;
+  }
+  async function loadProcInfo() {
+    try {
+      const h = await api('harnesses/health');
+      const next = {};
+      for (const row of h?.agents || []) next[row.agent] = row.process;
+      if (h?.desktop?.process) next['codex-desktop'] = h.desktop.process;
+      procInfo = next;
+      draw();
+    } catch {}
+  }
   async function checkApp(refresh) {
     if (checking) return;
     checking = true;
@@ -1387,26 +1573,43 @@ document.addEventListener('click', (event) => {
   }
   async function loadJobs() {
     try {
-      jobs = await api('harnesses/update-jobs');
+      const fresh = await api('harnesses/update-jobs');
+      const finished = [];
+      // 合并而非替换：后端未记录的本地校验错误（如非 npm 全局安装）不能被轮询抹掉。
+      for (const [id, job] of Object.entries(fresh || {})) {
+        if (jobs[id]?.state === 'running' && job.state === 'done') finished.push(`${id}:${job.finishedAt || job.startedAt || ''}`);
+        jobs[id] = job;
+      }
       jobsAvailable = true;
       draw();
+      const newlyFinished = finished.filter((key) => !refreshedJobs.has(key));
+      if (newlyFinished.length) {
+        newlyFinished.forEach((key) => refreshedJobs.add(key));
+        document.querySelector('[data-health-refresh]')?.click();
+        void loadProcInfo();
+      }
       if (Object.values(jobs).some((j) => j.state === 'running')) {
         clearTimeout(poll);
         poll = setTimeout(loadJobs, 2500);
       }
     } catch {
       jobsAvailable = false;
+      draw();
     }
   }
   document.addEventListener('click', (event) => {
     if (event.target.closest?.('[data-health-updates]')) void checkApp(true);
     const btn = event.target.closest?.('[data-harness-update]');
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     const agent = btn.dataset.harnessUpdate;
-    btn.disabled = true;
-    void api('harnesses/update', { agent })
-      .then((job) => { jobs[agent] = job; draw(); void loadJobs(); })
-      .catch((error) => { jobs[agent] = { state: 'error', message: error.message }; draw(); });
+    if (!updatable.has(agent) || starting.has(agent) || jobs[agent]?.state === 'running') return;
+    starting.add(agent);
+    jobs[agent] = { state: 'running', message: '正在更新', startedAt: new Date().toISOString() };
+    draw();
+    void api('harnesses/update', { agent }, undefined, 60000)
+      .then((job) => { if (job) jobs[agent] = job; void loadJobs(); })
+      .catch((error) => { jobs[agent] = { state: 'error', message: error.message || '更新失败' }; })
+      .finally(() => { starting.delete(agent); draw(); });
   });
   subscribeRouteMount(() => {
     if (currentHashParts().route === 'harnesses') draw();

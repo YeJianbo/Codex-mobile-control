@@ -1,9 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {Marked} from 'marked';
+import {codexHome} from './paths.js';
 import {fileCitationExtension} from './fileCitation.js';
 
 const marked=new Marked({extensions:[fileCitationExtension]});
+export const maxOutputFileBytes=50*1024*1024;
+export const maxOutputImageBytes=20*1024*1024;
 
 export function activityOutputImageText(event:{type:string;title?:string;detail?:string;text?:string}|undefined|null):string|null {
   if(!event||!['tool.started','tool.completed'].includes(event.type)||!/查看图片|view_image|imageview/i.test(event.title||''))return null;
@@ -64,7 +67,7 @@ export class OutputDirectoryError extends Error {
 function outputFile(file:{absolutePath:string;fileName:string;stat:import('node:fs').Stats}){
   if(file.stat.isDirectory())throw new OutputDirectoryError();
   if(!file.stat.isFile())throw new Error('路径不是普通文件');
-  if(file.stat.size>50*1024*1024)throw new Error('文件超过 50 MB，请在电脑上打开');
+  if(file.stat.size>maxOutputFileBytes)throw new Error('文件超过 50 MB，请在电脑上打开');
   return {absolutePath:file.absolutePath,fileName:file.fileName};
 }
 
@@ -109,25 +112,46 @@ export async function listThreadOutputDirectory(text:string,href:string,cwd:stri
   return {files:files.filter(file=>file!==null).sort((a,b)=>a.kind===b.kind?a.name.localeCompare(b.name):a.kind==='directory'?-1:1)};
 }
 
-// Public fallback images retain the same project boundary as /raw/projects.
-// A visible reply does not grant public access to files outside those roots.
-export async function resolvePublicOutputImage(text:string,href:string,cwd:string,projectPaths:string[]){
+// A Codex visualization belongs only to the thread named in its dated folder.
+// A visible link is not a grant to the rest of CODEX_HOME.
+export async function resolvePublicOutputImage(text:string,href:string,cwd:string,projectPaths:string[],threadId?:string){
   const requested=localOutputPath(href,cwd);
   if(!/\.(png|jpe?g|webp|gif)$/i.test(requested))throw new Error('公网会话输出只支持图片');
   const normalize=(file:string)=>process.platform==='win32'?file.toLowerCase():file;
+  const home=path.resolve(codexHome());
+  const relative=path.relative(home,requested);
+  const parts=relative.split(path.sep);
+  const ownVisualization=!!threadId&&!!cwd&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(threadId)
+    &&parts.length>=6&&parts[0]==='visualizations'&&/^\d{4}$/.test(parts[1])&&/^\d{2}$/.test(parts[2])&&/^\d{2}$/.test(parts[3])
+    &&parts[4]===threadId;
   let referenced=false;
   marked.walkTokens(marked.lexer(repairMarkdownWindowsLinks(text)),token=>{
-    if(token.type==='image')try{if(normalize(localOutputPath(token.href,cwd))===normalize(requested))referenced=true;}catch{}
+    if(token.type==='image'||ownVisualization&&token.type==='link'){
+      try{if(normalize(localOutputPath(token.href,cwd))===normalize(requested))referenced=true;}catch{}
+    }
   });
   if(!referenced)throw new Error('图片不是这条可见回复中的图片');
   const file=await resolveThreadOutputFile(text,href,cwd);
   let allowed=false;
-  for(const root of projectPaths){
-    const real=await fs.realpath(root).catch(()=>null);
-    if(real&&normalize(file.absolutePath).startsWith(normalize(real.endsWith(path.sep)?real:real+path.sep))){allowed=true;break;}
+  if(ownVisualization){
+    // Check the canonical home and the entire suffix so junctions in a date,
+    // thread or subdirectory cannot redirect a public read to another file.
+    const [base,project]=await Promise.all([fs.realpath(home),fs.realpath(cwd)]);
+    if(normalize(file.absolutePath)===normalize(path.join(base,relative))){
+      for(const root of projectPaths){
+        if(normalize(path.resolve(root))!==normalize(path.resolve(cwd)))continue;
+        const real=await fs.realpath(root).catch(()=>null);
+        if(real&&normalize(real)===normalize(project)){allowed=true;break;}
+      }
+    }
+  }else{
+    for(const root of projectPaths){
+      const real=await fs.realpath(root).catch(()=>null);
+      if(real&&normalize(file.absolutePath).startsWith(normalize(real.endsWith(path.sep)?real:real+path.sep))){allowed=true;break;}
+    }
   }
   if(!allowed)throw new Error('图片不在已授权项目中');
-  if((await fs.stat(file.absolutePath)).size>20*1024*1024)throw new Error('图片超过 20 MB');
+  if((await fs.stat(file.absolutePath)).size>maxOutputImageBytes)throw new Error('图片超过 20 MB');
   const handle=await fs.open(file.absolutePath,'r');const header=Buffer.alloc(16);
   try{await handle.read(header,0,header.length,0);}finally{await handle.close();}
   const mime=header.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))?'image/png'

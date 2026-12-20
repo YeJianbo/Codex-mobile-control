@@ -36,8 +36,16 @@ internal class TaskNotificationTracker {
                 }
                 val previous=turn.events.lastOrNull()
                 if(event.type=="message.delta"&&previous?.type==event.type&&previous.itemId==event.itemId){
-                    val text=if(event.textComplete||event.textSnapshot)event.text else previous.text+event.text
-                    turn.events[turn.events.lastIndex]=event.copy(text=text.take(6000))
+                    // Identical to (previous.text+event.text).take(6000), but
+                    // once the retained head reaches the cap a chunk cannot
+                    // change it, and otherwise only the needed prefix of the
+                    // chunk is ever concatenated on this per-frame path.
+                    val text=when{
+                        event.textComplete||event.textSnapshot->event.text.take(6000)
+                        previous.text.length>=6000->previous.text.take(6000)
+                        else->previous.text+event.text.take(6000-previous.text.length)
+                    }
+                    turn.events[turn.events.lastIndex]=event.copy(text=text)
                 }else{
                     turn.events.add(event.copy(text=event.text.take(6000)))
                     if(turn.events.size>20)turn.events.removeAt(0)

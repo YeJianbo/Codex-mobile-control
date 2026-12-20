@@ -34,8 +34,8 @@ test('AGY delegated sessions use the native plugin schema without persisting a s
  assert.equal(JSON.parse(fs.readFileSync(path.join(root,'plugin.json'))).name,'Codex Mobile Control Subagents');
  const servers=JSON.parse(fs.readFileSync(path.join(root,'mcp_config.json'))).mcpServers;
  assert.deepEqual(Object.keys(servers),['cmc']);
- assert.equal(servers.cmc.command,process.execPath);
- assert.equal(servers.cmc.args.at(-1),'--agy-plugin');
+ assert.equal(path.basename(servers.cmc.command),process.platform==='win32'?'cmc-mcp-stdio.exe':'cmc-mcp-stdio');
+ assert.deepEqual(servers.cmc.args,[process.execPath,'--gateway','--agy-plugin']);
  assert.equal(servers.cmc.env,undefined);
  assert(!fs.readFileSync(path.join(root,'mcp_config.json'),'utf8').includes(id));
  f.child.end(final('done'));await f.settle();assert.equal(f.threads[0].status,'completed');

@@ -1,9 +1,12 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ServerConfig } from "../types.js";
+import { appHome } from "./paths.js";
 import { resolveRawFile } from "./workspaceFiles.js";
+import { replyDirectReadPermit, verifiedDirectRead } from "../routes/auth.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
@@ -73,6 +76,48 @@ type Preview = { origin: string; expiresAt: number };
 const previews = new Map<string, Preview>();
 const previewSockets = new WebSocketServer({ noServer: true });
 const filePreviews = new Map<string, FilePreviewGrant>();
+
+// Preview URLs are capability URLs that can open a page straight from a
+// project tree or a local dev server. The Console iframe already sandboxes its
+// embed, but a directly opened preview URL has no such wrapper, so the response
+// itself must carry a sandbox. Scripts and forms stay allowed for real apps;
+// same-origin, popups and top-level navigation stay out, so the document cannot
+// reach the gateway's own origin or escape its frame.
+const PREVIEW_CSP_SANDBOX =
+  "sandbox allow-scripts allow-forms allow-modals allow-downloads; frame-ancestors 'self'";
+const ACTIVE_DOCUMENT_TYPES = new Set([
+  "text/html",
+  "image/svg+xml",
+  "application/xhtml+xml",
+  "application/xml",
+  "text/xml",
+]);
+const PREVIEW_CORS_METHODS = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
+const PREVIEW_CORS_HEADERS = "Content-Type, Authorization, Accept";
+
+// A sandboxed preview document has an opaque origin, so its module, fetch and
+// SSE requests arrive with Origin: null. Only a preview that already passed its
+// capability check may answer that origin; credentials stay off and the
+// response is varied so a shared cache cannot reuse it for other origins.
+function applyPreviewCors(request: FastifyRequest, reply: FastifyReply): void {
+  if (request.headers.origin !== "null") return;
+  reply
+    .header("Access-Control-Allow-Origin", "null")
+    .header("Vary", "Origin");
+}
+
+export function applyPreviewSecurityHeaders(reply: FastifyReply, contentType: string): FastifyReply {
+  reply
+    .header("X-Content-Type-Options", "nosniff")
+    // Preview paths embed a one-hour capability token; keep it out of Referer
+    // headers sent to whatever third-party assets the page loads.
+    .header("Referrer-Policy", "no-referrer");
+  const baseType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (ACTIVE_DOCUMENT_TYPES.has(baseType)) {
+    reply.header("Content-Security-Policy", PREVIEW_CSP_SANDBOX);
+  }
+  return reply;
+}
 
 function normalizePathKey(value: string): string {
   return process.platform === "win32" ? value.toLowerCase() : value;
@@ -188,6 +233,7 @@ export async function authorizeFilePreviewRequest(
 ): Promise<{
   grant: FilePreviewGrant;
   file: { absolutePath: string; fileName: string };
+  realPath: string;
   normalizedPath: string;
   isEntry: boolean;
 }> {
@@ -251,10 +297,10 @@ export async function authorizeFilePreviewRequest(
     throw new PreviewAuthorizationError(403, "无权访问 HTML 预览目录之外的真实路径");
   }
 
-  return { grant, file, normalizedPath: normalizedRequestPath, isEntry };
+  return { grant, file, realPath: resolvedRealPath, normalizedPath: normalizedRequestPath, isEntry };
 }
 
-function localTarget(input: string): URL {
+export function localTarget(input: string): URL {
   const url = new URL(input);
   if (
     !["http:", "https:"].includes(url.protocol) ||
@@ -265,6 +311,96 @@ function localTarget(input: string): URL {
     throw new Error("只允许预览电脑本机的 HTTP 或 HTTPS 服务");
   }
   return url;
+}
+
+export function effectivePort(url: URL): number {
+  if (url.port) return Number(url.port);
+  return url.protocol === "https:" ? 443 : 80;
+}
+
+export type PreviewTargetPorts = { gateway: number[]; control: number[] };
+
+// The preview proxy fetches loopback URLs on behalf of whoever holds a
+// preview capability, so it must never become a way to reach the gateway or
+// the other management listeners of this machine. Those ports are read from
+// the same sources the services themselves bind from.
+// The public entry port is fixed for the process lifetime (index.ts reads the
+// same file once at startup), so it is resolved lazily and then cached.
+let cachedPublicEntryPort: number | undefined;
+function configuredPublicEntryPort(): number {
+  if (cachedPublicEntryPort !== undefined) return cachedPublicEntryPort;
+  try {
+    const parsed = JSON.parse(
+      readFileSync(path.join(appHome(), "public-access.json"), "utf8"),
+    ) as { port?: unknown };
+    cachedPublicEntryPort =
+      typeof parsed.port === "number" &&
+      Number.isInteger(parsed.port) &&
+      parsed.port > 0
+        ? parsed.port
+        : 0;
+  } catch {
+    cachedPublicEntryPort = 0;
+  }
+  return cachedPublicEntryPort;
+}
+
+export function previewTargetPorts(
+  app: FastifyInstance,
+  config: ServerConfig,
+): PreviewTargetPorts {
+  const gateway = new Set<number>();
+  if (Number.isInteger(config.port) && config.port > 0) gateway.add(config.port);
+  const address = app.server.address();
+  if (address && typeof address === "object" && address.port > 0) gateway.add(address.port);
+  const control = new Set<number>();
+  const consolePort = Number(process.env.LOCAL_CONSOLE_UI_PORT || 25818);
+  if (Number.isInteger(consolePort) && consolePort > 0) control.add(consolePort);
+  const publicEntryPort = configuredPublicEntryPort();
+  if (publicEntryPort > 0) control.add(publicEntryPort);
+  return { gateway: [...gateway], control: [...control] };
+}
+
+export function previewTargetDenial(
+  target: URL,
+  ports: PreviewTargetPorts,
+): { status: number; error: string } | null {
+  const port = effectivePort(target);
+  if (ports.control.includes(port)) return { status: 403, error: "禁止预览本机管理服务" };
+  if (ports.gateway.includes(port)) return { status: 403, error: "禁止把网关自身作为预览目标" };
+  return null;
+}
+
+const PREVIEW_GRANT_PATH = /^\/preview\/(site|file)\/([^/]+)(\/.*)?$/;
+
+export type IssuedPreviewGrant =
+  | { state: "valid"; kind: "site"; id: string; subpath: string; origin: string }
+  | { state: "valid"; kind: "file"; id: string; subpath: string }
+  | { state: "expired"; kind: "site" | "file"; id: string }
+  | { state: "none" };
+
+// A deprecated caller may name a preview URL instead of speaking the preview
+// routes directly. Only a path this process already issued a capability for is
+// recognized, so no other gateway route can be reached that way.
+export function lookupIssuedPreviewGrant(
+  pathname: string,
+  now = Date.now(),
+): IssuedPreviewGrant {
+  const match = PREVIEW_GRANT_PATH.exec(pathname);
+  if (!match) return { state: "none" };
+  const kind = match[1] === "site" ? "site" : "file";
+  const id = match[2];
+  const subpath = match[3] ?? "/";
+  if (kind === "site") {
+    const preview = previews.get(id);
+    if (!preview) return { state: "none" };
+    if (preview.expiresAt <= now) return { state: "expired", kind, id };
+    return { state: "valid", kind, id, subpath, origin: preview.origin };
+  }
+  const grant = filePreviews.get(id);
+  if (!grant) return { state: "none" };
+  if (grant.expiresAt <= now) return { state: "expired", kind, id };
+  return { state: "valid", kind, id, subpath };
 }
 
 export function registerPreviewProxy(
@@ -295,6 +431,7 @@ export function registerPreviewProxy(
       throw error;
     }
     const { file, normalizedPath } = authorized;
+    applyPreviewCors(request, reply);
     const ext = file.fileName.split(".").pop()?.toLowerCase() ?? "";
     const type =
       (
@@ -320,13 +457,37 @@ export function registerPreviewProxy(
           ? `${type}; charset=utf-8`
           : type,
       )
-      .header("Cache-Control", "no-store")
-      .header("Access-Control-Allow-Origin", "*");
+      .header("Cache-Control", "no-store");
+    applyPreviewSecurityHeaders(reply, type);
     // Rewritable types are re-rendered in memory, so they get a tight cap;
     // everything else streams straight off disk (with single-range support for
     // downloads and media seeking) and only carries the ceiling as a guard.
     const rewriteRequired = /html|css|javascript/.test(type) || type === "image/svg+xml";
     const maxBytes = rewriteRequired ? 8 * 1024 * 1024 : 64 * 1024 * 1024;
+    if (!rewriteRequired && verifiedDirectRead in request.headers) {
+      const contentType = /html|css|javascript|json|svg/.test(type)
+        ? `${type}; charset=utf-8`
+        : type;
+      const download =
+        (request.query as { download?: string }).download === "1"
+          ? `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName)}`
+          : undefined;
+      const permit = Buffer.from(
+        JSON.stringify({
+          kind: "preview_file",
+          file: authorized.realPath,
+          contentType,
+          maxBytes,
+          corsNull: request.headers.origin === "null",
+          sandbox: ACTIVE_DOCUMENT_TYPES.has(type),
+          ...(download ? { disposition: download } : {}),
+        }),
+      ).toString("base64url");
+      if (permit.length <= 8192) {
+        reply.header("x-cmc-core-workspace-file", permit);
+        if (replyDirectReadPermit(request, reply)) return;
+      }
+    }
     const stat = await fs.stat(file.absolutePath).catch(() => null);
     if (!stat) {
       return reply.code(404).send({ error: "not_found" });
@@ -403,10 +564,12 @@ export function registerPreviewProxy(
         : bytes,
     );
   });
-  app.post("/api/preview", async (request) => {
+  app.post("/api/preview", async (request, reply) => {
     const input = (request.body as { url?: string })?.url;
     if (!input) throw new Error("请输入预览地址");
     const target = localTarget(input);
+    const denial = previewTargetDenial(target, previewTargetPorts(app, config));
+    if (denial) return reply.code(denial.status).send({ error: denial.error });
     for (const [id, preview] of previews)
       if (preview.expiresAt < Date.now()) previews.delete(id);
     const id = randomUUID();
@@ -425,19 +588,19 @@ export function registerPreviewProxy(
     handler: async (request, reply) => {
       const params = request.params as { id: string; "*": string };
       const preview = previews.get(params.id);
-      if (!preview || preview.expiresAt < Date.now())
+      if (!preview || preview.expiresAt <= Date.now())
         return reply.code(410).send("预览已过期，请重新打开。");
-      reply
-        .header("Access-Control-Allow-Origin", "*")
-        .header(
-          "Access-Control-Allow-Methods",
-          "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
-        )
-        .header(
-          "Access-Control-Allow-Headers",
-          "Content-Type, Authorization, Accept",
-        );
-      if (request.method === "OPTIONS") return reply.code(204).send();
+      const ports = previewTargetPorts(app, config);
+      const originDenial = previewTargetDenial(new URL(preview.origin), ports);
+      if (originDenial)
+        return reply.code(originDenial.status).send({ error: originDenial.error });
+      applyPreviewCors(request, reply);
+      if (request.method === "OPTIONS")
+        return reply
+          .code(204)
+          .header("Access-Control-Allow-Methods", PREVIEW_CORS_METHODS)
+          .header("Access-Control-Allow-Headers", PREVIEW_CORS_HEADERS)
+          .send();
       const query = request.url.includes("?")
         ? request.url.slice(request.url.indexOf("?"))
         : "";
@@ -468,6 +631,11 @@ export function registerPreviewProxy(
         const location = response.headers.get("location");
         if (response.status >= 300 && response.status < 400 && location) {
           target = localTarget(new URL(location, target).href);
+          const redirectDenial = previewTargetDenial(target, ports);
+          if (redirectDenial) {
+            await response.body?.cancel().catch(() => {});
+            return reply.code(redirectDenial.status).send({ error: redirectDenial.error });
+          }
           if (target.origin !== preview.origin)
             throw new Error("预览重定向不能切换服务地址");
           if (
@@ -486,8 +654,8 @@ export function registerPreviewProxy(
       reply
         .code(response.status)
         .type(type)
-        .header("Cache-Control", "no-store")
-        .header("Access-Control-Allow-Origin", "*");
+        .header("Cache-Control", "no-store");
+      applyPreviewSecurityHeaders(reply, type);
       if (type.includes("text/event-stream") && response.body) {
         return reply.send(
           Readable.fromWeb(

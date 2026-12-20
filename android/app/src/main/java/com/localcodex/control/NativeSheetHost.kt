@@ -11,8 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.invisibleToUser
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 
 internal class NativeSheetEntry(val content:@Composable ()->Unit)
 
@@ -36,15 +36,19 @@ internal val LocalNativeSheetHost=staticCompositionLocalOf<NativeSheetHost?>{nul
 
 @Composable internal fun NativeSheetPortal(host:NativeSheetHost,suspended:Boolean=false){
     NativeSheetWindowPolicy(host.visible&&!suspended)
+    val focus=LocalFocusManager.current
+    LaunchedEffect(suspended){if(suspended)focus.clearFocus()}
     val top=host.entries.lastOrNull()
     // Keep directory position and editor state while a full-screen reader owns the UI.
     // Unplaced sheets neither draw nor receive pointer events behind the reader.
-    Box(Modifier.fillMaxSize().semantics{if(suspended)invisibleToUser()}.layout{measurable,constraints->
+    // Hidden layers must clear descendant semantics too: marking only the parent
+    // invisible would still let accessibility focus reach the sheet underneath.
+    Box(Modifier.fillMaxSize().then(if(suspended)Modifier.clearAndSetSemantics{}else Modifier).layout{measurable,constraints->
         val content=measurable.measure(constraints)
         layout(content.width,content.height){if(!suspended)content.place(0,0)}
     }){
     host.entries.forEach{entry->key(entry){
-        Box(Modifier.fillMaxSize().focusProperties{canFocus=entry===top}.semantics{if(entry!==top)invisibleToUser()}){
+        Box(Modifier.fillMaxSize().focusProperties{canFocus=!suspended&&entry===top}.then(if(entry!==top)Modifier.clearAndSetSemantics{}else Modifier)){
             entry.content()
         }
     }}

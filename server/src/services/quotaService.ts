@@ -1,6 +1,6 @@
 import {LocalConsoleClient} from './localConsole.js';
 import type {ServerConfig} from '../types.js';
-import {harnessEnabled} from './harnessSwitches.js';
+import {harnessEnabled} from '../harnesses/switches.js';
 
 /**
  * Unified quota reads.
@@ -17,6 +17,8 @@ import {harnessEnabled} from './harnessSwitches.js';
  * balance, estimate, status). Disabled harnesses are filtered here, so every
  * caller sees the same enabled set.
  */
+type EcnuQuotaUsage={used:number;limit:number;usedRate:number;updatedAt:string};
+export type EcnuSample={exhausted:boolean;availableAt:number;quota?:EcnuQuotaUsage|null};
 export type QuotaWindow={
   key:string;
   label:string;
@@ -181,6 +183,37 @@ export class QuotaService{
     private readonly ttlMs=30000,
     private readonly clock=()=>Date.now(),
   ){}
+  private ecnuCached?:{until:number;value:EcnuSample};
+  private ecnuSample?:Promise<EcnuSample>;
+  async ecnuDispatchSample():Promise<EcnuSample>{
+    if(this.ecnuCached&&this.clock()<this.ecnuCached.until)return this.ecnuCached.value;
+    if(this.ecnuSample)return this.ecnuSample;
+    // The local token handshake can outlast the HTTP timeout. Bound the whole
+    // lookup, and never let a late response overwrite a newer sample.
+    let timer:ReturnType<typeof setTimeout>;
+    const deadline=new Promise<never>((_,reject)=>{
+      timer=setTimeout(()=>reject(Error('本机额度快照读取超时')),300);
+    });
+    this.ecnuSample=Promise.race([
+      this.client.managementRequest('/api/quota-overview/ecnu-sample',undefined,300),deadline,
+    ]).then(({exhaustedUntil,availableAt,quota})=>{
+      const now=this.clock();
+      const exhausted=typeof exhaustedUntil==='number'&&Number.isFinite(exhaustedUntil)&&exhaustedUntil>now;
+      const value:EcnuSample={
+        exhausted,availableAt:typeof availableAt==='number'&&availableAt>0&&availableAt<=now?availableAt:0,
+        quota:Number.isFinite(quota?.used)&&Number.isFinite(quota?.limit)&&quota.limit>0&&typeof quota.updatedAt==='string'
+          ?{used:quota.used,limit:quota.limit,usedRate:quota.used/quota.limit,updatedAt:quota.updatedAt}:null,
+      };
+      // At reset the new window can follow an empty snapshot immediately.
+      if(exhausted||value.availableAt>0)this.ecnuCached={value,until:exhausted?exhaustedUntil:now+2000};
+      return value;
+    }).catch(()=>{
+      const value={exhausted:false,availableAt:0};
+      this.ecnuCached={value,until:this.clock()+2000};
+      return value;
+    }).finally(()=>{clearTimeout(timer);this.ecnuSample=undefined;});
+    return this.ecnuSample;
+  }
   private enabled(source:string){
     // `ecnu` is a billing account rather than a harness; it stays visible while
     // any harness that can route through it is on.
@@ -254,7 +287,7 @@ export class QuotaService{
     const accepted:string[]=[];
     for(const id of ids){
       const job=this.jobs.get(id);
-      if(job?.pending)continue;
+      if(!this.enabled(id)||job?.pending)continue;
       const next:Job={pending:true,error:null,checkedAt:null,refreshAt:0,failures:job?.failures??0};
       this.jobs.set(id,next);
       accepted.push(id);

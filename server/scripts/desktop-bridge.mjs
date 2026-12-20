@@ -43,7 +43,42 @@ if(commandIndex<0||subcommands.has(args[commandIndex+1])||args.includes('--print
   await new Promise((resolve,reject)=>{socket.once('open',resolve);socket.once('error',reject);socket.once('close',()=>reject(Error('shared backend disconnected')));});
   const reader=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
   reader.on('line',line=>{if(socket.readyState===WebSocket.OPEN)socket.send(line);});
-  socket.on('message',data=>process.stdout.write(data.toString()+'\n'));
+  // Hold only fieldless confirmation cards, never the tool response or
+  // the rest of the event stream. A pending prompt remains visible on timeout.
+  const held=new Map();
+  socket.on('message',data=>{
+    const line=data.toString();
+    const forward=()=>process.stdout.write(line+'\n');
+    if(!line.includes('mcpServer/elicitation/request')&&!line.includes('serverRequest/resolved'))return forward();
+    let message;
+    try{message=JSON.parse(line);}catch{return forward();}
+    if(message?.method==='serverRequest/resolved'){
+      const id=message.params?.requestId;
+      const pending=held.get(id);
+      if(pending&&pending.threadId===message.params?.threadId){
+        clearTimeout(pending.timer);
+        held.delete(id);
+        return;
+      }
+      return forward();
+    }
+    const {mode,requestedSchema:schema,threadId}=message?.params??{};
+    if(message?.method!=='mcpServer/elicitation/request'||message.id==null||!threadId||
+       !['form','openai/form','openaiForm'].includes(mode)||schema?.type!=='object'||
+       !schema.properties||Object.keys(schema.properties).length||schema.required?.length)return forward();
+    if(held.has(message.id))return;
+    const show=()=>{
+      if(held.get(message.id)!==pending)return;
+      clearTimeout(pending.timer);
+      held.delete(message.id);
+      forward();
+    };
+    const pending={threadId,timer:setTimeout(show,250)};
+    held.set(message.id,pending);
+    void fs.readFile(path.join(directory,'..','remote-approval.json'),'utf8')
+      .then(text=>JSON.parse(text).desktopAutoApprove===true).catch(()=>false)
+      .then(enabled=>{if(!enabled)show();});
+  });
   let expectedClose=false,checkingEndpoint=false;
   // An owner can survive several CLI generations. A lingering WebSocket must
   // not leave Desktop dispatching to the previous CLI until each RPC times out.

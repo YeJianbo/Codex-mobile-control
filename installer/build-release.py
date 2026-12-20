@@ -1,7 +1,49 @@
 from pathlib import Path
 from zipfile import ZipFile,ZIP_DEFLATED
-import json,shutil,hashlib,subprocess,re,argparse,tempfile
+import json,shutil,hashlib,subprocess,re,argparse,tempfile,os
 from datetime import datetime,timezone
+
+
+def file_sha256(file):
+    with file.open('rb') as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def prepare_console_runtime(console, destination, checksums, builder_node):
+    destination.mkdir(parents=True)
+    node = Path(builder_node).resolve()
+    npm = node.parent / 'node_modules/npm/bin/npm-cli.js'
+    if not npm.is_file() or file_sha256(node) != checksums['win-x64/node.exe']:
+        archive_name, node_tag = next(
+            (name, match.group(1))
+            for name in checksums
+            if (match := re.fullmatch(r'node-(v[\d.]+)-win-x64\.zip', name))
+        )
+        curl = shutil.which('curl.exe')
+        if not curl:
+            raise RuntimeError('Use Windows curl.exe or supply a verified --console-runtime-dir cache')
+        archive = destination / archive_name
+        url = f'https://nodejs.org/dist/{node_tag}/{archive_name}'
+        subprocess.run([curl, '--fail', '--location', '--silent', '--show-error', '--retry', '2',
+                        '--connect-timeout', '15', '--max-time', '600', '--retry-max-time', '600',
+                        '--speed-time', '90', '--speed-limit', '1024', '--output', str(archive), url], check=True)
+        if file_sha256(archive) != checksums[archive_name]:
+            raise RuntimeError(f'Node archive checksum does not match the component manifest: {archive_name}')
+        with ZipFile(archive) as package:
+            package.extractall(destination)
+        node_dir = destination / archive.stem
+        node = node_dir / 'node.exe'
+        npm = node_dir / 'node_modules/npm/bin/npm-cli.js'
+    for name in ('package.json', 'package-lock.json'):
+        shutil.copy2(console / name, destination / name)
+    subprocess.run([str(node), str(npm), 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund',
+                    '--cache', str(destination / 'npm-cache')], cwd=destination, check=True)
+    runtime = destination / 'runtime'
+    runtime.mkdir()
+    shutil.copy2(node, runtime / 'node.exe')
+    return destination
+
+
 root=Path(__file__).resolve().parents[1]
 android_version=re.search(r'versionName\s*=\s*"([^"]+)"',(root/'android/app/build.gradle.kts').read_text(encoding='utf-8')).group(1)
 parser=argparse.ArgumentParser();parser.add_argument('--version',default=android_version)
@@ -11,7 +53,7 @@ parser.add_argument('--android-apk',type=Path,help='Release APK to package; defa
 parser.add_argument('--android-build-log',type=Path,help='Build log belonging to the provided Android APK')
 parser.add_argument('--android-notes-file',type=Path,help='UTF-8 Android release notes shown in the in-app updater')
 parser.add_argument('--console-dir',type=Path,default=root/'components/local-console',help='Versioned Local Console component source and frontend')
-parser.add_argument('--console-runtime-dir',type=Path,default=Path.home()/'.codex/tools/local-console',help='Installed dependency and Node cache matching the component lockfiles')
+parser.add_argument('--console-runtime-dir', type=Path, help='Optional offline cache containing runtime/node.exe and locked production dependencies')
 args=parser.parse_args();version=args.version
 assert re.fullmatch(r'\d+\.\d+\.\d+',version),'Invalid desktop release version'
 gateway_version=json.loads((root/'server/package.json').read_text(encoding='utf-8'))['version']
@@ -21,41 +63,59 @@ scratch=tempfile.TemporaryDirectory(prefix=f'cmc-release-{version}-')
 scratch_root=Path(scratch.name).resolve();stage=scratch_root/'stage/local-console'
 work=scratch_root/'build';work.mkdir(parents=True,exist_ok=True)
 console=args.console_dir.expanduser().resolve()
-console_runtime=args.console_runtime_dir.expanduser().resolve()
+checksums = {
+    name: digest
+    for digest, name in (line.split() for line in (console / 'runtime/SHASUMS256.txt').read_text(encoding='utf-8').splitlines() if line.strip())
+}
 console_version=json.loads((console/'package.json').read_text(encoding='utf-8'))['version']
 # `dist/` is the shipped console frontend; post-release patches live in
 # console/scripts and are replayed by `npm run build`. Verify them before
 # packaging so a vendor refresh of `dist/` cannot ship without them.
-node_executable=shutil.which('node')
+node_executable = shutil.which('node')
 if not node_executable:
-    raise SystemExit('Install Node.js and add it to PATH before packaging.')
+    raise RuntimeError('Put Node.js on PATH before building the Windows installer')
 console_check=subprocess.run([node_executable,'build.mjs','--check'],cwd=console,capture_output=True,text=True)
 assert console_check.returncode==0,'Local Console patch check failed: '+(console_check.stderr or console_check.stdout).strip()
 # The desktop shell is a packaged Electron app. It is built here, not on the
 # target machine, because the release payload carries the runtime verbatim.
 desktop=root/'desktop'
 desktop_version=json.loads((desktop/'package.json').read_text(encoding='utf-8'))['version']
-desktop_build=subprocess.run([node_executable,'package.mjs'],cwd=desktop,capture_output=True,text=True)
-(work/'desktop-build.log').write_bytes((desktop_build.stdout+desktop_build.stderr).encode('utf-8'))
-assert desktop_build.returncode==0,'Desktop shell packaging failed: '+(desktop_build.stderr or desktop_build.stdout).strip()
-desktop_app=desktop/'dist/CodexControlConsole-win32-x64'
-assert (desktop_app/'CodexControlConsole.exe').is_file(),'Packaged desktop shell is missing CodexControlConsole.exe'
 apk=args.android_apk.expanduser().resolve() if args.android_apk else root/f'artifacts/Codex-Control-{android_version}.apk'
 android_log=args.android_build_log.expanduser().resolve() if args.android_build_log else root/f'artifacts/android-{android_version}-build.log'
 assert android_log.is_file(),'Provide the Android build log with --android-build-log'
 metadata=json.loads((args.android_build_dir.expanduser().resolve()/'outputs/apk/release/output-metadata.json').read_text(encoding='utf-8'))
 assert metadata['elements'][0]['versionName']==android_version and apk.is_file(),'Build and provide the current Release APK first'
+# The packaged APK must carry a real release certificate. Debug-signed or
+# unsigned builds are local artefacts and cannot be published as the update.
+signature_check=subprocess.run([node_executable,str(root/'server/scripts/android-signature.mjs'),str(apk)],capture_output=True,text=True)
+assert signature_check.returncode==0,'Android release APK signature check failed: '+(signature_check.stderr or signature_check.stdout).strip()
+signature=json.loads(signature_check.stdout)
+console_runtime = args.console_runtime_dir.expanduser().resolve() if args.console_runtime_dir else prepare_console_runtime(console, work / 'console-runtime', checksums, node_executable)
+desktop_build=subprocess.run([node_executable,'package.mjs'],cwd=desktop,capture_output=True,text=True)
+(work/'desktop-build.log').write_bytes((desktop_build.stdout+desktop_build.stderr).encode('utf-8'))
+assert desktop_build.returncode==0,'Desktop shell packaging failed: '+(desktop_build.stderr or desktop_build.stdout).strip()
+desktop_app=desktop/'dist/CodexControlConsole-win32-x64'
+assert (desktop_app/'CodexControlConsole.exe').is_file(),'Packaged desktop shell is missing CodexControlConsole.exe'
 stage.mkdir(parents=True,exist_ok=True)
 shutil.copytree(desktop_app,stage/'console-shell')
 version_source=work/'version.cs'
 version_source.write_text(f'using System.Reflection;\n[assembly: AssemblyVersion("{version}.0")]\n[assembly: AssemblyFileVersion("{version}.0")]\n')
-compiler=Path('C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe')
+windows = Path(os.environ['SystemRoot'])
+compiler=windows/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 compile_flags=['/nologo','/target:winexe','/platform:x64','/optimize+','/debug-','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll']
 manager=subprocess.run([str(compiler),*compile_flags,f'/out:{work/"CodexControl.exe"}',str(root/'installer/Desktop.cs'),str(version_source)],capture_output=True)
 (work/'desktop-build-final.log').write_bytes(manager.stdout+manager.stderr)
 assert manager.returncode==0,'Native manager compilation failed'
+working_files = shutil.ignore_patterns(
+    '.tmp*', '*.tmp', '*.before-*', '*.bak', '*.cpuprofile', '__pycache__',
+    '.env', '.env.*', '*.pem', '*.key', '*.p12', '*.jks', '*.keystore',
+)
 for source,destination in [(console/'src',stage/'src'),(console/'dist',stage/'dist'),(root/'server/dist',stage/'gateway/dist'),(root/'server/public',stage/'gateway/public'),(root/'server/scripts',stage/'gateway/scripts'),(root/'installer',stage/'installer')]:
-    shutil.copytree(source,destination,dirs_exist_ok=True,ignore=shutil.ignore_patterns('*.before-*','*.bak','*.cpuprofile','__pycache__'))
+    shutil.copytree(source,destination,dirs_exist_ok=True,ignore=working_files)
+for binary in ('cmc-gateway.exe', 'cmc-read.exe', 'cmc-write-v2.exe'):
+    entry = stage / 'gateway/dist/services' / binary
+    if not entry.is_file() or not entry.stat().st_size:
+        raise RuntimeError(f'Missing or empty gateway executable: {binary}')
 # The embedded download must match the APK shipped beside the installer.
 (stage/'gateway/public/downloads').mkdir(parents=True,exist_ok=True)
 shutil.copy2(apk,stage/'gateway/public/downloads/android.apk')
@@ -84,9 +144,9 @@ for source,destination in [(console,stage),(root/'server',stage/'gateway')]:
         packages.append({'component':destination.name,'name':actual['name'],'version':actual['version']})
 runtime=stage/'runtime';runtime.mkdir(exist_ok=True)
 node=console_runtime/'runtime/node.exe'
+expected=checksums['win-x64/node.exe']
+assert file_sha256(node)==expected
 node_version=subprocess.check_output([str(node),'--version'],text=True).strip().removeprefix('v')
-expected=next(line.split()[0] for line in (console/'runtime/SHASUMS256.txt').read_text(encoding='utf-8').splitlines() if line.endswith('win-x64/node.exe'))
-assert hashlib.sha256(node.read_bytes()).hexdigest()==expected
 shutil.copy2(node,runtime/'node.exe');shutil.copy2(console/'runtime/LICENSE.txt',runtime/'LICENSE.txt')
 shutil.copy2(console/'runtime/SHASUMS256.txt',runtime/'SHASUMS256.txt')
 shutil.copy2(work/'CodexControl.exe',stage/'CodexControl.exe')
@@ -100,7 +160,7 @@ for script in (stage/'installer').glob('*.ps1'):
     text=script.read_text(encoding='utf-8-sig');script.write_text(text,encoding='utf-8-sig')
 ps_files=','.join("'"+str(stage/'installer'/name).replace("'","''")+"'" for name in ('Common.ps1','Install.ps1','Uninstall.ps1'))
 ps_command="$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $failed=$false; foreach($file in @("+ps_files+")){$tokens=$null;$errors=$null;[void][System.Management.Automation.Language.Parser]::ParseFile($file,[ref]$tokens,[ref]$errors);foreach($error in $errors){Write-Output ($file+': '+$error.Message);$failed=$true}};if($failed){exit 1}"
-powershell_executable=str(Path('C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'))
+powershell_executable=str(windows/'System32/WindowsPowerShell/v1.0/powershell.exe')
 ps_build=subprocess.run([powershell_executable,'-NoProfile','-NonInteractive','-Command',ps_command],capture_output=True)
 (work/'powershell-build.log').write_bytes(ps_build.stdout+ps_build.stderr)
 assert ps_build.returncode==0,'Installer PowerShell syntax check failed'
@@ -124,7 +184,7 @@ setup=dest/f'Codex-Control-{version}-Setup-x64.exe'
 result=subprocess.run([str(compiler),*compile_flags,f'/resource:{payload},payload.zip',f'/out:{setup}',str(root/'installer/Desktop.cs'),str(version_source)],capture_output=True)
 (work/'setup-build.log').write_bytes(result.stdout+result.stderr)
 assert result.returncode==0,'Setup compilation failed'
-manifest={**{key:value for key,value in release.items() if key!='productionDependencies'},'android':{'versionName':android_version,'versionCode':metadata['elements'][0]['versionCode'],'packageName':metadata['applicationId']},'setupBytes':setup.stat().st_size,'payloadBytes':payload.stat().st_size,'productionPackages':len(packages),'checks':{'desktopBuild':True,'setupBuild':True,'powershellSyntax':True,'dependencyVersions':True,'nodeChecksum':True,'payloadCrc':True,'installedOnTarget':False,'physicalPhoneChecked':False}}
+manifest={**{key:value for key,value in release.items() if key!='productionDependencies'},'android':{'versionName':android_version,'versionCode':metadata['elements'][0]['versionCode'],'packageName':metadata['applicationId'],'certificateDn':signature['certificateDn'],'certificateSha256':signature['certificateSha256']},'setupBytes':setup.stat().st_size,'payloadBytes':payload.stat().st_size,'productionPackages':len(packages),'checks':{'desktopBuild':True,'setupBuild':True,'powershellSyntax':True,'dependencyVersions':True,'nodeChecksum':True,'payloadCrc':True,'androidReleaseSignature':True,'installedOnTarget':False,'physicalPhoneChecked':False}}
 manifest_file=dest/f'windows-release-manifest-{version}.json'
 manifest_file.write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
 bundle=dest/f'Codex-Control-{version}-Windows-x64-Release.zip'

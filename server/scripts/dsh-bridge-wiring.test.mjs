@@ -33,10 +33,10 @@ test('native index refreshes only changed session directories and removes delete
       ...Array.from({length:1000},(_,i)=>({type:'tool/result',seq:i+3,time:i+1003,data:{message:{toolCallId:'tool-'+i,content:'result'.repeat(100)}}})),
       {type:'assistant/message',seq:1003,time:2003,data:{turn:1,step:1,message:{id:'reply',content:'answer',source:{provider:'p',model:'m'}},usage:{inputTokens:10,cacheReadTokens:20,outputTokens:5,totalTokens:35}}},
       {type:'turn/end',seq:1004,time:2004,data:{reason:{kind:'completed'}}}];
-    const complete=projectDeepseekSessionRows(rows,'large','rev',2004),metadata=projectDeepseekSessionRows(rows,'large','rev',2004,true);
+    const complete=await projectDeepseekSessionRows(rows,'large','rev',2004),metadata=await projectDeepseekSessionRows(rows,'large','rev',2004,true);
     assert.deepEqual(metadata.thread,complete.thread);assert.deepEqual(metadata.tokens,complete.tokens);assert.equal(metadata.model,complete.model);
     assert.equal(metadata.events.length,2);assert.equal(metadata.events[0].text.length,100);assert.equal(metadata.events[1].type,'turn.completed');
-    const scanned=[],scan=index.scanDirectory.bind(index);index.scanDirectory=(directory,present)=>{scanned.push(directory);return scan(directory,present);};
+    const scanned=[],scan=index.scanDirectoriesBatch.bind(index);index.scanDirectoriesBatch=directories=>{scanned.push(...directories);return scan(directories);};
     writeFileSync(files[0],[{type:'session',version:4,id:'a',cwd:root,createdAt:1000},
       {type:'user/message',seq:1,time:1001,data:{id:'user-a',content:'updated message'}}].map(row=>JSON.stringify(row)).join('\n'));
     index.invalidate(files[0]);
@@ -176,9 +176,9 @@ test('DSH goal and compact execute native commands instead of admitting model me
  assert.equal(f.prompts.length,0);
  const rows=[{type:'session',version:4,id:'goal-test',cwd:'F:/fixture',createdAt:1000},
   {type:'goal/change',seq:1,time:1001,data:{kind:'goal/change',operation:'create',goal:{id:'g1',objective:'保留原生目标',phase:'paused'},createdAt:1001,updatedAt:1001}}];
- assert.equal(projectDeepseekSessionRows(rows,'fixture','',1001,true).thread.goal.status,'paused');
+ assert.equal((await projectDeepseekSessionRows(rows,'fixture','',1001,true)).thread.goal.status,'paused');
  rows.push({type:'goal/change',seq:2,time:1002,data:{operation:'clear'}});
- assert.equal(projectDeepseekSessionRows(rows,'fixture','',1002,true).thread.goal,undefined);
+ assert.equal((await projectDeepseekSessionRows(rows,'fixture','',1002,true)).thread.goal,undefined);
 });
 
 test('desktop bridge carries live text and both-end approvals through AgentSessions',async t=>{
@@ -360,11 +360,56 @@ test('running DSH accepts image and file uploads for both queued sends and steer
   assert.equal(saved.length,2);assert.deepEqual(saved[0].files,[file]);assert.deepEqual(saved[1].images,[image]);
 });
 
-test('native user receipts retain request IDs through history reload',()=>{
-  const parsed=projectDeepseekSessionRows([{type:'session',version:4,id:'s',cwd:'F:/fixture'},
+test('native user receipts retain request IDs through history reload',async()=>{
+  const parsed=await projectDeepseekSessionRows([{type:'session',version:4,id:'s',cwd:'F:/fixture'},
     {type:'turn/start',seq:1,data:{turn:1}},
     {type:'user/message',seq:2,data:{id:'m1',content:'原来的消息',source:{kind:'user',rpcId:'request-1'}}}], 'fixture','',Date.now());
   assert.equal(parsed.events.find(event=>event.type==='user.message').requestId,'request-1');
+});
+
+test('native DSH image blocks project to history-image attachments only when the object exists',async()=>{
+  const home=mkdtempSync(path.join(tmpdir(),'cmc-dsh-proj-')),previous=process.env.DSH_HOME;
+  process.env.DSH_HOME=home;
+  try{
+    const hex='cd'.repeat(32),missing='ef'.repeat(32);
+    const object=path.join(home,'attachments','v1','objects',hex.slice(0,2),hex);
+    mkdirSync(path.dirname(object),{recursive:true});writeFileSync(object,Buffer.from('png'));
+    const rows=[{type:'session',version:4,id:'s1',cwd:'F:/fixture',createdAt:1000},
+      {type:'turn/start',seq:1,time:1001,data:{turn:1}},
+      {type:'user/message',seq:2,time:1002,data:{id:'u1',content:[
+        {type:'image',attachment:{attachmentId:'sha256:'+hex,mediaType:'image/png',bytes:3,name:'截图.png'}},
+        {type:'image',attachment:{attachmentId:'sha256:'+missing,mediaType:'image/png',bytes:3}},
+        {type:'image',attachment:{attachmentId:'native-image'}},
+        {type:'text',text:'看图'},
+      ]}}];
+    const event=(await projectDeepseekSessionRows(rows,'fixture','',1002)).events.find(row=>row.type==='user.message');
+    assert.equal(event.attachments.length,1,'missing objects and opaque ids do not project broken images');
+    assert.equal(event.attachments[0].name,'截图.png');
+    assert.equal(event.attachments[0].path,object+'.png');
+    assert.equal(event.attachments[0].url,'/api/threads/deepseek-s1/history-image?eventId='+encodeURIComponent(event.eventId)+'&index=0');
+  }finally{if(previous===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=previous;rmSync(home,{recursive:true,force:true});}
+});
+
+test('upload receipts replace native DSH attachments on live echoes',async t=>{
+  const home=mkdtempSync(path.join(tmpdir(),'cmc-dsh-live-att-')),previous=process.env.DSH_HOME;
+  process.env.DSH_HOME=home;
+  t.after(()=>{if(previous===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=previous;rmSync(home,{recursive:true,force:true});});
+  const hex='ab'.repeat(32),object=path.join(home,'attachments','v1','objects',hex.slice(0,2),hex);
+  mkdirSync(path.dirname(object),{recursive:true});writeFileSync(object,Buffer.from('png'));
+  const fixture=await host(t,{live:true}),events=[],saved=[],store={threads:[],readAgentMeta:()=>undefined,
+    recentEventsForThread:()=>saved,appendEvent:async event=>saved.push(event)};
+  const bridge=new DshDesktopBridge(store,{publish:event=>events.push(event)});
+  bridge.load=async()=>({DshBridgeClient,discoverEndpoints:async()=>[{...fixture.client.endpoint,pid:10}]});
+  t.after(()=>bridge.close());const client=await bridge.connect('s1');
+  const receipt={text:'看图',images:[{id:'11111111-1111-4111-8111-111111111111.png',name:'截图.png'}]};
+  await bridge.prompt(client,'s1','看图',{requestId:'upload-2',content:[{type:'image',mediaType:'image/png',data:'aGVsbG8='}]},receipt);
+  fixture.send({type:'event',event:{seq:1,time:Date.now(),type:'turn/start',data:{turn:1}}});
+  fixture.send({type:'event',event:{seq:2,time:Date.now(),type:'user/message',data:{id:'native-img-2',source:{kind:'user',rpcId:'upload-2'},content:[{type:'text',text:'看图'},{type:'image',attachment:{attachmentId:'sha256:'+hex,mediaType:'image/png'}}]}}});
+  await until(()=>events.filter(event=>event.type==='user.message').length===2);
+  const echo=events.find(event=>event.type==='user.message'&&event.eventId?.startsWith('deepseek-history:'));
+  assert.deepEqual(echo.images,receipt.images);
+  assert.equal(echo.attachments,undefined,'the receipt upload replaces the native copy instead of duplicating it');
+  assert.equal(saved.length,1);
 });
 
 test('a turn completed while offline restores its final text and terminal marker',async t=>{
@@ -399,7 +444,7 @@ test('a native DSH subagent session keeps its parent and descriptor',async()=>{
     {type:'assistant/message',seq:4,time:1004,data:{turn:1,step:1,message:{id:'a1',content:'路由守卫已审查'}}},
     {type:'turn/end',seq:5,time:1005,data:{reason:{kind:'completed'}}},
   ];
-  const session=projectDeepseekSessionRows(rows,'child','rev',1005);
+  const session=await projectDeepseekSessionRows(rows,'child','rev',1005);
   assert.equal(session.thread.id,'deepseek-child-1');
   assert.equal(session.thread.subagent.parentThreadId,'deepseek-session-parent');
   assert.equal(session.thread.subagent.role,'deepseek-subagent');
@@ -411,7 +456,7 @@ test('a native DSH subagent session keeps its parent and descriptor',async()=>{
   assert.equal(session.effort,'max');
   // Metadata scans must agree with the full read, or the sidebar would list a
   // child with a different title than the one opening it shows.
-  const metadata=projectDeepseekSessionRows(rows,'child','rev',1005,true);
+  const metadata=await projectDeepseekSessionRows(rows,'child','rev',1005,true);
   assert.deepEqual(metadata.thread,session.thread);
 });
 
@@ -437,7 +482,7 @@ test('an aliased DSH parent id is resolved for the child',async()=>{
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 
-test('a failed DSH turn keeps its readable reason through projection and chat folding',()=>{
+test('a failed DSH turn keeps its readable reason through projection and chat folding',async()=>{
   // Native logs carry the cause at reason.error.message (reason.message is an
   // empty string). The chat must show it: before this fix the folded timeline
   // dropped the failed turn.completed entirely and the user saw only 结束于.
@@ -448,11 +493,12 @@ test('a failed DSH turn keeps its readable reason through projection and chat fo
     {type:'tool/call',seq:3,time:1003,data:{callId:'c1',name:'execute_command',arguments:'ls'}},
     {type:'tool/result',seq:4,time:1004,data:{message:{toolCallId:'c1',content:'ok',isError:false}}},
     {type:'turn/end',seq:5,time:2005,data:{turn:1,reason:{kind:'error',error:{message:reason,code:'TRANSPORT'},message:''}}}];
-  const end=projectDeepseekSessionRows(rows,'failed','rev',2005).events.findLast(event=>event.type==='turn.completed');
+  const session=await projectDeepseekSessionRows(rows,'failed','rev',2005);
+  const end=session.events.findLast(event=>event.type==='turn.completed');
   assert.equal(end.status,'error');
   assert.equal(end.text,reason);
   const timeline=groupToolActivity(conversationBlocks(
-    projectDeepseekSessionRows(rows,'failed','rev',2005).events.map(event=>({...event,threadId:'deepseek-failed'})),'deepseek-failed',{showWarnings:true}),{running:false});
+    session.events.map(event=>({...event,threadId:'deepseek-failed'})),'deepseek-failed',{showWarnings:true}),{running:false});
   const failures=timeline.filter(block=>block.type==='turn.completed');
   assert.equal(failures.length,1,'the failed turn must survive the fold instead of disappearing');
   assert.equal(failures[0].text,reason);

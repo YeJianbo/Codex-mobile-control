@@ -170,7 +170,20 @@ export function mergeMobileThreadEvents(historicalEvents:GatewayEvent[],storedEv
       const imageAttachments=synthetic.length&&synthetic.length<=(saved.images?.length??0)
         ?event.attachments?.filter(file=>!synthetic.includes(file))
         :event.attachments;
-      const attachments=imageAttachments?.filter(attachment=>!saved.files?.some(file=>matchesUploadedFilePath(file,attachment.path))&&!saved.images?.some(image=>matchesUploadedImagePath(image,attachment.path)));
+      const agyDesktop=event.eventId?.startsWith('agy-dt-');
+      // Native DSH attachments point at the same pictures through the
+      // history-image bridge; once the receipt supplies gateway uploads,
+      // showing both would duplicate every image.
+      const deepseekNative=event.eventId?.startsWith('deepseek-history:')?(imageAttachments??[]).filter(file=>file.url?.startsWith('/api/threads/')):[];
+      const visibleAttachments=deepseekNative.length&&deepseekNative.length<=(saved.images?.length??0)
+        ?imageAttachments?.filter(file=>!deepseekNative.includes(file))
+        :imageAttachments;
+      const attachments=visibleAttachments?.filter(attachment=>{
+        if(saved.files?.some(file=>matchesUploadedFilePath(file,attachment.path)))return false;
+        const basename=attachment.path.split(/[\\/]/).at(-1)?.toLowerCase();
+        return !saved.images?.some(image=>matchesUploadedImagePath(image,attachment.path)
+          ||(agyDesktop&&basename===image.id.toLowerCase()));
+      });
       return {...event,requestId:saved.requestId||event.requestId,turnId:turns.get(event)||saved.turnId,text:saved.text,images:saved.images,files:saved.files,...(saved.steer||event.steer?{steer:true as const}:{}),attachments:attachments?.length?attachments:undefined};
     }
     return event;

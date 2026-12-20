@@ -4,10 +4,10 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {execa} from 'execa';
 
-const modelRefreshes=new Map<string,Promise<void>>();
+const modelRefreshes=new Map<string,Promise<string[]|undefined>>();
 const modelCacheTtl=300000;
 const dialects=new Map<string,Promise<OpencodeDialect>>();
-const v2Catalogs=new Map<string,number>();
+const v2Catalogs=new Map<string,{at:number;models:string[];stamp:string}>();
 
 /**
  * OpenCode 1 and OpenCode 2 differ in how they refresh the model catalog and in
@@ -43,14 +43,16 @@ function nativeModelCachePath(){
 }
 function modelCacheTime(){try{return statSync(nativeModelCachePath()).mtimeMs;}catch{return 0;}}
 
-export async function refreshOpencodeModels(command:string,cwd:string,launch:typeof execa=execa,force=false):Promise<void>{
+export async function refreshOpencodeModels(command:string,cwd:string,launch:typeof execa=execa,force=false):Promise<string[]|undefined>{
   // Explicit offline/static catalogs remain user-controlled. Otherwise refresh
   // before ACP starts, since its background fetch can race session/new.
   if(/^(?:true|1)$/i.test(process.env.OPENCODE_DISABLE_MODELS_FETCH||'')||process.env.OPENCODE_MODELS_PATH)return;
   const dialect=await opencodeDialect(command);
-  const key=command+'\0'+(dialect==='v2'?'v2':nativeModelCachePath()),pending=modelRefreshes.get(key);
+  const key=command+'\0'+(dialect==='v2'?cwd:nativeModelCachePath()),pending=modelRefreshes.get(key);
   if(pending)return pending;
-  if(dialect==='v2'?(!force&&Date.now()-(v2Catalogs.get(key)??0)<modelCacheTtl):(!force&&Date.now()-modelCacheTime()<modelCacheTtl))return;
+  const cached=v2Catalogs.get(key);
+  if(!force&&cached&&Date.now()-cached.at<modelCacheTtl&&cached.stamp===opencodeConfigStamp())return cached.models;
+  if(!force&&dialect==='v1'&&Date.now()-modelCacheTime()<modelCacheTtl)return;
   const refresh=(async()=>{
     if(dialect==='v2'){
       // OpenCode 2 dropped `models --refresh`, and its catalog lives in its own
@@ -60,8 +62,9 @@ export async function refreshOpencodeModels(command:string,cwd:string,launch:typ
       const result=await launch(command,['models','--standalone'],{cwd,env:opencodeAcpEnvironment(),timeout:45000,windowsHide:true,reject:false});
       if(result.exitCode!==0)throw Error(`OpenCode 模型目录刷新失败（退出码 ${result.exitCode}）`);
       if(!/^\S+\/\S+/m.test(result.stdout||''))throw Error('OpenCode 模型目录为空，请检查网络后重试');
-      v2Catalogs.set(key,Date.now());
-      return;
+      const models=result.stdout.trim().split(/\r?\n/).filter(id=>/^\S+\/\S+$/.test(id));
+      v2Catalogs.set(key,{at:Date.now(),models,stamp:opencodeConfigStamp()});
+      return models;
     }
     const started=Date.now();
     const result=await launch(command,['models','--refresh'],{cwd,env:opencodeAcpEnvironment(),timeout:45000,windowsHide:true,reject:false});

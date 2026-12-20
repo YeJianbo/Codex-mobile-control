@@ -38,10 +38,10 @@ test('ordinary RPC errors, a running descendant, changed parent, or failed unsub
  }
 });
 test('actual Windows cross-volume rename failure enters the close branch without moving or changing history',async t=>{
- const otherVolume=process.env.CMC_TEST_OTHER_VOLUME;
- if(process.platform!=='win32'||!otherVolume){t.skip('requires CMC_TEST_OTHER_VOLUME on another Windows volume');return;}
+ const destinationParent=path.resolve(import.meta.dirname,'..');
+ if(process.platform!=='win32'||path.parse(os.tmpdir()).root.toLowerCase()===path.parse(destinationParent).root.toLowerCase()){t.skip('requires Windows with the checkout and temp directory on separate volumes');return;}
  const sourceRoot=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-close-cross-volume-'));
- const destinationRoot=await fs.mkdtemp(path.join(otherVolume,'cmc-close-cross-volume-'));
+ const destinationRoot=await fs.mkdtemp(path.join(destinationParent,'close-cross-volume-'));
  const source=path.join(sourceRoot,'history.jsonl'),destination=path.join(destinationRoot,'history.jsonl'),bytes=Buffer.from('{"type":"isolated_archive_fixture"}\n');
  try{
   await fs.writeFile(source,bytes);let error;
@@ -51,7 +51,7 @@ test('actual Windows cross-volume rename failure enters the close branch without
   assert.equal((await archiveOrCloseSubagent(root,h.operations)).closureKind,'gatewayClosed');
   assert.deepEqual(await fs.readFile(source),bytes);await assert.rejects(fs.access(destination));
  }finally{
-  assert.equal(path.resolve(path.dirname(sourceRoot)),path.resolve(os.tmpdir()));assert.equal(path.resolve(path.dirname(destinationRoot)),path.resolve(otherVolume));
+  assert.equal(path.resolve(path.dirname(sourceRoot)),path.resolve(os.tmpdir()));assert.equal(path.resolve(path.dirname(destinationRoot)),destinationParent);
   await fs.rm(sourceRoot,{recursive:true,force:true});await fs.rm(destinationRoot,{recursive:true,force:true});
  }
 });
@@ -61,8 +61,49 @@ test('gateway-only closure persists across reload and can be restored without lo
  const {StateStore}=await import('../dist/services/stateStore.js');let store=new StateStore();
  try{
   await store.load();await store.upsertThread(root);await store.upsertThread(nested);
-  store.closeSubagents([root,nested]);assert.equal(store.isThreadHidden(root.id),true);assert.equal(store.archivedThreads()[0].closureKind,'gatewayClosed');store.close();
-  store=new StateStore();await store.load();assert.equal(store.isThreadHidden(root.id),true);assert.equal(store.archivedThreads().length,2);
-  store.restoreThread(root.id);assert.equal(store.isThreadHidden(root.id),false);assert(store.threads.some(row=>row.id===root.id));assert.equal(store.archivedThreads().length,1);
+  await store.closeSubagents([root,nested]);assert.equal(store.isThreadHidden(root.id),true);assert.equal((await store.archivedThreads())[0].closureKind,'gatewayClosed');store.close();
+  store=new StateStore();await store.load();assert.equal(store.isThreadHidden(root.id),true);assert.equal((await store.archivedThreads()).length,2);
+  await store.restoreThread(root.id);assert.equal(store.isThreadHidden(root.id),false);assert(store.threads.some(row=>row.id===root.id));assert.equal((await store.archivedThreads()).length,1);
  }finally{store.close();if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;assert.equal(path.dirname(home),os.tmpdir());await fs.rm(home,{recursive:true,force:true});}
+});
+
+test('retirement prunes history with REAL token totals but preserves per-session and family usage',async()=>{
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-retired-usage-'));
+  const previous=process.env.CODEX_MOBILE_CONTROL_HOME;
+  process.env.CODEX_MOBILE_CONTROL_HOME=home;
+  const {closeHistoryWorkers}=await import('../dist/services/historyWorkers.js');
+  let store;
+  try{
+    const {StateStore}=await import('../dist/services/stateStore.js');
+    store=StateStore.forGateway();
+    await store.load();
+    const ledger=store.sessionUsage,db=store.db;
+    assert.equal(path.resolve(db.location()),path.join(home,'state.sqlite'));
+    ledger.record('root',{total:100});
+    for(const [id,total] of [['pi-first',11],['pi-second',22],['pi-live',44]]){
+      ledger.relate(id,'root',id,'pi');
+      ledger.record(id,{total});
+      await store.appendEvent({type:'user.message',threadId:id,eventId:id,text:id});
+    }
+    assert.equal(db.prepare("SELECT typeof(total) AS kind FROM session_usage_tokens WHERE thread_id='pi-first'").get().kind,'real');
+    db.exec("INSERT INTO retired_subagents VALUES('pi-first','2026-01-01',0),('pi-second','2026-01-01',0)");
+    db.exec("INSERT INTO thread_pins(thread_id,pinned_at) VALUES('pi-second',1)");
+    const remaining=()=>db.prepare('SELECT thread_id FROM events ORDER BY seq').all().map(row=>row.thread_id);
+    assert.equal((await ledger.combineAsync('root',null)).total,177);
+    await store.pruneRetiredChildren();
+    assert.deepEqual(remaining(),['pi-second','pi-live']);
+    db.exec("DELETE FROM thread_pins WHERE thread_id='pi-second'");
+    await store.pruneRetiredChildren();
+    assert.deepEqual(remaining(),['pi-live']);
+    const family=await ledger.combineAsync('root',null);
+    assert.equal(family.total,177);
+    assert.equal(family.subagents.deleted.total,33);
+    assert.equal(family.subagents.deleted.count,2);
+    assert.equal((await ledger.combineAsync('pi-first',null)).total,11);
+  }finally{
+    await closeHistoryWorkers();
+    store?.close();
+    if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;
+    await fs.rm(home,{recursive:true,force:true,maxRetries:5});
+  }
 });

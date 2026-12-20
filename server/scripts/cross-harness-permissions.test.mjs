@@ -35,7 +35,7 @@ const outside=path.join(home,'outside');
 
 function fakeStore(threads=[],sessionUsage=undefined){
   const approvals=[];
-  return {
+  const store={
     threads,approvals,sessionUsage,
     async addApproval(input){const approval={...input,status:'pending',createdAt:new Date().toISOString()};approvals.push(approval);return approval;},
     async resolveApproval(id,decision){
@@ -46,8 +46,10 @@ function fakeStore(threads=[],sessionUsage=undefined){
     },
     async expireApproval(id){const approval=approvals.find(item=>item.id===id);if(approval&&approval.status==='pending'){approval.status='expired';approval.resolvedAt=new Date().toISOString();}},
     readAgentMeta(){return {};},
+    async readAgentMetaBatch(ids){return new Map(ids.map(id=>[id,store.readAgentMeta(id)]));},
     async upsertThread(thread){return thread;},
   };
+  return store;
 }
 function activeAgent(store,hub=publish=>{}){
   const agents=new AgentSessions(store,{publish:hub},()=>{throw Error('此测试不启动 CLI');});
@@ -64,7 +66,8 @@ test('catalog models declare real unified dispatch ability',async()=>{
   });
   const snapshot=await catalog.read();
   const byModel=Object.fromEntries(snapshot.models.map(model=>[model.model,model]));
-  const fullOnly=['pi::p1','acp::custom-1::m1','antigravity::gemini-x'];
+  assert.equal(byModel['pi::p1'].dispatch.scope,'tool-gate');
+  const fullOnly=['acp::custom-1::m1','antigravity::gemini-x'];
   for(const model of fullOnly){
     const dispatch=byModel[model]?.dispatch;
     assert.ok(dispatch,`${model} 缺少 dispatch 能力声明`);
@@ -261,8 +264,9 @@ test('current task permission overrides stale stream metadata and remains scope 
   try{
     assert.equal(await agents.approve('opencode-live',{toolCall:{toolCallId:'one',kind:'execute',rawInput:{command:'node -v'}}}),true);
     assert.equal(await agents.approve('opencode-live',{toolCall:{toolCallId:'two',kind:'edit',locations:[{path:'x.ts'}]}}),true);
-    assert.equal(store.approvals.length,0);assert.equal(agents.settings('opencode-live').permission,'full');
-    assert.equal(agents.settings('opencode-live').subagentPolicy.source,'explicit-user-full-access');
+    const settings=await agents.settings('opencode-live');
+    assert.equal(store.approvals.length,0);assert.equal(settings.permission,'full');
+    assert.equal(settings.subagentPolicy.source,'explicit-user-full-access');
     db.prepare('UPDATE tasks SET taskPolicy=? WHERE id=?').run(JSON.stringify({...full,readOnly:true,writablePaths:[]}), 'task-live');
     assert.equal(await agents.approve('opencode-live',{toolCall:{toolCallId:'three',kind:'edit',locations:[{path:'x.ts'}]}}),false);
     assert.equal(store.approvals.length,0);
@@ -278,8 +282,8 @@ test('initiating-side MCP injection stays off unless explicitly enabled',()=>{
   assert.equal(subagentMcpEnabled(),true);
   const [server]=subagentMcpServers('grok-thread-1');
   assert.equal(server.name,'codex-mobile-control-subagents');
-  assert.equal(server.command,process.execPath);
-  assert.ok(server.args[0].endsWith(path.join('scripts','cross-harness-mcp.mjs')),server.args[0]);
+  assert.equal(path.basename(server.command),process.platform==='win32'?'cmc-mcp-stdio.exe':'cmc-mcp-stdio');
+  assert.deepEqual(server.args,[process.execPath,'--gateway']);
   assert.deepEqual(server.env,[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:'grok-thread-1'}]);
   // Without a trusted parent thread identity nothing is injected.
   assert.deepEqual(subagentMcpServers(undefined),[]);
@@ -318,7 +322,10 @@ test('subagent task text states the real scope and keeps the task verbatim',()=>
   assert.ok(narrow.includes('只读'),'narrowed read-only round states the restriction');
   assert.ok(!narrow.includes('角色：审阅者'),'normal followup relies on the existing conversation');
   assert.ok(buildSubagentTaskText({...followup,roleContext:'角色：审阅者'}).includes('角色：审阅者'),'a recovery can restore the selected role context');
-  for(const section of ['保留其他人的改动','实际验证与阻塞'])assert.ok(narrow.includes(section),'followup keeps the collaboration and delivery constraints');
+  for(const section of ['只做分工，不再委派','保留其他人的改动','验证：实际检查及结果','未验：缺口或阻塞','进展：','已授权的批次/工作流/Peer']){
+    assert.ok(!narrow.includes(section),'a completed turn already has the common collaboration rules');
+    assert.ok(buildSubagentTaskText({...followup,restore:true}).includes(section),'recovery restores the original collaboration rules');
+  }
   assert.ok(narrow.endsWith(`本轮任务：\n${taskText}`),'followup also keeps the task verbatim');
 });
 

@@ -1,0 +1,28 @@
+{
+  "name": "@cmc/file-preview",
+  "version": "0.1.0",
+  "description": "Native DSH document-preview relay: cmc:open-file-preview events (dispatched by the gateway adapter for chat local-file links and tool-row file buttons) open through ctx.sidebarRight.openResource in the DSH right dock, so preview rendering, tabs and close stay native; file bytes still flow through the workspaceFiles/read RPC and its main-process project grant",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-api-session-controller"
+      ],
+      "external": []
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

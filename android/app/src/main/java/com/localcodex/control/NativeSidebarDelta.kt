@@ -6,7 +6,12 @@ import org.json.JSONObject
 internal fun mergeSidebarDelta(previous:JSONObject?,response:JSONObject):JSONObject {
     if(!response.optBoolean("sidebarDelta"))return response
     require(previous!=null&&previous.optString("sidebarRevision")==response.optString("sidebarBase")){"侧栏版本不匹配，请刷新"}
-    val result=JSONObject(previous.toString())
+    // Shallow-copy the previous page instead of serialising and reparsing
+    // it on every delta poll. The merge below only replaces top-level keys
+    // on the copy and never mutates the shared nested rows, so the stored
+    // previous page remains a valid base for the next delta.
+    val result=JSONObject()
+    previous.keys().forEach{key->result.put(key,previous.get(key))}
     for(name in listOf("threads","projects","allowedProjects")){
         val old=previous.optJSONArray(name)?:continue
         fun key(row:JSONObject)=if(name=="threads")row.getString("id") else JSONArray(listOf(row.getString("id"),row.optString("path"))).toString()

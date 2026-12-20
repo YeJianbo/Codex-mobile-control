@@ -30,9 +30,32 @@ test('goal snapshots come from the background lane and filter completed goals',a
  const goals=codexGoalSnapshot.goals();
  assert.ok(goals.has('thread-a'));
  assert.equal(goals.has('thread-b'),false,'completed goals must be filtered out of live goal answers');
- // A database that Codex replaces or deletes degrades to the last snapshot.
+ // A TTL refresh that reads identical goals keeps the same Map identity, so
+ // the sidebar delta fast path is not invalidated by the refresh alone; a
+ // real content change publishes a new identity.
+ const firstSnapshot=codexGoalSnapshot.snapshot();
+ await codexGoalSnapshot.refresh();
+ assert.equal(codexGoalSnapshot.snapshot(),firstSnapshot,'unchanged goals keep snapshot identity across TTL refreshes');
+ const db2=new DatabaseSync(path.join(home,'goals_1.sqlite'));
+ db2.prepare("UPDATE thread_goals SET tokens_used=121 WHERE thread_id='thread-a'").run();
+ db2.close();
+ await codexGoalSnapshot.refresh();
+ assert.notEqual(codexGoalSnapshot.snapshot(),firstSnapshot,'changed goals publish a new snapshot identity');
+ assert.equal(codexGoalSnapshot.snapshot()?.get('thread-a')?.tokensUsed,121);
+ // Replacing the whole database file is picked up by the next single-thread read.
+ // Single-thread reads go through Rust per call (a persistent handle would block
+ // Codex replacing its own database file on Windows); the hot paths use the
+ // background snapshot service above instead.
+ await fs.rm(path.join(home,'goals_1.sqlite'));
+ const replaced=new DatabaseSync(path.join(home,'goals_1.sqlite'));
+ replaced.exec('CREATE TABLE thread_goals(thread_id TEXT,objective TEXT,status TEXT,token_budget INTEGER,tokens_used INTEGER,time_used_seconds INTEGER,goal_id TEXT,created_at_ms INTEGER,updated_at_ms INTEGER)');
+ replaced.prepare('INSERT INTO thread_goals VALUES(?,?,?,?,?,?,?,?,?)').run('thread-z','replaced','active',null,7,null,'g9',1,2);
+ replaced.close();
+ assert.equal((await codexGoalSnapshot.forEdit('thread-z'))?.tokensUsed,7);
+ assert.equal(await codexGoalSnapshot.forEdit('thread-a'),undefined,'the replaced file fully replaces the cached rows');
+ // A database that Codex deletes must not keep serving stale goals.
  await fs.rm(path.join(home,'goals_1.sqlite'));
  const degraded=await codexGoalSnapshot.refresh();
- assert.equal(degraded,null);
- assert.equal(codexGoalSnapshot.goals().has('thread-a'),false,'a confirmed-empty read clears the snapshot');
+ assert.ok(degraded===null||degraded.size===0,'deleting the database clears or fails the snapshot');
+ assert.equal(codexGoalSnapshot.goals().has('thread-a'),false,'a missing database clears the snapshot');
 });

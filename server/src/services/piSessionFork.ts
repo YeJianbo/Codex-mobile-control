@@ -1,8 +1,8 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {pathToFileURL} from 'node:url';
 import {piRpcModule} from './piRpc.js';
+import {rustRead} from './rustRead.js';
 import type {GatewayEvent} from '../types.js';
 
 // Pi branches come from Pi's own session store, never from Codex.
@@ -28,76 +28,64 @@ function encodeCwd(cwd:string){
   return `--${path.resolve(cwd).replace(/^[/\\]/,'').replace(/[/\\:]/g,'-')}--`;
 }
 
-async function listSessionFiles(directory:string){
-  try{return (await fs.readdir(directory)).filter(name=>name.endsWith('.jsonl')).map(name=>path.join(directory,name));}
-  catch{return [];}
+/** The last complete Pi `message` record in the file tail, as Rust extracted it. */
+interface PiTerminalCandidate{
+  timestamp?:unknown;
+  role?:unknown;
+  stopReason?:unknown;
+  text:string;
+  errorMessage?:string;
+}
+
+function validSessionId(sessionId:string){
+  return /^[A-Za-z0-9._-]+$/.test(sessionId);
+}
+
+/** Locate fields for Rust: sessions root and encoded cwd directory stay in TS. */
+function piLocateArgs(sessionId:string,cwd?:string){
+  const sessionsRoot=piSessionsRoot();
+  return {sessionId,sessionsRoot,cwdDir:cwd?path.join(sessionsRoot,encodeCwd(cwd)):null};
 }
 
 /**
- * Locate a native session file by its id.
- *
- * Searching every project directory is deliberate: a thread may have been
- * started in one workspace and reopened after the project path changed, and Pi
- * itself keys files by cwd.
+ * Locate a native session file by id. Searching every project directory is
+ * deliberate: Pi keys files by cwd, and a thread may reopen after its path
+ * changed. A null reply is a definitive miss; a failed reader throws.
  */
 export async function findPiSessionFile(sessionId:string,cwd?:string):Promise<string|undefined>{
-  if(!/^[A-Za-z0-9._-]+$/.test(sessionId))return undefined;
-  const roots=cwd?[path.join(piSessionsRoot(),encodeCwd(cwd)),piSessionsRoot()]:[piSessionsRoot()];
-  for(const root of roots){
-    const direct=await listSessionFiles(root);
-    const hit=direct.find(file=>path.basename(file).endsWith(`_${sessionId}.jsonl`));
-    if(hit)return hit;
-    if(root===piSessionsRoot()){
-      for(const name of await fs.readdir(root).catch(()=>[] as string[])){
-        const nested=path.join(root,name);
-        const stat=await fs.stat(nested).catch(()=>undefined);
-        if(!stat?.isDirectory())continue;
-        const found=(await listSessionFiles(nested)).find(file=>path.basename(file).endsWith(`_${sessionId}.jsonl`));
-        if(found)return found;
-      }
-    }
-  }
-  return undefined;
+  if(!validSessionId(sessionId))return undefined;
+  const found=await rustRead<string|null>('pi_session_read',{kind:'find',...piLocateArgs(sessionId,cwd)});
+  if(found===null)return undefined;
+  if(typeof found!=='string'||!found)throw Error('Pi 会话文件读取失败');
+  return found;
 }
 
 export async function readPiTerminalEvents(sessionId:string,cwd:string|undefined,start:Extract<GatewayEvent,{type:'turn.started'}>,ended:{status:string;updatedAt:string}):Promise<GatewayEvent[]>{
   if(!start.turnId||!start.createdAt)return [];
   const cutoff=Date.parse(start.createdAt),settledAt=Date.parse(ended.updatedAt);
   if(!['completed','interrupted','error'].includes(ended.status)||!(settledAt>=cutoff))return [];
-  const file=await findPiSessionFile(sessionId,cwd);
-  if(!file)return [];
-  const handle=await fs.open(file,'r').catch(()=>undefined);
-  if(!handle)return [];
-  try{
-    const {size}=await handle.stat();
-    const offset=Math.max(0,size-256*1024),buffer=Buffer.alloc(size-offset);
-    const {bytesRead}=await handle.read(buffer,0,buffer.length,offset);
-    const lines=buffer.subarray(0,bytesRead).toString('utf8').split('\n');
-    if(offset)lines.shift();
-    // Only complete JSONL records can prove that the native turn ended.
-    lines.pop();
-    for(let index=lines.length-1;index>=0;index--){
-      let entry:any;
-      try{entry=JSON.parse(lines[index]!);}catch{continue;}
-      if(entry.type!=='message')continue;
-      const at=Date.parse(entry.timestamp);
-      const message=entry.message;
-      if(!(at>=cutoff&&Math.abs(settledAt-at)<=30000)||message?.role!=='assistant')return [];
-      const status=({stop:'completed',length:'completed',aborted:'interrupted',error:'error'} as Record<string,string>)[message.stopReason];
-      if(status!==ended.status)return [];
-      const {threadId,turnId}=start;
-      const stamp={threadId,turnId,createdAt:entry.timestamp};
-      const key=`pi-recovered:${threadId}:${turnId}`;
-      const text=Array.isArray(message.content)?message.content.filter((block:any)=>block?.type==='text'&&typeof block.text==='string').map((block:any)=>block.text).join('\n'):'';
-      const error=typeof message.errorMessage==='string'?message.errorMessage.trim():undefined;
-      return [
-        ...(status==='completed'&&text?[{...stamp,eventId:`${key}:final`,type:'message.delta' as const,itemId:`${turnId}:pi-recovered-final`,text,textComplete:true,phase:'final_answer' as const}]:[]),
-        ...(status==='error'&&error?[{...stamp,eventId:`${key}:error`,type:'error' as const,message:error}]:[]),
-        {...stamp,eventId:`${key}:end`,type:'turn.completed',status,...(error?{text:error}:{})},
-      ];
-    }
-    return [];
-  }finally{await handle.close();}
+  if(!validSessionId(sessionId))return [];
+  // One request: Rust locates the file and returns its last complete
+  // message record from the last 256 KiB. Window/role/status/`Date.parse`
+  // checks stay here, applied to that message alone.
+  const candidate=await rustRead<PiTerminalCandidate|null>('pi_session_read',{kind:'terminal_tail',...piLocateArgs(sessionId,cwd)});
+  if(candidate===undefined)throw Error('Pi 会话终态读取失败');
+  if(!candidate)return [];
+  if(typeof candidate.text!=='string')throw Error('Pi 会话终态读取失败');
+  const at=Date.parse(candidate.timestamp as string);
+  if(!(at>=cutoff&&Math.abs(settledAt-at)<=30000)||candidate.role!=='assistant')return [];
+  const status=({stop:'completed',length:'completed',aborted:'interrupted',error:'error'} as Record<string,string>)[candidate.stopReason as string];
+  if(status!==ended.status)return [];
+  const {threadId,turnId}=start;
+  const stamp={threadId,turnId,createdAt:candidate.timestamp as string};
+  const key=`pi-recovered:${threadId}:${turnId}`;
+  const text=candidate.text;
+  const error=typeof candidate.errorMessage==='string'?candidate.errorMessage.trim():undefined;
+  return [
+    ...(status==='completed'&&text?[{...stamp,eventId:`${key}:final`,type:'message.delta' as const,itemId:`${turnId}:pi-recovered-final`,text,textComplete:true,phase:'final_answer' as const}]:[]),
+    ...(status==='error'&&error?[{...stamp,eventId:`${key}:error`,type:'error' as const,message:error}]:[]),
+    {...stamp,eventId:`${key}:end`,type:'turn.completed',status,...(error?{text:error}:{})},
+  ];
 }
 
 async function loadSessionManager(){
@@ -125,8 +113,10 @@ export async function forkPiSession(sessionId:string,entryId?:string,cwd?:string
   // Pi validates the id and throws "Entry ... not found" when it is unknown.
   const created=manager.createBranchedSession(leaf);
   if(typeof created!=='string'||!created)throw Error('Pi 没有返回分支会话文件');
-  const header=JSON.parse((await fs.readFile(created,'utf8')).split('\n').find(line=>line.trim())||'{}');
-  const newId=typeof header?.id==='string'?header.id:'';
+  // Rust returns only the header id, parsed from the first non-blank line.
+  const headerId=await rustRead<string|null>('pi_session_read',{kind:'header',file:created});
+  if(headerId===undefined)throw Error('Pi 分支会话 header 读取失败');
+  const newId=typeof headerId==='string'?headerId:'';
   if(!newId)throw Error('Pi 分支会话缺少会话标识');
   return {sessionId:newId,file:created};
 }
@@ -137,23 +127,15 @@ export async function forkPiSession(sessionId:string,entryId?:string,cwd?:string
  * conversation positions a person can pick.
  */
 export async function piSessionEntries(sessionId:string,cwd?:string){
-  const file=await findPiSessionFile(sessionId,cwd);
-  if(!file)return [];
-  const lines=(await fs.readFile(file,'utf8')).split('\n').filter(line=>line.trim());
-  const entries:{id:string;type:string;role?:string;text?:string;timestamp?:string;parentId?:string|null}[]=[];
-  for(const line of lines){
-    let entry:any;
-    try{entry=JSON.parse(line);}catch{continue;}
-    if(entry?.type!=='message')continue;
-    // Only conversation positions a person can pick; toolResult entries are
-    // neither user nor assistant turns.
-    const entryRole=typeof entry.message?.role==='string'?entry.message.role:undefined;
-    if(entryRole!=='user'&&entryRole!=='assistant')continue;
-    const role=typeof entry.message?.role==='string'?entry.message.role:undefined;
-    const content=Array.isArray(entry.message?.content)?entry.message.content:[];
-    const text=content.map((part:any)=>typeof part?.text==='string'?part.text:'').filter(Boolean).join('\n');
-    entries.push({id:String(entry.id),type:'message',...(role?{role}:{}),...(text?{text:text.slice(0,2000)}:{}),
-      ...(typeof entry.timestamp==='string'?{timestamp:entry.timestamp}:{}),parentId:entry.parentId??null});
+  if(!validSessionId(sessionId))return [];
+  // One request: Rust locates the session file, then streams its entries.
+  const rows=await rustRead<{id?:unknown;type:string;role?:string;text?:string;timestamp?:string;parentId?:string|null}[]>('pi_branch_entries',piLocateArgs(sessionId,cwd));
+  if(!Array.isArray(rows))throw Error('Pi 会话分支记录读取失败');
+  // Keep the original JS ID coercion and UTF-16 cut without copying the whole list.
+  // Rust includes a complete character if it straddles the 2000-unit boundary.
+  for(const entry of rows){
+    entry.id=String(entry.id);
+    if(entry.text && entry.text.length>2000)entry.text=entry.text.slice(0,2000);
   }
-  return entries;
+  return rows as (typeof rows[number] & {id:string})[];
 }

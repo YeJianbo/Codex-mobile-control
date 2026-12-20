@@ -18,14 +18,14 @@ test('Harness pins persist across reload and survive authoritative desktop pin m
   db.exec('CREATE TABLE threads(id TEXT,cwd TEXT,name TEXT,title TEXT,recency_at_ms INTEGER,updated_at_ms INTEGER,created_at_ms INTEGER,is_pinned INTEGER,section_position INTEGER,archived INTEGER,thread_section_id TEXT)');
   store=new StateStore();await store.load();
   for(const id of ['claude-test','opencode-test'])await store.upsertThread({id,projectPath:home,title:id,status:'idle'});
-  store.setThreadPinned('claude-test',true);store.setThreadPinned('opencode-test',true);
-  store.setThreadPinned('claude-test',true);
+  await store.setThreadPinned('claude-test',true);await store.setThreadPinned('opencode-test',true);
+  await store.setThreadPinned('claude-test',true);
   assert.equal(store.threads.find(row=>row.id==='claude-test').pinnedIndex,1);
   store.close();store=new StateStore();await store.load();
   const merged=await listThreadsWithCodexHistory(store.threads);
   assert.equal(merged.find(row=>row.id==='claude-test').pinnedIndex,1);
   assert.equal(merged.find(row=>row.id==='opencode-test').pinnedIndex,2);
-  store.setThreadPinned('claude-test',false);store.close();store=new StateStore();await store.load();
+  await store.setThreadPinned('claude-test',false);store.close();store=new StateStore();await store.load();
   assert.equal(store.threads.find(row=>row.id==='claude-test').pinnedIndex,undefined);
   assert.equal(store.threads.find(row=>row.id==='opencode-test').pinnedIndex,1);
  }finally{

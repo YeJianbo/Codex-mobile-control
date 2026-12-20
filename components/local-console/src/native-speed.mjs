@@ -1,5 +1,6 @@
 import fs from 'node:fs';import path from 'node:path';import {DatabaseSync} from 'node:sqlite';import {Worker} from 'node:worker_threads';
-import {calendarRange,normalizeAnalyticsTier} from './analytics-core.mjs';import {tokenSpeedStats} from './token-speed.mjs';
+import {calendarRange,normalizeAnalyticsTier} from './analytics-core.mjs';import {tokenSpeedStats} from './token-speed.mjs';import {groupSpeedByModel} from './speed-groups.mjs';
+import {readRetentionDays,retentionCutoff} from './request-retention.mjs';
 
 export function nativeSpeedDb(file){const db=new DatabaseSync(file);db.exec(`PRAGMA journal_mode=WAL;PRAGMA journal_size_limit=16777216;PRAGMA busy_timeout=1000;
 CREATE TABLE IF NOT EXISTS items(session TEXT,item TEXT,turn_id TEXT,model TEXT,start_ms INTEGER,end_ms INTEGER,tokens INTEGER,characters INTEGER,reason TEXT,PRIMARY KEY(session,item));
@@ -100,14 +101,15 @@ export class NativeSpeedService{
   }
   session(sessionId){
     const ids=this.segments(sessionId),marks=ids.map(()=>'?').join(',');
-    const row=this.db.prepare(`SELECT COUNT(*) samples,COALESCE(SUM(tokens),0) outputTokens,COALESCE(SUM(end_ms-start_ms),0) durationMs,MAX(end_ms) updatedAt FROM items WHERE session IN (${marks}) AND reason IS NULL AND tokens>0 AND end_ms>start_ms AND COALESCE(phase,'')<>'reasoning'`).get(...ids);
+    const row=this.db.prepare(`SELECT COUNT(*) samples,COALESCE(SUM(tokens),0) outputTokens,COALESCE(SUM(end_ms-start_ms),0) durationMs,MAX(end_ms) updatedAt FROM items WHERE session IN (${marks}) AND reason IS NULL AND tokens>0 AND (end_ms-start_ms)>=1000 AND COALESCE(phase,'')<>'reasoning'`).get(...ids);
     return {...row,averageTPS:row.durationMs>0?row.outputTokens/row.durationMs*1000:null,definition:'visible-text-estimate',unit:'output-token/s'};
   }
   summary(range='week',bounds={},filters={},compact=false){
     const now=Date.now(),{since,until}=calendarRange(range,now,bounds);
     // Concurrent polls share numeric aggregates; worker commits invalidate them immediately.
     const version=this.db.prepare('PRAGMA data_version').get().data_version,changes=this.db.prepare('SELECT total_changes() n').get().n;
-    const key=JSON.stringify([range,bounds,since,filters.model||'all']),revision=version+':'+changes;
+    const cutoff=retentionCutoff(readRetentionDays(this.dir),now);
+    const key=JSON.stringify([range,bounds,since,filters.model||'all',cutoff]),revision=version+':'+changes;
     const cached=this.summaryCache.get(key);
     if(cached?.revision===revision&&now-cached.at<300000)return compact?modelSpeedGroups(cached.result):{...cached.result,coverage:{...cached.result.coverage,available:this.progress.available!==false},progress:this.progress};
     const compactKey=key+':summary';
@@ -119,14 +121,37 @@ export class NativeSpeedService{
       return result;
     };
     const rows=this.db.prepare("SELECT * FROM items WHERE COALESCE(end_ms,start_ms)>=? AND COALESCE(end_ms,start_ms)<=? AND COALESCE(phase,'')<>'reasoning'").all(since,until);
-    const stats=tokenSpeedStats(rows.map(r=>({timestamp:(r.end_ms||r.start_ms)/1000,model:r.model,tier:r.tier,effort:r.effort,phase:r.phase,provider:null,status:200,outputTokens:r.reason?null:r.tokens,durationMs:r.reason?null:r.end_ms-r.start_ms,session:r.session})),{model:filters.model||'all'});
+    // 短于一秒的「回复」不是一次完整回复：Codex 会把流式片段切成多条
+    // item 落库，这些片段的 tokens/duration 比值极高（实测有 1.4 万 Token/s），
+    // 混进平均速度会把整张表带偏。整段写入的旧日志里零时长记录同理。
+    // 统计口径要求「可见回复的开始至完成」，所以用 1s 作为下限。
+    const MIN_MS=1000;
+    // 会话记录的 model 字段里，第三方供应商的模型写成 `local_<hash>::<模型名>`。
+    // 这个前缀以前被原样带到分组里，于是同一个 deepseek-v4.1-flash 在
+    // OpenCode 直连和本地中转下会显示成两个不同的名字。这里拆成
+    // 供应商 + 模型两列，分组和筛选都按拆分后的值走。
+    // 前缀不只有 `local_`，还有 `aimami_relay_` 这类；统一按 `::` 前面
+    // 最后一段下划线之后的部分当供应商 ID，不写死长度。
+    const splitModel=r=>{
+      const raw=String(r.model??'');
+      const at=raw.indexOf('::');
+      if(at<0)return {provider:null,model:raw||null};
+      const vendor=raw.slice(0,at);
+      return {provider:vendor||null,model:raw.slice(at+2)||null};
+    };
+    const stats=tokenSpeedStats(rows.map(r=>{const {provider,model}=splitModel(r);return {timestamp:(r.end_ms||r.start_ms)/1000,model,tier:r.tier,effort:r.effort,phase:r.phase,provider,status:200,outputTokens:r.reason?null:r.tokens,durationMs:r.reason||!(r.end_ms-r.start_ms>=MIN_MS)?null:r.end_ms-r.start_ms,session:r.session};}),{model:filters.model||'all'});
     if(compact)return remember(compactKey,modelSpeedGroups(stats));
+    stats.recent=stats.recent.filter(row=>row.timestamp*1000>=cutoff);
     const titles=new Map(this.db.prepare('SELECT * FROM sessions').all().map(r=>[r.id,r]));
-    const measured=rows.filter(r=>!r.reason&&r.tokens>0&&r.end_ms>r.start_ms&&(!filters.model||filters.model==='all'||filters.model==='v:'+r.model||filters.model==='missing'&&r.model==null));
+    const measured=rows.filter(r=>!r.reason&&r.tokens>0&&(r.end_ms-r.start_ms)>=MIN_MS&&(!filters.model||filters.model==='all'||filters.model==='v:'+splitModel(r).model||filters.model==='missing'&&splitModel(r).model==null));
     const grouped=new Map();
-    for(const row of measured){const key=JSON.stringify([row.model,normalizeAnalyticsTier(row.tier),row.effort,row.phase]);let sessions=grouped.get(key);if(!sessions){sessions=new Map();grouped.set(key,sessions);}if(!sessions.has(row.session))sessions.set(row.session,[]);sessions.get(row.session).push({timestamp:row.end_ms/1000,status:200,outputTokens:row.tokens,durationMs:row.end_ms-row.start_ms});}
-    for(const group of stats.groups){const sessions=grouped.get(JSON.stringify([group.model,group.tier,group.effort,group.phase]))||new Map();group.sessions=[...sessions].map(([id,items])=>({id,title:titles.get(id)?.title||'会话 '+id.slice(0,8),cwd:titles.get(id)?.cwd||'',lastAt:items.reduce((at,row)=>Math.max(at,row.timestamp),0),...tokenSpeedStats(items).totals})).sort((a,b)=>b.lastAt-a.lastAt);group.sessionCount=group.sessions.length;}
-    const result={...stats,scope:'codex-native-history',definition:'visible-text-estimate',encoding:'o200k_base',source:'native',coverage:{...stats.coverage,available:this.progress.available!==false},progress:this.progress,filters:{...stats.filters,source:'native'}};
+    for(const row of measured){const {provider,model}=splitModel(row);const key=JSON.stringify([model,provider,normalizeAnalyticsTier(row.tier),row.effort,row.phase]);let sessions=grouped.get(key);if(!sessions){sessions=new Map();grouped.set(key,sessions);}if(!sessions.has(row.session))sessions.set(row.session,[]);sessions.get(row.session).push({timestamp:row.end_ms/1000,status:200,outputTokens:row.tokens,durationMs:row.end_ms-row.start_ms});}
+    for(const group of stats.groups){const sessions=grouped.get(JSON.stringify([group.model,group.provider,group.tier,group.effort,group.phase]))||new Map();group.sessions=[...sessions].map(([id,items])=>({id,title:titles.get(id)?.title||'会话 '+id.slice(0,8),cwd:titles.get(id)?.cwd||'',lastAt:items.reduce((at,row)=>Math.max(at,row.timestamp),0),...tokenSpeedStats(items).totals})).sort((a,b)=>b.lastAt-a.lastAt);group.sessionCount=group.sessions.length;}
+    // 界面上按「模型 + 供应商」一行一个模型，档位与强度收进行内标签。
+    // 原来的五元组分组只在展开明细时才有意义，所以两层都保留：
+    // groups 给会话明细挂载用，modelGroups 给列表渲染用。
+    const modelGroups=groupSpeedByModel(stats.groups);
+    const result={...stats,modelGroups,scope:'codex-native-history',definition:'visible-text-estimate',encoding:'o200k_base',source:'native',coverage:{...stats.coverage,available:this.progress.available!==false},progress:this.progress,filters:{...stats.filters,source:'native'}};
     return remember(key,result);
   }
   close(){this.closed=true;this.worker?.postMessage('cancel');this.db.close();}

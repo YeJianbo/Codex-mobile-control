@@ -1,6 +1,9 @@
 package com.localcodex.control
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -11,6 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -21,6 +26,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun NativeConnectionField(
     value:String,
     change:(String)->Unit,
@@ -31,7 +37,18 @@ import androidx.compose.ui.unit.sp
     imeAction:ImeAction=ImeAction.Next,
 ){
     var revealed by remember{mutableStateOf(false)}
-    Column(modifier.fillMaxWidth()){
+    val intoView=remember{BringIntoViewRequester()}
+    var focused by remember{mutableStateOf(false)}
+    if(focused){
+        val imeBottom=WindowInsets.ime.getBottom(LocalDensity.current)
+        LaunchedEffect(imeBottom){
+            if(imeBottom>0){
+                withFrameNanos{}
+                intoView.bringIntoView()
+            }
+        }
+    }
+    Column(modifier.fillMaxWidth().bringIntoViewRequester(intoView).padding(bottom=6.dp)){
         Text(label,color=MaterialTheme.colors.onSurface.copy(alpha=0.64f),fontSize=12.sp,modifier=Modifier.padding(bottom=6.dp))
         Row(Modifier.fillMaxWidth().clip(Radius.Field).background(LocalNativeTheme.current.palette.wash).padding(start=14.dp,end=if(secret)4.dp else 14.dp),verticalAlignment=Alignment.CenterVertically){
             BasicTextField(
@@ -39,7 +56,7 @@ import androidx.compose.ui.unit.sp
                 textStyle=TextStyle(color=MaterialTheme.colors.onSurface,fontSize=16.sp),
                 keyboardOptions=KeyboardOptions(keyboardType=if(secret)KeyboardType.Password else keyboardType,autoCorrect=false,imeAction=imeAction),
                 visualTransformation=if(secret&&!revealed)PasswordVisualTransformation() else VisualTransformation.None,
-                modifier=Modifier.weight(1f).padding(vertical=14.dp).semantics{contentDescription=label},
+                modifier=Modifier.weight(1f).onFocusChanged{focused=it.isFocused}.padding(vertical=14.dp).semantics{contentDescription=label},
             )
             if(secret)TextButton(onClick={revealed=!revealed}){Text(if(revealed)"隐藏密码" else "显示密码")}
         }

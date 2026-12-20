@@ -284,24 +284,24 @@ async function withHistory(rows,body,options){
 test('ECNU window estimate prices every retained harness inside the school window',async()=>{
   await withHistory(retainedCalls,home=>{
     const estimate=ecnuWindowEstimate(home,WINDOW_SINCE,{until:WINDOW_UNTIL});
-    // zcode 273 + 24(峰), pi 100.4, claude 1.9, deepseek 33, opencode 5, research 11, hermes 11
-    assert.equal(round(estimate.credits),459.3);
+    // zcode 273 + 24(峰), pi 80.32, claude 1.52, deepseek 33, opencode 4, research 8.8, hermes 8.8
+    assert.equal(round(estimate.credits),433.44);
     assert.equal(round(estimate.peakCredits),24);
-    assert.equal(round(estimate.offPeakCredits),435.3);
+    assert.equal(round(estimate.offPeakCredits),409.44);
     assert.equal(estimate.requests,8);
     assert.equal(estimate.peakRequests,1);
     assert.equal(estimate.offPeakRequests,7);
     assert.equal(estimate.partial,false);
     assert.deepEqual(estimate.missingSources,[]);
     // 三情景重报价：同一批已计价样本只改计价时段，模型/缓存/IO 构成不变。
-    // 仅 zcode 峰时一行带 2 倍价，基础成本 = 459.3 - 24 + 12。
-    assert.equal(round(estimate.scenarioOffPeakCredits),447.3);
-    assert.equal(round(estimate.scenarioPeakCredits),894.6);
+    // 仅 zcode 峰时一行带 2 倍价，基础成本 = 433.44 - 24 + 12。
+    assert.equal(round(estimate.scenarioOffPeakCredits),421.44);
+    assert.equal(round(estimate.scenarioPeakCredits),842.88);
     assert.deepEqual(Object.keys(estimate.sources).sort(),['claude','deepseek','hermes','opencode','pi','research','zcode']);
-    // research 已纳入：11 credits
-    assert.equal(round(estimate.sources.research.credits),11);
-    // 缓存计入输入后 claude 这一行仍是 1.9；按「input 已含缓存」读只会得到 0.1。
-    assert.equal(round(estimate.sources.claude.credits),1.9);
+    // research 已纳入：8.8 credits
+    assert.equal(round(estimate.sources.research.credits),8.8);
+    // 缓存计入输入后 claude 这一行仍是 1.52；按「input 已含缓存」读只会得到 0.08。
+    assert.equal(round(estimate.sources.claude.credits),1.52);
     // 样本 Token = 总输入（含缓存）+ 输出；峰谷各自成段。
     assert.equal(estimate.sampleTokens,2761000);
     assert.equal(estimate.peakTokens,10000);
@@ -310,22 +310,23 @@ test('ECNU window estimate prices every retained harness inside the school windo
     assert.equal(estimate.cacheTokens,490000);
     assert.equal(estimate.outputTokens,11000);
     assert.deepEqual(estimate.models['ecnu-max'],{tokens:1210000,requests:3,credits:330});
-    assert.deepEqual(estimate.models['ecnu-plus'],{tokens:1551000,requests:5,credits:129.3});
+    const plus=estimate.models['ecnu-plus'];
+    assert.deepEqual({...plus,credits:round(plus.credits)},{tokens:1551000,requests:5,credits:103.44});
   });
 });
 
 test('ECNU window estimate prices Codex calls relayed to the school',async()=>{
   await withHistory(retainedCalls,home=>{
     const estimate=ecnuWindowEstimate(home,WINDOW_SINCE,{until:WINDOW_UNTIL});
-    // zcode 297(含峰 24), pi 100.4, claude 1.9, deepseek 33, opencode 5, research 11, hermes 11, codex 1.8
-    assert.equal(round(estimate.credits),461.1);
+    // zcode 297(含峰 24), pi 80.32, claude 1.52, deepseek 33, opencode 4, research 8.8, hermes 8.8, codex 1.44
+    assert.equal(round(estimate.credits),434.88);
     assert.equal(round(estimate.peakCredits),24);
-    assert.equal(round(estimate.offPeakCredits),437.1);
+    assert.equal(round(estimate.offPeakCredits),410.88);
     assert.equal(estimate.requests,9);
     assert.equal(estimate.partial,false);
     assert.deepEqual(estimate.missingSources,[]);
     assert.deepEqual(Object.keys(estimate.sources).sort(),['claude','codex','deepseek','hermes','opencode','pi','research','zcode']);
-    assert.equal(round(estimate.sources.codex.credits),1.8);
+    assert.equal(round(estimate.sources.codex.credits),1.44);
     assert.equal(estimate.sampleTokens,2812000);
   },{events:relayCalls});
 });
@@ -339,7 +340,7 @@ test('ECNU window estimate ignores calls outside the window and other harness us
   ],home=>{
     const estimate=ecnuWindowEstimate(home,WINDOW_SINCE,{until:WINDOW_UNTIL});
     assert.equal(estimate.requests,9);
-    assert.equal(round(estimate.credits),461.1);
+    assert.equal(round(estimate.credits),434.88);
   },{events:[...relayCalls,{time:WINDOW_UNTIL+60000,model:'aimami_relay_0d1ff62750::ecnu-max',input:1e6,cached:0,output:0}]});
 });
 
@@ -365,8 +366,8 @@ test('ECNU sample tokens count input plus output once, never reasoning twice',as
   await withHistory([ecnuRow('zcode',OFF_PEAK_AT,'ecnu-plus',{input:1000,output:500,reasoning:99999})],home=>{
     const estimate=ecnuWindowEstimate(home,WINDOW_SINCE,{until:WINDOW_UNTIL});
     assert.equal(estimate.requests,1);
-    // 1000*100/1e6 + 500*400/1e6 = 0.3 credits；Token 只算输入+输出。
-    assert.equal(round(estimate.credits),0.3);
+    // 1000*80/1e6 + 500*320/1e6 = 0.24 credits；Token 只算输入+输出。
+    assert.equal(round(estimate.credits),0.24);
     assert.equal(estimate.sampleTokens,1500);
     assert.equal(estimate.inputTokens,1000);
     assert.equal(estimate.outputTokens,500);
@@ -378,12 +379,12 @@ test('ECNU scenario re-pricing keeps the timestamp and only moves the billing wi
   // 同一行同一时间戳：情景只覆盖峰谷倍率，不伪造时间。
   const row={time:PEAK_AT,model:'ecnu-plus',input:1e6,cacheRead:0,cacheWrite:0,output:0,partialUsage:false};
   const actual=ecnuCreditsFor(row),offPeak=ecnuCreditsFor(row,'off_peak'),peak=ecnuCreditsFor(row,'peak');
-  assert.equal(actual.peak,true);assert.equal(round(actual.credits),200);
-  assert.equal(offPeak.peak,false);assert.equal(round(offPeak.credits),100);
-  assert.equal(peak.peak,true);assert.equal(round(peak.credits),200);
+  assert.equal(actual.peak,true);assert.equal(round(actual.credits),160);
+  assert.equal(offPeak.peak,false);assert.equal(round(offPeak.credits),80);
+  assert.equal(peak.peak,true);assert.equal(round(peak.credits),160);
   const offRow={...row,time:OFF_PEAK_AT};
-  assert.equal(round(ecnuCreditsFor(offRow).credits),100);
-  assert.equal(round(ecnuCreditsFor(offRow,'peak').credits),200);
+  assert.equal(round(ecnuCreditsFor(offRow).credits),80);
+  assert.equal(round(ecnuCreditsFor(offRow,'peak').credits),160);
   assert.equal(ecnuCreditsFor(offRow,'peak').peak,true);
 });
 
@@ -398,26 +399,26 @@ test('ECNU overview pairs machine-priced credits with the school charge without 
     const estimate=window.estimate;
     assert.equal(estimate.state,'estimated');
     assert.equal(estimate.basis,'observed-mix');
-    assert.equal(estimate.credits,459.3);
+    assert.equal(estimate.credits,433.44);
     assert.equal(estimate.requests,8);
     assert.equal(estimate.actual,22825.83);
     assert.equal('delta' in estimate,false);
     assert.equal('usd' in estimate,false,'ECNU estimates never carry a USD figure');
     assert.equal(estimate.sampleTokens,2761000);
-    assert.equal(estimate.effectiveCreditsPerMillion,Math.round(459.3/2761000*1e6*100)/100);
+    assert.equal(estimate.effectiveCreditsPerMillion,Math.round(433.44/2761000*1e6*100)/100);
     // 剩余侧用学校原始 remaining credits，不用四舍五入的百分比反推。
-    assert.equal(estimate.tokens,Math.round(25000*2761000/459.3));
-    assert.equal(estimate.remainingTokens,Math.round(2174.17*2761000/459.3));
-    // 三情景：当前比例=顶层字段；同一批样本只改计价时段（459.3=447.3 基础 + 峰时翻倍）。
-    assert.equal(estimate.scenarioOffPeak.creditsPerMillion,Math.round(447.3/2761000*1e6*100)/100);
-    assert.equal(estimate.scenarioPeak.creditsPerMillion,Math.round(894.6/2761000*1e6*100)/100);
-    assert.equal(estimate.scenarioOffPeak.remainingTokens,Math.round(2174.17*2761000/447.3));
-    assert.equal(estimate.scenarioPeak.remainingTokens,Math.round(2174.17*2761000/894.6));
-    assert.equal(estimate.scenarioOffPeak.tokens,Math.round(25000*2761000/447.3));
+    assert.equal(estimate.tokens,Math.round(25000*2761000/433.44));
+    assert.equal(estimate.remainingTokens,Math.round(2174.17*2761000/433.44));
+    // 三情景：当前比例=顶层字段；同一批样本只改计价时段（433.44=421.44 基础 + 峰时翻倍）。
+    assert.equal(estimate.scenarioOffPeak.creditsPerMillion,Math.round(421.44/2761000*1e6*100)/100);
+    assert.equal(estimate.scenarioPeak.creditsPerMillion,Math.round(842.88/2761000*1e6*100)/100);
+    assert.equal(estimate.scenarioOffPeak.remainingTokens,Math.round(2174.17*2761000/421.44));
+    assert.equal(estimate.scenarioPeak.remainingTokens,Math.round(2174.17*2761000/842.88));
+    assert.equal(estimate.scenarioOffPeak.tokens,Math.round(25000*2761000/421.44));
     assert(estimate.scenarioOffPeak.remainingTokens>estimate.remainingTokens);
     assert(estimate.scenarioPeak.remainingTokens<estimate.remainingTokens);
     assert.equal(estimate.peakCredits,24);
-    assert.equal(estimate.offPeakCredits,435.3);
+    assert.equal(estimate.offPeakCredits,409.44);
     assert.equal(estimate.peakTokens,10000);
     assert.equal(estimate.peakRequests,1);
     assert.deepEqual(Object.keys(estimate.models).sort(),['ecnu-max','ecnu-plus']);
@@ -425,7 +426,7 @@ test('ECNU overview pairs machine-priced credits with the school charge without 
   await withHistory(retainedCalls,async home=>{
     const service=fixture({home,now:()=>now,ecnu:{accounts:async()=>[account],refresh:async()=>{}}});
     const estimate=(await service.read('ecnu')).sources[0].accounts[0].windows[0].estimate;
-    assert.equal(estimate.credits,461.1);
+    assert.equal(estimate.credits,434.88);
     assert.equal(estimate.requests,9);
     assert.equal(estimate.partial,false);
   },{events:relayCalls});

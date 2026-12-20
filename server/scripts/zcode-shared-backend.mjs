@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {createRequire} from 'node:module';
@@ -67,6 +68,7 @@ export class ZcodeWorkspaceBridge{
   }
   bindChild(child){
     this.child=child;
+    this.syncedAccount=undefined;
     this.reader=createInterface({input:child.stdout});this.reader.on('line',line=>{try{this.receive(JSON.parse(line));}catch{}});
     child.stderr?.resume();
     const exited=()=>{if(this.child===child){this.dispose(false);this.onIdle();}};
@@ -107,6 +109,9 @@ export class ZcodeWorkspaceBridge{
         const reply=await this.internal(message.method,message.params);
         if(this.closed){this.waking=null;return;}
         if(!reply||reply.error)throw Error(reply?.error?.message||'ZCode runtime restore failed');
+        if(message.method==='provider/updateAccountConfig'){
+          this.syncedAccount=message.gateway?{params:message.params,result:reply.result}:undefined;
+        }
       }
       this.waking=null;
       if(this.closed)return;
@@ -174,8 +179,19 @@ export class ZcodeWorkspaceBridge{
     const createsV4=message.method==='v4/command'&&message.params?.type==='createSession'&&!sid;
     const previousOwner=this.owners.get(sid);
     if((sends||creates)&&sid)this.owners.set(sid,peer);
+    if(message.method==='provider/updateAccountConfig'){
+      const cached=this.syncedAccount,revision=message.params?.revision;
+      if(peer.role==='gateway'&&message.id!==undefined&&typeof revision==='string'&&revision&&
+        cached?.params?.revision===revision&&isDeepStrictEqual(cached.params,message.params)){
+        this.send(peer,{id:message.id,result:cached.result});this.idle();return;
+      }
+      // Invalidate on send. A → B → A must forward the second A even while B is pending.
+      this.syncedAccount=undefined;
+      this.lastAccountRequest=undefined;
+    }
     if(message.id===undefined){this.write(message);this.idle();return;}
     const id='bridge-'+(++this.seq);
+    if(message.method==='provider/updateAccountConfig')this.lastAccountRequest=id;
     const timer=setTimeout(()=>{const request=this.requests.get(id);this.requests.delete(id);if(request?.createdSid&&this.owners.get(request.createdSid)===peer){this.owners.delete(request.createdSid);peer.sessions.delete(request.createdSid);}this.finishCreate(id);this.send(peer,{id:message.id,error:{code:-32022,message:'ZCode shared request timed out'}});this.idle();},180000);timer.unref?.();
     this.requests.set(id,{peer,id:message.id,method:message.method,params:message.params,sid,sends,claims:sends||creates,readOnly,previousOwner,timer,createsV4});
     if(createsV4){this.createQueue.push({id,message:{...message,id}});this.startCreate();}else this.write({...message,id});
@@ -199,7 +215,15 @@ export class ZcodeWorkspaceBridge{
       if(!message.error){
         if(['provider/updateAccountConfig','runtime/capabilities','workspace/updateInteractionPreferences','workspace/updateModelIoPreferences','workspace/updateOffPeakToolPolicy','workspace/updateDynamicWorkflowPolicy'].includes(request.method)){
           const workspace=request.params?.workspace?.workspacePath||'';
-          this.bootstrap.set(request.method+'|'+workspace,{method:request.method,params:request.params});
+          const entry={method:request.method,params:request.params};
+          if(request.method!=='provider/updateAccountConfig')this.bootstrap.set(request.method+'|'+workspace,entry);
+          else if(key===this.lastAccountRequest){
+            entry.gateway=request.peer.role==='gateway';
+            this.bootstrap.set(request.method+'|'+workspace,entry);
+            if(entry.gateway&&![...this.requests.values()].some(r=>r.method===request.method)){
+              this.syncedAccount={params:request.params,result:message.result};
+            }
+          }
         }
         if(request.method.startsWith('v4/')&&/\/(?:un)?subscribe$/.test(request.method)){
           const params=request.params||{},key=JSON.stringify([request.method.replace(/\/(?:un)?subscribe$/,''),params.topic||params.sessionId||'',params.subscriptionId||'',params.connectionId||'']);

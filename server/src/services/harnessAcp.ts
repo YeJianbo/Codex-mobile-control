@@ -1,9 +1,11 @@
 import {execa} from 'execa';
 import {PassThrough} from 'node:stream';
 import {createInterface} from 'node:readline';
+import {randomBytes} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,rmSync,readFileSync,existsSync} from 'node:fs';
 import os from 'node:os';
 import {acpFileChanges,editedFilePaths} from './agentFileChanges.js';
 import {agentChildEnvironment} from './agentChildEnv.js';
@@ -11,18 +13,21 @@ import {agentNames} from './agentProtocol.js';
 import {appHome} from './paths.js';
 import type {PickerModel} from './modelCatalog.js';
 import {deepseekDesktopProviderPatch,deepseekDesktopReasoningModels,deepseekDesktopConfiguredModels,deepseekDesktopProviderIds,canonicalDeepseekModel} from './deepseekDesktopConfig.js';
-import {opencodeAcpEnvironment,refreshOpencodeModels} from './opencodeConfig.js';
+import {opencodeAcpEnvironment,opencodeDialect,refreshOpencodeModels} from './opencodeConfig.js';
 import {createOpencodePolicy,type OpencodePolicy} from './opencodePolicy.js';
 import {piEcnuEnvironment} from './piEcnu.js';
 
 type Harness='deepseek'|'hermes'|'opencode'|'pi'|'commandcode'|'acp';
 const scripts=fileURLToPath(new URL('../../scripts/',import.meta.url));
-const subagentMcpScript=path.join(scripts,'cross-harness-mcp.mjs');
+const subagentMcpHost=fileURLToPath(new URL('../../dist/services/'+(process.platform==='win32'?'cmc-mcp-stdio.exe':'cmc-mcp-stdio'),import.meta.url));
+const peerOnlyMcpScript=path.join(scripts,'cross-harness-peer-mcp.mjs');
 export type AcpMcpServer={name:string;command:string;args:string[];env:{name:string;value:string}[]};
 // Initiating-side MCP access is opt-in: server.json `crossHarnessMcp:true` or
 // CODEX_MOBILE_CONTROL_SUBAGENT_MCP=1. Default off leaves existing sessions untouched.
-// The raw file is read (loadServerConfig drops unknown keys) and resolved at call
-// time so env overrides and config edits apply immediately.
+// Read fresh on every session creation (the raw file is read; loadServerConfig
+// drops unknown keys): an explicit enable or revoke takes effect on the next
+// session, never up to a cache window later. The env override applies
+// immediately and wins over the file; a missing or unreadable file is off.
 export function subagentMcpEnabled():boolean{
   if(process.env.CODEX_MOBILE_CONTROL_SUBAGENT_MCP==='1')return true;
   try{return JSON.parse(readFileSync(path.join(appHome(),'server.json'),'utf8'))?.crossHarnessMcp===true;}catch{return false;}
@@ -30,9 +35,20 @@ export function subagentMcpEnabled():boolean{
 // Shared by harnessAcp/claudeAcp/grokAcp session/new|load. Without a trusted
 // parent thread identity the gateway MCP server refuses dispatch anyway, so no
 // session id means no injection.
-export function subagentMcpServers(parentThreadId?:string,explicitTask=false):AcpMcpServer[]{
+export function subagentMcpServers(parentThreadId?:string,explicitTask=false,peerProof?:string):AcpMcpServer[]{
   if(!parentThreadId||!explicitTask&&!subagentMcpEnabled())return [];
-  return [{name:'codex-mobile-control-subagents',command:process.execPath,args:[subagentMcpScript],env:[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:parentThreadId}]}];
+  return [{name:'codex-mobile-control-subagents',command:subagentMcpHost,args:[process.execPath,'--gateway'],env:[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:parentThreadId},...(peerProof?[{name:'CODEX_MOBILE_CONTROL_PEER_PROOF',value:peerProof}]:[])]}];
+}
+/**
+ * Peer-only MCP for a Gemini-delegated ZCode child. It carries only the
+ * sibling messaging surface, so the delegated session cannot regain the
+ * ordinary control tools its scoped policy removed. The child id is the only
+ * identity injected, by the host; the script is never a fallback for the
+ * general server, and a missing script fails closed instead of widening access.
+ */
+export function peerOnlyMcpServers(childId?:string,script=peerOnlyMcpScript,peerProof?:string):AcpMcpServer[]{
+  if(!childId||!existsSync(script))return [];
+  return [{name:'codex-mobile-control-peer',command:process.execPath,args:[script],env:[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:childId},...(peerProof?[{name:'CODEX_MOBILE_CONTROL_PEER_PROOF',value:peerProof}]:[])]}];
 }
 function launchSettings(agent:Harness,permission?:string,catalog=false,customArgs:string[]=[]){
   if(agent==='acp')return {args:customArgs,env:{}};
@@ -304,8 +320,71 @@ function catalogFromSession(agent:Harness,state:any):PickerModel[]{
   return agent==='opencode'?models.sort(compareOpencodeModels):models;
 }
 
+// V2 persists even disposable ACP sessions and every model switch. Use the
+// same private, authenticated stdio server as the native standalone CLI.
+async function openCodeDirectory(command:string,cwd:string,launch:typeof execa,expected?:string[]){
+  const password=randomBytes(32).toString('base64url');
+  const child=launch(command,['serve','--stdio','--hostname','127.0.0.1','--port','0'],{
+    cwd,env:agentChildEnvironment('opencode',{...opencodeAcpEnvironment(),OPENCODE_PASSWORD:password}),
+    extendEnv:false,windowsHide:true,reject:false,buffer:false,stdin:'pipe',stderr:'ignore',timeout:15000,
+  });
+  const lines=createInterface({input:child.stdout!});
+  try{
+    const first=await lines[Symbol.asyncIterator]().next();
+    if(first.done)throw Error('OpenCode 未能启动模型目录服务');
+    const url=new URL(JSON.parse(first.value).url);
+    if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||!url.port)throw Error('OpenCode 模型目录地址无效');
+    const headers={authorization:'Basic '+Buffer.from('opencode:'+password).toString('base64')};
+    const signal=AbortSignal.timeout(12000);
+    const get=async(path:string)=>{
+      const response=await fetch(new URL('/api/'+path,url),{headers,signal,redirect:'error'});
+      if(!response.ok)throw Error('OpenCode 模型目录读取失败：'+response.status);
+      return (await response.json() as {data:any}).data;
+    };
+    // During plugin registration /model returns an empty or partial list.
+    const id=(m:any)=>m.providerID+'/'+m.id;
+    let entries:any[];
+    for(let ms=100;;ms=Math.min(ms*2,500)){
+      const plugins=await get('plugin');
+      if(plugins.length){
+        entries=(await get('model')).filter((m:any)=>m.enabled!==false);
+        const ids=new Set(entries.map(id));
+        if(ids.size&&expected?.every(key=>ids.has(key))!==false)break;
+      }
+      await delay(ms,undefined,{signal});
+    }
+    const [selected,providers,agents,commands]=await Promise.all(['model/default','provider','agent','command'].map(get));
+    const names=new Map(providers.map((p:any)=>[p.id,p.name]));
+    const options=entries.map(m=>({value:id(m),name:(names.get(m.providerID)??m.providerID)+' / '+m.name}));
+    const reasoningModels=entries.map(m=>{
+      const variants:string[]=m.variants.map((v:any)=>v.id);
+      return {modelId:id(m),efforts:variants.length?[...new Set([...variants,'default'])]:[],
+        defaultEffort:variants.length?'default':undefined};
+    });
+    const configOptions:any[]=[{id:'model',currentValue:id(selected),options}];
+    if(selected.variants.length)configOptions.push({id:'effort',category:'thought_level',currentValue:'default'});
+    const models=catalogFromSession('opencode',{configOptions,_meta:{reasoningModels}});
+    return {models,supportsImages:true,supportsPlanMode:agents.some((a:any)=>a.id==='plan'&&!a.hidden),supportedCommands:commands.map((c:any)=>c.name) as string[]};
+  }finally{
+    lines.close();child.stdin?.end();child.kill();await child;
+  }
+}
+const openCodeDirectories=new WeakMap<string[],ReturnType<typeof openCodeDirectory>>();
+
 export async function readHarnessCatalog(agent:Harness,command:string,cwd:string,launch:typeof execa=execa,refresh=false,customArgs:string[]=[],targetModel?:string){
-  if(agent==='opencode')await refreshOpencodeModels(command,cwd,launch,refresh);
+  if(agent==='opencode'){
+    const expected=await refreshOpencodeModels(command,cwd,launch,refresh);
+    if(await opencodeDialect(command)==='v2'){
+      if(!expected)return openCodeDirectory(command,cwd,launch);
+      let read=openCodeDirectories.get(expected);
+      if(!read){
+        read=openCodeDirectory(command,cwd,launch,expected);
+        openCodeDirectories.set(expected,read);
+        void read.catch(()=>openCodeDirectories.delete(expected));
+      }
+      return read;
+    }
+  }
   const connection=new AcpConnection(agent,command,cwd,launch,execa,undefined,true,customArgs);
   let session:string|undefined,canClose=false;
   try{
@@ -561,8 +640,10 @@ export function harnessAcp(options:{agent:Harness;command:string;cwd:string;sess
     let timer:NodeJS.Timeout|undefined;
     await Promise.race([done,new Promise(resolve=>{timer=setTimeout(resolve,5000);})]).finally(()=>clearTimeout(timer));
     if(!settled){
-      if(process.platform==='win32'&&connection.child.pid){const result=await terminate('taskkill.exe',['/PID',String(connection.child.pid),'/T','/F'],{windowsHide:true,reject:false});if(result.exitCode!==0&&!settled)throw Error(`停止失败：${agentNames[options.agent]} 仍在运行（taskkill ${result.exitCode}）`);}
-      else if(connection.child.kill()===false&&!settled)throw Error('停止失败：后台进程仍在运行');
+      if(connection.child){
+        if(process.platform==='win32'&&connection.child.pid){const result=await terminate('taskkill.exe',['/PID',String(connection.child.pid),'/T','/F'],{windowsHide:true,reject:false});if(result.exitCode!==0&&!settled)throw Error(`停止失败：${agentNames[options.agent]} 仍在运行（taskkill ${result.exitCode}）`);}
+        else if(connection.child.kill()===false&&!settled)throw Error('停止失败：后台进程仍在运行');
+      }
       await done;
     }
   };

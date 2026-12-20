@@ -18,8 +18,26 @@ export function sharedZcodeProxy(executable:AgentExecutable){
   return {command:process.execPath,args:[config.proxyPath,'--role','gateway','--config',configPath]};
 }
 
+/** Let native startup overlap a cold catalog host's imports and account read.
+ * Never fall back to launching a separate CLI for speculative work. */
+export async function warmSharedZcodeCatalog(){
+  const [{findAgentExecutable},{resolveZcodeWorkspaceCwd},{zcodeEnvironment,readZcodeAccount}]=await Promise.all([
+    import('./agentExecutable.js'),import('./zcodeRuntime.js'),import('./zcodeAccount.js'),
+  ]);
+  const executable=await findAgentExecutable('zcode'),proxy=sharedZcodeProxy(executable);
+  const cli=executable.args?.[0]||executable.command;
+  const [cwd,env]=await Promise.all([
+    proxy?resolveZcodeWorkspaceCwd(process.cwd()):Promise.resolve(process.cwd()),zcodeEnvironment(cli),
+  ]);
+  // Warm the entitlement read alongside host startup and the shared bridge wake.
+  // The real catalog request joins the same cached promise in readZcodeAccount.
+  void readZcodeAccount(env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE).catch(()=>{});
+  if(!proxy)return;
+  await sharedZcodeTransport(proxy,cwd,env,true);
+}
+
 /** Keep the native bridge protocol, without an extra Node process for stdio forwarding. */
-export function sharedZcodeTransport(proxy:NonNullable<ReturnType<typeof sharedZcodeProxy>>,cwd:string,env:Record<string,string>){
+export function sharedZcodeTransport(proxy:NonNullable<ReturnType<typeof sharedZcodeProxy>>,cwd:string,env:Record<string,string>,prepareOnly=false){
   const configPath=proxy.args[proxy.args.indexOf('--config')+1];
   const config=JSON.parse(fs.readFileSync(configPath,'utf8'));
   const fd=fs.openSync(config.cli,'r');let wrapped=false;
@@ -80,11 +98,21 @@ export function sharedZcodeTransport(proxy:NonNullable<ReturnType<typeof sharedZ
     socket=await connectSharedZcode(configPath);
     if(closed){socket.terminate();return;}
     socket.on('error',()=>close(1));socket.on('close',()=>close(1));
-    timer=setTimeout(()=>close(1),10000);timer.unref();
+    timer=setTimeout(()=>close(1),prepareOnly?3000:10000);timer.unref();
     socket.on('message',(data:Buffer)=>{
       if(closed)return;
-      if(!attached){
+      if(!attached||prepareOnly){
         let message:any;try{message=JSON.parse(data.toString());}catch{close(1);return;}
+        if(prepareOnly){
+          if(attached){if(message.id==='catalog-warm')close(message.error?1:0);return;}
+          if(message.type!=='attached')return;
+          if(message.pid!==null)return close();
+          // A bridge-local observer RPC wakes a sleeping workspace without
+          // subscribing, claiming a session or forwarding a command to the CLI.
+          attached=true;
+          socket.send(JSON.stringify({id:'catalog-warm',method:'bridge/lease',params:{action:'observe'}}));
+          return;
+        }
         if(message.type==='attached'){
           attached=true;clearTimeout(timer);
           // Frames written before attach are drained here, in write order.

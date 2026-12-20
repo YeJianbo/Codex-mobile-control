@@ -8,12 +8,31 @@ import {protect} from './store.mjs';
 import {agyCliIsolation,agyCliProfile,readAgyIsolationConfig,saveAgyIsolationConfig} from './agy-cli-profile.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url));
+const AGY_UNIFIED_TARGET='gemini:antigravity-unified';
 const safeText=value=>typeof value==='string'?value.slice(0,200):'';
 function read(file,fallback=null){try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch(error){if(error.code==='ENOENT')return fallback;throw new Error('无法读取 AGY 本机账号文件');}}
 function write(file,value){fs.mkdirSync(path.dirname(file),{recursive:true});const temp=file+'.'+randomUUID()+'.tmp';try{fs.writeFileSync(temp,JSON.stringify(value,null,2),{mode:0o600});fs.renameSync(temp,file);}finally{if(fs.existsSync(temp))fs.unlinkSync(temp);}}
 function claims(token){try{return JSON.parse(Buffer.from(token.split('.')[1],'base64url'));}catch{return {};}}
-function credentialEmail(value,fallback=''){return safeText(claims(value?.id_token||'').email)||safeText(value?.id_token_email)||safeText(fallback);}
-function quotaIdentity(active,accounts){return accounts.find(account=>account.credential.token.refresh_token===active?.token.refresh_token)?.id||
+function credentialEmail(value,fallback=''){return credentialClaimEmail(value)||safeText(fallback);}
+function credentialClaimEmail(value){return safeText(claims(value?.id_token||'').email)||safeText(value?.id_token_email);}
+// AGY 1.6 的统一凭据不再携带 id_token subject，只能用提供方签发邮箱的精确唯一匹配补齐已保存账号；显示名和模糊资料不参与归属。
+function matchAccount(active,accounts){
+  if(!active)return null;
+  const token=active.token?.refresh_token,byToken=token&&accounts.find(account=>account.credential?.token?.refresh_token===token);
+  if(byToken)return byToken;
+  const subject=safeText(claims(active.id_token||'').sub);
+  if(subject){
+    const matches=accounts.filter(account=>safeText(claims(account.credential?.id_token||'').sub)===subject);
+    if(matches.length===1)return matches[0];
+  }
+  const email=credentialClaimEmail(active);
+  if(email){
+    const matches=accounts.filter(account=>credentialClaimEmail(account.credential)===email);
+    if(matches.length===1)return matches[0];
+  }
+  return null;
+}
+function quotaIdentity(active,accounts){return matchAccount(active,accounts)?.id||
   (safeText(claims(active?.id_token||'').sub)?'google:'+safeText(claims(active.id_token).sub):null);}
 function credential(value){
   const token=value?.token;
@@ -26,6 +45,16 @@ function toolsCredential(account){
   const stamp=token?.expiry_timestamp;
   if(!Number.isFinite(stamp))throw new Error('账号凭据过期时间缺失');
   return credential({token:{...token,expiry:new Date(stamp*(stamp>1e11?1:1000)).toISOString()},auth_method:'consumer',id_token:token.id_token});
+}
+function systemCredentialPayload(accountCredential,target,previous=null){
+  const next=credential(accountCredential);
+  if(target!==AGY_UNIFIED_TARGET)return JSON.stringify(next);
+  let writerId=null;
+  if(typeof previous==='string'){
+    try{const prior=JSON.parse(previous);if(typeof prior?.writer_id==='string'&&prior.writer_id)writerId=prior.writer_id;}catch{}
+  }
+  // 只承接 AGY 1.6 的写入器元数据；身份字段和旧的登出状态不能带入新账号。
+  return JSON.stringify({...next,...(writerId?{writer_id:writerId}:{}),unified:true});
 }
 function credentialStore(request){
   if(process.platform!=='win32')throw new Error('AGY 系统账号切换需要 Windows 凭据管理器');
@@ -86,11 +115,11 @@ export class AgyAccountManager {
       try{
         const system=await this.systemCredential({action:'read'});
         const native=system.payload?credential(JSON.parse(system.payload)):null;
-        const saved=vault.accounts.find(account=>account.credential.token.refresh_token===native?.token.refresh_token);
+        const saved=matchAccount(native,vault.accounts);
         desktop={configured:!!native,email:credentialEmail(native,saved?.email)||null,accountId:saved?.id||null,quotaAccountId:quotaIdentity(native,vault.accounts)};
       }catch{desktop={configured:false,email:null};}
     }
-    const match=active?vault.accounts.find(account=>account.credential.token.refresh_token===active.token.refresh_token):null;
+    const match=active?matchAccount(active,vault.accounts):null;
     const acp=this.acpCredentialFile?read(this.acpCredentialFile):null;
     const acpMatch=acp?vault.accounts.find(account=>account.credential.token.refresh_token===acp.token?.refresh_token):null;
     const systemModels=isolated?(this.#isolation().systemModels||[]):[];
@@ -154,11 +183,13 @@ export class AgyAccountManager {
     const file=input.target==='desktop'?null:input.target==='cli'?this.cliFile:this.acpCredentialFile;
     const priorFile=file&&fs.existsSync(file)?fs.readFileSync(file,'utf8'):null;
     const writesSystem=input.target==='desktop'||input.target==='cli'&&!isolated;
-    const priorSystem=writesSystem?(await this.systemCredential({action:'read'})).payload:null;
-    const backupId=randomUUID();write(path.join(this.directory,'backups',backupId+'.json'),{at:new Date(this.now()).toISOString(),target:input.target,isolated,ciphertext:await this.encrypt(JSON.stringify({file:priorFile,system:priorSystem}))});
+    const priorSystemRead=writesSystem?await this.systemCredential({action:'read'}):null;
+    const priorSystem=priorSystemRead?.payload??null;
+    const priorSystemTarget=typeof priorSystemRead?.target==='string'?priorSystemRead.target:null;
+    const backupId=randomUUID();write(path.join(this.directory,'backups',backupId+'.json'),{at:new Date(this.now()).toISOString(),target:input.target,isolated,ciphertext:await this.encrypt(JSON.stringify({file:priorFile,system:priorSystem,...(priorSystemTarget?{systemTarget:priorSystemTarget}:{})}))});
     try{
       if(file)write(file,credential(account.credential));
-      if(writesSystem)await this.systemCredential({action:'write',payload:JSON.stringify(credential(account.credential))});
+      if(writesSystem)await this.systemCredential({action:'write',payload:systemCredentialPayload(account.credential,priorSystemTarget,priorSystem),...(priorSystemTarget?{target:priorSystemTarget}:{})});
       const stored=input.target==='acp'?credential(read(file)):await this.current(input.target);
       if(stored?.token.refresh_token!==account.credential.token.refresh_token)throw new Error('AGY 账号切换未通过读取确认');
       if(desktopApi){
@@ -171,7 +202,7 @@ export class AgyAccountManager {
         const {configFile}=this.#isolation();write(configFile,{...read(configFile),revision:randomUUID()});
       }
     }catch(error){
-      let recovered=true;try{if(file){if(priorFile===null){if(fs.existsSync(file))fs.unlinkSync(file);}else fs.writeFileSync(file,priorFile,{mode:0o600});}if(writesSystem)await this.systemCredential(priorSystem?{action:'write',payload:priorSystem}:{action:'clear'});if(desktopApi)await desktopApi.agyDesktopRpc(desktopHost,'GetAuthStatus',{});}catch{recovered=false;}
+      let recovered=true;try{if(file){if(priorFile===null){if(fs.existsSync(file))fs.unlinkSync(file);}else fs.writeFileSync(file,priorFile,{mode:0o600});}if(writesSystem)await this.systemCredential(priorSystem?{action:'write',payload:priorSystem,...(priorSystemTarget?{target:priorSystemTarget}:{})}:{action:'clear',...(priorSystemTarget?{target:priorSystemTarget}:{})});if(desktopApi)await desktopApi.agyDesktopRpc(desktopHost,'GetAuthStatus',{});}catch{recovered=false;}
       throw new Error(recovered?'AGY 账号切换失败，已恢复原凭据':`AGY 账号切换失败；自动恢复未完成，请使用本机备份 ${backupId}`);
     }
     return {switched:true,target:input.target,backupId,message:`已切换 ${input.target==='desktop'?'Antigravity':input.target==='cli'?'Antigravity Cli':'Antigravity ACP'} 账号`,...await this.list()};

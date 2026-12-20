@@ -698,6 +698,9 @@ internal fun nativeParseToolEvents(
     val start=events.lastOrNull{it.type=="tool.started"||it.type=="subagent.started"}
     val end=events.lastOrNull{it.type=="tool.completed"||it.type=="subagent.completed"}
     val source=start?:end?:events.firstOrNull()
+    // A parent receipt for a returned child. Its identity and state are
+    // structured fields; the result text is not a failure signal.
+    val receipt=events.any(::nativeIsSubagentReceiptEvent)
     val input=start?.let{it.command.ifBlank{it.detail.ifBlank{it.toolDetails.ifBlank{it.text}}}}?:end?.command.orEmpty()
     val args=record(input)
     var output=buildString{
@@ -712,7 +715,11 @@ internal fun nativeParseToolEvents(
     }
     val details=record(end?.toolDetails.orEmpty())
     val failed=end?.status in setOf("error","failed","denied","rejected")
-    var error=if(failed)end?.detail.orEmpty() else string(details,"error")
+    var error=when{
+        failed->end?.detail.orEmpty()
+        receipt->""
+        else->string(details,"error")
+    }
     end?.detail?.takeIf{it.isNotBlank()&&it!=input&&!failed&&it!=output}?.let{text->
         output=if(output.isBlank())text else output+"\n"+text
     }
@@ -724,8 +731,11 @@ internal fun nativeParseToolEvents(
     if(output.isBlank()&&type in setOf("plan.updated","workflow.progress","context.compaction"))
         output=events.lastOrNull{it.text.isNotBlank()||it.detail.isNotBlank()}?.let{it.text.ifBlank{it.detail}}.orEmpty()
     val result=record(output)
-    if(error.isBlank())error=string(result,"error")
-    val exitCode=end?.exitCode?:number(details,"exitCode","exit_code")?.toInt()?:number(result,"exitCode","exit_code")?.toInt()
+    if(error.isBlank()&&!receipt)error=string(result,"error")
+    val exitCode=end?.exitCode?:when{
+        receipt->null
+        else->number(details,"exitCode","exit_code")?.toInt()?:number(result,"exitCode","exit_code")?.toInt()
+    }
     val durationMs=end?.durationMs?:number(details,"durationMs","duration_ms")?.toLong()?:number(result,"durationMs","duration_ms")?.toLong()
     val seconds=durationMs?.div(1000)?:events.lastOrNull{it.timeUsedSeconds!=null}?.timeUsedSeconds
     val titleHint=events.firstOrNull{it.title.isNotBlank()&&it.title !in setOf("输出","执行完成","工具调用")}?.title.orEmpty().ifBlank{rawTitle}
@@ -744,7 +754,7 @@ internal fun nativeParseToolEvents(
         ""->if(end!=null||type in setOf("plan.updated","file.changed","diff.updated"))NativeToolLifecycle.OK else NativeToolLifecycle.UNKNOWN
         else->NativeToolLifecycle.UNKNOWN
     }
-    if(state!=NativeToolLifecycle.STOPPED&&exitCode!=null&&exitCode!=0)state=NativeToolLifecycle.ERROR
+    if(!receipt&&state!=NativeToolLifecycle.STOPPED&&exitCode!=null&&exitCode!=0)state=NativeToolLifecycle.ERROR
     val command=if(variant==NativeToolVariant.BASH){
         string(args,"command","cmd","script","CommandLine")
             .ifBlank{extractPartialJsonStringField(input,setOf("command","cmd","script","CommandLine")).orEmpty()}
@@ -772,7 +782,7 @@ internal fun nativeParseToolEvents(
         variant=variant,state=state,semanticTitle=nativeToolSemanticTitle(variant,name,titleHint,*hints),summary=summary,
         command=command,cwd=cwd,input=input,output=output,error=error,exitCode=exitCode,
         durationSeconds=seconds,durationMs=durationMs,filePath=filePath,fileTargets=files,
-        subagent=events.any{it.subagent}||variant==NativeToolVariant.AGENT,isChange=change,
+        subagent=events.any{it.subagent}||variant==NativeToolVariant.AGENT||receipt,isChange=change,
     )
 }
 
@@ -1419,14 +1429,52 @@ private fun unwrapMcpText(raw: String): String? {
     return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
 }
 
+private val SUBAGENT_NOTIFICATION_TAG = Regex("<subagent_notification>([\\s\\S]*?)</subagent_notification>", RegexOption.IGNORE_CASE)
+
+/** True when this event is the parent's receipt for a returned subagent, not a tool call. */
+internal fun nativeIsSubagentReceiptEvent(event: ChatEvent): Boolean =
+    event.itemId.startsWith("subagent-notification:") ||
+        event.messageSource?.kind in setOf("subagent_notification", "subagent-notification") ||
+        (event.type in setOf("user.message", "tool.completed") &&
+            (nativeInternalNotificationText(event.text) || nativeInternalNotificationText(event.detail)))
+
+/**
+ * The child state the notification itself reports. Only its structured status
+ * object counts: result prose and MCP envelopes are not failure signals.
+ */
+internal fun nativeSubagentNotificationState(event: ChatEvent): NativeToolLifecycle {
+    val raw = event.detail.ifBlank { event.text }
+    if (raw.isBlank()) return NativeToolLifecycle.UNKNOWN
+    var state = NativeToolLifecycle.UNKNOWN
+    SUBAGENT_NOTIFICATION_TAG.findAll(raw).forEach { match ->
+        val status = runCatching { JSONObject(match.groupValues[1]).optJSONObject("status") }.getOrNull()
+            ?: return@forEach
+        val key = listOf("completed", "errored", "error", "interrupted", "shutdown")
+            .firstOrNull { status.opt(it) is String }
+        val next = when (key) {
+            "completed" -> NativeToolLifecycle.OK
+            "errored", "error" -> NativeToolLifecycle.ERROR
+            "interrupted", "shutdown" -> NativeToolLifecycle.STOPPED
+            else -> NativeToolLifecycle.UNKNOWN
+        }
+        state = when {
+            state == NativeToolLifecycle.ERROR || next == NativeToolLifecycle.ERROR -> NativeToolLifecycle.ERROR
+            state == NativeToolLifecycle.STOPPED || next == NativeToolLifecycle.STOPPED -> NativeToolLifecycle.STOPPED
+            next == NativeToolLifecycle.OK -> NativeToolLifecycle.OK
+            else -> state
+        }
+    }
+    return state
+}
+
 private fun formatSubagentStatus(rawState: String, fallback: NativeToolLifecycle): String {
     val normalized = rawState.trim().lowercase()
     return when (normalized) {
         "completed", "ok", "success", "done", "finished" -> "已完成"
         "running", "in_progress", "active" -> "进行中"
         "pending", "queued", "preparing", "starting" -> "准备中"
-        "failed", "error", "denied", "rejected" -> "失败"
-        "stopped", "cancelled", "canceled", "interrupted", "aborted" -> "已停止"
+        "failed", "error", "errored", "denied", "rejected" -> "失败"
+        "stopped", "cancelled", "canceled", "interrupted", "aborted", "shutdown" -> "已停止"
         "" -> when (fallback) {
             NativeToolLifecycle.OK -> "已完成"
             NativeToolLifecycle.RUNNING -> "进行中"
@@ -1448,6 +1496,7 @@ private val SUBAGENT_WRAPPER_KEYS = setOf(
 
 internal fun nativeParseSubagentDetail(detail: NativePreparedActivityDetail): NativeSubagentDetail {
     val parsed = detail.entry.parsed
+    val receipt = detail.entry.sourceEvents.any(::nativeIsSubagentReceiptEvent)
     val rawInput = parsed.input.ifBlank { detail.input }
     val rawOutput = parsed.output.ifBlank { detail.output }.ifBlank { detail.text }
     val inputObj = nativeParseJsonObject(rawInput)
@@ -1474,13 +1523,27 @@ internal fun nativeParseSubagentDetail(detail: NativePreparedActivityDetail): Na
     val effortRaw = pick(receiptObj, detailsObj, inputObj, keys = listOf("actualEffort", "actual_effort", "reasoningEffort", "reasoning_effort", "effort", "thinkingLevel", "thinking_level"))
     val effort = if (effortRaw.isNotBlank()) effortName(effortRaw) else ""
     val stateRaw = pick(receiptObj, detailsObj, keys = listOf("state", "status"))
-    val statusLabel = formatSubagentStatus(stateRaw, parsed.state)
+    // The notification's own structured status outranks a lifecycle inferred
+    // from the surrounding envelope.
+    val structuredState = if (receipt) detail.entry.sourceEvents.firstNotNullOfOrNull { event ->
+        nativeSubagentNotificationState(event).takeIf { it != NativeToolLifecycle.UNKNOWN }
+    } else null
+    val statusLabel = formatSubagentStatus(stateRaw, structuredState ?: parsed.state)
+    val receiptChildId = if (!receipt) "" else detail.entry.sourceEvents.asSequence()
+        .map { it.itemId }
+        .firstOrNull { it.startsWith("subagent-notification:") }
+        ?.removePrefix("subagent-notification:")
+        ?.split('|')
+        ?.map { it.trim() }
+        ?.firstOrNull { it.isNotBlank() }
+        .orEmpty()
     val childId = pick(receiptObj, detailsObj, keys = listOf("childId", "childThreadId", "child_thread_id", "subagentThreadId", "sessionId"))
         .ifBlank {
             val tid = pick(receiptObj, detailsObj, keys = listOf("threadId"))
             val pid = pick(receiptObj, detailsObj, inputObj, keys = listOf("parentThreadId", "parent_thread_id"))
             if (tid.isNotBlank() && tid != pid) tid else ""
         }
+        .ifBlank { receiptChildId }
 
     val resultText = pick(receiptObj, detailsObj, keys = listOf("result", "summary", "message", "output", "text"))
         .ifBlank {
@@ -1504,13 +1567,16 @@ internal fun nativeParseSubagentDetail(detail: NativePreparedActivityDetail): Na
         childThreadId = childId,
         result = resultText,
         error = parsed.error.ifBlank { detail.error },
-        rawInput = rawInput,
-        rawOutput = rawOutput,
+        // The receipt's payload is already summarized above; its raw envelope
+        // is hidden while the child stays reachable through childThreadId.
+        rawInput = if (receipt) "" else rawInput,
+        rawOutput = if (receipt) "" else rawOutput,
     )
 }
 
 internal fun nativePresentToolDetail(detail: NativePreparedActivityDetail): NativeToolDetailPresentation {
     val parsed = detail.entry.parsed
+    val receipt = detail.entry.sourceEvents.any(::nativeIsSubagentReceiptEvent)
     val rawInput = parsed.input.ifBlank { detail.input }
     val rawOutput = parsed.output.ifBlank { detail.output }
     val inputObj = nativeParseJsonObject(rawInput)
@@ -1647,7 +1713,7 @@ internal fun nativePresentToolDetail(detail: NativePreparedActivityDetail): Nati
         stderr = stderr,
         error = parsed.error.ifBlank { detail.error },
         hasUnrecognizedStructure = hasUnrecognized,
-        rawInput = rawInput,
-        rawOutput = rawOutput,
+        rawInput = if (receipt) "" else rawInput,
+        rawOutput = if (receipt) "" else rawOutput,
     )
 }

@@ -39,7 +39,7 @@ async function main() {
   try {
     db = new DatabaseSync(options.db);
     db.exec('PRAGMA busy_timeout = 3000');
-
+    
     // Acquire lock
     const beginSql = options.mode === 'exclusive' ? 'BEGIN EXCLUSIVE' : 'BEGIN IMMEDIATE';
     const lockStart = Date.now();

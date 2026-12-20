@@ -139,20 +139,59 @@ pub extern "system" fn Java_net_sp00nz_vncfree_Rfb_copy(
         let w = vnc.screen.w;
         let all = [(0, 0, w, vnc.screen.h)];
         let rects = if full != 0 { &all[..] } else { &vnc.dirty[..] };
-        let mut row = Vec::with_capacity(w);
+        // Rows whose destination indices are adjacent are written with one JNI
+        // call: a full-width rectangle is the whole rectangle in one go, where
+        // the old per-row loop made h calls per frame.
+        let mut run: Vec<jint> = Vec::with_capacity(w);
+        let mut start = 0usize;
+        let mut end = 0usize;
+        let flush = |env: &mut JNIEnv, start: usize, run: &mut Vec<jint>| -> Res<()> {
+            if !run.is_empty() {
+                env.set_int_array_region(&px, start as jint, run)?;
+                run.clear();
+            }
+            Ok(())
+        };
         for &(x, y, rw, rh) in rects {
             for line in y..y + rh {
                 let o = line * w + x;
-                row.clear();
-                row.extend(
+                if run.is_empty() {
+                    start = o;
+                } else if o != end {
+                    flush(&mut *env, start, &mut run)?;
+                    start = o;
+                }
+                run.extend(
                     vnc.screen.px[o..o + rw]
                         .iter()
                         .map(|p| (p | 0xff00_0000) as jint),
                 );
-                env.set_int_array_region(&px, o as jint, &row)?;
+                end = o + rw;
             }
         }
-        Ok(())
+        flush(&mut *env, start, &mut run)
+    })
+}
+
+/// The rectangles the last update touched, as `[x, y, w, h, ...]`. Kotlin keeps a
+/// separate list per frame buffer, so a buffer that is not written every frame
+/// still gets every region that changed since it was last written.
+#[no_mangle]
+pub extern "system" fn Java_net_sp00nz_vncfree_Rfb_dirty(
+    mut env: JNIEnv,
+    _: JObject,
+    h: jlong,
+) -> jintArray {
+    throwing(&mut env, |env| {
+        let s = get(h)?;
+        let vnc = s.vnc.lock().unwrap();
+        let mut list = Vec::with_capacity(vnc.dirty.len() * 4);
+        for &(x, y, w, h) in &vnc.dirty {
+            list.extend_from_slice(&[x as jint, y as jint, w as jint, h as jint]);
+        }
+        let a = env.new_int_array(list.len() as jint)?;
+        env.set_int_array_region(&a, 0, &list)?;
+        Ok(a.into_raw())
     })
 }
 

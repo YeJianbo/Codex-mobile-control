@@ -10,7 +10,7 @@ import {backendCliFixtures} from './backend-cli-fixtures.mjs';
 test('Windows CMD-owned Claude fixture stops its actual process tree and resumes', {skip:process.platform!=='win32',timeout:60000},async()=>{
  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-stop-fixture-'));
  const bins=await backendCliFixtures(home),threads=[],events=[],children=[],meta=new Map(),diagnostics=[];
- const store={threads,readAgentMeta:id=>meta.get(id),writeAgentMeta:(id,v)=>meta.set(id,structuredClone(v)),async upsertThread(value){let row=threads.find(t=>t.id===value.id);if(row)Object.assign(row,value);else threads.push(row={...value});return row}};
+ const store={threads,readAgentMeta:id=>meta.get(id),readAgentMetaBatch:async ids=>new Map(ids.filter(id=>meta.has(id)).map(id=>[id,meta.get(id)])),writeAgentMeta:(id,v)=>meta.set(id,structuredClone(v)),async upsertThread(value){let row=threads.find(t=>t.id===value.id);if(row)Object.assign(row,value);else threads.push(row={...value});return row}};
  const launch=(...args)=>{const child=execa(...args);children.push(child);return child};
  const terminate=async(...args)=>{const r=await execa(...args);diagnostics.push({pid:args[1][1],exitCode:r.exitCode,stderr:r.stderr,stdout:r.stdout});return r};
  const manager=new AgentSessions(store,{publish:event=>events.push(event)},launch,undefined,terminate,async()=>({command:bins.CODEX_MOBILE_CONTROL_CLAUDE_BIN,source:'configured'}));

@@ -5,12 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import Fastify from 'fastify';
 import {z} from 'zod';
-import {LocalConsoleClient,consoleState,consoleStatistics,mergeUsageParts,registerLocalConsole} from '../src/services/localConsole.ts';
+import {LocalConsoleClient,consoleState,consoleStatistics,mergeUsagePartsAsync,registerLocalConsole} from '../src/services/localConsole.ts';
 import {registerMobileStatistics} from '../src/services/mobileStatistics.ts';
 
 const token='a'.repeat(64);
 const state={version:'0.12.0',config:{model:'example',provider:'openai',nativeCatalog:true},catalogRefresh:{automatic:true,intervalHours:6,added:['new-model']},models:[{id:'example',name:'Example',context:128000,official:true,enabled:true}],metrics:{requests:4,errors:1,activeRequests:0},accounts:{access_token:'private-account'},providers:[{key:'private-provider'}],home:'private-home',events:[{message:'private-event'}]};
 const json=data=>new Response(JSON.stringify(data),{headers:{'content-type':'application/json'}});
+const usageModel=(id,provider,overrides={})=>({id,provider,billingMode:null,input:100,cached:0,cacheWrite:0,output:20,reasoning:null,total:120,records:1,usd:null,cny:null,credits:null,peakCredits:null,offPeakCredits:null,includedRecords:0,actualUsd:null,estimatedUsd:null,unpricedRecords:0,...overrides});
+const usagePoint=(model,overrides={})=>({date:'2026-11-15',hour:'2026-11-15T08',model,input:100,cached:0,cacheWrite:0,output:20,reasoning:null,total:120,records:1,...overrides});
+const usagePart=(source,models,{series=[{date:'2026-11-15',input:100,cached:0,cacheWrite:0,output:20,reasoning:null,total:120,records:1,activeMinutes:null}],modelSeries=models.map(row=>usagePoint(row.id)),totals={input:100,output:20,total:120,records:1},...overrides}={})=>({source,range:'week',since:1,until:2,totals,series,models,modelSeries,index:{},coverage:{available:true},cost:{},...overrides});
 
 test('mobile request records resolve their native scope inside the gateway',async()=>{
  const app=Fastify(),calls=[];
@@ -57,6 +60,38 @@ test('simultaneous mobile token reads share one query only when all filters matc
   assert.equal((await app.inject(endpoint+'today')).statusCode,200);
   assert.equal(calls.length,3);
  }finally{finish();await app.close();}
+});
+
+test('live all-source usage returns a complete snapshot while one slow refresh runs',async t=>{
+ const app=Fastify(),at=new Date(2026,11,8,5).getTime();
+ t.mock.timers.enable({apis:['Date'],now:at});
+ let calls=0,finish,wait,opencodeStale=false;
+ registerMobileStatistics(app,{managementRequest:async route=>{
+  calls++;
+  const isOpenCode=route.includes('source=opencode');
+  if(isOpenCode&&wait)await wait;
+  return {totals:{input:10,output:2},tokens:{totals:{input:10,output:2}},...(isOpenCode?{freshness:{stale:opencodeStale}}:{})};
+ }});
+ try{
+  const endpoint='/api/mobile-management/statistics/tokens?range=today';
+  const complete=(await app.inject(endpoint)).json();
+  const count=calls;
+  assert.deepEqual(complete.failedSources,[]);
+  assert.deepEqual((await app.inject(endpoint)).json(),complete);
+  assert.equal(calls,count);
+  t.mock.timers.setTime(at+6000);
+  wait=new Promise(resolve=>{finish=resolve;});
+  opencodeStale=true;
+  const responses=await Promise.all([app.inject(endpoint),app.inject(endpoint)]);
+  assert(responses.every(response=>response.json().refreshing===true));
+  assert(responses.every(response=>response.json().updatedAt===complete.updatedAt));
+  assert.equal(calls,count*2);
+  finish();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal((await app.inject(endpoint)).json().updatedAt,complete.updatedAt);
+  t.mock.timers.setTime(at+121000);
+  assert.deepEqual((await app.inject(endpoint)).json().staleSources,['opencode']);
+ }finally{finish?.();await app.close();}
 });
 
 test('yesterday survives a gateway restart and serves its complete snapshot during a failed refresh',async t=>{
@@ -130,17 +165,51 @@ test('mobile token-page speed summaries omit the separate speed page details',as
  }finally{await app.close();}
 });
 
-test('model totals and hourly points merge providers and Gemini efforts with separate currencies',()=>{
- const part=(source,id,usd,cny)=>({source,range:'week',since:1,until:2,totals:{input:100,output:20,total:120,records:1},series:[{date:'2026-11-15',input:100,output:20,total:120,records:1}],models:[{id,provider:source,input:100,output:20,total:120,records:1,usd,cny}],modelSeries:[{model:id,date:'2026-11-15',hour:'2026-11-15T08',input:100,output:20,total:120,records:1}],index:{},coverage:{available:true}});
- const result=mergeUsageParts([part('agy','Gemini 4 Hydrogen (High)',1,null),part('pi','vendor::gemini-4-hydrogen-medium',null,2),part('zcode','gemini-4-argon',3,null)],{});
+test('model totals and hourly points merge providers and Gemini efforts with separate currencies',async()=>{
+ const parts=[usagePart('agy',[usageModel('Gemini 4 Hydrogen (High)','agy',{usd:1})]),usagePart('pi',[usageModel('vendor::gemini-4-hydrogen-medium','pi',{cny:2})]),usagePart('zcode',[usageModel('gemini-4-argon','zcode',{usd:3})])];
+ const sourceNames={agy:'Antigravity',pi:'Pi',zcode:'ZCode'};
+ const result=await mergeUsagePartsAsync(parts,sourceNames);
+ assert.equal(result.source,'all');assert.equal(result.range,'week');
  assert.equal(result.models.length,2);
  const hydrogen=result.models.find(row=>row.id==='gemini-4-hydrogen');
  assert.equal(hydrogen.total,240);assert.equal(hydrogen.records,2);assert.equal(hydrogen.usd,1);assert.equal(hydrogen.cny,2);
- assert.deepEqual(hydrogen.sources,['agy','pi']);assert.deepEqual(hydrogen.partialCostFields,['usd','cny']);
+ assert.deepEqual(hydrogen.sources,['agy','pi']);assert.equal(hydrogen.sourceCount,2);assert.deepEqual(hydrogen.partialCostFields,['usd','cny']);
  const details=result.modelDetails.filter(row=>row.id==='gemini-4-hydrogen');
  assert.deepEqual(details.map(row=>[row.sources,row.total,row.records,row.usd,row.cny]),[[['agy'],120,1,1,null],[['pi'],120,1,null,2]]);
- assert.equal(result.modelSeries.find(row=>row.model==='gemini-4-hydrogen').total,240);
- assert.equal(result.totals.total,360);assert.equal(result.sourceTotals.length,3);
+ const series=result.modelSeries.filter(row=>row.model==='gemini-4-hydrogen');
+ assert.equal(series.length,1);assert.equal(series[0].total,240);assert.equal(series[0].records,2);assert.equal(series[0].reasoning,null);
+ assert.equal(result.modelSeries.find(row=>row.model==='gemini-4-argon').total,120);
+ assert.equal(result.totals.total,360);assert.equal(result.series[0].total,360);
+ assert.equal(result.sourceTotals.length,3);
+ assert.deepEqual(result.sourceTotals.map(row=>[row.source,row.label]),[['agy','Antigravity'],['pi','Pi'],['zcode','ZCode']]);
+ assert.equal(parts[0].modelSeries[0].total,120,'hourly projection must not mutate a cached input point');
+});
+
+test('all-source merge retains empty sources and deduplicates repeated sources in one model',async()=>{
+ const measures={input:10,cached:1,output:5,reasoning:1,total:15};
+ const rows=Array.from({length:2},()=>usageModel('glm-5.3',null,{...measures,unpricedRecords:1}));
+ const duplicate=usagePart('zcode',rows,{modelSeries:rows.map(row=>usagePoint(row.id,measures)),since:1,until:2,totals:{input:20,cached:2,cacheWrite:0,output:10,reasoning:2,total:30,records:2},series:[{date:'2026-11-15',input:20,cached:2,cacheWrite:0,output:10,reasoning:2,total:30,records:2,activeMinutes:null}]});
+ const empty=usagePart('grok',[],{series:[],modelSeries:[],since:5,until:6,totals:{input:0,cached:0,cacheWrite:0,output:0,reasoning:0,total:0,records:0}});
+ const result=await mergeUsagePartsAsync([duplicate,empty],{zcode:'ZCode',grok:'Grok'});
+ assert.equal(result.models.length,1);
+ const model=result.models[0];
+ assert.equal(model.id,'glm-5.3');assert.equal(model.total,30);assert.equal(model.records,2);
+ assert.equal(model.usd,null);assert.equal(model.cny,null);assert.equal(model.partialCostFields,undefined);assert.equal(model.unpricedRecords,2);
+ assert.deepEqual(model.sources,['zcode']);assert.equal(model.sourceCount,1);
+ assert.deepEqual(result.modelDetails.map(row=>[row.id,row.sources,row.total]),[['glm-5.3',['zcode'],15],['glm-5.3',['zcode'],15]]);
+ assert.equal(result.modelSeries.length,1);assert.equal(result.modelSeries[0].total,30);assert.equal(result.modelSeries[0].records,2);
+ assert.equal(duplicate.modelSeries[0].total,15,'duplicate hourly input stays intact');
+ assert.equal(result.sourceTotals.length,2);
+ assert.deepEqual(result.sourceTotals.map(row=>[row.source,row.label]),[['zcode','ZCode'],['grok','Grok']]);
+ assert.deepEqual(result.sourceTotals[1].totals,empty.totals);
+ assert.equal(result.totals.records,2);assert.equal(result.since,1);assert.equal(result.until,6);
+});
+
+test('usage merge rejects invalid inputs instead of dropping a source or returning an empty snapshot',async()=>{
+ await assert.rejects(()=>mergeUsagePartsAsync([],{}),error=>error instanceof Error&&/用量合并/.test(error.message));
+ const valid=usagePart('agy',[usageModel('model-a','agy',{usd:1})]);
+ const broken=usagePart('pi',[usageModel('model-b','pi')]);delete broken.totals;
+ await assert.rejects(()=>mergeUsagePartsAsync([valid,broken],{}),error=>error instanceof Error&&/用量合并/.test(error.message),'one invalid source must fail instead of merging only the rest');
 });
 
 test('phone workflow routes forward bounded reads through the authenticated console client',async()=>{
@@ -288,12 +357,12 @@ test('backend restart proxies only a validated preview plan and filters process 
  const client=new LocalConsoleClient(async(url,init)=>{
   if(url.endsWith('/'))return new Response(`<meta name="local-token" content="${token}">`);
   calls.push({url,body:JSON.parse(init.body)});
-  return json({planId,canRestart:false,blockingThreads:[{id:'private-thread',title:'private-title'}],running:true,token:'private-token',restarted:url.endsWith('/restart')});
+  return json({planId,canRestart:true,blockingThreads:[{id:'private-thread',title:'private-title'}],running:true,token:'private-token',restarted:url.endsWith('/restart')});
  });
  const app=Fastify();app.setErrorHandler((error,_req,reply)=>reply.code(error instanceof z.ZodError?400:500).send({error:'invalid'}));registerLocalConsole(app,client);
  try{
   const preview=await app.inject({method:'POST',url:'/api/local-console/backend/restart-preview',payload:{}});
-  assert.equal(preview.statusCode,200);assert.equal(preview.json().blockingCount,1);assert(!preview.body.includes('private'));
+  assert.equal(preview.statusCode,200);assert.equal(preview.json().blockingCount,1);assert.equal(preview.json().canRestart,true);assert(!preview.body.includes('private'));
   assert.equal((await app.inject({method:'POST',url:'/api/local-console/backend/restart',payload:{planId:'bad'}})).statusCode,400);
   const restarted=await app.inject({method:'POST',url:'/api/local-console/backend/restart',payload:{planId}});
   assert.equal(restarted.json().restarted,true);
@@ -306,4 +375,72 @@ test('offline and incomplete console data return an error instead of a zero summ
   const app=Fastify();registerLocalConsole(app,new LocalConsoleClient(fetchImpl));
   try{const response=await app.inject('/api/local-console/statistics');assert([502,503].includes(response.statusCode));assert(!response.body.includes('secret credential'));assert(!response.body.includes('"total":0'));}finally{await app.close();}
  }
+});
+
+test('local console client distinguishes connection 503, query timeout and 403 auth failure',async()=>{
+ const connClient=new LocalConsoleClient(async url=>url.endsWith('/')?new Response(`<meta name="local-token" content="${token}">`):Promise.reject(Object.assign(new Error('socket closed'),{cause:{code:'ECONNRESET'}})),25818,null);
+ await assert.rejects(()=>connClient.managementRequest('/api/usage/requests?range=all'),err=>err.status===503&&err.reason==='connection'&&err.code==='ECONNRESET');
+
+ const timeoutClient=new LocalConsoleClient(async url=>url.endsWith('/')?new Response(`<meta name="local-token" content="${token}">`):Promise.reject(new DOMException('The operation was aborted due to timeout','TimeoutError')),25818,null);
+ await assert.rejects(()=>timeoutClient.managementRequest('/api/usage/requests?range=all'),err=>err.status===502&&err.reason==='timeout');
+
+ const authClient=new LocalConsoleClient(async url=>url.endsWith('/')?new Response(`<meta name="local-token" content="${token}">`):new Response('{}',{status:403}),25818,null);
+ await assert.rejects(()=>authClient.managementRequest('/api/usage/requests?range=all'),err=>err.status===503&&err.reason==='auth');
+});
+
+test('mobile request records recover once from a short 503 without retrying timeouts, 403 or errors',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:new Date(2026,11,8,5,40,0).getTime()});
+ let mode='transient503';
+ const calls=[];
+ const app=Fastify();
+ registerMobileStatistics(app,{managementRequest:async(route,_body,timeout)=>{
+  calls.push({route,timeout});
+  if(mode==='transient503'){
+   t.mock.timers.tick(86);
+   if(calls.length===1)throw Object.assign(new Error('socket closed'),{status:503,reason:'connection'});
+   return {range:'all',rows:[{id:'req-ok'}]};
+  }
+  if(mode==='persistent503'){
+   t.mock.timers.tick(50);
+   throw Object.assign(new Error('console down'),{status:503,reason:'connection'});
+  }
+  if(mode==='timeout'){
+   t.mock.timers.tick(15000);
+   throw Object.assign(new Error('timed out'),{status:502,reason:'timeout'});
+  }
+  if(mode==='slow503'){
+   t.mock.timers.tick(5000);
+   throw Object.assign(new Error('slow 503'),{status:503,reason:'connection'});
+  }
+  if(mode==='auth'){
+   throw Object.assign(new Error('auth failed'),{status:503,reason:'auth'});
+  }
+  throw Object.assign(new Error('upstream failed'),{status:502,reason:'upstream'});
+ }},async id=>{
+  assert.equal(id,'zcode-mobile-a');
+  return {source:'zcode',nativeSessionId:'native-a'};
+ });
+ const endpoint='/api/mobile-management/statistics/requests?range=all&threadId=zcode-mobile-a';
+ try{
+  const ok=await app.inject(endpoint);
+  assert.equal(ok.statusCode,200);
+  assert.equal(ok.json().rows[0].id,'req-ok');
+  assert.equal(calls.length,2);
+  assert.equal(calls[0].route,calls[1].route);
+  assert.match(calls[1].route,/sessionSource=zcode/);
+  assert.match(calls[1].route,/nativeSessionId=native-a/);
+  assert.equal(calls[1].timeout,15000-86);
+
+  calls.length=0;mode='persistent503';
+  const failed=await app.inject(endpoint);
+  assert.equal(failed.statusCode,503);
+  assert.equal(calls.length,2);
+
+  for(const [nextMode,expectedStatus] of [['timeout',502],['slow503',503],['auth',503],['upstream',502]]){
+   calls.length=0;mode=nextMode;
+   const res=await app.inject(endpoint);
+   assert.equal(res.statusCode,expectedStatus);
+   assert.equal(calls.length,1,`${nextMode} must not retry`);
+  }
+ }finally{await app.close();}
 });

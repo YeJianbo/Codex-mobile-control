@@ -109,7 +109,7 @@ test('a run whose runtime was killed without a marker still reports the open tur
   assert.equal(status.get('zcode-sess_orphan'),'running');
 });
 
-test('an unchanged metadata poll sends only the revision until a running status expires',t=>{
+test('an unchanged metadata poll sends only the revision until a running status expires',async t=>{
   const now=Date.now();
   t.mock.timers.enable({apis:['Date'],now});
   const {root}=fixture([{id:'sess_watch',messages:[{role:'user'},{role:'assistant'}]}]);
@@ -117,11 +117,11 @@ test('an unchanged metadata poll sends only the revision until a running status 
   process.env.ZCODE_STORAGE_DIR=root;
   const sessions=new ZcodeNativeSessions();
   try{
-    const initial=sessions.metadataSnapshot();
+    const initial=await sessions.metadataSnapshot();
     assert.equal(initial.sessions[0].thread.status,'running');
-    assert.deepEqual(sessions.metadataSnapshot(initial.revision),{revision:initial.revision});
+    assert.deepEqual(await sessions.metadataSnapshot(initial.revision),{revision:initial.revision});
     t.mock.timers.tick(120000);
-    const expired=sessions.metadataSnapshot(initial.revision);
+    const expired=await sessions.metadataSnapshot(initial.revision);
     assert.notEqual(expired.revision,initial.revision);
     assert.equal(expired.sessions[0].thread.status,'idle');
   }finally{sessions.close();}

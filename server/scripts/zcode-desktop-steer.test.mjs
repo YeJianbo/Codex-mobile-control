@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {ZcodeDesktopSteer,holdTurnDefaults,readyRetryDefaults} from '../dist/services/zcodeDesktopSteer.js';
-import {submissionFailureKind} from '../dist/services/submissionErrors.js';
+import {ZcodeDesktopSteer,holdTurnDefaults,readyRetryDefaults} from '../src/services/zcodeDesktopSteer.ts';
+import {submissionFailureKind} from '../src/services/submissionErrors.ts';
 // deliver() now keeps an interaction hold alive for the whole turn, and a send
 // to a waking runtime retries in place; the mocks here never become ready on
 // their own, so shrink both to keep the test process short.
@@ -10,15 +10,15 @@ holdTurnDefaults.maxMs=150;
 holdTurnDefaults.pollMs=20;
 readyRetryDefaults.budgetMs=150;
 readyRetryDefaults.gapMs=10;
-import {zcodeDesktopSteer} from '../dist/services/zcodeDesktopSteer.js';
-import {AgentSessions} from '../dist/services/agentSessions.js';
-import {withZcodeRuntime} from '../dist/services/zcodeRuntime.js';
+import {zcodeDesktopSteer} from '../src/services/zcodeDesktopSteer.ts';
+import {AgentSessions} from '../src/services/agentSessions.ts';
+import {withZcodeRuntime} from '../src/services/zcodeRuntime.ts';
 import {WebSocketServer} from 'ws';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {readZcodeMobileQueueInputs} from '../dist/services/zcodeNativeSessions.js';
+import {readZcodeMobileQueueInputs} from '../src/services/zcodeNativeSessions.ts';
 
 const native={sessionId:'sess_real',thread:{id:'zcode_alias',projectPath:'/project'}};
 const find=async id=>id===native.thread.id?native:undefined;
@@ -45,7 +45,7 @@ test('send now promotes only the selected native mobile input and never submits 
       return {status:'accepted'};
     }),find);
     service.holdTurn=async()=>{};
-    assert.deepEqual([...readZcodeMobileQueueInputs(native.sessionId,['mobile','foreign','desktop'])],[['mobile','admitted']]);
+    assert.deepEqual([...await readZcodeMobileQueueInputs(native.sessionId,['mobile','foreign','desktop'])],[['mobile','admitted']]);
     await assert.rejects(service.sendQueuedNow(native.thread.id,'desktop'),/待发队列/);
     await assert.rejects(service.sendQueuedNow(native.thread.id,'foreign'),/待发队列/);
     assert.deepEqual(await service.sendQueuedNow(native.thread.id,'mobile'),{delivery:'sent'});
@@ -257,12 +257,13 @@ test('a failed native wake keeps the message unsent and manually retryable',asyn
   assert.deepEqual(calls.at(-1)[1],{sessionId:native.sessionId});
 });
 
-test('a cold projection wakes the native session before sending',async()=>{
+for(const inactiveError of [Error('Session runtime is not ready'),Object.assign(Error('Session is not active: '+native.sessionId),{code:-32004})]){
+test(`a cold projection wakes the native session before sending: ${inactiveError.message}`,async()=>{
   let ready=false;
   const commands=[];
   const service=new ZcodeDesktopSteer(async(_cwd,operation)=>operation(async(method,params)=>{
     if(method==='session/read'){
-      if(!ready)throw Error('Session runtime is not ready');
+      if(!ready)throw inactiveError;
       return snapshot('idle');
     }
     if(method==='session/lifecycle/ensureReady'){
@@ -280,6 +281,7 @@ test('a cold projection wakes the native session before sending',async()=>{
   assert.deepEqual(await service.deliver('zcode_alias','x',[],[],'cold-message'),{delivery:'startNow'});
   assert.deepEqual(commands,['cold-message']);
 });
+}
 
 test('a send to a waking runtime retries until ready instead of being retained',async()=>{
   // A woken runtime gates commands on startup readiness for up to 30s. The
@@ -502,12 +504,12 @@ test('managed guide echoes its request id without a queued label for a real guid
   const events=[],calls=[];
   const context={store:{readAgentMeta:()=>({})},active:new Map([['zcode-fixture',{turnId:'turn-1',process:{steer:async(...args)=>{calls.push(args);return 'guide';}}}]]),hub:{publish:event=>events.push(event)}};
   assert.deepEqual(await AgentSessions.prototype.steer.call(context,'zcode-fixture','adjust',[],[],'mobile-guide'),{delivery:'guide'});
-  assert.deepEqual(calls,[['adjust',[],'mobile-guide',undefined,undefined]]);
+  assert.deepEqual(calls,[['adjust',[],'mobile-guide',undefined,undefined,undefined]]);
   assert.equal(events[0].requestId,'mobile-guide');assert.equal(events[0].steer,true);assert.equal(events[0].status,undefined);
   // The queued entry's model rides along so the guide applies it before injecting.
   const withModel={store:{readAgentMeta:()=>({})},active:new Map([['zcode-fixture',{turnId:'turn-1',process:{steer:async(...args)=>{calls.push(args);return 'guide';}}}]]),hub:{publish:()=>{}}};
   await AgentSessions.prototype.steer.call(withModel,'zcode-fixture','adjust',[],[],'mobile-guide','full','zcode::new-provider-2/ecnu-max','max');
-  assert.deepEqual(calls.at(-1),['adjust',[],'mobile-guide','zcode::new-provider-2/ecnu-max','max']);
+  assert.deepEqual(calls.at(-1),['adjust',[],'mobile-guide','zcode::new-provider-2/ecnu-max','max',undefined]);
 });
 
 test('desktop stop pauses a goal and waits for the native state instead of only its acknowledgement',async()=>{
@@ -541,7 +543,7 @@ test('a desktop-owned turn reaches native stop even without a gateway run entry'
   try{
     await AgentSessions.prototype.handle.call({active:new Map(),hub:{publish:event=>events.push(event)}},{type:'turn.interrupt',threadId:'zcode-test',expectedTurnId:'turn_1'});
     assert.deepEqual(calls,[['zcode-test','turn_1']]);
-    assert.deepEqual(events,[{type:'thread.history.changed',threadId:'zcode-test'}]);
+    assert.deepEqual(events,[{type:'turn.completed',threadId:'zcode-test',status:'interrupted'},{type:'thread.history.changed',threadId:'zcode-test'}]);
   }finally{zcodeDesktopSteer.stop=old;}
 });
 

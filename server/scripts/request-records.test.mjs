@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {RequestJournal} from '../../components/local-console/src/request-journal.mjs';
+import {writeRetentionDays} from '../../components/local-console/src/request-retention.mjs';
 import {RequestRecords,protocolFor,requestRecord} from '../../components/local-console/src/request-records.mjs';
 import http from 'node:http';
 import {WebSocket} from 'ws';
@@ -15,8 +16,9 @@ import {Analytics} from '../../components/local-console/src/analytics.mjs';
 
 function fixture(t){
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'request-records-'));fs.mkdirSync(path.join(directory,'analytics'));
-  const journal=new RequestJournal(directory,path.join(directory,'legacy.jsonl'));
-  const now=new Date(2026,9,20,12).getTime(),records=new RequestRecords({directory,usage:{journal:()=>journal},now:()=>now,refresh:async()=>{}});
+  const now=new Date(2026,9,20,12).getTime();
+  const journal=new RequestJournal(directory,path.join(directory,'legacy.jsonl'),now);
+  const records=new RequestRecords({directory,usage:{journal:()=>journal},now:()=>now,refresh:async()=>{}});
   t.after(()=>{journal.close();fs.rmSync(directory,{recursive:true,force:true});});return {directory,journal,now,records};
 }
 
@@ -42,6 +44,10 @@ test('conversation pages scope native and relay records before pagination and mo
   f.journal.record({id:'relay-a',timestampMs:f.now-2000,model:'relay-model',status:200,sessionId:'pi-thread-a'});
   f.journal.record({id:'relay-b',timestampMs:f.now-2,model:'relay-other',status:200,sessionId:'pi-thread-b'});
   const scope={range:'all',threadId:'pi-thread-a',sessionSource:'pi',nativeSessionId:'native-a',limit:1};
+  const retained=f.records.read(scope);
+  assert.equal(retained.rangeSummary.requestCount,2);
+  assert.deepEqual(retained.modelOptions.map(row=>row.value),['relay-model','request-model']);
+  writeRetentionDays(f.directory,400);
   const first=f.records.read(scope);
   assert.deepEqual(first.rows.map(row=>row.id),['pi:recent']);
   assert.deepEqual(first.modelOptions.map(row=>row.value),['old-model','relay-model','request-model']);
@@ -85,7 +91,7 @@ test('a relay observation can mark only one native request in the range total',t
 test('conversation pages read resumed Codex segments and AGY files by exact session',t=>{
  const f=fixture(t),root=path.join(f.directory,'codex-home');fs.mkdirSync(root);
  f.records.home=root;
- const main='018f0000-0001-7001-8000-000000000001',resumed='018f0000-0002-7002-8000-000000000002';
+ const main='01a07e7c-8f28-7a53-9825-0152b461a685',resumed='01a195f5-9a4d-70b3-842c-7745d1e6e69d';
  const state=new DatabaseSync(path.join(root,'state_5.sqlite'));
  state.exec('CREATE TABLE threads(id TEXT,rollout_path TEXT)');
  state.prepare('INSERT INTO threads VALUES(?,?)').run(main,`rollout-2026-10-20T12-00-00-${main}_${resumed}.jsonl`);state.close();
@@ -348,7 +354,7 @@ test('Gemini pricing unifies token-pricing and AGY rates, handles prefixes/effor
   let nowMs=Date.parse('2026-11-30T23:59:59Z');
   const agy=new AgyUsage(path.join(dir,'agy'),{roots:[],now:()=>nowMs});
   const analytics=new Analytics(dir,path.join(dir,'analytics'),{now:()=>nowMs});
-  const journal=new RequestJournal(dir,path.join(dir,'legacy.jsonl'));
+  const journal=new RequestJournal(dir,path.join(dir,'legacy.jsonl'),nowMs);
   const records=new RequestRecords({directory:dir,usage:{journal:()=>journal},now:()=>nowMs,refresh:async()=>{}});
   t.after(()=>{agy.close();analytics.close();journal.close();fs.rmSync(dir,{recursive:true,force:true});});
 

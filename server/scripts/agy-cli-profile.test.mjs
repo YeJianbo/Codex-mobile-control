@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {spawnSync} from 'node:child_process';
 
 test('AGY CLI isolation config: missing stays shared, valid enables SSH markers, invalid must fail loudly',async()=>{
  const home=await fs.mkdtemp(path.join(os.tmpdir(),'agy-cli-profile-'));
@@ -67,4 +68,21 @@ test('AGY CLI isolation config: missing stays shared, valid enables SSH markers,
   if(previousProfile===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=previousProfile;
   await fs.rm(home,{recursive:true,force:true});
  }
+});
+
+test('AGY can launch PowerShell by name with a minimal Windows host PATH',{skip:process.platform!=='win32'},async()=>{
+ const {agentChildEnvironment}=await import('../src/services/agentChildEnv.ts');
+ const pathKey=Object.keys(process.env).find(key=>key.toLowerCase()==='path')??'Path';
+ const minimal=path.join(process.env.SystemRoot,'System32');
+ const extra={[pathKey]:minimal};
+ const invoke=env=>spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"Write-Output 'agy-shell-ok'"],
+  {env,cwd:os.tmpdir(),windowsHide:true,encoding:'utf8',timeout:5000});
+ const baseline=invoke(agentChildEnvironment('claude',extra));
+ assert.equal(baseline.error?.code,'ENOENT');
+ const environment=agentChildEnvironment('antigravity',extra);
+ assert.equal(environment[pathKey].split(path.delimiter)[0],minimal);
+ const result=invoke(environment);
+ assert.equal(result.status,0,result.error?.message||result.stderr);
+ assert.equal(result.stdout.trim(),'agy-shell-ok');
+ assert.equal(agentChildEnvironment('antigravity',{[pathKey]:environment[pathKey]})[pathKey],environment[pathKey]);
 });

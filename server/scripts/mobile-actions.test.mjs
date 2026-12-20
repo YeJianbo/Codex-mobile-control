@@ -183,19 +183,19 @@ test('imageView forwards the path on both lifecycle events',()=>{
  for(const event of events)assert.match(event.detail,/!\[查看图片\]\(<F:\/project\/image.png>\)/);
  assert.match(historyToolPresentation('imageView',JSON.stringify({path:'F:/project/image.png'})).detail,/image.png/);
 });
-test('queue order survives reload and failed persistence leaves memory unchanged',()=>{
- const saved=new Map(),store={readFollowups:()=>[...saved.values()].map(e=>({...e})),writeFollowup:(id,e)=>saved.set(id,{...e}),writeFollowupOrder:entries=>entries.forEach(e=>saved.set(e.id,{...e}))};
+test('queue order survives reload and failed persistence leaves memory unchanged',async()=>{
+ const saved=new Map(),store={readActiveFollowups:()=>[...saved.values()].map(e=>({...e})),readFollowup:id=>saved.get(id),writeFollowup:(id,e,onlyIfAbsent)=>{if(onlyIfAbsent&&saved.has(id))return{...saved.get(id)};saved.set(id,{...e});},writeFollowupOrder:entries=>{entries.forEach(e=>saved.set(e.id,{...e}));},removeFollowup:id=>saved.delete(id)};
  const sessions={canSteer:()=>false};
- let q=new FollowupQueue(store,sessions,async()=> 'running',async()=>{});
+ let q=await FollowupQueue.open(store,sessions,async()=> 'running',async()=>{});
  try{
-  for(const id of ['a','b','c'])q.add({id,threadId:'t',text:id,images:[],files:[]});
-  q.move('c','t','up');assert.deepEqual(q.list('t').map(e=>e.id),['a','c','b']);
-  q.close();q=new FollowupQueue(store,sessions,async()=> 'running',async()=>{});
+  for(const id of ['a','b','c'])await q.add({id,threadId:'t',text:id,images:[],files:[]});
+  await q.move('c','t','up');assert.deepEqual(q.list('t').map(e=>e.id),['a','c','b']);
+  q.close();q=await FollowupQueue.open(store,sessions,async()=> 'running',async()=>{});
   assert.deepEqual(q.list('t').map(e=>e.id),['a','c','b']);
   store.writeFollowupOrder=()=>{throw Error('disk error')};
-  assert.throws(()=>q.move('c','t','up'),/disk error/);
+  await assert.rejects(q.move('c','t','up'),/disk error/);
   assert.deepEqual(q.list('t').map(e=>e.id),['a','c','b']);
-  assert.throws(()=>q.move('c','other','up'),/消息已发送或取消/);
+  await assert.rejects(q.move('c','other','up'),/消息已发送或取消/);
  }finally{q.close();}
 });
 

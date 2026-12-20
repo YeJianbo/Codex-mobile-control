@@ -1,5 +1,29 @@
 package com.localcodex.control
 
+internal fun nativeIsReasoningGroup(events:List<ChatEvent>):Boolean {
+    if(events.isEmpty())return false
+    // 服务器紧凑占位复用组首事件：首条是思考不等于纯思考组。activityCount>0
+    // 表示组内确有操作（工具/文件/计划），必须走工具组行（含展开态 kind），
+    // 否则回填前按纯思考渲染、回填后变工具行，行高与展开态双双闪变。
+    if(events.any{it.activityCount>0})return false
+    return events.all{it.type=="reasoning.summary"}
+}
+
+internal fun nativeActivityDisclosure(vm:NativeViewModel,block:NativeBlock):androidx.compose.runtime.MutableState<Boolean>{
+    val reasoningOnly=nativeIsReasoningGroup(block.activities)
+    return vm.timelineDisclosure(block.event.threadId,if(reasoningOnly)"reasoning" else "tools",block.key)
+}
+
+internal fun nativeSingleProcessChild(block:NativeBlock):NativeBlock?{
+    if(block.checklist.isNotEmpty()||block.retryPrompt!=null||block.retryFailure)return null
+    val child=block.children.singleOrNull()?.takeIf{it.activities.isNotEmpty()&&it.children.isEmpty()}?:return null
+    // A start event without output has no expanded body to carry across completion.
+    val only=child.activities.singleOrNull()
+    val emptyStart=only?.type=="tool.started"&&!only.detailsDeferred&&only.activityGroupId.isBlank()&&
+        only.detail.isBlank()&&only.text.isBlank()&&only.command.isBlank()&&only.files.isEmpty()&&only.fileChanges.isEmpty()
+    return child.copy(key=if(emptyStart)block.key else child.key,endedAt=child.endedAt.ifBlank{block.endedAt})
+}
+
 internal fun hydrateNativeActivities(
     events:List<ChatEvent>,
     groups:Map<Pair<String,String>,List<ChatEvent>>,
@@ -38,7 +62,11 @@ internal fun hydrateNativeActivities(
     fun output(index:Int):ArrayList<ChatEvent> = hydrated?:ArrayList<ChatEvent>(events.size).also{
         it.addAll(events.subList(0,index));hydrated=it
     }
-    fun detail(event:ChatEvent)=details[event.threadId to event.eventId]?.takeIf{it.threadId==event.threadId}?:event
+    fun detail(event:ChatEvent):ChatEvent{
+        val restored=details[event.threadId to event.eventId]?.takeIf{it.threadId==event.threadId}?:return event
+        return if(event.type=="reasoning.summary"&&event.activitySummary.isNotBlank())
+            restored.copy(activitySummary=event.activitySummary) else restored
+    }
     val seenExpanded=mutableSetOf<Pair<String,String>>()
     var curBucket=0
     events.forEachIndexed{index,event->
@@ -46,8 +74,13 @@ internal fun hydrateNativeActivities(
         val group=if(event.activityGroupId.isNotBlank())groups[event.threadId to event.activityGroupId]?.takeIf{it.firstOrNull()?.threadId==event.threadId} else null
         if(group!=null){
             val target=output(index)
-            group.forEach{item->
-                if(item.eventId.isBlank()||seenExpanded.add(item.threadId to item.eventId))target.add(detail(item))
+            val titledItem=if(event.activitySummary.isNotBlank())group.indexOfFirst{it.type=="reasoning.summary"} else -1
+            group.forEachIndexed{itemIndex,item->
+                if(item.eventId.isBlank()||seenExpanded.add(item.threadId to item.eventId)){
+                    val restored=detail(item)
+                    target.add(if(itemIndex==titledItem&&restored.type=="reasoning.summary")
+                        restored.copy(activitySummary=event.activitySummary) else restored)
+                }
             }
         }else{
             val call=event.itemId.ifBlank{event.commandId}
@@ -67,6 +100,61 @@ internal fun hydrateNativeActivities(
         }
     }
     return hydrated?:events
+}
+
+/**
+ * 新一轮 /events 会给同一活动组换上新 groupId（first|newTail，首事件不变），
+ * 已缓存的旧组按完整 groupId 命不中、占位又被 nativeActivityItems 跳过，
+ * 已展开的长详情行随之整段消失。渲染层在精确组到达前改用同 thread、同
+ * 首事件（同轮兼容）的已缓存真实成员顶住行位；新组一到，state 里的占位
+ * 被精确水合一次性替换，行 key 不变，阅读锚点不漂。
+ * 只按缓存原样返回，绝不把旧成员写进新 groupId 的缓存键——否则
+ * loadActivity 会误判已加载、不再请求新组。同一首事件不会在同
+ * thread 的两个不同组里复现，turnId 已知时再要求同轮，防串组。
+ */
+internal fun nativeFallbackActivityGroup(
+    groups:Map<Pair<String,String>,List<ChatEvent>>,
+    placeholder:ChatEvent,
+):List<ChatEvent>?{
+    if(placeholder.activityGroupId.isBlank())return null
+    // 精确组已在缓存：水合路径负责替换，这里不越权。
+    if(groups.containsKey(placeholder.threadId to placeholder.activityGroupId))return null
+    val firstId=placeholder.activityGroupId.substringBefore('|').ifBlank{placeholder.eventId}
+    if(firstId.isBlank())return null
+    var best:List<ChatEvent>?=null
+    for((key,members) in groups){
+        if(key.first!=placeholder.threadId||key.second==placeholder.activityGroupId||members.isEmpty())continue
+        if(members.firstOrNull()?.threadId!=placeholder.threadId)continue
+        val sameFirst=key.second.substringBefore('|')==firstId||members.firstOrNull()?.eventId==firstId
+        if(!sameFirst)continue
+        if(placeholder.turnId.isNotBlank()){
+            val turns=members.mapNotNull{it.turnId.takeIf(String::isNotBlank)}.toSet()
+            if(turns.isNotEmpty()&&placeholder.turnId !in turns)continue
+        }
+        // 同首事件的后续版本成员只会更全；等量时取后写入者（最新回包）。
+        if(best==null||members.size>=best.size)best=members
+    }
+    return best
+}
+
+/**
+ * 展开行清单：回退结果只装进本次调用的临时映射，再走 hydrateNativeActivities
+ * 的既有替换/去重/排序（live 事件若与组内成员重叠会被去掉，与精确回填同序），
+ * 临时映射不写真实缓存；全无命中时与旧逻辑一致（占位跳过）。
+ */
+internal fun nativeActivityItemsWithFallback(
+    activities:List<ChatEvent>,
+    running:Boolean=false,
+    fallback:(ChatEvent)->List<ChatEvent>?,
+):List<NativeActivityItem>{
+    if(activities.none{it.activityGroupId.isNotBlank()})return nativeActivityItems(activities,running)
+    val temporaryGroups=mutableMapOf<Pair<String,String>,List<ChatEvent>>()
+    activities.filter{it.activityGroupId.isNotBlank()}.forEach{placeholder->
+        fallback(placeholder)?.let{members->
+            temporaryGroups[placeholder.threadId to placeholder.activityGroupId]=members
+        }
+    }
+    return nativeActivityItems(hydrateNativeActivities(activities,temporaryGroups,emptyMap()),running)
 }
 
 internal data class NativeActivityItem(

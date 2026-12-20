@@ -297,7 +297,8 @@ private fun requestModelLabel(row:JSONObject):String{
             Text(label,Modifier.weight(1f).padding(start=8.dp),fontSize=13.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
             ModernIcon(R.drawable.ic_lucide_chevron_down,"选择模型",Modifier.padding(start=8.dp).size(14.dp),muted)
         }
-        NativeDropdownMenu(expanded,onDismissRequest={expanded=false},modifier=Modifier.heightIn(max=420.dp)){
+        // 搜索框需要真实输入：浮动菜单是非聚焦弹窗，键盘不会为里面的文本框弹出。
+        DropdownMenu(expanded,onDismissRequest={expanded=false},modifier=Modifier.heightIn(max=420.dp).widthIn(max=320.dp)){
             OutlinedTextField(query,{query=it.take(120)},Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=6.dp),label={Text("搜索模型")},placeholder={Text("模型 ID 或名称")},singleLine=true)
             val matches=if(query.isBlank())options else options.map{it to fuzzyModelScore(query,it.first,it.second,"")}.filter{it.second>=0}
                 .sortedWith(compareBy({-it.second},{it.first.second})).map{it.first}

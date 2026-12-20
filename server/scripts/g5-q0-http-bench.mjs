@@ -282,7 +282,6 @@ registerModelDirectory(
     backends: async () => [{ agent: "pi", installed: true, available: true, reason: "" }],
     pickerCatalog: async () => ({ models: piModels, backends: [{ agent: "pi", installed: true, available: true, reason: "" }], pending: [] }),
   },
-  undefined,
   {
     budgetMs: 60,
     piStamp: () => "bench-stamp",

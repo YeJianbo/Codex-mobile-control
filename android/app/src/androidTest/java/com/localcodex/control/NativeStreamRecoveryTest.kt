@@ -67,6 +67,28 @@ class NativeStreamRecoveryTest {
     }
     @After fun cleanup(){ui.runOnUiThread{vm.disconnect()};server.shutdown()}
     private fun open(){ui.runOnUiThread{vm.openThread(vm.state.threads.first())};ui.waitUntil(15000){!vm.state.loadingHistory};ui.waitForIdle()}
+    @Test fun refreshedBacklogLandsAtLatestWithoutScrollingThroughEveryBlock(){
+        fun rows(count:Int)=body((0 until count).map{i->
+            event(i,"第 $i 段进度。".repeat(16),item="step-$i").put("type","user.message")
+        })
+        history=rows(12)
+        open()
+        ui.waitUntil(10000){vm.state.events.size==12}
+        ui.waitForIdle()
+        val range=ui.onNodeWithTag("messages").fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        val before=range.value()
+        ui.mainClock.autoAdvance=false
+        try{
+            history=rows(44)
+            refresh()
+            ui.waitUntil(10000){vm.state.events.size==44}
+            ui.mainClock.advanceTimeBy(240)
+            ui.waitForIdle()
+            val current=range.value()
+            val end=range.maxValue()
+            Assert.assertTrue("补回 32 条后应直接显示最新消息: $before -> $current / $end",current>before&&end-current<4f)
+        }finally{ui.mainClock.autoAdvance=true}
+    }
     @Test fun delayedSuffixPollKeepsEveryFragmentAndTheReadingViewport(){
         val pieces=(0 until 350).map{event(it)}
         history=body(pieces);open()

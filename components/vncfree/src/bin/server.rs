@@ -136,9 +136,11 @@ mod dxgi {
 
         /// Fill `dst` with the current screen and append what changed to `parts`.
         ///
-        /// Returns false when nothing changed within the timeout, which leaves both
-        /// arguments untouched and is not an error.
-        pub fn frame(&mut self, dst: &mut [u32], parts: &mut Vec<super::Part>) -> Res<bool> {
+        /// Returns `(changed, redrawn)`: `redrawn` says the desktop image itself was
+        /// updated, so the caller has to copy it; a pointer-only frame changed the
+        /// picture but not `dst`. `changed` is false when nothing changed within the
+        /// timeout, which leaves both arguments untouched and is not an error.
+        pub fn frame(&mut self, dst: &mut [u32], parts: &mut Vec<super::Part>) -> Res<(bool, bool)> {
             unsafe {
                 if self.holding {
                     // Every acquired frame must be released before the next is asked
@@ -152,7 +154,7 @@ mod dxgi {
                 match self.dupl.AcquireNextFrame(15, &mut info, &mut resource) {
                     Ok(()) => {}
                     // Nobody drew anything. Perfectly normal on an idle desktop.
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok((false, false)),
                     Err(e) => return Err(e.into()),
                 }
                 self.holding = true;
@@ -163,27 +165,56 @@ mod dxgi {
                 // is exactly what it did. LastPresentTime is what tells them apart.
                 let redrawn = info.LastPresentTime != 0;
                 let pointer_moved = info.LastMouseUpdateTime != 0;
-                if redrawn {
-                    let frame: ID3D11Texture2D = resource.ok_or("no frame resource")?.cast()?;
-                    self.context.CopyResource(&self.staging, &frame);
-
-                    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-                    self.context
-                        .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-                    // The GPU picks its own row stride, usually wider than the image;
-                    // copying width*height in one go would shear the picture.
-                    let stride = map.RowPitch as usize / 4;
-                    let src = std::slice::from_raw_parts(map.pData as *const u32, stride * self.h);
-                    for y in 0..self.h {
-                        dst[y * self.w..(y + 1) * self.w]
-                            .copy_from_slice(&src[y * stride..y * stride + self.w]);
-                    }
-                    self.context.Unmap(&self.staging, 0);
-                    self.collect(&info, parts)?;
-                }
+                // Copy the pixels out and release the frame *now*, before the caller
+                // diffs, encodes and writes. Holding an acquired duplication frame
+                // across that work stalls the next desktop presents into this
+                // duplication for the whole encode+write span - measured at tens of
+                // ms of encode per full frame and unbounded when the viewer's link
+                // backpressures the write - so the sender's own cycle time became
+                // the frame-rate ceiling and the picture froze behind a slow link
+                // even though the screen kept changing. The pixels are already in
+                // `dst` (and the metadata in `parts`) by the time we let go.
+                let copied = if redrawn {
+                    self.copy_acquired(dst, parts, &info, resource)
+                } else {
+                    Ok(())
+                };
+                let _ = self.dupl.ReleaseFrame();
+                self.holding = false;
+                copied?;
                 // A moved pointer still changes the picture, because the cursor is
                 // composited into the framebuffer.
-                Ok(redrawn || pointer_moved)
+                Ok((redrawn || pointer_moved, redrawn))
+            }
+        }
+
+        /// Copy one acquired frame into `dst` and collect its metadata. Split out
+        /// of `frame` so the caller can release the duplication frame on every
+        /// path - success or failure - before doing any diff/encode/write work.
+        fn copy_acquired(
+            &mut self,
+            dst: &mut [u32],
+            parts: &mut Vec<super::Part>,
+            info: &DXGI_OUTDUPL_FRAME_INFO,
+            resource: Option<IDXGIResource>,
+        ) -> Res<()> {
+            unsafe {
+                let frame: ID3D11Texture2D = resource.ok_or("no frame resource")?.cast()?;
+                self.context.CopyResource(&self.staging, &frame);
+
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                // The GPU picks its own row stride, usually wider than the image;
+                // copying width*height in one go would shear the picture.
+                let stride = map.RowPitch as usize / 4;
+                let src = std::slice::from_raw_parts(map.pData as *const u32, stride * self.h);
+                for y in 0..self.h {
+                    dst[y * self.w..(y + 1) * self.w]
+                        .copy_from_slice(&src[y * stride..y * stride + self.w]);
+                }
+                self.context.Unmap(&self.staging, 0);
+                self.collect(info, parts)
             }
         }
 
@@ -269,13 +300,53 @@ mod dxgi {
 
 mod win {
     //! The only unsafe in the project: screen capture and input injection.
+    use std::collections::HashSet;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::HiDpi::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use std::ffi::c_char;
+    use std::os::windows::io::AsRawSocket;
+
+    // setsockopt is declared directly rather than via windows-sys's WinSock
+    // feature: one call does not justify enabling a whole feature module (and
+    // re-resolving the lockfile) in this crate's dependency graph.
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(socket: usize, level: i32, optname: i32, optval: *const c_char, optlen: i32) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+
+    /// Cap the accepted socket's send buffer at 256KB. Loopback autotuning
+    /// otherwise lets several megabytes of already-encoded frames sit in the
+    /// kernel between this process and the gateway: under a slow viewer the
+    /// sender blocks in `write_all` only after that backlog is queued, so the
+    /// picture on the phone lags seconds behind the desktop and then jumps.
+    /// Capping it moves backpressure to the sender immediately, where the next
+    /// capture coalesces into the latest frame instead of queueing stale ones.
+    /// Best-effort tuning: a refusal leaves autotuning in charge and the
+    /// session works exactly as before.
+    pub fn cap_send_buffer(stream: &std::net::TcpStream) {
+        unsafe {
+            let val: i32 = 256 * 1024;
+            let _ = setsockopt(
+                stream.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                &val as *const i32 as *const c_char,
+                std::mem::size_of::<i32>() as i32,
+            );
+        }
+    }
 
     /// Without this the desktop is reported and captured at its scaled size on a
     /// high-DPI display, so the image is blurry and the pointer lands in the wrong
@@ -495,21 +566,50 @@ mod win {
     impl DisplayLease {
         pub fn acquire() -> Self {
             use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
-            unsafe {
-                let previous = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            let previous = unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
+            };
+            // Never block the first captured frame behind the power-on message:
+            // target the desktop window on a detached thread instead of broadcasting
+            // synchronously to every hung top-level window.
+            std::thread::spawn(|| unsafe {
                 let mut result = 0;
-                // A monitor explicitly powered off can ignore the execution-state
-                // idle reset. Request power-on too, with a bounded broadcast wait.
-                SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, -1,
-                    SMTO_ABORTIFHUNG, 1000, &mut result);
-                Self(if previous == 0 { ES_CONTINUOUS } else { previous })
-            }
+                let desktop = GetDesktopWindow();
+                if !desktop.is_null() {
+                    SendMessageTimeoutW(desktop, WM_SYSCOMMAND, SC_MONITORPOWER as usize, -1, SMTO_ABORTIFHUNG, 1000, &mut result);
+                }
+            });
+            Self(if previous == 0 { ES_CONTINUOUS } else { previous })
         }
     }
 
     impl Drop for DisplayLease {
         fn drop(&mut self) {
             unsafe { windows_sys::Win32::System::Power::SetThreadExecutionState(self.0); }
+        }
+    }
+
+    // Reading the input desktop's name does not switch desktops or request
+    // access to the secure screen. Never forward input while they differ.
+    pub fn on_input_desktop() -> bool {
+        use windows_sys::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId};
+        fn name(desk: HDESK) -> Option<[u16; 256]> {
+            let mut buf = [0u16; 256];
+            let ok = unsafe {
+                GetUserObjectInformationW(desk, UOI_NAME, buf.as_mut_ptr().cast(),
+                    size_of::<[u16; 256]>() as u32, null_mut())
+            };
+            (ok != 0).then_some(buf)
+        }
+        unsafe {
+            let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if input.is_null() {
+                return false;
+            }
+            let current = name(GetThreadDesktop(GetCurrentThreadId()));
+            let active = name(input);
+            CloseDesktop(input);
+            current.is_some() && current == active
         }
     }
 
@@ -531,6 +631,7 @@ mod win {
         bitmap: HBITMAP,
         bits: *mut u32,
         dxgi: Option<super::dxgi::Duplicator>,
+        retry_dxgi: Option<std::time::Instant>,
         /// Whether the DIB has ever held a real frame. Desktop Duplication reports
         /// "nothing changed" on an idle desktop, which is only a safe answer once
         /// there is something to have not changed from.
@@ -539,6 +640,10 @@ mod win {
         /// which does not include the cursor, so nothing else would ever report that
         /// the pointer moved and it would smear across the client's screen.
         cursor: Option<(usize, usize, usize, usize)>,
+        /// The HCURSOR the hotspot below belongs to, and that hotspot. Reading it
+        /// again for the same handle every frame costs GDI bitmap work for nothing.
+        cursor_handle: Option<isize>,
+        hotspot: (i32, i32),
     }
 
     impl Capture {
@@ -611,9 +716,40 @@ mod win {
                     bitmap,
                     bits: bits as *mut u32,
                     dxgi,
+                    retry_dxgi: None,
                     primed: false,
                     cursor: None,
+                    cursor_handle: None,
+                    hotspot: (0, 0),
                 })
+            }
+        }
+
+        pub fn paused_frame(&mut self, dst: &mut [u32], secure: bool) {
+            unsafe {
+                std::slice::from_raw_parts_mut(self.bits, dst.len()).fill(0x00151b26u32);
+                let mut font: LOGFONTW = zeroed();
+                font.lfHeight = -((self.w / 38).clamp(16, 96) as i32);
+                for (out, c) in font.lfFaceName.iter_mut().zip("Microsoft YaHei UI".encode_utf16()) {
+                    *out = c;
+                }
+                let face = CreateFontIndirectW(&font);
+                let old = SelectObject(self.mem, face);
+                SetBkMode(self.mem, TRANSPARENT as i32);
+                SetTextColor(self.mem, 0x00fff5ee);
+                let notice = if secure {
+                    "请在电脑上确认 Windows 授权或解锁，完成后自动恢复"
+                } else {
+                    "正在恢复电脑画面…"
+                };
+                let text: Vec<u16> = notice.encode_utf16().collect();
+                let mut bounds = RECT { left: 0, top: 0, right: self.w as i32, bottom: self.h as i32 };
+                DrawTextW(self.mem, text.as_ptr(), text.len() as i32, &mut bounds,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                GdiFlush();
+                SelectObject(self.mem, old);
+                DeleteObject(face);
+                dst.copy_from_slice(std::slice::from_raw_parts(self.bits, dst.len()));
             }
         }
 
@@ -627,53 +763,69 @@ mod win {
         /// it, and a remote desktop with no visible pointer is close to unusable.
         /// Unless `paint_cursor` is false, which means the client is drawing it locally
         /// and baking it into the picture would show two of them.
-        pub fn grab(&mut self, dst: &mut [u32], paint_cursor: bool) -> super::Frame {
+        pub fn grab(&mut self, dst: &mut [u32], paint_cursor: bool, refresh: bool) -> super::Frame {
+            if self.retry_dxgi.is_some_and(|at| std::time::Instant::now() >= at) {
+                self.dxgi = super::dxgi::Duplicator::new(self.ox, self.oy, self.w, self.h).ok();
+                self.retry_dxgi = self.dxgi.is_none().then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
+                self.primed = false;
+            }
             unsafe {
                 let rows = std::slice::from_raw_parts_mut(self.bits, self.w * self.h);
                 // The source offset is the shared region's origin on the desktop,
                 // which is not 0,0 when a monitor sits left of or above the primary.
                 let blit = |c: &Capture| {
-                    BitBlt(
+                    let copied = BitBlt(
                         c.mem, 0, 0, c.w as i32, c.h as i32, c.screen, c.ox, c.oy, SRCCOPY,
                     );
-                    GdiFlush();
+                    copied != 0 && GdiFlush() != 0
                 };
 
                 let mut parts = Vec::new();
                 let mut changed = false;
                 let mut precise = self.dxgi.is_some();
+                // Whether dst has to be refilled from the DIB, or only the cursor's
+                // rectangles have to be.
+                let mut full_copy = false;
 
                 // Duplication only ever reports *changes*, so the first frame has to
                 // come from somewhere. Take it from BitBlt and let duplication update
                 // it from then on - and that first frame is a whole screen, not a set
                 // of rectangles.
-                if !self.primed {
-                    blit(self);
+                if !self.primed || refresh {
+                    if !blit(self) { return super::Frame::Unavailable; }
                     self.primed = true;
                     changed = true;
                     precise = false;
+                    full_copy = true;
                 }
 
                 match self.dxgi.as_mut() {
                     Some(d) => match d.frame(rows, &mut parts) {
-                        Ok(moved) => changed |= moved,
+                        Ok((moved, redrawn)) => {
+                            changed |= moved;
+                            full_copy |= redrawn;
+                        }
                         Err(e) => {
                             // A duplication can be lost at any time - a resolution
                             // change, a full-screen game taking the output, the
                             // session locking. Fall back rather than dying.
                             eprintln!("desktop duplication stopped, using BitBlt: {e}");
                             self.dxgi = None;
-                            blit(self);
+                            self.retry_dxgi = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                            if !blit(self) { return super::Frame::Unavailable; }
                             changed = true;
                             precise = false;
+                            full_copy = true;
                         }
                     },
                     // BitBlt cannot tell us whether anything moved, so assume it did.
-                    None => {
-                        blit(self);
+                    None if !full_copy => {
+                        if !blit(self) { return super::Frame::Unavailable; }
                         changed = true;
                         precise = false;
+                        full_copy = true;
                     }
+                    None => {}
                 }
 
                 if !changed {
@@ -685,13 +837,31 @@ mod win {
                 let mut now = None;
                 let mut under_cursor = Vec::new();
                 if paint_cursor && GetCursorInfo(&mut ci) != 0 && ci.flags == CURSOR_SHOWING {
-                    let mut ii: ICONINFO = zeroed();
-                    if GetIconInfo(ci.hCursor, &mut ii) != 0 {
+                    // Only the hotspot is needed from ICONINFO, and it changes only
+                    // when the cursor does: re-reading the bitmap every frame was
+                    // pure waste on a pointer that moves constantly.
+                    if self.cursor_handle != Some(ci.hCursor as isize) {
+                        let mut ii: ICONINFO = zeroed();
+                        if GetIconInfo(ci.hCursor, &mut ii) == 0 {
+                            self.cursor_handle = None;
+                        } else {
+                            self.hotspot = (ii.xHotspot as i32, ii.yHotspot as i32);
+                            self.cursor_handle = Some(ci.hCursor as isize);
+                            if !ii.hbmColor.is_null() {
+                                DeleteObject(ii.hbmColor as HGDIOBJ);
+                            }
+                            if !ii.hbmMask.is_null() {
+                                DeleteObject(ii.hbmMask as HGDIOBJ);
+                            }
+                        }
+                    }
+                    if self.cursor_handle.is_some() {
+                        let (hx, hy) = self.hotspot;
                         // The cursor position is on the desktop; the DIB starts at the
                         // shared region's origin.
                         let (x, y) = (
-                            ci.ptScreenPos.x - ii.xHotspot as i32 - self.ox,
-                            ci.ptScreenPos.y - ii.yHotspot as i32 - self.oy,
+                            ci.ptScreenPos.x - hx - self.ox,
+                            ci.ptScreenPos.y - hy - self.oy,
                         );
                         now = super::clip(x - 4, y - 4, 136, 136, self.w, self.h);
                         if let Some((cx, cy, cw, ch)) = now {
@@ -701,12 +871,6 @@ mod win {
                         }
                         DrawIconEx(self.mem, x, y, ci.hCursor, 0, 0, 0, null_mut(), DI_NORMAL);
                         GdiFlush();
-                        if !ii.hbmColor.is_null() {
-                            DeleteObject(ii.hbmColor as HGDIOBJ);
-                        }
-                        if !ii.hbmMask.is_null() {
-                            DeleteObject(ii.hbmMask as HGDIOBJ);
-                        }
                         // A generous box rather than the exact icon size. Cursors are
                         // small, so over-reporting costs a rounding error of pixels
                         // and saves asking the bitmap how big it is.
@@ -724,12 +888,27 @@ mod win {
                         });
                     }
                 }
+                let old_cursor = self.cursor;
                 self.cursor = now;
                 // The DIB's top byte is undefined; mask it so pixels compare equal
                 // frame to frame instead of producing phantom changes.
                 let src = std::slice::from_raw_parts(self.bits, self.w * self.h);
-                for (d, s) in dst.iter_mut().zip(src) {
-                    *d = s & 0x00FF_FFFF;
+                if full_copy {
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d = s & 0x00FF_FFFF;
+                    }
+                } else {
+                    // Pointer-only frame: everything outside the cursor rectangles is
+                    // already what dst holds, so refilling the whole screen here was
+                    // megabytes of memcpy for a 136x136 change.
+                    for r in [old_cursor, now].into_iter().flatten() {
+                        for row in r.1..r.1 + r.3 {
+                            let at = row * self.w + r.0;
+                            for i in 0..r.2 {
+                                dst[at + i] = src[at + i] & 0x00FF_FFFF;
+                            }
+                        }
+                    }
                 }
                 // The DIB is reused by Desktop Duplication. Keep it cursor-free so a
                 // pointer-only update starts with the original pixels under the cursor.
@@ -758,14 +937,142 @@ mod win {
         }
     }
 
-    fn send(inputs: &[INPUT]) {
+    static INPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
+    pub fn input_blocked() -> bool { INPUT_BLOCKED.load(Ordering::Acquire) }
+
+    #[derive(Default)]
+    struct PressedState { keys: HashSet<u16>, buttons: u8 }
+    fn pressed() -> &'static Mutex<PressedState> {
+        static PRESSED: OnceLock<Mutex<PressedState>> = OnceLock::new();
+        PRESSED.get_or_init(|| Mutex::new(PressedState::default()))
+    }
+
+    fn token_integrity(process: HANDLE) -> Option<u32> {
         unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                size_of::<INPUT>() as i32,
-            );
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 { return None; }
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut needed);
+            let mut buf = vec![0u8; needed as usize];
+            let ok = if needed > 0 {
+                GetTokenInformation(token, TokenIntegrityLevel, buf.as_mut_ptr().cast(), needed, &mut needed)
+            } else { 0 };
+            CloseHandle(token);
+            if ok == 0 || buf.len() < size_of::<TOKEN_MANDATORY_LABEL>() { return None; }
+            let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+            if label.Label.Sid.is_null() { return None; }
+            let count = *GetSidSubAuthorityCount(label.Label.Sid);
+            if count == 0 { return None; }
+            Some(*GetSidSubAuthority(label.Label.Sid, (count as u32) - 1))
         }
+    }
+
+    fn process_integrity(pid: u32) -> Option<u32> {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() { return None; }
+            let integrity = token_integrity(process);
+            CloseHandle(process);
+            integrity
+        }
+    }
+
+    fn foreground_higher_integrity() -> bool {
+        static CACHE: OnceLock<Mutex<(usize, Option<bool>, Instant)>> = OnceLock::new();
+        let hwnd = unsafe { GetForegroundWindow() } as usize;
+        let cache = CACHE.get_or_init(|| {
+            let now = Instant::now();
+            Mutex::new((0, None, now.checked_sub(Duration::from_secs(10)).unwrap_or(now)))
+        });
+        let mut guard = match cache.lock() { Ok(g) => g, Err(_) => return false };
+        let now = Instant::now();
+        if guard.0 == hwnd && now.duration_since(guard.2) < Duration::from_secs(2) {
+            return guard.1.unwrap_or(false);
+        }
+        let higher = if hwnd == 0 { false } else {
+            unsafe {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd as HWND, &mut pid);
+                if pid == 0 { false } else {
+                    match (token_integrity(GetCurrentProcess()), process_integrity(pid)) {
+                        (Some(mine), Some(theirs)) => theirs > mine,
+                        // A foreground process we are not allowed to inspect is
+                        // treated as higher integrity; failing closed keeps UIPI
+                        // protected windows from silently swallowing input.
+                        (Some(_), None) => true,
+                        _ => false,
+                    }
+                }
+            }
+        };
+        *guard = (hwnd, Some(higher), now);
+        higher
+    }
+
+    fn send_raw(inputs: &[INPUT]) -> bool {
+        unsafe {
+            SetLastError(0);
+            SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32)
+                == inputs.len() as u32
+        }
+    }
+
+    fn send(inputs: &[INPUT]) -> bool {
+        // UIPI can silently swallow SendInput even when it reports success; the
+        // foreground token integrity is the reliable check ahead of injection.
+        if foreground_higher_integrity() {
+            INPUT_BLOCKED.store(true, Ordering::Release);
+            return false;
+        }
+        let ok = send_raw(inputs);
+        if ok {
+            INPUT_BLOCKED.store(false, Ordering::Release);
+        } else {
+            INPUT_BLOCKED.store(true, Ordering::Release);
+            if input_debug_enabled() {
+                let code = unsafe { GetLastError() };
+                eprintln!("[debug] SendInput failed: {code}");
+            }
+        }
+        ok
+    }
+
+    fn input_debug_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| super::debug())
+    }
+
+    fn track_key(vk: u16, down: bool) {
+        if let Ok(mut state) = pressed().lock() {
+            if down { state.keys.insert(vk); } else { state.keys.remove(&vk); }
+        }
+    }
+
+    /// Release every injected key and mouse button after the secure desktop hides
+    /// the normal client view, so nothing remains logically held on resume.
+    pub fn release_all() {
+        let mut inputs = Vec::new();
+        {
+            let Ok(mut state) = pressed().lock() else { return; };
+            for vk in state.keys.drain() {
+                let mut i: INPUT = unsafe { zeroed() };
+                i.r#type = INPUT_KEYBOARD;
+                i.Anonymous.ki.wVk = vk;
+                i.Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
+                inputs.push(i);
+            }
+            let buttons = state.buttons;
+            state.buttons = 0;
+            for (bit, up) in [(0u8, MOUSEEVENTF_LEFTUP), (1, MOUSEEVENTF_MIDDLEUP), (2, MOUSEEVENTF_RIGHTUP)] {
+                if buttons & (1 << bit) != 0 {
+                    let mut i: INPUT = unsafe { zeroed() };
+                    i.r#type = INPUT_MOUSE;
+                    i.Anonymous.mi.dwFlags = up;
+                    inputs.push(i);
+                }
+            }
+        }
+        if !inputs.is_empty() { send_raw(&inputs); }
     }
 
     /// X11 keysym to Windows virtual key. Letters and digits map to real VKs so that
@@ -837,6 +1144,38 @@ mod win {
     /// the A key without shift types a lowercase 'a'. A client typing normally sends
     /// Shift itself, but one synthesising text - pasting, say - sends only the
     /// character, and would otherwise get lowercase.
+    /// The Unicode code units a keysym asks to have typed, or None when this is a
+    /// control/function keysym rather than a character (those go through vk_for).
+    ///
+    /// Two spellings arrive here. A client synthesising text sends the RFB unicode
+    /// keysym 0x0100_0000 + codepoint (see typed_keys in rfb.rs: a Chinese character
+    /// is 0x0100_4e2d) - this used to fall into the `sym < 0xfd00` check, fail it,
+    /// and be silently dropped, so CJK text from a soft keyboard never reached the
+    /// desktop. The other is a bare codepoint below 0xfd00, which is how Latin-1
+    /// punctuation has always arrived. Both are decoded to UTF-16 units: a
+    /// codepoint above the BMP becomes a surrogate pair, and a literal surrogate
+    /// keysym (a client that split a pair into two events) passes through as one
+    /// unit rather than being truncated or dropped. Control codes and values past
+    /// U+10FFFF are not characters and return None.
+    pub fn unicode_units(sym: u32) -> Option<Vec<u16>> {
+        let cp = if sym >= 0x0100_0000 {
+            sym - 0x0100_0000
+        } else if sym < 0xfd00 {
+            sym
+        } else {
+            return None;
+        };
+        if cp < 0x20 || cp == 0x7f {
+            return None;
+        }
+        if (0xd800..=0xdfff).contains(&cp) {
+            return Some(vec![cp as u16]);
+        }
+        let ch = char::from_u32(cp)?;
+        let mut buf = [0u16; 2];
+        Some(ch.encode_utf16(&mut buf).to_vec())
+    }
+
     pub fn inject_key_shifted(sym: u32, down: bool, shift_held: bool) {
         let needs_shift = (0x41..=0x5a).contains(&sym) && !shift_held;
         if needs_shift && down {
@@ -849,23 +1188,34 @@ mod win {
     }
 
     pub fn inject_key(sym: u32, down: bool) {
-        let mut i: INPUT = unsafe { zeroed() };
-        i.r#type = INPUT_KEYBOARD;
-        match vk_for(sym) {
-            Some(vk) => {
-                i.Anonymous.ki.wVk = vk;
-                i.Anonymous.ki.dwFlags = if down { 0 } else { KEYEVENTF_KEYUP };
-            }
-            // Printable but unmapped: type the character itself. Not 0xfd00 and up:
-            // those are function keys, not characters, and typed as Unicode they land in
-            // halfwidth Hangul - an unmapped keypad key used to type Korean.
-            None if sym < 0xfd00 => {
-                i.Anonymous.ki.wScan = sym as u16;
-                i.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE | if down { 0 } else { KEYEVENTF_KEYUP };
-            }
-            None => return,
+        // Real keys first: letters, digits and every control/function keysym keep
+        // their virtual-key behaviour, so shortcuts (Ctrl-C and friends) are
+        // untouched by the Unicode path below.
+        if let Some(vk) = vk_for(sym) {
+            let mut i: INPUT = unsafe { zeroed() };
+            i.r#type = INPUT_KEYBOARD;
+            i.Anonymous.ki.wVk = vk;
+            i.Anonymous.ki.dwFlags = if down { 0 } else { KEYEVENTF_KEYUP };
+            track_key(vk, down);
+            send(&[i]);
+            return;
         }
-        send(&[i]);
+        // Printable but unmapped: type the character itself through
+        // KEYEVENTF_UNICODE. A character above the BMP goes in as both UTF-16 units
+        // in one SendInput batch, so the pair is never split across calls.
+        let Some(units) = unicode_units(sym) else { return };
+        let flags = KEYEVENTF_UNICODE | if down { 0 } else { KEYEVENTF_KEYUP };
+        let inputs: Vec<INPUT> = units
+            .iter()
+            .map(|u| {
+                let mut i: INPUT = unsafe { zeroed() };
+                i.r#type = INPUT_KEYBOARD;
+                i.Anonymous.ki.wScan = *u;
+                i.Anonymous.ki.dwFlags = flags;
+                i
+            })
+            .collect();
+        send(&inputs);
     }
 
     /// Our framebuffer is in physical pixels, so the pointer must be placed in
@@ -874,15 +1224,27 @@ mod win {
     /// coordinate lands at half the intended position. SetPhysicalCursorPos takes
     /// physical pixels directly and still raises the usual mouse-move messages.
     pub fn move_pointer(x: u16, y: u16, ox: i32, oy: i32) {
+        if foreground_higher_integrity() {
+            INPUT_BLOCKED.store(true, Ordering::Release);
+            return;
+        }
         unsafe {
             // The client's coordinates are relative to the shared region, which does
             // not start at the desktop's origin when a monitor sits left of the
             // primary - there, x=0 is a negative desktop coordinate.
-            SetPhysicalCursorPos(ox + x as i32, oy + y as i32);
+            if SetPhysicalCursorPos(ox + x as i32, oy + y as i32) == 0 {
+                if GetLastError() == ERROR_ACCESS_DENIED || foreground_higher_integrity() {
+                    INPUT_BLOCKED.store(true, Ordering::Release);
+                }
+            } else {
+                INPUT_BLOCKED.store(false, Ordering::Release);
+            }
         }
     }
 
-    pub fn buttons(prev: u8, now: u8) {
+    pub fn buttons(_prev: u8, now: u8) {
+        let Ok(mut state) = pressed().lock() else { return; };
+        let prev = state.buttons;
         // Bits 0-2 are left/middle/right; 3-4 are the wheel, which RFB models as a
         // button being clicked rather than as a scroll message.
         for (bit, down, up) in [
@@ -907,6 +1269,7 @@ mod win {
                 send(&[i]);
             }
         }
+        state.buttons = now & 0x07;
     }
 
     #[cfg(test)]
@@ -994,6 +1357,7 @@ impl PixFmt {
 
 /// What a capture managed to say about a frame.
 enum Frame {
+    Unavailable,
     /// Nothing was drawn and the pointer did not move.
     Unchanged,
     /// Exactly these regions moved or were repainted. Desktop Duplication knows this;
@@ -1253,6 +1617,34 @@ fn write_run(out: &mut Vec<u8>, len: usize) {
     out.push(left as u8);
 }
 
+/// Colour -> palette index for `encode_tile`, as a 256-slot open-addressing table
+/// (the palette itself never exceeds 127 entries, so probing always terminates).
+/// The scan used to `contains`/`position` linearly per pixel: on a many-colour
+/// tile that is up to ~127 comparisons per pixel, ~0.5M per 64x64 tile, which
+/// showed up as the dominant cost of a full-screen encode. First-appearance order
+/// is preserved, so the emitted bytes are unchanged.
+fn pal_lookup(tab_col: &[u32; 256], tab_idx: &[u16; 256], p: u32) -> Option<usize> {
+    let mut s = (p.wrapping_mul(0x9E37_79B1) >> 24) as usize & 255;
+    loop {
+        if tab_idx[s] == u16::MAX {
+            return None;
+        }
+        if tab_col[s] == p {
+            return Some(tab_idx[s] as usize);
+        }
+        s = (s + 1) & 255;
+    }
+}
+
+fn pal_insert(tab_col: &mut [u32; 256], tab_idx: &mut [u16; 256], p: u32, idx: usize) {
+    let mut s = (p.wrapping_mul(0x9E37_79B1) >> 24) as usize & 255;
+    while tab_idx[s] != u16::MAX {
+        s = (s + 1) & 255;
+    }
+    tab_col[s] = p;
+    tab_idx[s] = idx as u16;
+}
+
 /// Encode one 64x64 (or smaller, at the edges) ZRLE tile, picking whichever of the
 /// five subencodings is smallest for it: solid, packed palette, plain RLE, palette
 /// RLE, or raw.
@@ -1266,32 +1658,61 @@ fn encode_tile(out: &mut Vec<u8>, s: &Screen, x: usize, y: usize, w: usize, h: u
     let at = |row: usize, col: usize| s.px[(y + row) * s.w + x + col];
 
     // Distinct colours, giving up once a palette would be too large to be worth it.
+    // Per-pixel indices are kept from the same pass so the packed form does not
+    // have to look every pixel up again when it is emitted.
     let mut palette: Vec<u32> = Vec::new();
+    let mut tab_col = [0u32; 256];
+    let mut tab_idx = [u16::MAX; 256];
+    let mut idxs: Vec<u8> = Vec::with_capacity(w * h);
     'scan: for row in 0..h {
         for col in 0..w {
             let p = at(row, col);
-            if !palette.contains(&p) {
-                // 127 rather than 16: the packed form stops at 16, but palette RLE
-                // indexes up to 127, and a tile with 40 colours in long runs is much
-                // better off there than spelled out pixel by pixel.
-                if palette.len() == 127 {
-                    palette.clear();
-                    break 'scan;
+            match pal_lookup(&tab_col, &tab_idx, p) {
+                Some(i) => idxs.push(i as u8),
+                None => {
+                    // 127 rather than 16: the packed form stops at 16, but palette RLE
+                    // indexes up to 127, and a tile with 40 colours in long runs is much
+                    // better off there than spelled out pixel by pixel.
+                    if palette.len() == 127 {
+                        palette.clear();
+                        idxs.clear();
+                        break 'scan;
+                    }
+                    pal_insert(&mut tab_col, &mut tab_idx, p, palette.len());
+                    palette.push(p);
+                    idxs.push((palette.len() - 1) as u8);
                 }
-                palette.push(p);
             }
         }
     }
 
     // Runs of one colour, in the order the pixels go out. Counted once and used by
     // every estimate below.
+    let raw = 3 * w * h;
     let mut runs: Vec<(u32, usize)> = Vec::new();
+    // Photo/video tiles overflow the palette (palette is cleared above) and then
+    // have only two legal forms left: plain RLE costing at least 3 bytes per run,
+    // or raw at 3*w*h. Once the run count alone reaches raw/3 the plain form
+    // cannot win, so stop counting runs and spell the tile out - on a busy frame
+    // that is the second full pass over every such tile skipped. The emitted bytes
+    // are exactly what the costing below would have chosen (best == raw).
     for row in 0..h {
         for col in 0..w {
             let p = at(row, col);
             match runs.last_mut() {
                 Some((c, n)) if *c == p => *n += 1,
-                _ => runs.push((p, 1)),
+                _ => {
+                    runs.push((p, 1));
+                    if palette.is_empty() && runs.len() * 3 >= raw {
+                        out.push(0);
+                        for r2 in 0..h {
+                            for c2 in 0..w {
+                                out.extend_from_slice(&f.cpixel(at(r2, c2)).unwrap_or([0; 3]));
+                            }
+                        }
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1305,7 +1726,6 @@ fn encode_tile(out: &mut Vec<u8>, s: &Screen, x: usize, y: usize, w: usize, h: u
 
     // What each form would cost in bytes, not counting the subencoding byte they all
     // pay. MAX means this tile cannot use that form at all.
-    let raw = 3 * w * h;
     let plain_rle: usize = runs.iter().map(|(_, l)| 3 + run_bytes(*l)).sum();
     let palette_rle = match n {
         // A lone pixel carries an index and no length, which is where this form beats
@@ -1341,7 +1761,7 @@ fn encode_tile(out: &mut Vec<u8>, s: &Screen, x: usize, y: usize, w: usize, h: u
         for row in 0..h {
             let (mut byte, mut used) = (0u8, 0);
             for col in 0..w {
-                let idx = palette.iter().position(|&c| c == at(row, col)).unwrap() as u8;
+                let idx = idxs[row * w + col];
                 byte |= idx << (8 - bits - used);
                 used += bits;
                 if used == 8 {
@@ -1360,7 +1780,7 @@ fn encode_tile(out: &mut Vec<u8>, s: &Screen, x: usize, y: usize, w: usize, h: u
             out.extend_from_slice(&f.cpixel(*c).unwrap_or([0; 3]));
         }
         for (colour, len) in &runs {
-            let idx = palette.iter().position(|c| c == colour).unwrap() as u8;
+            let idx = pal_lookup(&tab_col, &tab_idx, *colour).unwrap() as u8;
             if *len == 1 {
                 out.push(idx);
             } else {
@@ -1384,6 +1804,23 @@ fn encode_tile(out: &mut Vec<u8>, s: &Screen, x: usize, y: usize, w: usize, h: u
                 out.extend_from_slice(&f.cpixel(at(row, col)).unwrap_or([0; 3]));
             }
         }
+    }
+}
+
+/// The deflate level for a whole session, chosen once from the scaled framebuffer
+/// size when the connection's one zlib stream is created. The stream spans the
+/// whole connection and the default flate2 backend cannot retune it mid-stream,
+/// so there is no per-rectangle adaptation to be had: a session whose frames can
+/// be a megapixel or more runs at level 3 for its entire life, where level 6 on
+/// megabytes of ZRLE tiles per repaint is the encode latency the user feels.
+/// Level 3 is deliberately not `fast()`: it recovers most of that encode time for
+/// a much smaller size increase than level 1 would cost. Smaller framebuffers
+/// (50% scale) keep the default level and their size.
+fn zrle_level(framebuffer_pixels: usize) -> Compression {
+    if framebuffer_pixels >= 1_000_000 {
+        Compression::new(3)
+    } else {
+        Compression::default()
     }
 }
 
@@ -1488,6 +1925,7 @@ fn update(z: Option<&mut Compress>, s: &Screen, parts: &[Part], fmt: &PixFmt) ->
 
 /// Shared between a client's reader thread and its sender thread.
 struct Shared {
+    paused: AtomicBool,
     out: Mutex<vncfree::wire::WireWrite>,
     fmt: Mutex<PixFmt>,
     /// The client has an outstanding FramebufferUpdateRequest. RFB is request-driven:
@@ -1529,6 +1967,7 @@ struct Shared {
     dimensions: Mutex<(usize, usize)>,
     scale: usize,
     alive: AtomicBool,
+    input_blocked: AtomicBool,
     clip: Mutex<String>,
 }
 
@@ -1687,6 +2126,8 @@ fn serve(
     h: usize,
 ) -> Res<()> {
     tcp.set_nodelay(true)?;
+    tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
+    win::cap_send_buffer(&tcp);
     let scale = std::env::var("VNC_SCALE").ok().and_then(|s| s.parse::<usize>().ok()).filter(|s| [50, 75, 100].contains(s)).unwrap_or(100);
 
     // --- version ---
@@ -1817,6 +2258,8 @@ fn serve(
     out.write_all(&init)?;
 
     let shared = Arc::new(Shared {
+        paused: AtomicBool::new(true),
+        input_blocked: AtomicBool::new(false),
         out: Mutex::new(out),
         fmt: Mutex::new(PixFmt::default()),
         wants: Mutex::new(false),
@@ -1844,6 +2287,7 @@ fn serve(
             }
         }
         sender.stop();
+        if let Ok(out) = sender.out.lock() { out.shutdown(); }
     });
 
     let result = read_client(&mut r, &shared);
@@ -1864,6 +2308,48 @@ impl Shared {
         self.alive.store(false, Ordering::Relaxed);
         self.wake.notify_all();
     }
+
+    /// Report input-injection blocking once per state change for the phone status.
+    fn set_input_blocked(&self, blocked: bool) {
+        let previous = self.input_blocked.swap(blocked, Ordering::AcqRel);
+        if previous != blocked {
+            if blocked {
+                eprintln!("[status] input-blocked");
+            } else {
+                eprintln!("[status] input-ok");
+            }
+        }
+    }
+}
+
+/// Write a complete protocol message, retrying a timed-out socket write before
+/// declaring the connection dead. A message is never split or dropped: dropping
+/// arbitrary encoded bytes would corrupt the RFB stream. Partial progress resets
+/// the stall budget, so a slow but live link survives transient backpressure.
+fn write_all_wait(out: &mut impl Write, data: &[u8], alive: &AtomicBool) -> Res<()> {
+    const STALL_LIMIT: Duration = Duration::from_secs(20);
+    let mut offset = 0usize;
+    let mut stalled_since = std::time::Instant::now();
+    while offset < data.len() {
+        if !alive.load(Ordering::Relaxed) {
+            return Err("connection closed while writing".into());
+        }
+        match out.write(&data[offset..]) {
+            Ok(0) => return Err("connection closed while writing".into()),
+            Ok(n) => {
+                offset += n;
+                stalled_since = std::time::Instant::now();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.kind() == std::io::ErrorKind::TimedOut => {
+                if stalled_since.elapsed() >= STALL_LIMIT {
+                    return Err(format!("write stalled for {}s: {error}", stalled_since.elapsed().as_secs()).into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Where the server's time goes, printed once a second under `VNC_TIMING`.
@@ -2131,7 +2617,8 @@ fn read_client(tcp: &mut impl Read, shared: &Arc<Shared>) -> Res<()> {
                 // announcement, and a client that has never heard of it ignores an
                 // unknown message type. Ours replies by turning them on.
                 if encs.contains(&-313) {
-                    shared.out.lock().unwrap().write_all(&[150])?;
+                    let mut out = shared.out.lock().unwrap();
+                    write_all_wait(&mut *out, &[150], &shared.alive)?;
                 }
             }
             3 => {
@@ -2155,24 +2642,29 @@ fn read_client(tcp: &mut impl Read, shared: &Arc<Shared>) -> Res<()> {
                         if on { "on" } else { "off" }
                     );
                 }
+                if on { shared.asked(); }
                 if !on {
                     // Turning them off has to be acknowledged, or the client cannot
                     // know which updates were still in flight when it asked.
-                    shared.out.lock().unwrap().write_all(&[150])?;
+                    let mut out = shared.out.lock().unwrap();
+                    write_all_wait(&mut *out, &[150], &shared.alive)?;
                 }
             }
             4 => {
                 let down = u8r(tcp)? != 0;
                 blob(tcp, 2)?;
                 let sym = u32r(tcp)?;
+                if shared.paused.load(Ordering::Acquire) { shift_held = false; continue; }
                 if sym == 0xffe1 || sym == 0xffe2 {
                     shift_held = down;
                 }
                 win::inject_key_shifted(sym, down, shift_held);
+                shared.set_input_blocked(win::input_blocked());
             }
             5 => {
                 let now = u8r(tcp)?;
                 let (x, y) = (u16r(tcp)?, u16r(tcp)?);
+                if shared.paused.load(Ordering::Acquire) { mask = 0; continue; }
                 let (ox, oy) = *shared.origin.lock().unwrap();
                 let (w, h) = *shared.dimensions.lock().unwrap();
                 let sx = scaled_size(w, shared.scale);
@@ -2182,10 +2674,12 @@ fn read_client(tcp: &mut impl Read, shared: &Arc<Shared>) -> Res<()> {
                 win::move_pointer(x, y, ox, oy);
                 win::buttons(mask, now);
                 mask = now;
+                shared.set_input_blocked(win::input_blocked());
             }
             6 => {
                 blob(tcp, 3)?;
                 if let Some(text) = read_clipboard(tcp)? {
+                    if shared.paused.load(Ordering::Acquire) { continue; }
                     *shared.clip.lock().unwrap() = text.clone();
                     if let Some(b) = board.as_mut() {
                         let _ = b.set_text(text);
@@ -2266,10 +2760,14 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
     // The monitor list as the client last heard it.
     let mut told: Option<(usize, Vec<(usize, usize)>)> = None;
     let mut cap = win::Capture::new(ox, oy, w, h).ok_or("could not create the capture surface")?;
-    // One deflate stream for the whole connection. ZRLE's zlib state spans the
-    // session, not a rectangle; restarting it per rectangle decodes the first one and
-    // then produces garbage on the client forever.
-    let mut deflater = Compress::new(Compression::default(), true);
+    // One deflate stream for the whole connection, at one fixed level chosen from
+    // the scaled framebuffer size. ZRLE's zlib state spans the session, not a
+    // rectangle; restarting it per rectangle decodes the first one and then
+    // produces garbage on the client forever.
+    let mut deflater = Compress::new(
+        zrle_level(scaled_size(w, shared.scale) * scaled_size(h, shared.scale)),
+        true,
+    );
 
     let mut board = arboard::Clipboard::new().ok();
     if let Some(b) = board.as_mut() {
@@ -2279,11 +2777,14 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
     }
     let mut clip_tick = 0u32;
     let mut report_at = std::time::Instant::now();
+    let mut check_desktop = std::time::Instant::now();
+    let mut paused = false;
+    let mut secure = false;
 
     while shared.alive.load(Ordering::Relaxed) {
         // Our clipboard changing is worth telling the client about whether or not it
         // has an update outstanding.
-        if clip_tick == 0 {
+        if !shared.paused.load(Ordering::Acquire) && clip_tick == 0 {
             clip_tick = 50;
             if let Some(b) = board.as_mut() {
                 if let Ok(t) = b.get_text() {
@@ -2293,12 +2794,13 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
                         drop(last);
                         let mut m = cut_text_msg(&t);
                         m[0] = 3; // ServerCutText carries the same body
-                        shared.out.lock().unwrap().write_all(&m)?;
+                        let mut out = shared.out.lock().unwrap();
+                        write_all_wait(&mut *out, &m, &shared.alive)?;
                     }
                 }
             }
         }
-        clip_tick -= 1;
+        clip_tick = clip_tick.saturating_sub(1);
 
         // With continuous updates the client has said "just send me changes", so there
         // is no request to wait for and none to consume.
@@ -2364,7 +2866,24 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
             resized = true;
         }
 
-        let full = first || resized || !shared.incremental.load(Ordering::Relaxed);
+        // Consume the refresh at capture start, never after a potentially
+        // long write: a new full request during that write belongs to the next frame.
+        let refresh = !shared.incremental.swap(true, Ordering::AcqRel);
+        let mut full = first || resized || refresh;
+        let now = std::time::Instant::now();
+        if now >= check_desktop || resized || refresh {
+            let was_secure = secure;
+            secure = !win::on_input_desktop();
+            full |= paused && secure != was_secure;
+            check_desktop = now + Duration::from_millis(if paused { 400 } else { 150 });
+            if paused && !secure && !resized {
+                cap = win::Capture::new(ox, oy, w, h).ok_or("could not restore capture")?;
+            }
+        } else if paused {
+            if !continuous { shared.asked(); }
+            idle(40);
+            continue;
+        }
         // A client that draws the pointer itself gets a picture without one in it.
         let local_cursor = shared.cursor.load(Ordering::Relaxed);
 
@@ -2412,7 +2931,28 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
         }
 
         let grab_at = std::time::Instant::now();
-        let reported = cap.grab(&mut cur.px, !local_cursor);
+        let mut reported = if secure { Frame::Unavailable }
+            else { cap.grab(&mut cur.px, !local_cursor, refresh) };
+        let unavailable = matches!(reported, Frame::Unavailable);
+        if unavailable {
+            if !paused {
+                // Leaving the normal desktop with keys/buttons held must release
+                // them instead of leaving a stuck modifier or drag on resume.
+                win::release_all();
+            }
+            shared.paused.store(true, Ordering::Release);
+            if paused && !full {
+                if !continuous { shared.asked(); }
+                idle(40);
+                continue;
+            }
+            cap.paused_frame(&mut cur.px, secure);
+            reported = Frame::Unknown;
+            cursor_part = None;
+            last_cursor = None;
+        }
+        full |= paused != unavailable;
+        paused = unavailable;
         stick(&STIME.grab_us, &STIME.grab_max_us, grab_at);
         let diff_at = std::time::Instant::now();
         if matches!(reported, Frame::Unchanged)
@@ -2612,7 +3152,10 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
         stick(&STIME.encode_us, &STIME.encode_max_us, encode_at);
 
         let write_at = std::time::Instant::now();
-        shared.out.lock().unwrap().write_all(&msg)?;
+        {
+            let mut out = shared.out.lock().unwrap();
+            write_all_wait(&mut *out, &msg, &shared.alive)?;
+        }
         stick(&STIME.write_us, &STIME.write_max_us, write_at);
         STIME.bytes.fetch_add(msg.len() as u64, Ordering::Relaxed);
         STIME.frames.fetch_add(1, Ordering::Relaxed);
@@ -2623,7 +3166,7 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
 
         prev.px.copy_from_slice(&cur.px);
         first = false;
-        shared.incremental.store(true, Ordering::Relaxed);
+        shared.paused.store(paused, Ordering::Release);
     }
     Ok(())
 }
@@ -3178,5 +3721,56 @@ mod tests {
             scaled_frame(&src, &mut cache, parts, scale);
             assert_eq!(cache.px, full(&src).px, "frame {frame} diverged");
         }
+    }
+
+    #[test]
+    fn unicode_keysyms_decode_to_utf16_units() {
+        // The RFB spelling a soft keyboard sends for a Chinese character, and a
+        // character above the BMP as its surrogate pair (U+1F600).
+        assert_eq!(win::unicode_units(0x0100_4e2d), Some(vec![0x4e2d]));
+        assert_eq!(win::unicode_units(0x0101_f600), Some(vec![0xd83d, 0xde00]));
+        // A bare codepoint below 0xfd00, the spelling Latin-1 punctuation uses.
+        assert_eq!(win::unicode_units(0xe9), Some(vec![0xe9]));
+        // A literal surrogate keysym passes through as one unit, never truncated
+        // into a Hangul syllable by a `sym as u16` cast.
+        assert_eq!(win::unicode_units(0x0100_d83d), Some(vec![0xd83d]));
+    }
+
+    #[test]
+    fn control_and_function_keysyms_are_not_unicode_units() {
+        // Function keys and control codes are keys, not characters: they must stay
+        // on the vk_for path and never be typed as text.
+        assert_eq!(win::unicode_units(0xffbe), None); // F1
+        assert_eq!(win::unicode_units(0xff0d), None); // Return
+        assert_eq!(win::unicode_units(0x0100_0001), None); // control code
+        assert_eq!(win::unicode_units(0x0111_0000), None); // 0x0100_0000 + U+110000, past U+10FFFF
+    }
+
+    #[test]
+    fn session_framebuffer_size_picks_the_deflate_level() {
+        assert_eq!(zrle_level(100).level(), Compression::default().level());
+        assert_eq!(zrle_level(999_999).level(), 6);
+        assert_eq!(zrle_level(1_000_000).level(), 3);
+        assert_eq!(zrle_level(1920 * 1080).level(), 3);
+    }
+
+    #[test]
+    fn deflate_stream_decodes_at_the_session_level() {
+        // One fixed level for the whole connection-wide stream (chosen by
+        // zrle_level): chunks deflated across rectangles must inflate back to
+        // exactly what went in, since the client inflates across the session.
+        use std::io::Read as _;
+        let mut z = Compress::new(zrle_level(1920 * 1080), true);
+        let a = vec![b'a'; 10_000];
+        let b: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
+        let mut joined = deflate(&mut z, &a).expect("first chunk");
+        joined.extend(deflate(&mut z, &b).expect("second chunk"));
+        let mut out = Vec::new();
+        flate2::read::ZlibDecoder::new(&joined[..])
+            .read_to_end(&mut out)
+            .expect("stream still inflates");
+        let mut want = a;
+        want.extend(&b);
+        assert_eq!(out, want);
     }
 }

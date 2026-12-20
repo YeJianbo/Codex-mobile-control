@@ -25,7 +25,7 @@ export function officialAcpExecutable(agent:OfficialAcpAgent){
 
 // Discover the authenticated ACP session's catalog without sending a prompt or
 // loading an existing user session. Authentication failures stay unavailable.
-export async function readOfficialAcpCatalog(agent:OfficialAcpAgent,cwd:string,launch:typeof execa=execa,terminate:typeof execa=execa):Promise<{models:PickerModel[];supportsImages?:boolean}>{
+export async function readOfficialAcpCatalog(agent:OfficialAcpAgent,cwd:string,launch:typeof execa=execa,terminate:typeof execa=execa):Promise<{models:PickerModel[];supportsImages?:boolean;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean}>{
   if(agent==='antigravity')return readAgyAcpCatalog(cwd,launch,terminate);
   const executable=officialAcpExecutable(agent);
   const child=launch(executable.command,executable.args,{cwd,env:agentChildEnvironment(agent),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
@@ -71,7 +71,7 @@ export async function readOfficialAcpCatalog(agent:OfficialAcpAgent,cwd:string,l
 }
 
 // The transport is the upstream ACP implementation, not a prompt CLI wrapper.
-export function officialAcp(options:{agent:OfficialAcpAgent;cwd:string;session?:string;model?:string;effort?:string;mode?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>;parentThreadId?:string;subagentMcp?:boolean},launch:typeof execa=execa,terminate:typeof execa=execa,agyPool?:AgyAcpPool){
+export function officialAcp(options:{agent:OfficialAcpAgent;cwd:string;session?:string;model?:string;effort?:string;mode?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>;parentThreadId?:string;subagentMcp?:boolean;peerOnlyMcpThreadId?:string;peerProof?:string},launch:typeof execa=execa,terminate:typeof execa=execa,agyPool?:AgyAcpPool){
   if(options.agent==='antigravity')return agyAcp({...options,agent:'antigravity'},launch,terminate,agyPool);
   const executable=officialAcpExecutable(options.agent);
   const child=launch(executable.command,executable.args,{cwd:options.cwd,env:agentChildEnvironment(options.agent,options.parentThreadId?{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:options.parentThreadId}:{}),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});

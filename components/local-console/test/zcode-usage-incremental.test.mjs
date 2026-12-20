@@ -194,11 +194,13 @@ test('an unchanged recent window keeps the summary while real rows rebuild it',a
 test('stale-while-revalidate answers from the cache and refreshes in background',async()=>{
   const historyDir=path.join(root,'analytics-swr');
   const usage=new ExternalUsage(root,{dir:historyDir,environment:{},refreshMs:40});
+  const building=await usage.summary('zcode','week');
+  assert.equal(building.source,'zcode');
+  assert.equal(building.freshness?.state,'building','cold cache answers building, not a synchronous scan');
+  await usage.backgroundRefreshes?.get('zcode');
   const first=await usage.summary('zcode','week');
-  assert.equal(first.source,'zcode');
   const cached=usage.cache.get('zcode');
   assert.equal(cached.rows.length,rowCount().c);
-  const flushed=()=>new Promise(resolve=>setTimeout(resolve,15));
   await new Promise(resolve=>setTimeout(resolve,60));
   const at=performance.now();
   const stale=await usage.summary('zcode','week');
@@ -208,13 +210,13 @@ test('stale-while-revalidate answers from the cache and refreshes in background'
   assert.ok(performance.now()-at<50,`stale answer took ${Math.round(performance.now()-at)}ms`);
   assert.equal(stale.totals.requests,first.totals.requests);
   assert.ok(usage.backgroundRefreshes.has('zcode'),'the refresh must be in flight the moment the caller resumes');
-  await flushed();
+  await usage.backgroundRefreshes.get('zcode');
   assert.ok(usage.cache.get('zcode').checkedAt>cached.checkedAt,'the background refresh replaced the cache');
   // A genuinely new native row reaches the next answer, still without a synchronous wait.
   writeRows([{input_tokens:100,output_tokens:50,started_at:Date.now()-100,completed_at:Date.now()-50}]);
   await new Promise(resolve=>setTimeout(resolve,60));
   await usage.summary('zcode','week');
-  await flushed();
+  await usage.backgroundRefreshes.get('zcode');
   // The aggregate itself is stale-while-revalidate now: the first answer lags
   // one refresh behind, and the kicked rebuild lands on the next call.
   const aggregateKey=JSON.stringify(['zcode','week',{},new Date().setHours(0,0,0,0)]);

@@ -91,6 +91,13 @@ const requiredScriptFiles = [
   "zcode-shared-install.mjs",
   "zcode-desktop-entry.cjs",
   "cross-harness-mcp.mjs",
+  "cross-harness-gateway.mjs",
+  "cross-harness-peer-mcp.mjs",
+  "cross-harness-panel.mjs",
+  "cross-harness-panel-launcher.mjs",
+  "cross-harness-panel-host.mjs",
+  "dsh-bridge-client.mjs",
+  "dsh-mobile-bridge.mjs",
 ];
 
 async function populateTree(baseDir, { version, helperText = "v1-helper", consoleText = "console-v1", mode = "ok", omitHelper = false }) {

@@ -1,9 +1,10 @@
 import path from 'node:path';
+import fs from 'node:fs/promises';
 import {execa} from 'execa';
 import type {Agent} from './agentProtocol.js';
 
 type HealthId=Agent|'codex-desktop';
-export type ProcessHealth={state:'running'|'stopped'|'unknown';count:number|null;memoryBytes:number|null;sampledAt:string|null;error:string|null};
+export type ProcessHealth={state:'running'|'stopped'|'unknown';count:number|null;memoryBytes:number|null;sampledAt:string|null;error:string|null;pids:number[];backgroundPids:number[];};
 export type UpdateHealth={state:'not_checked'|'checking'|'current'|'available'|'unknown'|'unsupported';installedVersion:string|null;latestVersion:string|null;checkedAt:string|null;source:string|null;sourceLabel:string;url:string|null;error:string|null;updateAvailable:boolean|null};
 export type HealthProcess={id:number;parent:number;name:string;path?:string;command?:string;createdAt?:string;memoryBytes:number|null};
 type SystemSample={processes:HealthProcess[];desktop:{installed:boolean;version:string|null}};
@@ -12,14 +13,34 @@ type UpdateSource={source:string;sourceLabel:string;url:string|null;endpoint?:st
 type UpdateRecord={latestVersion:string|null;checkedAt:string|null;error:string|null};
 const sources:Record<HealthId,UpdateSource>={
   codex:npmSource('@openai/codex'),claude:npmSource('@anthropic-ai/claude-code'),grok:npmSource('@xai-official/grok'),
-  deepseek:npmSource('@deepseek-ai/dsh'),opencode:npmSource('opencode-ai'),pi:npmSource('pi-acp'),commandcode:npmSource('command-code'),acp:{source:'custom',sourceLabel:'自定义 ACP',url:null,unsupported:'由对应助手管理更新'},
+  deepseek:npmSource('@deepseek-ai/dsh'),opencode:npmSource('opencode-ai'),pi:npmSource('@earendil-works/pi-coding-agent'),commandcode:npmSource('command-code'),acp:{source:'custom',sourceLabel:'自定义 ACP',url:null,unsupported:'由对应助手管理更新'},
   zcode:{source:'desktop',sourceLabel:'ZCode 桌面应用',url:'https://zcode.z.ai',unsupported:'CLI 随 ZCode 桌面应用更新'},
   hermes:{source:'github',sourceLabel:'GitHub · NousResearch/hermes-agent',url:'https://github.com/NousResearch/hermes-agent/releases',endpoint:'https://api.github.com/repos/NousResearch/hermes-agent/releases/latest',field:'tag_name'},
   antigravity:{source:'github',sourceLabel:'GitHub · google-antigravity/antigravity-cli',url:'https://github.com/google-antigravity/antigravity-cli/releases',endpoint:'https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest',field:'tag_name'},
   'codex-desktop':{source:'microsoft-store',sourceLabel:'Microsoft Store',url:'https://apps.microsoft.com/detail/9PLM9XGG6VKS',endpoint:'https://displaycatalog.mp.microsoft.com/v7.0/products/9PLM9XGG6VKS?market=US&languages=en-us',field:'microsoft-store'},
 };
 function npmSource(name:string):UpdateSource{return {source:'npm',sourceLabel:'npm · '+name,url:'https://www.npmjs.com/package/'+name,endpoint:'https://registry.npmjs.org/'+encodeURIComponent(name)+'/latest',field:'version'};}
-const unknownProcess=(error:string|null=null):ProcessHealth=>({state:'unknown',count:null,memoryBytes:null,sampledAt:null,error});
+const unknownProcess=(error:string|null=null):ProcessHealth=>({state:'unknown',count:null,memoryBytes:null,sampledAt:null,error,pids:[],backgroundPids:[]});
+export type PiCodingAgentInstall={root:string;pkgDir:string;version:string|null};
+// The Pi本体 piRpc.ts actually loads (dist/index.js + dist/cli.js), in the same
+// candidate locations. Pi version display, process detection and updates all
+// describe this package; pi-acp is a transport adapter, never the本体.
+export async function piCodingAgentInstall():Promise<PiCodingAgentInstall|null>{
+  const home=process.env.USERPROFILE||process.env.HOME||'';
+  const root=process.env.PI_CODING_AGENT_DIR||path.join(home,'.pi','agent');
+  const candidates=[
+    path.join(path.dirname(root),'..','.codex','tools','harnesses','pi','node_modules','@earendil-works','pi-coding-agent'),
+    path.join(home,'.codex','tools','harnesses','pi','node_modules','@earendil-works','pi-coding-agent'),
+  ];
+  for(const pkgDir of candidates){
+    try{
+      const manifest=JSON.parse(await fs.readFile(path.join(pkgDir,'package.json'),'utf8')) as {name?:unknown;version?:unknown};
+      if(manifest.name!=='@earendil-works/pi-coding-agent')continue;
+      return {root:path.resolve(pkgDir,'..','..','..'),pkgDir,version:typeof manifest.version==='string'?manifest.version:null};
+    }catch{}
+  }
+  return null;
+}
 export function parseHealthVersion(raw:unknown):string|null{return typeof raw==='string'?raw.match(/(?:^|[^0-9A-Za-z])v?(\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)/i)?.[1]||null:null;}
 function parseInstalledHealthVersion(raw:unknown):string|null{
   if(typeof raw!=='string')return null;
@@ -72,7 +93,7 @@ function processSeed(process:HealthProcess):HealthId|null{
   if(/^hermes(?:\.exe)?$/.test(name)||/(?:^|\s)-m\s+hermes_cli(?:\.main)?(?:\s|$)|\/hermes_cli\/(?:main|__main__)\.py/.test(command))return 'hermes';
   if(/^opencode(?:\.exe)?$/.test(name)||/\/opencode-ai\/(?:bin|node_modules)\//.test(command))return 'opencode';
   if(/^(?:command-code|commandcode|cmdc)(?:\.exe)?$/.test(name)||/\/command-code\/dist\//.test(command))return 'commandcode';
-  if(/^pi(?:-acp)?(?:\.exe)?$/.test(name)||/\/pi-acp\//.test(command))return 'pi';
+  if(/^pi(?:\.exe)?$/.test(name)||/@earendil-works\/pi-coding-agent\//.test(command))return 'pi';
   if(/^zcode(?:\.exe)?$/.test(name)||/\/glm\/zcode(?:\.mobile-native)?\.cjs\b|\/scripts\/zcode-shared-(?:backend|proxy)\.mjs\b/.test(command))return 'zcode';
   return null;
 }
@@ -97,7 +118,7 @@ export function summarizeHealthProcesses(processes:HealthProcess[],sampledAt:str
   }
   return Object.fromEntries(Object.keys(sources).map(id=>{
     const items=groups.get(id as HealthId)||[],complete=items.every(item=>typeof item.memoryBytes==='number'&&Number.isFinite(item.memoryBytes)&&item.memoryBytes>=0);
-    return [id,{state:items.length?'running':'stopped',count:items.length,memoryBytes:complete?items.reduce((sum,item)=>sum+item.memoryBytes!,0):null,sampledAt,error:complete?null:'部分进程内存不可读'}];
+    return [id,{state:items.length?'running':'stopped',count:items.length,memoryBytes:complete?items.reduce((sum,item)=>sum+item.memoryBytes!,0):null,sampledAt,error:complete?null:'部分进程内存不可读',pids:items.map(item=>item.id),backgroundPids:items.filter(item=>/\bserve\b|--service\b/.test((item.command||'').toLowerCase())).map(item=>item.id)}];
   })) as Record<HealthId,ProcessHealth>;
 }
 
@@ -190,7 +211,11 @@ export class AgentHealthMonitor{
     const [agents]=await Promise.all([input,this.processes()]);
     for(const agent of agents)if(Object.hasOwn(sources,agent.agent))this.versions.set(agent.agent as HealthId,parseInstalledHealthVersion(agent.version));
     this.versions.set('codex-desktop',this.desktopValue.version);
-    return {agents:agents.map(agent=>({...agent,process:this.processValues?.[agent.agent as HealthId]||unknownProcess(),update:Object.hasOwn(sources,agent.agent)&&this.enabled(agent.agent as HealthId)?this.update(agent.agent as HealthId):null})),
+    if(agents.some(agent=>agent.agent==='pi')){
+      const install=await piCodingAgentInstall().catch(()=>null);
+      if(install?.version)this.versions.set('pi',install.version);
+    }
+    return {agents:agents.map(agent=>({...agent,version:agent.agent==='pi'?(this.versions.get('pi')||agent.version):agent.version,process:this.processValues?.[agent.agent as HealthId]||unknownProcess(),update:Object.hasOwn(sources,agent.agent)&&this.enabled(agent.agent as HealthId)?this.update(agent.agent as HealthId):null})),
       desktop:{id:'codex-desktop',name:'Codex 桌面端',...this.desktopValue,process:this.processValues?.['codex-desktop']||unknownProcess(),update:this.enabled('codex-desktop')?this.update('codex-desktop'):null}};
   }
   async checkUpdates(refresh=false){

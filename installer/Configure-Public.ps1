@@ -17,6 +17,8 @@ $yaml="tunnel: $TunnelId`ncredentials-file: '$credentialPath'`ningress:`n  - hos
 $installation.Info|Add-Member -NotePropertyName cloudflaredPath -NotePropertyValue ([IO.Path]::GetFullPath($CloudflaredPath)) -Force
 [IO.File]::WriteAllText((Join-Path $installation.Root 'installation.json'),($installation.Info|ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
 $guard=Join-Path $installation.Root 'installer\guard.mjs'
-Get-OwnedProcesses $installation|Where-Object{$_.CommandLine.Contains($guard)}|ForEach-Object{Stop-Process -Id $_.ProcessId}
+$supervisor=Join-Path $installation.Root 'src\supervisor.mjs'
+$targets=@(Get-OwnedProcesses $installation|Where-Object{$_.CommandLine -and ($_.CommandLine.Contains($guard) -or $_.CommandLine.Contains($supervisor))})
+Stop-ProcessesAndWait $targets
 & "$PSScriptRoot\Start-Services.ps1"
 Write-Output '公网配置已保存。请完成 Cloudflare DNS 路由，再在管理界面刷新二维码并填写授权密码。'

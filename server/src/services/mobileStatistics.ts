@@ -1,11 +1,10 @@
 import type {FastifyInstance, FastifyReply, FastifyRequest} from 'fastify';
-import {mkdirSync} from 'node:fs';
 import path from 'node:path';
-import {DatabaseSync} from 'node:sqlite';
 import {z} from 'zod';
-import {LocalConsoleClient, consoleStatistics, mergeUsageParts, usageModelKey} from './localConsole.js';
+import {LocalConsoleClient, consoleStatistics, mergeUsagePartsAsync, usageModelKey} from './localConsole.js';
 import {appHome} from './paths.js';
 import {creditBalance} from './usage.js';
+import {rustYesterdaySnapshot,warmStatisticsReader} from './rustRead.js';
 
 type Data=Record<string,any>;
 const sourceIds=['codex','agy','claude','zcode','grok','hermes','deepseek','opencode','pi','research'] as const;
@@ -75,6 +74,7 @@ const referenceRates:[RegExp,[number,number,number|null,number,('USD'|'CNY')?]][
   [/muse-spark-1[.-]\d(?:-contributor)?-free$/,[0,0,0,0]],
   [/muse-spark-1[.-]\d-contributor$/,[.1,.002,0,.2]],
   [/muse-spark-1[.-]\d$|muse-spark-open$/,[1.25,.15,0,4.25]],
+  [/muse-ember-1[.-]1$/,[.07,.002,0,.35]],
   [/muse-ember-1[.-]0$/,[.1,.004,0,.5]],
   [/muse-wonder(?:-1[.-]0)?$/,[4,.2,0,20]],
   [/fable[- ]5[.-]1/,[10,.25,12.5,50]],[/fable[- ]5(?!\.1)/,[10,1,12.5,50]],
@@ -129,13 +129,14 @@ function tokenResult(raw:Data,source:Source,query:z.infer<typeof tokenQuery>){
     options:source==='codex'?{model:options(object(tokens.options).model),tier:options(object(tokens.options).tier),effort:options(object(tokens.options).effort)}:{},
     dimensions:[...dimensionGroups.values()].sort((a,b)=>b.total-a.total).slice(0,100),
     dimensionsTruncated:tokens.groupsTruncated===true||dimensionGroups.size>100,tokenCoverage:scalar(object(tokens.coverage),['samples','enriched']),
-    coverage:{...result.coverage,available:object(raw.coverage).available!==false},
+    coverage:{...result.coverage,available:object(raw.coverage).available!==false,...(object(raw.freshness).stale===true?{stale:true}:{})},
   };
 }
 
 async function tokenSource(client:LocalConsoleClient,source:Source,query:z.infer<typeof tokenQuery>,calendar=false){
   const params=queryParams(query,source==='codex'?{view:calendar?'calendar':'tokens',pricing:query.pricing,...(query.source==='codex'?{model:query.model,tier:query.tier,effort:query.effort}:{})}:source==='agy'?{}:{source});
   const external=source!=='codex'&&source!=='agy';
+  if(calendar&&source!=='codex')params.set('view','calendar');
   const route=(source==='codex'?'/api/analytics':source==='agy'?'/api/agy/usage':'/api/external/usage')+'?'+params;
   const deadline=Date.now()+15000;
   const raw=await client.managementRequest(route).catch(error=>{
@@ -146,24 +147,44 @@ async function tokenSource(client:LocalConsoleClient,source:Source,query:z.infer
     if(!external||object(error).status!==502||remaining<=0)throw error;
     return client.managementRequest(route,undefined,remaining);
   });
+  if(calendar&&source!=='codex'&&Array.isArray(raw.calendar))return {source,points:rows(raw.calendar,366).map(row=>({date:text(row.date),total:count(row.total)})),available:object(raw.coverage).available!==false};
   if(calendar)return {source,points:rows(source==='codex'?object(raw.tokens).modelSeries:raw.modelSeries,50000).map(row=>({date:text(row.date),total:count(row.input)+count(row.output)+(source==='agy'?count(row.cached)+count(row.cacheWrite):source==='claude'?count(row.cacheRead)+count(row.cacheWrite):0)})),available:object(raw.coverage).available!==false};
   if(!raw.totals||source==='codex'&&!raw.tokens?.totals)throw new Error('统计数据尚未完整');
   return tokenResult(raw,source,query);
 }
 
-async function tokens(client:LocalConsoleClient,query:z.infer<typeof tokenQuery>){
-  if(query.source!=='all')return {...await tokenSource(client,query.source,query),failedSources:[]};
-  const settled=await Promise.allSettled(sourceIds.map(source=>tokenSource(client,source,query)));
-  const parts:Data[]=settled.flatMap(result=>result.status==='fulfilled'?[result.value]:[]);
+async function mergeTokenSources(range:string,results:Map<Source,Data>,pendingSources:Source[]=[]){
+  const parts=sourceIds.flatMap(source=>results.has(source)?[results.get(source)!]:[]);
   if(!parts.length)throw new Error('统计数据暂不可用');
-  return {...mergeUsageParts(parts,sourceNames),range:query.range,
-    failedSources:settled.flatMap((result,index)=>result.status==='rejected'?[sourceIds[index]]:[]),
+  const staleSources=parts.filter(part=>part.coverage?.stale===true).map(part=>part.source);
+  // Snapshot the partial-response metadata before yielding to the Rust merge
+  // so late source completions cannot change this response's pending/failed set.
+  const pending=[...pendingSources];
+  const failedSources=sourceIds.filter(source=>!results.has(source)&&!pending.includes(source));
+  const merged=await mergeUsagePartsAsync(parts,sourceNames);
+  return {...merged,range,
+    ...(staleSources.length?{staleSources}:{}),
+    failedSources,
+    ...(pending.length?{pendingSources:pending,refreshing:true}:{}),
   };
+}
+
+async function tokens(client:LocalConsoleClient,query:z.infer<typeof tokenQuery>,results:Map<Source,Data>,unsettled:Set<Source>){
+  if(query.source!=='all')return {...await tokenSource(client,query.source,query),failedSources:[]};
+  warmStatisticsReader();
+  await Promise.allSettled(sourceIds.map(async source=>{
+    try{results.set(source,await tokenSource(client,source,query));}
+    finally{unsettled.delete(source);}
+  }));
+  return await mergeTokenSources(query.range,results);
 }
 
 const yesterdayRecheckMs=60*60*1000;
 const yesterdayRetryMs=60*1000;
 const yesterdayMaxBytes=256*1024;
+const liveTokensRefreshMs=5000;
+const liveTokensFirstPaintMs=2000;
+const liveTokensMaxAgeMs=120000;
 
 const speedFields=['samples','outputTokens','durationMs','averageTPS','p50TPS','p95TPS','p50DurationMs','p95DurationMs','firstOutputSamples','p50FirstOutputMs','p95FirstOutputMs','firstTextSamples','p50FirstTextMs','p95FirstTextMs'] as const;
 function speedResult(raw:Data,query:z.infer<typeof speedQuery>){
@@ -178,8 +199,18 @@ function speedResult(raw:Data,query:z.infer<typeof speedQuery>){
 }
 
 const activityFields=['activeMinutes','activeDays','activeSessions','newSessions','toolCalls','reads','writes','commands','other','input','cached','output','reasoning','totalTokens'] as const;
-async function activity(client:LocalConsoleClient,query:z.infer<typeof activityQuery>){
+type ActivityCalendar={calendar:{date:string;total:number}[];sourceTotals:Data[];failedSources:string[]};
+async function activity(client:LocalConsoleClient,query:z.infer<typeof activityQuery>,cachedCalendar?:ActivityCalendar){
   const range=query.view==='activity'?'year':query.range;
+  const selected=query.view==='activity'?(query.source==='all'?sourceIds:[query.source]):[];
+  // The year summary and the per-source token calendar are independent reads
+  // and each cold lane dominates on its own, so start the calendar batch before
+  // awaiting /api/analytics instead of queuing both cold lanes in sequence.
+  // allSettled never rejects: a failed primary keeps its original error and
+  // the calendar results are simply dropped, exactly as before.
+  const calendarReads=query.view==='activity'&&!cachedCalendar
+    ? Promise.allSettled(selected.map(source=>tokenSource(client,source,{source:query.source,range:'year',pricing:'codex',model:'all',tier:'all',effort:'all'},true)))
+    : undefined;
   const raw=await client.managementRequest('/api/analytics?'+queryParams({...query,range},{view:query.view}));
   const skills=object(raw.skills),scope=object(raw.scope);
   const result:Data={view:query.view,source:query.source,range,since:number(raw.since),until:number(raw.until),totals:scalar(object(raw.totals),activityFields),
@@ -191,13 +222,18 @@ async function activity(client:LocalConsoleClient,query:z.infer<typeof activityQ
     activityDefinition:'含日志事件的分钟数（估算）',changeDefinition:'可识别的读写与执行调用',updatedAt:new Date().toISOString(),
   };
   if(query.view==='activity'){
-    const selected=query.source==='all'?sourceIds:[query.source];
-    const settled=await Promise.allSettled(selected.map(source=>tokenSource(client,source,{source:query.source,range:'year',pricing:'codex',model:'all',tier:'all',effort:'all'},true)));
-    const calendar=new Map<string,number>();
-    result.sourceTotals=[];
-    settled.forEach((item,index)=>{if(item.status!=='fulfilled')return;const part=object(item.value);let total=0;for(const point of part.points){if(typeof point.date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(point.date))continue;total+=count(point.total);calendar.set(point.date,(calendar.get(point.date)??0)+count(point.total));}result.sourceTotals.push({source:selected[index],total,available:part.available});});
-    result.calendar=[...calendar].sort(([a],[b])=>a.localeCompare(b)).map(([date,total])=>({date,total}));
-    result.failedSources=settled.flatMap((item,index)=>item.status==='rejected'?[selected[index]]:[]);
+    if(cachedCalendar){
+      result.sourceTotals=cachedCalendar.sourceTotals;
+      result.calendar=cachedCalendar.calendar;
+      result.failedSources=cachedCalendar.failedSources;
+    }else{
+      const settled=await calendarReads!;
+      const calendar=new Map<string,number>();
+      result.sourceTotals=[];
+      settled.forEach((item,index)=>{if(item.status!=='fulfilled')return;const part=object(item.value);let total=0;for(const point of part.points){if(typeof point.date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(point.date))continue;total+=count(point.total);calendar.set(point.date,(calendar.get(point.date)??0)+count(point.total));}result.sourceTotals.push({source:selected[index],total,available:part.available});});
+      result.calendar=[...calendar].sort(([a],[b])=>a.localeCompare(b)).map(([date,total])=>({date,total}));
+      result.failedSources=settled.flatMap((item,index)=>item.status==='rejected'?[selected[index]]:[]);
+    }
   }
   return result;
 }
@@ -224,67 +260,148 @@ function quotaResult(raw:Data,query:z.infer<typeof quotaQuery>){
 export function registerMobileStatistics(app:FastifyInstance,client=new LocalConsoleClient(),
   requestThreadScope?:(threadId:string,request:FastifyRequest)=>Promise<{source:string;nativeSessionId?:string}>){
   const tokenReads=new Map<string,ReturnType<typeof tokens>>();
-  let yesterdayDb:DatabaseSync|undefined;
-  function yesterdayDatabase(){
-    if(yesterdayDb)return yesterdayDb;
-    const directory=path.join(appHome(),'cache');
-    mkdirSync(directory,{recursive:true});
-    const db=new DatabaseSync(path.join(directory,'yesterday-tokens-v1.sqlite'));
-    try{
-      db.exec(`PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS snapshot (
-          key TEXT PRIMARY KEY, day INTEGER NOT NULL, checkedAt INTEGER NOT NULL,
-          nextCheckAt INTEGER NOT NULL, body TEXT NOT NULL
-        );`);
-      return yesterdayDb=db;
-    }catch(error){db.close();throw error;}
-  }
+  const liveTokenSnapshots=new Map<string,{at:number;complete:boolean;value:Awaited<ReturnType<typeof tokens>>}>();
+  const activityReads=new Map<string,Promise<Data>>();
+  const activitySnapshots=new Map<string,{at:number;value:Data}>();
+  const tokenKey=(query:z.infer<typeof tokenQuery>,now=new Date())=>{
+    const utcDay=Math.floor(now.getTime()/86400000),day=now.setHours(0,0,0,0);
+    return JSON.stringify([query,query.range==='yesterday'?day:utcDay,day]);
+  };
+  const yesterdayFile=()=>path.join(appHome(),'cache','yesterday-tokens-v1.sqlite');
   app.addHook('onClose',async()=>{
-    yesterdayDb?.close();
-    yesterdayDb=undefined;
+    liveTokenSnapshots.clear();
+    activitySnapshots.clear();
   });
-  function readTokens(query:z.infer<typeof tokenQuery>,key:string,day:number,db?:DatabaseSync){
+  function readTokens(query:z.infer<typeof tokenQuery>,key:string,day:number,file?:string){
     const existing=tokenReads.get(key);
     if(existing)return existing;
-    const pending=tokens(client,query).then(value=>{
-      if(db&&!value.failedSources.length&&new Date().setHours(0,0,0,0)===day){
+    const live=query.source==='all'&&query.range!=='yesterday';
+    const results=new Map<Source,Data>();
+    let timer:NodeJS.Timeout|undefined;
+    const unsettled=new Set<Source>(sourceIds);
+    const pending=tokens(client,query,results,unsettled).then(async value=>{
+      const complete=!value.failedSources.length&&(!('staleSources' in value)||!value.staleSources?.length);
+      const previous=liveTokenSnapshots.get(key);
+      const keepFull=previous?.complete&&Date.now()-previous.at<liveTokensMaxAgeMs;
+      if(live&&(complete||!keepFull)&&Buffer.byteLength(JSON.stringify(value))<=1024*1024){
+        liveTokenSnapshots.delete(key);
+        liveTokenSnapshots.set(key,{at:Date.now(),complete,value});
+        if(liveTokenSnapshots.size>8)liveTokenSnapshots.delete(liveTokenSnapshots.keys().next().value!);
+      }
+      if(file&&complete&&new Date().setHours(0,0,0,0)===day){
         const body=JSON.stringify(value);
-        if(Buffer.byteLength(body)<=yesterdayMaxBytes)try{
+        if(Buffer.byteLength(body)<=yesterdayMaxBytes){
           const checkedAt=Date.now();
-          db.prepare('INSERT OR REPLACE INTO snapshot VALUES (?,?,?,?,?)').run(key,day,checkedAt,checkedAt+yesterdayRecheckMs,body);
-          db.prepare('DELETE FROM snapshot WHERE day<>? OR key IN (SELECT key FROM snapshot WHERE day=? ORDER BY checkedAt DESC,key LIMIT -1 OFFSET 24)')
-            .run(day,day);
-        }catch{/* A completed statistics response does not depend on writing its cache. */}
+          // A completed statistics response does not depend on writing its
+          // cache: failures are swallowed, the write itself is async.
+          await rustYesterdaySnapshot({file,op:'put',key,day,checkedAt,nextCheckAt:checkedAt+yesterdayRecheckMs,body}).catch(()=>{});
+        }
       }
       return value;
-    }).finally(()=>tokenReads.delete(key));
-    tokenReads.set(key,pending);
-    return pending;
+    }).finally(()=>{
+      clearTimeout(timer);
+      tokenReads.delete(key);
+    });
+    // Only the full read releases the single-flight slot. A slow index can
+    // finish in the background without each refresh starting ten more reads.
+    const response=live?Promise.race([pending,new Promise<void>(resolve=>{
+      timer=setTimeout(resolve,liveTokensFirstPaintMs);
+    }).then(()=>{
+      // Only the first response may be partial. A follow-up joins the original
+      // read instead of replaying the same partial response or starting new work.
+      tokenReads.set(key,pending);
+      if(!results.size||!unsettled.size)return pending;
+      return mergeTokenSources(query.range,results,[...unsettled]);
+    })]):pending;
+    tokenReads.set(key,response);
+    return response;
+  }
+  async function liveTokens(query:z.infer<typeof tokenQuery>,key:string,day:number){
+    const snapshot=liveTokenSnapshots.get(key),age=snapshot?Date.now()-snapshot.at:Infinity;
+    if(!snapshot||age>=(snapshot.complete?liveTokensMaxAgeMs:liveTokensRefreshMs))return readTokens(query,key,day);
+    if(age<liveTokensRefreshMs)return snapshot.value;
+    // Serve the most recent complete aggregate while slow sources refresh.
+    // The existing in-flight map coalesces simultaneous clients.
+    void readTokens(query,key,day).catch(()=>{});
+    return {...snapshot.value,refreshing:true};
   }
   async function yesterdayTokens(query:z.infer<typeof tokenQuery>,key:string,day:number){
-    let db:DatabaseSync|undefined,cached:Data|undefined,recheck=false;
-    const now=Date.now();
+    let cached:Data|undefined,recheck=false;
+    const now=Date.now(),file=yesterdayFile();
     try{
-      db=yesterdayDatabase();
-      const saved=db.prepare('SELECT body,nextCheckAt FROM snapshot WHERE key=? AND day=?').get(key,day);
-      if(typeof saved?.body==='string'){
+      const saved=await rustYesterdaySnapshot({file,op:'get',key,day}).catch(()=>undefined);
+      if(saved?.status==='ok'&&typeof saved.body==='string'){
         const candidate=object(JSON.parse(saved.body));
         if(candidate.range==='yesterday'&&candidate.source===query.source&&Array.isArray(candidate.failedSources)&&!candidate.failedSources.length){
           cached=candidate;
-          if(Number(saved.nextCheckAt)<=now&&!tokenReads.has(key)){
-            recheck=db.prepare('UPDATE snapshot SET nextCheckAt=? WHERE key=? AND day=? AND nextCheckAt<=?')
-              .run(now+yesterdayRetryMs,key,day,now).changes>0;
+          if(typeof saved.nextCheckAt==='number'&&saved.nextCheckAt<=now&&!tokenReads.has(key)){
+            // One atomic conditional update: exactly one cross-process
+            // caller wins the recheck; losers keep serving the snapshot.
+            const claim=await rustYesterdaySnapshot({file,op:'claim',key,day,now,nextCheckAt:now+yesterdayRetryMs}).catch(()=>undefined);
+            recheck=claim?.status==='ok'&&claim.claimed===true;
           }
         }
       }
     }catch{/* The live read is still available when the local cache cannot be opened. */}
     if(cached&&!recheck)return cached;
-    const pending=readTokens(query,key,day,db);
+    const pending=readTokens(query,key,day,file);
     if(!cached)return pending;
     // Recheck old snapshots only in the background, for records backfilled
     // after their day closed. A partial response never replaces a full one.
     void pending.catch(()=>{});
     return cached;
+  }
+  function calendarFromLiveTokens(query:z.infer<typeof activityQuery>):ActivityCalendar|undefined{
+    if(query.view!=='activity'||query.source!=='all')return undefined;
+    const snapshot=liveTokenSnapshots.get(tokenKey({range:'year',source:'all',pricing:'codex',model:'all',tier:'all',effort:'all'}));
+    if(!snapshot?.complete||Date.now()-snapshot.at>=liveTokensMaxAgeMs)return undefined;
+    const value=object(snapshot.value);
+    if(value.range!=='year'||!Array.isArray(value.failedSources)||value.failedSources.length)return undefined;
+    const totalsBySource=new Map<string,Data>();
+    for(const row of rows(value.sourceTotals,sourceIds.length))if(typeof row.source==='string')totalsBySource.set(row.source,row);
+    if(totalsBySource.size!==sourceIds.length||sourceIds.some(source=>!totalsBySource.has(source)))return undefined;
+    const calendar=new Map<string,number>();
+    for(const point of rows(value.series,50000)){
+      if(typeof point.date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(point.date))continue;
+      calendar.set(point.date,(calendar.get(point.date)??0)+count(point.total));
+    }
+    const sourceTotals=sourceIds.map(source=>{const row=totalsBySource.get(source)!;return {source,total:count(object(row.totals).total),available:object(row.coverage).available!==false};});
+    // The merged token snapshot and the calendar lanes describe the same year
+    // only when both projections account for the same token total. Otherwise
+    // fall back to the dedicated calendar reads rather than serving a drifted
+    // calendar; cached snapshots are only stored for complete token reads.
+    let calendarTotal=0;for(const total of calendar.values())calendarTotal+=total;
+    if(calendarTotal!==sourceTotals.reduce((sum,row)=>sum+row.total,0))return undefined;
+    return {calendar:[...calendar].sort(([a],[b])=>a.localeCompare(b)).map(([date,total])=>({date,total})),sourceTotals,failedSources:[]};
+  }
+  function readActivity(query:z.infer<typeof activityQuery>,key:string){
+    const existing=activityReads.get(key);
+    if(existing)return existing;
+    const pending=activity(client,query,calendarFromLiveTokens(query)).then(value=>{
+      // Retain only a complete year calendar. A partial result is returned to
+      // its callers but never cached, so the next request retries the failed
+      // sources instead of serving the gap until expiry.
+      if(query.view==='activity'&&Array.isArray(value.failedSources)&&!value.failedSources.length){
+        activitySnapshots.delete(key);
+        activitySnapshots.set(key,{at:Date.now(),value});
+        if(activitySnapshots.size>8)activitySnapshots.delete(activitySnapshots.keys().next().value!);
+      }
+      return value;
+    }).finally(()=>activityReads.delete(key));
+    activityReads.set(key,pending);
+    return pending;
+  }
+  async function liveActivity(query:z.infer<typeof activityQuery>,key:string){
+    if(query.view!=='activity')return readActivity(query,key);
+    const snapshot=activitySnapshots.get(key),age=snapshot?Date.now()-snapshot.at:Infinity;
+    if(!snapshot||age>=liveTokensMaxAgeMs)return readActivity(query,key);
+    if(age<liveTokensRefreshMs)return snapshot.value;
+    // Mirror liveTokens: serve the last complete year while the single
+    // coalesced refresh runs, so a cold upstream cannot stall client polls.
+    // Past the max age the read is awaited, and a failed refresh clears the
+    // in-flight entry so the next request retries from a clean state.
+    void readActivity(query,key).catch(()=>{});
+    return {...snapshot.value,refreshing:true};
   }
   app.get('/api/mobile-management/statistics/quotas',(request,reply)=>respond(reply,async()=>{
     const {source,catalog}=z.object({source:z.enum(['all',...quotaSourceIds]).default('all'),catalog:z.literal('1').optional()}).strict().parse(request.query);
@@ -311,11 +428,25 @@ export function registerMobileStatistics(app:FastifyInstance,client=new LocalCon
       activeHours:z.object({enabled:z.boolean(),start:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),end:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),timeZone:z.string().min(1).max(100)}).strict().optional()}).strict().parse(request.body);
     return client.managementRequest('/api/usage/warmup',body);
   }));
+  const requestRetention=z.object({days:z.number().int().min(1).max(3650)}).strict();
+  const requestRetentionResult=(raw:unknown)=>{const parsed=requestRetention.safeParse(raw);if(!parsed.success)throw new Error('请求保留设置无效');return parsed.data;};
+  app.get('/api/mobile-management/statistics/request-retention',(request,reply)=>respond(reply,async()=>{
+    z.object({}).strict().parse(request.query);
+    return requestRetentionResult(await client.managementRequest('/api/request-retention'));
+  }));
+  app.post('/api/mobile-management/statistics/request-retention',(request,reply)=>respond(reply,async()=>{
+    z.object({}).strict().parse(request.query);
+    const body=requestRetention.parse(request.body);
+    return requestRetentionResult(await client.managementRequest('/api/request-retention',body));
+  }));
   const respond=async(reply:FastifyReply,operation:()=>Promise<unknown>)=>{
     try{return await operation();}catch(error){
       if(error instanceof z.ZodError)return reply.code(400).send({error:'统计参数无效，请检查时间段或筛选条件'});
-      const status=number(object(error).status)===503?503:502;
-      return reply.code(status).send({error:status===503?'电脑控制台暂不可用，请检查电脑连接':'统计读取或操作未完成，请重试或在电脑控制台检查'});
+      const detail=object(error),status=number(detail.status)===503?503:502;
+      const message=status===503?'电脑控制台暂不可用，请检查电脑连接'
+        :detail.reason==='timeout'?'统计查询超时，请缩小范围或稍后重试'
+        :'统计读取或操作未完成，请重试或在电脑控制台检查';
+      return reply.code(status).send({error:message});
     }
   };
   // A year of per-day/per-model token series is ~600KB of JSON that compresses
@@ -323,9 +454,8 @@ export function registerMobileStatistics(app:FastifyInstance,client=new LocalCon
   // is real while tiny answers stay uncompressed below the threshold.
   app.get('/api/mobile-management/statistics/tokens',{compress:{threshold:16*1024,syncThreshold:0,encodings:['gzip' as const]}},(request,reply)=>respond(reply,()=>{
     const query=tokenQuery.parse(request.query),now=new Date();
-    const utcDay=Math.floor(now.getTime()/86400000),day=now.setHours(0,0,0,0);
-    const key=JSON.stringify([query,query.range==='yesterday'?day:utcDay,day]);
-    return query.range==='yesterday'?yesterdayTokens(query,key,day):readTokens(query,key,day);
+    const key=tokenKey(query,now),day=now.setHours(0,0,0,0);
+    return query.range==='yesterday'?yesterdayTokens(query,key,day):liveTokens(query,key,day);
   }));
   app.get('/api/mobile-management/statistics/requests',(request,reply)=>respond(reply,async()=>{
     const query=z.object({...rangeFields,range:z.enum(['all','today','yesterday','week','month','year','custom']).optional(),threadId:requestThreadId.optional(),source:z.enum(['all','router',...sourceIds]).default('all'),model:z.string().max(300).default('all'),
@@ -342,7 +472,17 @@ export function registerMobileStatistics(app:FastifyInstance,client=new LocalCon
       params.set('sessionSource',scope.source);
       if(scope.nativeSessionId)params.set('nativeSessionId',scope.nativeSessionId);
     }
-    const raw=await client.managementRequest('/api/usage/requests?'+params);
+    const route='/api/usage/requests?'+params;
+    const startedAt=Date.now(),deadline=startedAt+15000;
+    const raw=await client.managementRequest(route).catch(error=>{
+      const detail=object(error),elapsed=Date.now()-startedAt,remaining=deadline-Date.now();
+      const isTimeout=detail.reason==='timeout'||error instanceof Error&&(error.name==='TimeoutError'||error.name==='AbortError');
+      // Recover once from a brief console socket drop or PID swap (short 503),
+      // keeping the original 15s budget, scope and auth intact. Slow timeouts,
+      // 403/auth failures and 4xx/502 business errors must fail directly.
+      if(number(detail.status)!==503||isTimeout||detail.reason==='auth'||elapsed>=5000||remaining<=0)throw error;
+      return client.managementRequest(route,undefined,remaining);
+    });
     const summary=object(raw.rangeSummary);
     const summaryFields=['requestCount','failedCount','inputTokens','outputTokens','cachedTokens','totalTokens','reasoningTokens'];
     const cacheHitRate=number(summary.cacheHitRate);
@@ -357,7 +497,13 @@ export function registerMobileStatistics(app:FastifyInstance,client=new LocalCon
       coverage:rows(raw.coverage,20).map(row=>({source:text(row.source),available:row.available===true})),
       rows:rows(raw.rows,100).map(row=>({...scalar(row,['id','source','time','model','protocol','resource','provider','providerName','tier','requestedTier','tierBasis','effort','purpose','kind','requestCount','sessionId','status','failed','errorCode','inputTokens','cachedTokens','cacheWriteTokens','outputTokens','reasoningTokens','totalTokens','durationMs','firstByteMs','firstTextMs','firstOutputMs','afterFirstOutputMs','speedTokens','cacheHitRate','averageTPS','timingBasis','timingUnavailableReason','speedUnavailableReason']),cost:row.cost?{...scalar(row.cost as Data,['usd','credits','currency','window','referenceUsd','basis','pricing']),free:object(row.cost).free===true}:null}))};
   }));
-  app.get('/api/mobile-management/statistics/activity',(request,reply)=>respond(reply,()=>activity(client,activityQuery.parse(request.query))));
+  app.get('/api/mobile-management/statistics/activity',(request,reply)=>respond(reply,()=>{
+    const query=activityQuery.parse(request.query),day=new Date().setHours(0,0,0,0);
+    // The activity view always reads the year range upstream regardless of the
+    // requested range, so week/year/custom spellings of it share one read.
+    const key=JSON.stringify([query.view==='activity'?{view:query.view,source:query.source,range:'year'}:query,day]);
+    return liveActivity(query,key);
+  }));
   app.get('/api/mobile-management/statistics/speed',(request,reply)=>respond(reply,async()=>{
     const query=speedQuery.parse(request.query);
     const raw=await client.managementRequest('/api/usage/speed?'+queryParams(query,{source:query.source,model:query.model,provider:query.provider,...(query.detail?{detail:query.detail}:{})}));

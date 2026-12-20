@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -7,7 +8,7 @@ import path from 'node:path';
 test('external transcripts survive long streams, other threads, saves and restarts', async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'agent-history-'));
   process.env.CODEX_MOBILE_CONTROL_HOME = home;
-  const { StateStore } = await import('../dist/services/stateStore.js');
+  const { StateStore, stateStorePath } = await import('../dist/services/stateStore.js');
   const { selectConversationPage } = await import('../dist/services/codexSessions.js');
   let store = new StateStore();
   try {
@@ -25,9 +26,14 @@ test('external transcripts survive long streams, other threads, saves and restar
     store.close();
     store = new StateStore();
     await store.load();
+    const db=new DatabaseSync(stateStorePath(),{readOnly:true});
+    try {
+      const rows=db.prepare('SELECT thread_id, count(*) AS n FROM agent_history GROUP BY thread_id ORDER BY thread_id').all();
+      assert.deepEqual(rows.map(row=>[row.thread_id,row.n]),['antigravity','claude','grok'].map(agent=>[agent+'-test',1102]),'migration must not lose or duplicate raw events');
+    } finally {db.close();}
     for (const agent of ['antigravity', 'claude', 'grok']) {
       const events = store.eventsForThread(`${agent}-test`);
-      assert.equal(events.length, 1102, 'migration must not duplicate retained ring entries');
+      assert.deepEqual(events.map(event=>event.type),['user.message','message.delta','user.message'],'stream fragments form one continuous reply');
       assert.equal(events[0].text, 'first question');
       assert.equal(events.at(-1).text, 'follow up');
       const page = selectConversationPage(events, 200);

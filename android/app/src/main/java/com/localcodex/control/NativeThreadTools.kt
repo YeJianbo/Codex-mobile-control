@@ -25,7 +25,7 @@ import java.net.URLEncoder
     suspend fun load(append:Boolean=false){
         loading=true;error=""
         try{
-            val result=vm.threadToolRequest("GET","/api/threads/$thread/background-terminals"+if(append&&cursor.isNotBlank())"?cursor="+URLEncoder.encode(cursor,"UTF-8") else "")
+            val result=vm.threadToolRequest("GET","/api/threads/${android.net.Uri.encode(thread)}/background-terminals"+if(append&&cursor.isNotBlank())"?cursor="+android.net.Uri.encode(cursor) else "")
             val data=result.getJSONArray("data");val next=(0 until data.length()).map{data.getJSONObject(it)}
             rows=if(append)(rows+next).distinctBy{it.getString("processId")} else next
             cursor=result.optString("nextCursor").takeUnless{it=="null"}.orEmpty()
@@ -49,7 +49,7 @@ import java.net.URLEncoder
                 if(usage.isNotEmpty())Text(usage.joinToString(" · "),fontSize=12.sp,color=NativeMuted)
                 TextButton(onClick={scope.launch{
                     stopping=id;error=""
-                    try{vm.threadToolRequest("POST","/api/threads/$thread/background-terminals/terminate",JSONObject().put("processId",id));load()}
+                    try{vm.threadToolRequest("POST","/api/threads/${android.net.Uri.encode(thread)}/background-terminals/terminate",JSONObject().put("processId",id));load()}
                     catch(e:CancellationException){throw e}catch(e:Exception){error=e.message.orEmpty()}finally{stopping=""}
                 }},enabled=stopping.isBlank()&&!loading,modifier=Modifier.testTag("stopBackground:$id")){Text(if(stopping==id)"正在停止…" else "停止")}
             }}
@@ -73,7 +73,7 @@ import java.net.URLEncoder
             busy=true;error=""
             val target=JSONObject().put("type",type)
             if(type!="uncommittedChanges")target.put(when(type){"baseBranch"->"branch";"commit"->"sha";else->"instructions"},value.trim())
-            try{vm.threadToolRequest("POST","/api/threads/${vm.state.threadId}/review",target);started=true}
+            try{vm.threadToolRequest("POST","/api/threads/${android.net.Uri.encode(vm.state.threadId)}/review",target);started=true}
             catch(e:CancellationException){throw e}catch(e:Exception){error=e.message.orEmpty()}finally{busy=false}
         }},enabled=vm.state.connected&&!vm.state.running&&!busy&&!started&&(type=="uncommittedChanges"||value.isNotBlank())){Text(if(busy)"正在启动…" else if(started)"审阅已开始" else "开始审阅")}
         if(error.isNotBlank())Text(error,color=MaterialTheme.colors.error,fontSize=12.sp)

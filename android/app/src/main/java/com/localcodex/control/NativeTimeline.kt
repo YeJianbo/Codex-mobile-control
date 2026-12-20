@@ -26,7 +26,13 @@ internal fun retainNativeConversationEvents(events:List<ChatEvent>,limit:Int=500
     if(events.size<=limit)return events
     var start=events.size-limit
     while(start>0&&events[start].type!="user.message")start--
-    return if(start==0)events else events.drop(start)
+    if(start>0)return events.drop(start)
+    val hardCap=(limit*2).coerceAtLeast(limit+1)
+    if(events.size<=hardCap)return events
+    val target=events.size-limit
+    val keepHead=if(events.first().type=="user.message")1 else 0
+    val dropEnd=(keepHead+target).coerceAtMost(events.size)
+    return if(dropEnd<=keepHead)events else events.take(keepHead)+events.drop(dropEnd)
 }
 
 data class NativeBlock(val key:String, val event:ChatEvent, val activities:List<ChatEvent> = emptyList(),val boundary:Boolean=false,val children:List<NativeBlock> = emptyList(),val copyable:Boolean=false,val retryPrompt:ChatEvent?=null,val endedAt:String="",val retryFailure:Boolean=false,val replyScope:String="",val copyText:String="",val checklist:List<ProcessStep> = emptyList(),val checklistTurn:String="")
@@ -59,7 +65,7 @@ internal class NativeRowStability<T>(private val keyOf:(T)->String){
         next.forEachIndexed{index,row->
             val key=keyOf(row)
             val kept=previous[key]
-            val value=if(kept!=null&&kept==row)kept else row
+            val value=if(kept!=null&&(kept===row||kept==row))kept else row
             updated[key]=value
             stable.add(value)
             if(!changed&&previousRows[index]!==value)changed=true
@@ -162,6 +168,12 @@ internal fun reconcileNativeHistory(previous:List<ChatEvent>,incoming:List<ChatE
     // 在此标记已被折叠吸纳的后续碎片 ID，防止重整历史时把缺少首片的内容又补插回原文后面。
     val transientStreamTypes=setOf("usage.updated","ext.status","ext.widget","ext.editor","codex.status","warning","thread.settings.updated","queue.updated","thinking.level","model.changed","connected")
     fun streamKey(e:ChatEvent)=listOf(e.type,e.threadId,e.turnId,e.itemId,e.phase)
+    // The runtime subagent receipt is live-only (never persisted to history), and
+    // its history twin arrives as a differently-shaped wake copy. It must survive
+    // history reconciliation below; the timeline's own receipt merge (targets,
+    // status, result, turn, time) collapses the two copies into one card, so
+    // retaining the live copy cannot duplicate the finished state.
+    fun isSubagentReceiptEvent(e:ChatEvent)=isNativeSubagentReceipt(e)||isInternalSubagentNotification(e)
     fun sameStream(a:ChatEvent,b:ChatEvent)=a.type==b.type&&a.threadId==b.threadId&&
         a.itemId.isNotBlank()&&a.itemId==b.itemId&&a.turnId==b.turnId&&a.phase==b.phase
     val nextStreamCounts=next.filter{it.type in textTypes&&!isNativeHistory(it)&&it.itemId.isNotBlank()}
@@ -389,7 +401,7 @@ internal fun reconcileNativeHistory(previous:List<ChatEvent>,incoming:List<ChatE
             !(event.type=="context.compaction"&&item(event) in compactedItems)&&
             !(signature!=null&&savedSignatures[signature]==1&&previousSignatures[signature]==1&&
                 (event.turnId.isBlank()||savedSignatureTurns[signature].isNullOrBlank()||savedSignatureTurns[signature]==event.turnId))&&
-            (item(event) in rawItems||event.createdAt.isBlank()||event.createdAt>(historyCutoffs[event.type]?:""))
+            (item(event) in rawItems||isSubagentReceiptEvent(event)||event.createdAt.isBlank()||event.createdAt>(historyCutoffs[event.type]?:""))
         if(keep)idx else null
     }.toSet()
     val missing=mutableSetOf<String>()
@@ -404,6 +416,15 @@ internal fun reconcileNativeHistory(previous:List<ChatEvent>,incoming:List<ChatE
         position?.let{anchor=it}
         if(isCandidate){
             var insertAt=anchor
+            // A receipt may have been the live tail. The next history poll can
+            // already contain later tools or the final answer, but no receipt.
+            if(isSubagentReceiptEvent(event)&&event.createdAt.isNotBlank()){
+                while(insertAt>0){
+                    val prior=next[insertAt-1]
+                    if(prior.createdAt.isBlank()||prior.createdAt<=event.createdAt)break
+                    insertAt--
+                }
+            }
             if(event.type!="user.message"&&event.createdAt.isNotBlank()){
                 val newerUser=nextUsers.firstOrNull{(uIdx,user)->
                     uIdx<insertAt&&user.createdAt.isNotBlank()&&user.createdAt>event.createdAt
@@ -412,7 +433,7 @@ internal fun reconcileNativeHistory(previous:List<ChatEvent>,incoming:List<ChatE
             }
             val inPrefix=hasMore&&firstSharedPrevIdx>0&&idx<firstSharedPrevIdx
             val localSpans=if(!inPrefix&&event.type in TimelineTypes.activity)spansByMinPos[bucketMinPos[insertAt]] else null
-            val covered=localSpans?.any{span->
+            val covered=!isSubagentReceiptEvent(event)&&localSpans?.any{span->
                 insertAt in span.minPos..span.maxPos&&(
                     event.eventId==span.firstId||
                     (span.lastId.isNotBlank()&&event.eventId==span.lastId)||
@@ -528,7 +549,7 @@ private fun preserveNativeCompactionKeys(previous:List<ChatEvent>,incoming:List<
         val prior=rows.first()
         // The transcript can write an empty marker before item/completed arrives.
         // Keep the live phase; a saved summary or terminal notification ends it.
-        val pendingMarker=event.text.isBlank()&&event.detail.isBlank()&&rows.any{it.status=="running"}&&
+        val pendingMarker=event.eventId.startsWith("history:")&&event.text.isBlank()&&event.detail.isBlank()&&rows.any{it.status=="running"}&&
             rows.none{!EventIdSemantics.isHistory(it.eventId)&&it.status!="running"}
         event.copy(itemId=key.second,status=if(pendingMarker)"running" else event.status,
             displayKey=prior.displayKey.ifBlank{"context.compaction:item:${key.second}"},turnId=event.turnId.ifBlank{rows.lastOrNull{it.turnId.isNotBlank()}?.turnId.orEmpty()})
@@ -557,6 +578,19 @@ private fun sameNativeCompaction(left:ChatEvent,right:ChatEvent):Boolean {
     // original timestamp identifies that record without merging later compactions.
     return left.createdAt.isNotBlank()&&left.createdAt==right.createdAt
 }
+// A history snapshot can arrive before the live start, or after the start
+// has already been replaced by a completion without its summary.
+private fun pairedCompactionReceipt(a:ChatEvent,b:ChatEvent):Boolean {
+    if(a.type!="context.compaction"||b.type!=a.type||a.threadId!=b.threadId)return false
+    if(a.turnId.isNotBlank()&&b.turnId.isNotBlank()&&a.turnId!=b.turnId)return false
+    val (saved,live)=if(EventIdSemantics.isHistory(a.eventId))a to b else b to a
+    if(EventIdSemantics.isHistory(live.eventId)||EventIdSemantics.scopedItem(saved)!=null)return false
+    if(saved.eventId.startsWith("zcode-history:")&&live.itemId.startsWith("manual-compact:"))
+        return saved.status=="running" || saved.status==live.status
+    return saved.eventId.startsWith("history:")&&saved.status=="ok"&&live.status=="ok"&&
+        saved.text.isNotBlank()&&live.text.isBlank()&&live.detail.isBlank()
+}
+
 internal fun nativeReconnectEvents(events:List<ChatEvent>):List<ChatEvent>{
     val result=mutableListOf<ChatEvent>()
     val compactions=mutableListOf<Int>()
@@ -564,10 +598,18 @@ internal fun nativeReconnectEvents(events:List<ChatEvent>):List<ChatEvent>{
     var pending:Int?=null
     fun finish(title:String){pending?.let{i->result[i]=result[i].copy(title=title)};pending=null}
     fun detail(event:ChatEvent)=listOf(event.title,event.detail.ifBlank{event.text}).filter{it.isNotBlank()}.joinToString("\n")
-    for(event in preserveNativeCompactionKeys(events,events)){
+    val identified=preserveNativeCompactionKeys(events,events)
+    for((index,raw) in identified.withIndex()){
+        // Older ZCode snapshots label every unfinished timeline part cancelled.
+        val event=if(raw.type=="context.compaction"&&raw.eventId.startsWith("zcode-history:")&&
+            raw.status=="cancelled"&&raw.title=="正在压缩上下文")raw.copy(status="running") else raw
         if(event.eventId.isNotBlank()&&!ids.add(event.eventId))continue
         if(event.type=="context.compaction"){
             val duplicate=compactions.asReversed().firstOrNull{sameNativeCompaction(result[it],event)}
+                ?: result.lastIndex.takeIf{i->i>=0&&pairedCompactionReceipt(result[i],event)&&
+                    (i==0||result[i-1].type!="context.compaction")&&
+                    identified.getOrNull(index+1)?.let{next->next.type!="context.compaction"||
+                        sameNativeCompaction(event,next)||sameNativeCompaction(result[i],next)}!=false}
             if(duplicate!=null){
                 val previous=result[duplicate]
                 if(previous.status=="running"||event.status!="running")result[duplicate]=event.copy(
@@ -684,9 +726,9 @@ private fun isInternalSubagentNotification(event:ChatEvent):Boolean{
     if(event.messageSource?.kind in setOf("subagent_notification","subagent-notification"))return true
     return nativeInternalNotificationText(event.text)
 }
-private fun isNativeSubagentReceipt(event:ChatEvent):Boolean{
-    if(event.type!="tool.completed")return false
-    if(event.itemId.startsWith("subagent-notification:"))return true
+internal fun isNativeSubagentReceipt(event:ChatEvent):Boolean{
+    if(event.type!="tool.completed"||event.activityGroupId.isNotBlank())return false
+    if(event.itemId.startsWith("subagent-notification:")||event.itemId.startsWith("subagent-batch:"))return true
     val kind=event.messageSource?.kind
     if(!kind.isNullOrBlank())return kind in setOf("subagent_notification","subagent-notification")
     return nativeInternalNotificationText(event.text)
@@ -721,6 +763,75 @@ private fun appendReplyParagraph(target:StringBuilder,addition:String){
     }
     target.append(addition)
 }
+/** Reuse finished rows only while a single reply is growing. Refreshes, edits,
+ * turn boundaries and approval changes go through the complete timeline. */
+internal class NativeTimelineCache {
+    private var previous:List<ChatEvent> = emptyList()
+    private var previousBlocks:List<NativeBlock> = emptyList()
+    private var previousThread=""
+    private var previousRunning=false
+    private var split=-1
+    private var kept=0
+
+    fun resolve(events:List<ChatEvent>,threadId:String,running:Boolean):List<NativeBlock>{
+        if(previous===events&&previousThread==threadId&&previousRunning==running)return previousBlocks
+        val updated=if(previousThread==threadId&&previousRunning==running&&previous.size>=16)
+            extendReply(events,threadId,running) else null
+        if(updated==null)split=-1
+        val result=updated?:nativeTimeline(events,threadId,running=running)
+        previous=events
+        previousBlocks=result
+        previousRunning=running
+        previousThread=threadId
+        return result
+    }
+
+    private fun extendReply(events:List<ChatEvent>,threadId:String,running:Boolean):List<NativeBlock>?{
+        if(events.size<previous.size)return null
+        val last=previous.last()
+        if(last.type!="message.delta"||last.threadId!=threadId||last.itemId.isBlank())return null
+        // Appends and replacement snapshots are both common. Check object identity
+        // all the way back to the start so a mid-history edit cannot go unnoticed.
+        for(i in 0 until previous.lastIndex)if(events[i]!==previous[i])return null
+        val replacement=events[previous.lastIndex]
+        if(replacement!==last&&last.copy(text=replacement.text)!=replacement)return null
+        for(i in previous.lastIndex until events.size){
+            val next=events[i]
+            if(next.type!=last.type||next.threadId!=threadId||next.itemId!=last.itemId||next.turnId!=last.turnId||
+                isNativeSubagentReceipt(next)||isInternalSubagentNotification(next)||nativeChecklistCarriesPlan(next))return null
+            if(i>=previous.size&&next.eventId.isNotEmpty()&&previous.any{it.eventId==next.eventId})return null
+        }
+        if(split<0){
+            val start=previous.indexOfLast{it.threadId==threadId&&it.type=="user.message"}
+            if(start<=0||previous[start].steer||isInternalSubagentNotification(previous[start]))return null
+            for(i in 0 until start){
+                val e=previous[i]
+                if(e.threadId==threadId&&(e.itemId==last.itemId||last.turnId.isNotBlank()&&e.turnId==last.turnId))return null
+            }
+            val active=previous.subList(start,previous.size)
+            if(active.any{it.type=="turn.completed"||nativeChecklistCarriesPlan(it)||isNativeSubagentReceipt(it)})return null
+            // Prove that rendering the active turn in isolation preserves its
+            // exact keys, grouping, retry metadata and copy actions before reuse.
+            val baseline=nativeTimeline(active,threadId,running=running)
+            val count=previousBlocks.size-baseline.size
+            if(count<=0||baseline.firstOrNull()?.event?.type!="user.message")return null
+            // An isolated list starts at a boundary. History without lifecycle
+            // markers inherits this bit from the preceding row instead.
+            if(baseline.first().copy(boundary=previousBlocks[count].boundary)!=previousBlocks[count]||
+                previousBlocks.subList(count+1,previousBlocks.size)!=baseline.subList(1,baseline.size))return null
+            split=start
+            kept=count
+        }
+        val tail=nativeTimeline(events.subList(split,events.size),threadId,running=running)
+        if(tail.size!=previousBlocks.size-kept)return null
+        for(i in tail.indices)if(tail[i].key!=previousBlocks[kept+i].key)return null
+        return ArrayList<NativeBlock>(previousBlocks.size).apply{
+            addAll(previousBlocks.subList(0,kept+1))
+            addAll(tail.subList(1,tail.size))
+        }
+    }
+}
+
 fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=false, running:Boolean=false):List<NativeBlock> {
     val threadEvents=events.filter { it.threadId==threadId }
     val resolvedApprovals=mutableSetOf<String>()
@@ -732,7 +843,7 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
         event.decision.isNotBlank()||event.status in TimelineTypes.resolvedApprovalStatus||
             (event.approvalId.isNotBlank()&&event.approvalId in resolvedApprovals)
         )
-    fun isOutsideProcess(event:ChatEvent)=event.type=="turn.completed"||
+    fun isOutsideProcess(event:ChatEvent)=event.type=="turn.completed"||isNativeSubagentReceipt(event)||
         (event.type=="user.message"&&event.steer)||
         (event.type in TimelineTypes.outsideCompletedProcess&&!isResolvedQuestion(event))
     val result=mutableListOf<NativeBlock>()
@@ -780,6 +891,8 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
         val sameTurnCompat=previous?.event?.let{it.turnId.isBlank()||event.turnId.isBlank()||it.turnId==event.turnId}?:false
         val sameItemMerge=!boundary&&sameTurnCompat&&event.type in TimelineTypes.mergeable&&previous?.event?.type==event.type&&previous.event.itemId==event.itemId&&(event.type!="reasoning.summary"||event.itemId.isNotBlank())
         val sameTurnMessageMerge=!boundary&&sameTurnCompat&&event.type=="message.delta"&&previous?.event?.type=="message.delta"&&
+            // Without a turn boundary, distinct item IDs are independent history rows.
+            (event.turnId.isNotBlank()||previous.event.turnId.isNotBlank()||event.itemId.isBlank()||previous.event.itemId.isBlank())&&
             previous.event.phase!="commentary"&&event.phase!="commentary"
         if(sameItemMerge||sameTurnMessageMerge){
             if(mergedText==null){
@@ -953,9 +1066,47 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
                 isBlankMessage(block)||((hasChanges||hasFinalAnswer)&&block.activities.isNotEmpty()&&block.activities.all{it.type=="diff.updated"&&it.activityGroupId.isBlank()})
             }
             if(clean.isEmpty())continue
-            val finalIndices=clean.indices.filter{
-                clean[it].event.type=="message.delta"&&clean[it].event.phase!="commentary"
-            }.toSet()
+            // A text block is a real final answer only when the protocol says
+            // so (phase=final_answer) or no later same-turn text follows work
+            // that continued after it. Pi/ZCode/OpenCode ACP segments carry no
+            // phase: a segment the model spoke before calling tools and then
+            // spoke again is intermediate progress, while consecutive segments
+            // of one answer (no intervening work) and the turn's last unphased
+            // text always stay outside, so a multi-part final is never folded
+            // down to its last paragraph. File/diff receipts after a paragraph
+            // are trailing records, not continuation work.
+            fun continuesWork(block:NativeBlock)=block.activities.any{
+                it.type.startsWith("tool.")||it.type=="reasoning.summary"||it.type=="plan.updated"||
+                    it.type=="workflow.progress"||it.type.startsWith("subagent.")
+            }||block.event.type=="reasoning.summary"||block.event.type=="plan.updated"||
+                block.event.type=="workflow.progress"||block.event.type.startsWith("subagent.")
+            val workPrefix=IntArray(clean.size+1)
+            clean.forEachIndexed{workIndex,workBlock->workPrefix[workIndex+1]=workPrefix[workIndex]+if(continuesWork(workBlock))1 else 0}
+            fun workBetween(from:Int,until:Int)=workPrefix[until]-workPrefix[from+1]>0
+            val textCandidates=clean.indices.filter{workIndex->
+                val candidate=clean[workIndex].event
+                candidate.type=="message.delta"&&(candidate.phase=="final_answer"||
+                    (candidate.phase!="commentary"&&candidate.text.isNotBlank()))
+            }
+            val finalIndices=mutableSetOf<Int>()
+            clean.forEachIndexed{index,block->
+                if(block.event.type!="message.delta")return@forEachIndexed
+                val phase=block.event.phase
+                if(phase=="commentary")return@forEachIndexed
+                if(phase=="final_answer"||block.event.text.isBlank()){finalIndices.add(index);return@forEachIndexed}
+                val ownTurn=block.event.turnId
+                // Only the nearest later text decides: work between this
+                // paragraph and the very next one means the model moved on;
+                // speaking again without intervening work means this paragraph
+                // belongs to the same answer as that next one.
+                val nextText=textCandidates.firstOrNull{candidateIndex->
+                    if(candidateIndex<=index)return@firstOrNull false
+                    val candidate=clean[candidateIndex].event
+                    candidate.turnId==ownTurn||candidate.turnId.isBlank()||ownTurn.isBlank()
+                }
+                val intermediate=nextText!=null&&workBetween(index,nextText)
+                if(!intermediate)finalIndices.add(index)
+            }
             clean.forEachIndexed{index,block->
                 val kind=when{
                     index in finalIndices->kindFinal
@@ -993,7 +1144,14 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
         var processEntryFoldedIndex=-1
         if(!collapse){
             classified.forEach{item->
-                val scoped=if(item.block.event.type=="message.delta"&&item.block.event.phase!="commentary")item.block.copy(replyScope=replyScope) else item.block
+                // Before the turn ends, an unphased segment that would fold as
+                // intermediate progress is still part of the streamed reply:
+                // keep it in the selection scope (commentary stays out). The
+                // collapse branch scopes only kindFinal, so folded segments
+                // stay out of the final selection and copy.
+                val selectable=!ended&&item.block.event.type=="message.delta"&&
+                    item.block.event.phase!="commentary"&&item.block.event.text.isNotBlank()
+                val scoped=if(item.kind==kindFinal||selectable)item.block.copy(replyScope=replyScope) else item.block
                 folded.add(scoped)
                 if(item.kind==kindFinal){
                     groupFinalFoldedIndices.add(folded.lastIndex)
@@ -1014,7 +1172,7 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
             val entryChildren= mutableListOf<NativeBlock>()
             fun scoped(item:ClassifiedItem):NativeBlock{
                 val block=item.block
-                return if(block.event.type=="message.delta"&&block.event.phase!="commentary")block.copy(replyScope=replyScope) else block
+                return if(item.kind==kindFinal)block.copy(replyScope=replyScope) else block
             }
             for(item in classified){
                 when(item.kind){
@@ -1073,9 +1231,16 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
             folded[closedFinalIndex]=folded[closedFinalIndex].copy(copyable=true,copyText=copyText,endedAt=closedFinalEndedAt)
         }
         if(ended){
-            val answerTexts=groupFinalFoldedIndices.map{nativeAnswerText(folded[it].event.text)}.filter{it.isNotBlank()}
+            val answerTexts=ArrayList<String>(groupFinalFoldedIndices.size)
+            var lastCopyIndex=-1
+            for(idx in groupFinalFoldedIndices){
+                val text=nativeAnswerText(folded[idx].event.text)
+                if(text.isNotBlank()){
+                    answerTexts.add(text)
+                    lastCopyIndex=idx
+                }
+            }
             val combinedCopyText=answerTexts.joinToString("\n\n")
-            val lastCopyIndex=groupFinalFoldedIndices.lastOrNull{nativeAnswerText(folded[it].event.text).isNotBlank()}?:-1
             val retryPromptValue=precedingUser?.takeIf{it.attachments.isEmpty()&&it.files.isEmpty()&&(it.text.isNotBlank()||it.images.isNotEmpty()||it.uploads.isNotEmpty())}
             val failedTurn=lastSlice?.failed==true
             val failedIndex=if(lastSlice?.completed!=true)(groupOutputStart until folded.size).lastOrNull{folded[it].event.type=="error"&&!folded[it].event.willRetry}?:-1 else -1
@@ -1093,40 +1258,196 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
         slices.clear()
         if(resetUser){precedingUser=null;groupStartedAt="";groupUserStartedAt="";sliceStartedAt=""}
     }
+    // Wake receipts are only real when the parent turn had already ended and
+    // the gateway woke it again. Ordinary returns while the parent is running
+    // belong to the current process instead of a divider.
+    var wakePending=false
+    var receiptDividerKey:String?=null
+    var receiptDividerTurnId=""
+    val receiptProcessSeen=mutableSetOf<String>()
+    var receiptSegment=0
+    // Every receipt already rendered (divider card or process row), so the
+    // same receipt arriving again as the other kind of copy — live internal
+    // conversion vs history envelope, in either order — merges into the one
+    // card/row instead of showing both styles side by side.
+    val emittedSubagentReceipts=mutableListOf<NativeEmittedSubagentReceipt>()
+    fun emittedReceiptRecord(eventId:String,blockKey:String,divider:Boolean,event:ChatEvent)=NativeEmittedSubagentReceipt(
+        eventId=eventId,blockKey=blockKey,divider=divider,turnId=event.turnId.trim(),
+        targetKeys=nativeSubagentReceiptTargets(event).map(::nativeSubagentTargetKey).filter{it.isNotBlank()}.toSet(),
+        status=nativeSubagentReceiptStatus(event),structured=nativeSubagentNotificationState(event)!=NativeToolLifecycle.UNKNOWN,
+        result=nativeSubagentReceiptResult(event),createdAt=event.createdAt,
+        batch=nativeSubagentBatchReceipt(event),roundId=event.subagentReceipt?.roundId.orEmpty(),
+    )
+    fun findEmittedReceipt(receipt:ChatEvent,targetKeys:Set<String>,status:String):NativeEmittedSubagentReceipt?{
+        val batch=nativeSubagentBatchReceipt(receipt)
+        if(batch!=null)return emittedSubagentReceipts.firstOrNull{it.batch!=null&&nativeSameSubagentBatchReceipt(it.batch,batch)}
+        val round=receipt.subagentReceipt?.roundId.orEmpty()
+        return emittedSubagentReceipts.firstOrNull{
+            if(it.batch!=null)return@firstOrNull false
+            if(round.isNotBlank()&&it.roundId.isNotBlank())return@firstOrNull it.roundId==round
+            nativeSameSubagentReceipt(it,receipt.turnId.trim(),targetKeys,status,
+            nativeSubagentNotificationState(receipt)!=NativeToolLifecycle.UNKNOWN,
+            nativeSubagentReceiptResult(receipt),receipt.createdAt)}
+    }
+    fun findReceiptEventById(eventId:String):ChatEvent?{
+        fun search(blocks:List<NativeBlock>):ChatEvent?{
+            for(block in blocks){
+                if(block.event.eventId==eventId)return block.event
+                block.activities.firstOrNull{it.eventId==eventId}?.let{return it}
+                search(block.children)?.let{return it}
+            }
+            return null
+        }
+        return search(currentSlice)?:search(slices.flatMap{it.blocks})?:search(folded)
+    }
+    fun removeReceiptBlocks(eventId:String){
+        fun clean(blocks:List<NativeBlock>):List<NativeBlock> = blocks.mapNotNull{block->
+            if(block.event.eventId==eventId&&isNativeSubagentReceipt(block.event))null
+            else if(block.children.isNotEmpty()){
+                val children=clean(block.children)
+                if(children.isEmpty())null else block.copy(children=children)
+            }else block
+        }
+        currentSlice.removeAll{it.event.eventId==eventId&&isNativeSubagentReceipt(it.event)}
+        for(i in slices.indices){
+            val slice=slices[i];val cleaned=clean(slice.blocks)
+            if(cleaned.size!=slice.blocks.size)slices[i]=slice.copy(blocks=cleaned)
+        }
+        val cleanedFolded=clean(folded)
+        if(cleanedFolded.size!=folded.size){folded.clear();folded.addAll(cleanedFolded)}
+    }
+    fun mergeReceiptIntoRendered(eventId:String,incoming:ChatEvent):Boolean{
+        val existing=findReceiptEventById(eventId)?:return false
+        val merged=mergeNativeSubagentReceipt(existing,incoming)
+        fun mergeBlocks(blocks:List<NativeBlock>):List<NativeBlock> = blocks.map{block->
+            when{
+                block.event.eventId==eventId&&isNativeSubagentReceipt(block.event)->block.copy(
+                    event=merged,activities=block.activities.map{if(it.eventId==eventId)merged else it})
+                block.children.isNotEmpty()->block.copy(children=mergeBlocks(block.children))
+                else->block
+            }
+        }
+        for(i in currentSlice.indices){
+            if(currentSlice[i].event.eventId==eventId)currentSlice[i]=currentSlice[i].copy(
+                event=merged,activities=currentSlice[i].activities.map{if(it.eventId==eventId)merged else it})
+        }
+        for(i in slices.indices){
+            val slice=slices[i];val mergedBlocks=mergeBlocks(slice.blocks)
+            if(mergedBlocks!=slice.blocks)slices[i]=slice.copy(blocks=mergedBlocks)
+        }
+        val mergedFolded=mergeBlocks(folded)
+        if(mergedFolded!=folded){folded.clear();folded.addAll(mergedFolded)}
+        val recordIndex=emittedSubagentReceipts.indexOfFirst{it.eventId==eventId&&!it.divider}
+        if(recordIndex>=0)emittedSubagentReceipts[recordIndex]=emittedReceiptRecord(eventId,"",false,merged)
+        return true
+    }
+    fun mergeReceiptIntoDivider(blockKey:String,incoming:ChatEvent):Boolean{
+        val index=folded.indexOfFirst{it.key==blockKey}
+        if(index<0)return false
+        val merged=mergeNativeSubagentReceipt(folded[index].event,incoming)
+        folded[index]=folded[index].copy(event=merged)
+        val recordIndex=emittedSubagentReceipts.indexOfFirst{it.blockKey==blockKey}
+        if(recordIndex>=0)emittedSubagentReceipts[recordIndex]=emittedReceiptRecord(merged.eventId,blockKey,true,merged)
+        return true
+    }
     for(block in grouped){
         if(isNativeSubagentReceipt(block.event)){
-            val resumed=block.event.messageSource?.resumed==true
-            if(resumed){
+            val receipt=block.event
+            val status=nativeSubagentReceiptStatus(receipt)
+            val targets=nativeSubagentReceiptTargets(receipt)
+            val targetKeys=targets.map(::nativeSubagentTargetKey).filter{it.isNotBlank()}.toSet()
+            val turn=receipt.turnId.trim()
+            val dividerKey=receiptDividerKey
+            val dividerEvent=dividerKey?.let{key->folded.firstOrNull{it.key==key}?.event}
+            // One receipt per woken turn, and replay copies of the same receipt
+            // merge into it: a second identical divider is always a duplicate.
+            // Batch cards carry their own batch/receipt/version identity; never
+            // fold a different batch or version into the current divider.
+            val mergeInto=dividerKey!=null&&dividerEvent!=null&&(
+                (wakePending&&(turn.isBlank()||receiptDividerTurnId.isBlank()||turn==receiptDividerTurnId))||
+                    (turn.isNotBlank()&&turn==receiptDividerTurnId)
+                )&&nativeCanMergeSubagentReceipts(dividerEvent,receipt)
+            if(mergeInto){
+                if(dividerKey!=null&&mergeReceiptIntoDivider(dividerKey,receipt)){
+                    wakePending=false
+                    continue
+                }
+                receiptDividerKey=null
+                receiptDividerTurnId=""
+            }
+            if(receipt.messageSource?.resumed==true&&wakePending){
+                var dividerReceipt=receipt
+                var dividerStatus=status
+                var dividerTargets=targets
+                val emitted=findEmittedReceipt(receipt,targetKeys,status)
+                if(emitted!=null&&emitted.divider){
+                    // A reliable copy of the divider already shown (different
+                    // turn label, same receipt) folds into it, never a second card.
+                    if(mergeReceiptIntoDivider(emitted.blockKey,receipt)){wakePending=false;continue}
+                }else if(emitted!=null){
+                    // The same receipt already rendered as a process row inside
+                    // the parent turn: the wake card replaces that row, carrying
+                    // the merged targets/status/result of both copies.
+                    val existingEvent=findReceiptEventById(emitted.eventId)
+                    if(existingEvent!=null){
+                        removeReceiptBlocks(emitted.eventId)
+                        emittedSubagentReceipts.remove(emitted)
+                        dividerReceipt=mergeNativeSubagentReceipt(existingEvent,receipt)
+                        dividerStatus=nativeSubagentReceiptStatus(dividerReceipt).ifBlank{status}
+                        dividerTargets=nativeSubagentReceiptTargets(dividerReceipt)
+                    }
+                }
                 val openTurnStart=if(turnOpen&&currentSlice.isEmpty())sliceStartedAt else ""
                 if(openTurnStart.isNotBlank())turnOpen=false
                 finalizeGroup(resetUser=true)
-                folded.add(
-                    NativeBlock(
-                        key="subagent-resumed:${block.key}",
-                        event=ChatEvent(
-                            type="subagent.resumed",
-                            threadId=threadId,
-                            turnId=block.event.turnId,
-                            itemId=block.event.itemId,
-                            createdAt=block.event.createdAt,
-                            text="子代理已返回，继续处理",
-                            detail=block.event.detail.ifBlank{block.event.text},
-                            messageSource=block.event.messageSource
-                        )
-                    )
-                )
-                val startAt=openTurnStart.ifBlank{block.event.createdAt}
+                val key="subagent-resumed:${block.key}"
+                val resumedEvent=nativeSubagentResumedEvent(threadId,dividerReceipt,dividerStatus,dividerTargets)
+                folded.add(NativeBlock(key,resumedEvent))
+                emittedSubagentReceipts.add(emittedReceiptRecord(resumedEvent.eventId,key,true,dividerReceipt))
+                receiptDividerKey=key
+                receiptDividerTurnId=turn
+                wakePending=false
+                val startAt=openTurnStart.ifBlank{receipt.createdAt}
                 if(startAt.isNotBlank())groupStartedAt=startAt
                 if(openTurnStart.isNotBlank()){turnOpen=true;sliceStartedAt=openTurnStart}
-            }else{
-                currentSlice.add(block)
+                continue
             }
+            // In-turn receipts keep their reply scope but render outside folded tools.
+            val normalized=receipt.copy(
+                status=status.ifBlank{receipt.status},
+                title=nativeSubagentReceiptTitle(receipt,status),
+            )
+            // A reliable copy of a receipt already shown — as the wake card
+            // above or as an earlier process row — merges into that one
+            // rendering instead of adding a second style for the same return.
+            val emitted=findEmittedReceipt(receipt,targetKeys,status)
+            if(emitted!=null){
+                if(emitted.divider){
+                    if(mergeReceiptIntoDivider(emitted.blockKey,normalized))continue
+                }else if(mergeReceiptIntoRendered(emitted.eventId,normalized))continue
+            }
+            // Batch cards carry a batch/receipt/version identity and are
+            // already deduplicated by findEmittedReceipt above. The legacy
+            // itemId+status fallback would swallow a newer version of the
+            // same batch.
+            val identity=receipt.subagentReceipt?.roundId.orEmpty().ifBlank{targetKeys.sorted().joinToString("|")}
+                .ifBlank{receipt.itemId.ifBlank{receipt.eventId}}
+            if(nativeSubagentBatchReceipt(receipt)==null&&identity.isNotBlank()&&!receiptProcessSeen.add("$receiptSegment#$identity#$status"))continue
+            currentSlice.add(block.copy(event=normalized,activities=emptyList()))
+            emittedSubagentReceipts.add(emittedReceiptRecord(normalized.eventId,"",false,normalized))
             continue
         }
         when(block.event.type){
             "turn.started"->{
                 // Native scheduled wakes do not have a user message to close the previous group.
-                if(block.event.messageSource?.kind=="schedule")finalizeGroup(resetUser=true)
+                if(block.event.messageSource?.kind=="schedule"){
+                    finalizeGroup(resetUser=true)
+                    wakePending=false
+                    receiptDividerKey=null
+                    receiptDividerTurnId=""
+                    receiptProcessSeen.clear()
+                    receiptSegment++
+                }
                 flushSlice(completed=true)
                 turnOpen=true
                 openTurnId=block.event.turnId
@@ -1155,6 +1476,9 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
                 turnOpen=false
                 openTurnId=""
                 sliceStartedAt=""
+                // The parent ended here; a receipt that follows is a real wake.
+                wakePending=true
+                receiptSegment++
             }
             // Guidance (改为引导) redirects the running turn instead of starting a
             // new one, so the turn.completed that follows is not a real ending.
@@ -1164,6 +1488,11 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
                 // 引导 = 并入当前回复：steer 气泡不拆回复组、不重置计时，
                 // 只按事件顺序留在组内；真正的用户消息才结束当前组并开新组。
                 if(block.event.steer){currentSlice.add(block);continue}
+                wakePending=false
+                receiptDividerKey=null
+                receiptDividerTurnId=""
+                receiptProcessSeen.clear()
+                receiptSegment++
                 val openTurnStart=if(turnOpen&&currentSlice.isEmpty())sliceStartedAt else ""
                 finalizeGroup(resetUser=true)
                 folded.add(block)
@@ -1180,11 +1509,12 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
     finalizeGroup(resetUser=false)
     val newestUser=folded.indexOfLast{it.event.type=="user.message"}
     val newestAnswer=folded.indexOfLast{it.retryPrompt!=null||it.retryFailure}
-    val retryTrimmed=folded.mapIndexed{index,block->if(index==newestAnswer&&index>newestUser&&!running)block else block.copy(retryPrompt=null,retryFailure=false)}
+    val retryTrimmed=folded.mapIndexed{index,block->if((index==newestAnswer&&index>newestUser&&!running)||(block.retryPrompt==null&&!block.retryFailure))block else block.copy(retryPrompt=null,retryFailure=false)}
     // The checklist lives where its turn's first plan event landed. Attaching it
     // to the top-level block (not into the collapsible process group) keeps it in
     // the transcript at that point and scrolls with the messages; a later
     // snapshot of the same turn replaces the content of this same card.
+    if(threadEvents.none(::nativeChecklistCarriesPlan))return retryTrimmed
     return nativeAttachChecklists(retryTrimmed,nativeChecklistSnapshots(threadEvents,threadId),nativeChecklistAnchors(threadEvents,threadId))
 }
 
@@ -1225,15 +1555,17 @@ fun nativeProcessDuration(start:String,end:String):String {
     if(seconds<0)return "处理过程"
     return if(seconds<60)"用时 ${seconds}秒" else "用时 ${seconds/60}分 ${seconds%60}秒"
 }
+private val nativeHistoryAbortedRegex=Regex("^<turn_aborted>\\s*The user interrupted the previous turn on purpose\\.[\\s\\S]*?</turn_aborted>\\s*$",RegexOption.IGNORE_CASE)
+private val nativeHistoryAmbientRegex=Regex("<in-app-browser-context source=\"ambient-ui-state\">([\\s\\S]*?)</in-app-browser-context>\\s*",RegexOption.IGNORE_CASE)
+private val nativeHistoryMyRequestRegex=Regex("^## My request(?: for Codex)?:\\s*",RegexOption.IGNORE_CASE)
 private fun nativeVisibleHistoryText(input:String):String {
-    val aborted=Regex("^<turn_aborted>\\s*The user interrupted the previous turn on purpose\\.[\\s\\S]*?</turn_aborted>\\s*$",RegexOption.IGNORE_CASE)
-    if(aborted.matches(input.trim()))return ""
+    if(!input.contains("<turn_aborted",ignoreCase=true)&&!input.contains("<in-app-browser-context",ignoreCase=true))return input.trim()
+    if(nativeHistoryAbortedRegex.matches(input.trim()))return ""
     var removed=false
-    val ambient=Regex("<in-app-browser-context source=\"ambient-ui-state\">([\\s\\S]*?)</in-app-browser-context>\\s*",RegexOption.IGNORE_CASE)
-    var text=ambient.replace(input){match->
+    var text=nativeHistoryAmbientRegex.replace(input){match->
         if(match.groupValues[1].contains("This block is automatically supplied ambient UI state")){removed=true;""}else match.value
     }.trim()
-    if(removed)text=text.replaceFirst(Regex("^## My request(?: for Codex)?:\\s*",RegexOption.IGNORE_CASE),"")
+    if(removed)text=text.replaceFirst(nativeHistoryMyRequestRegex,"")
     return text.trim()
 }
 fun nativeQueueError(value:String):String {
@@ -1252,10 +1584,19 @@ internal fun nativeCleanReceiptAgentName(raw:String):String {
     val trimmed=raw.trim()
     if(trimmed.isBlank()||trimmed in setOf("子代理","subagent","跨助手"))return ""
     if(trimmed.startsWith("你是父会话派发的统一子代理"))return ""
+    // A project path ("项目目录：F:\\...", a drive/UNC/absolute path) identifies
+    // where the child ran, not who it is; it must never occupy the card title.
+    if(trimmed.startsWith("项目目录"))return ""
+    if(Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(trimmed))return ""
+    if(trimmed.startsWith("\\\\"))return ""
+    if(trimmed.startsWith("~/")||trimmed.startsWith("~\\"))return ""
+    if(Regex("^/(?:Users|home|root|private|var|tmp|mnt|media|opt|srv|workspace)/").containsMatchIn(trimmed))return ""
+    if(Regex("^/[A-Za-z]:/").containsMatchIn(trimmed))return ""
     return trimmed
 }
 
 internal fun nativeSubagentReceiptTargets(event:ChatEvent):List<NativeSubagentReceiptTarget> {
+    if(event.itemId.startsWith("subagent-batch:"))return emptyList()
     val ordered=LinkedHashMap<String,String>()
     fun record(id:String,name:String){
         val cleanId=id.trim()
@@ -1312,5 +1653,385 @@ internal fun nativeSubagentReceiptTargets(event:ChatEvent):List<NativeSubagentRe
     return ordered.entries.map{(key,name)->
         val id=if(key.startsWith("__name__:"))"" else key
         NativeSubagentReceiptTarget(threadId=id,name=name)
+    }
+}
+
+internal data class NativeSubagentBatchReceipt(
+    val threadId:String,
+    val batchId:String,
+    val receiptId:String="",
+    val version:String="",
+    val state:String="",
+)
+
+private fun nativeReceiptLabeledValue(raw:String,vararg labels:String):String {
+    if(raw.isBlank())return ""
+    for(line in raw.replace("\r\n","\n").replace('\r','\n').lineSequence()){
+        val trimmed=line.trim()
+        for(label in labels){
+            if(trimmed.startsWith(label)){
+                val value=trimmed.removePrefix(label).trim()
+                if(value.isNotBlank())return value
+            }
+        }
+    }
+    return ""
+}
+
+private fun nativeReceiptStructuredState(raw:String):String=when(raw.trim().lowercase()){
+    "completed","ok","success"->"ok"
+    "failed","error","errored"->"error"
+    "interrupted","stopped","cancelled","canceled"->"stopped"
+    else->""
+}
+
+internal fun nativeSubagentBatchReceipt(event:ChatEvent):NativeSubagentBatchReceipt? {
+    if(!event.itemId.startsWith("subagent-batch:"))return null
+    val raw=event.detail.ifBlank{event.text}
+    val structured=event.subagentReceipt
+    val batchId=event.itemId.removePrefix("subagent-batch:").trim()
+        .ifBlank{structured?.taskId.orEmpty().trim()}
+        .ifBlank{nativeReceiptLabeledValue(raw,"批次：","批次:")}
+        .ifBlank{event.messageSource?.threadId.orEmpty().trim()}
+    if(batchId.isBlank())return null
+    val receiptId=structured?.roundId.orEmpty().trim()
+        .ifBlank{nativeReceiptLabeledValue(raw,"回执：","回执:")}
+    val version=structured?.version.orEmpty().trim()
+        .ifBlank{nativeReceiptLabeledValue(raw,"版本：","版本:")}
+    val state=nativeReceiptStructuredState(structured?.state.orEmpty())
+    return NativeSubagentBatchReceipt(
+        threadId=event.threadId.trim(),
+        batchId=batchId,
+        receiptId=receiptId,
+        version=version,
+        state=state,
+    )
+}
+
+internal fun nativeSameSubagentBatchReceipt(
+    first:NativeSubagentBatchReceipt,
+    second:NativeSubagentBatchReceipt,
+):Boolean {
+    if(first.batchId.isBlank()||second.batchId.isBlank()||first.batchId!=second.batchId)return false
+    if(first.threadId.isNotBlank()&&second.threadId.isNotBlank()&&first.threadId!=second.threadId)return false
+    if(first.receiptId.isNotBlank()&&second.receiptId.isNotBlank()&&first.receiptId!=second.receiptId)return false
+    if(first.version.isNotBlank()&&second.version.isNotBlank()&&first.version!=second.version)return false
+    if(first.state.isNotBlank()&&second.state.isNotBlank()&&first.state!=second.state)return false
+    val receiptMatch=first.receiptId.isNotBlank()&&first.receiptId==second.receiptId
+    val versionMatch=first.version.isNotBlank()&&first.version==second.version
+    if(receiptMatch||versionMatch)return true
+    return first.receiptId.isBlank()&&second.receiptId.isBlank()&&
+        first.version.isBlank()&&second.version.isBlank()
+}
+
+internal fun nativeCanMergeSubagentReceipts(existing:ChatEvent,incoming:ChatEvent):Boolean {
+    val existingBatch=nativeSubagentBatchReceipt(existing)
+    val incomingBatch=nativeSubagentBatchReceipt(incoming)
+    if((existingBatch==null)!=(incomingBatch==null))return false
+    if(existingBatch!=null&&incomingBatch!=null)return nativeSameSubagentBatchReceipt(existingBatch,incomingBatch)
+    val a=existing.subagentReceipt?.roundId.orEmpty()
+    val b=incoming.subagentReceipt?.roundId.orEmpty()
+    return a.isBlank()||b.isBlank()||a==b
+}
+
+private fun nativeSubagentStatusValue(raw:String):String = when(raw.trim().lowercase()){
+    "error","errored","failed","denied","rejected" -> "error"
+    "stopped","cancelled","canceled","interrupted","aborted","shutdown" -> "stopped"
+    "ok","completed","success","done","finished" -> "ok"
+    else -> ""
+}
+
+/** The receipt's own structured status when it has one, else the gateway event status. */
+internal fun nativeSubagentReceiptStatus(event:ChatEvent):String = when(nativeSubagentNotificationState(event)){
+    NativeToolLifecycle.ERROR -> "error"
+    NativeToolLifecycle.STOPPED -> "stopped"
+    NativeToolLifecycle.OK -> "ok"
+    else -> nativeSubagentStatusValue(event.status)
+}
+
+internal fun nativeSubagentTargetKey(target:NativeSubagentReceiptTarget):String = when{
+    target.threadId.isNotBlank() -> "id:${target.threadId}"
+    target.name.isNotBlank() -> "name:${target.name}"
+    else -> ""
+}
+
+/**
+ * Carries target identity for the divider without showing the raw payload. The
+ * original notification block is kept verbatim when it exists so its structured
+ * status survives; only targets that block does not cover get a minimal one.
+ */
+private fun nativeSubagentReceiptCarrier(targets:List<NativeSubagentReceiptTarget>,vararg sources:ChatEvent):String{
+    val blocks=mutableListOf<String>()
+    val covered=mutableSetOf<String>()
+    for(source in sources){
+        val raw=source.detail.ifBlank{source.text}
+        for(match in nativeSubagentNotificationTagRegex.findAll(raw)){
+            val obj=runCatching{org.json.JSONObject(match.groupValues[1])}.getOrNull()
+            val id=obj?.optString("agent_path").orEmpty().ifBlank{obj?.optString("agent_id").orEmpty()}
+            if(id.isNotBlank()&&!covered.add(id))continue
+            blocks.add(match.value)
+        }
+    }
+    for(target in targets){
+        if(target.threadId.isNotBlank()&&target.threadId in covered)continue
+        if(target.threadId.isBlank()&&target.name.isBlank())continue
+        blocks.add(org.json.JSONObject().apply{
+            if(target.threadId.isNotBlank())put("agent_id",target.threadId)
+            if(target.name.isNotBlank())put("agent_name",target.name)
+        }.let{"<subagent_notification>$it</subagent_notification>"})
+    }
+    return blocks.joinToString("\n")
+}
+
+private fun mergeNativeSubagentTargets(
+    first:List<NativeSubagentReceiptTarget>,
+    second:List<NativeSubagentReceiptTarget>,
+):List<NativeSubagentReceiptTarget>{
+    val merged=LinkedHashMap<String,NativeSubagentReceiptTarget>()
+    (first+second).forEach{target->
+        val key=nativeSubagentTargetKey(target)
+        if(key.isBlank())return@forEach
+        val previous=merged[key]
+        merged[key]=when{
+            previous==null -> target
+            previous.name.isBlank()&&target.name.isNotBlank() -> previous.copy(name=target.name)
+            else -> previous
+        }
+    }
+    return merged.values.toList()
+}
+
+private fun mergeNativeSubagentReceiptStatus(existing:ChatEvent,incoming:ChatEvent):String{
+    val existingOwn=nativeSubagentReceiptStatus(existing)
+    val incomingOwn=nativeSubagentReceiptStatus(incoming)
+    val existingStructured=nativeSubagentNotificationState(existing)!=NativeToolLifecycle.UNKNOWN
+    val incomingStructured=nativeSubagentNotificationState(incoming)!=NativeToolLifecycle.UNKNOWN
+    // The notification's own status outranks the status of whatever envelope
+    // carried it; only compare like with like.
+    val values=when{
+        existingStructured&&!incomingStructured -> listOf(existingOwn)
+        incomingStructured&&!existingStructured -> listOf(incomingOwn)
+        else -> listOf(existingOwn,incomingOwn)
+    }
+    return when{
+        values.any{it=="error"} -> "error"
+        values.any{it=="stopped"} -> "stopped"
+        values.any{it=="ok"} -> "ok"
+        else -> ""
+    }
+}
+
+private fun mergeNativeMessageSource(first:NativeMessageSource?,second:NativeMessageSource?):NativeMessageSource?=when{
+    first==null->second
+    second==null->first
+    else->first.copy(
+        kind=first.kind.ifBlank{second.kind},
+        name=first.name.ifBlank{second.name},
+        threadId=first.threadId.ifBlank{second.threadId},
+        avatar=first.avatar.ifBlank{second.avatar},
+        automationId=first.automationId.ifBlank{second.automationId},
+        resumed=first.resumed||second.resumed,
+    )
+}
+
+private fun mergeNativeSubagentReceiptMeta(first:NativeSubagentReceipt?,second:NativeSubagentReceipt?):NativeSubagentReceipt?=when{
+    first==null->second
+    second==null->first
+    else->NativeSubagentReceipt(
+        taskId=first.taskId.ifBlank{second.taskId},
+        childId=first.childId.ifBlank{second.childId},
+        roundId=first.roundId.ifBlank{second.roundId},
+        roundOrdinal=first.roundOrdinal?:second.roundOrdinal,
+        tokens=(second.tokens+first.tokens).distinctBy{it.roundId},
+        state=first.state.ifBlank{second.state},
+        version=first.version.ifBlank{second.version},
+    )
+}
+
+private fun nativeBatchDetailCandidate(event:ChatEvent):Pair<String,Boolean>{
+    val raw=event.detail.replace("\r\n","\n").replace('\r','\n').trim()
+    return raw to event.detailsDeferred
+}
+
+private fun nativeBatchDetailScore(event:ChatEvent,detail:String):Int{
+    var score=if(event.detailsDeferred)0 else 1_000_000
+    score+=detail.length*10
+    if(detail.contains("版本：")||detail.contains("版本:"))score+=100
+    if(detail.contains("已自动接续父任务"))score+=50
+    if(detail.contains("成员：")||detail.contains("成员:"))score+=20
+    return score
+}
+
+private fun mergeNativeBatchReceiptDetail(existing:ChatEvent,incoming:ChatEvent):Pair<String,Boolean>{
+    val first=nativeBatchDetailCandidate(existing)
+    val second=nativeBatchDetailCandidate(incoming)
+    if(first.first.isBlank()&&second.first.isBlank())return "" to (first.second||second.second)
+    if(first.first.isBlank())return second
+    if(second.first.isBlank())return first
+    if(first.first==second.first)return first.first to (first.second&&second.second)
+    val firstScore=nativeBatchDetailScore(existing,first.first)
+    val secondScore=nativeBatchDetailScore(incoming,second.first)
+    return if(secondScore>firstScore)second else first
+}
+
+private fun mergeNativeSubagentReceipt(existing:ChatEvent,incoming:ChatEvent):ChatEvent{
+    val batch=nativeSubagentBatchReceipt(existing)!=null
+    val targets=mergeNativeSubagentTargets(nativeSubagentReceiptTargets(existing),nativeSubagentReceiptTargets(incoming))
+    val ids=targets.map{it.threadId}.filter{it.isNotBlank()}.distinct()
+    val status=mergeNativeSubagentReceiptStatus(existing,incoming)
+    val carrier=nativeSubagentReceiptCarrier(targets,existing,incoming)
+    val batchDetail=if(batch)mergeNativeBatchReceiptDetail(existing,incoming) else null
+    val detail=if(batchDetail!=null)batchDetail.first else nativeSubagentReceiptDetail(carrier,existing,incoming).ifBlank{existing.detail.ifBlank{incoming.detail}}
+    return existing.copy(
+        turnId=existing.turnId.ifBlank{incoming.turnId},
+        itemId=if(ids.isEmpty())existing.itemId.ifBlank{incoming.itemId} else "subagent-notification:"+ids.joinToString("|"),
+        detail=detail,
+        status=status.ifBlank{existing.status.ifBlank{incoming.status}},
+        messageSource=mergeNativeMessageSource(existing.messageSource,incoming.messageSource),
+        detailsDeferred=if(batchDetail!=null)batchDetail.second else existing.detailsDeferred,
+        subagentReceipt=mergeNativeSubagentReceiptMeta(existing.subagentReceipt,incoming.subagentReceipt),
+        updatedAt=existing.updatedAt.ifBlank{incoming.updatedAt},
+    )
+}
+
+/** Carrier wrappers plus the plain result prose, so neither copy form loses
+ * its result when the two are merged (wrapper JSON escapes its status value). */
+private fun nativeSubagentReceiptDetail(carrier:String,vararg sources:ChatEvent):String{
+    val results=sources.map{nativeSubagentReceiptResult(it)}.filter{it.isNotBlank()&&!carrier.contains(it)}.distinct()
+    return (listOf(carrier)+results).filter{it.isNotBlank()}.distinct().joinToString("\n\n")
+}
+
+private fun nativeSubagentResumedEvent(
+    threadId:String,
+    receipt:ChatEvent,
+    status:String,
+    targets:List<NativeSubagentReceiptTarget>,
+):ChatEvent{
+    val ids=targets.map{it.threadId}.filter{it.isNotBlank()}.distinct()
+    return ChatEvent(
+        type="subagent.resumed",
+        threadId=threadId,
+        turnId=receipt.turnId,
+        eventId=receipt.eventId,
+        itemId=if(ids.isEmpty())receipt.itemId else "subagent-notification:"+ids.joinToString("|"),
+        title=receipt.title,
+        createdAt=receipt.createdAt,
+        updatedAt=receipt.updatedAt,
+        text=when(status){"error"->"子代理执行失败";"stopped"->"子代理已停止";else->"子代理已返回，继续处理"},
+        detail=nativeSubagentReceiptDetail(nativeSubagentReceiptCarrier(targets,receipt),receipt).ifBlank{receipt.detail.ifBlank{receipt.text}},
+        status=status,
+        detailsDeferred=receipt.detailsDeferred,
+        messageSource=receipt.messageSource,
+        subagentReceipt=receipt.subagentReceipt,
+        requestId=receipt.requestId,
+        replayed=receipt.replayed,
+        subagent=receipt.subagent,
+    )
+}
+
+/** Keeps the generated status label in sync without rewriting a real tool title. */
+private fun nativeSubagentReceiptTitle(event:ChatEvent,status:String):String{
+    val generated=event.title in setOf("子代理已完成","子代理执行失败","子代理已停止")||event.title.startsWith("子代理结果 · ")
+    if(!generated)return event.title
+    return when(status){
+        "error" -> "子代理执行失败"
+        "stopped" -> "子代理已停止"
+        "ok" -> "子代理已完成"
+        else -> event.title
+    }
+}
+
+/**
+ * The result prose a receipt carries, in display form. A wrapper notification
+ * keeps its result inside the structured status value; a server receipt
+ * already carries the plain result; an MCP envelope unwraps to its text.
+ * The raw wrapper JSON itself is never display {@code text}.
+ */
+internal fun nativeSubagentReceiptResult(event:ChatEvent):String{
+    val raw=event.detail.ifBlank{event.text}.trim()
+    if(raw.isBlank())return ""
+    val parts=mutableListOf<String>()
+    for(match in nativeSubagentNotificationTagRegex.findAll(raw)){
+        val statusObj=runCatching{org.json.JSONObject(match.groupValues[1])}.getOrNull()?.optJSONObject("status")?:continue
+        listOf("completed","errored","error","interrupted","shutdown").forEach{key->
+            val value=statusObj.opt(key)
+            if(value is String&&value.isNotBlank())parts.add(value.trim())
+        }
+    }
+    if(parts.isNotEmpty())return parts.joinToString("\n\n")
+    if(nativeSubagentNotificationTagRegex.containsMatchIn(raw)){
+        // A carrier wrapper without a status value (merged targets only):
+        // any plain result prose appended after it is the display text.
+        return nativeSubagentNotificationTagRegex.replace(raw,"").trim()
+    }
+    val obj=runCatching{org.json.JSONObject(raw)}.getOrNull()
+    if(obj!=null){
+        val content=obj.optJSONArray("content")
+        if(content!=null){
+            val texts=(0 until content.length()).mapNotNull{index->
+                val part=content.optJSONObject(index)?:return@mapNotNull null
+                part.optString("text").takeIf{part.optString("type")=="text"&&it.isNotBlank()}
+            }
+            if(texts.isNotEmpty())return texts.joinToString("\n")
+        }
+        for(key in listOf("result","summary","message","output","text")){
+            val value=obj.optString(key).trim()
+            if(value.isNotBlank())return value
+        }
+    }
+    return raw
+}
+
+private fun nativeSubagentResultKey(result:String):String=result.replace("\r\n","\n").trim()
+
+/** One already-rendered subagent receipt, kept so a second copy of the same
+ * receipt (live conversion vs history projection, in either arrival order)
+ * merges into it instead of rendering a second card/row. */
+internal data class NativeEmittedSubagentReceipt(
+    val eventId:String,
+    val blockKey:String,
+    val divider:Boolean,
+    val turnId:String,
+    val targetKeys:Set<String>,
+    val status:String,
+    val structured:Boolean,
+    val result:String,
+    val createdAt:String,
+    val batch:NativeSubagentBatchReceipt?=null,
+    val roundId:String="",
+)
+
+/**
+ * Reliable same-receipt test. A child id / item id alone never merges across
+ * turns: the same native child can succeed in one parent turn and fail in a
+ * later one. Copies merge only on target overlap plus a turn, timestamp or
+ * result agreement that a distinct later receipt would not share.
+ */
+internal fun nativeSameSubagentReceipt(
+    emitted:NativeEmittedSubagentReceipt,
+    turnId:String,
+    targetKeys:Set<String>,
+    status:String,
+    structured:Boolean,
+    result:String,
+    createdAt:String,
+):Boolean{
+    val overlap=emitted.targetKeys.isNotEmpty()&&targetKeys.isNotEmpty()&&emitted.targetKeys.intersect(targetKeys).isNotEmpty()
+    if(emitted.targetKeys.isNotEmpty()&&targetKeys.isNotEmpty()&&!overlap)return false
+    // Two structured notifications reporting different states are different
+    // receipts; an unstructured envelope never outranks a structured status.
+    if(emitted.structured&&structured&&emitted.status.isNotBlank()&&status.isNotBlank()&&emitted.status!=status)return false
+    val turnEqual=emitted.turnId.isNotBlank()&&emitted.turnId==turnId
+    val turnConflict=emitted.turnId.isNotBlank()&&turnId.isNotBlank()&&emitted.turnId!=turnId
+    val resultKey=nativeSubagentResultKey(result)
+    val emittedResult=nativeSubagentResultKey(emitted.result)
+    val resultEqual=emittedResult.isNotBlank()&&emittedResult==resultKey
+    val resultContains=minOf(emittedResult.length,resultKey.length)>=32&&
+        (emittedResult.contains(resultKey)||resultKey.contains(emittedResult))
+    val timeEqual=emitted.createdAt.isNotBlank()&&emitted.createdAt==createdAt
+    return when{
+        turnConflict->overlap&&resultEqual&&timeEqual
+        turnEqual->overlap||resultEqual||resultContains||timeEqual
+        else->overlap&&(resultEqual||resultContains||timeEqual)
     }
 }

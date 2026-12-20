@@ -4,7 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {reconcileAgyTurnResult} from '../src/services/agyTurnResult.ts';
+import {reconcileAgyTurnResultAsync} from '../src/services/agyTurnResult.ts';
 
 const integer=value=>{const out=[];do{const byte=value%128;value=Math.floor(value/128);out.push(byte|(value?128:0));}while(value);return Buffer.from(out);};
 const number=(key,value)=>Buffer.concat([integer(key*8),integer(value)]);
@@ -21,49 +21,49 @@ function fixture(t){
  const result={conversation_id:'isolated',status:'ERROR',error:message,response:'本轮完整答复\n',usage:{total_tokens:100}};
  return {db,insert,before,result};
 }
-test('a completed native turn corrects a CLI error copied from an older turn without editing history',t=>{
- const f=fixture(t),fixed=reconcileAgyTurnResult(f.result,f.before);
+test('a completed native turn corrects a CLI error copied from an older turn without editing history',async t=>{
+ const f=fixture(t),fixed=await reconcileAgyTurnResultAsync(f.result,f.before);
  assert.equal(fixed.status,'SUCCESS');assert.equal(fixed.error,undefined);assert.equal(fixed.response,f.result.response);assert.deepEqual(fixed.usage,f.result.usage);
  assert.equal(f.result.status,'ERROR');assert.equal(f.db.prepare('SELECT COUNT(*) n FROM steps WHERE step_type=17').get().n,1);
 });
-test('a new error remains a failure even when the turn also contains complete response text',t=>{
+test('a new error remains a failure even when the turn also contains complete response text',async t=>{
  const f=fixture(t);f.insert(12,17,bytes(24,bytes(3,bytes(1,message))));
- assert.equal(reconcileAgyTurnResult(f.result,f.before),f.result);
+ assert.equal(await reconcileAgyTurnResultAsync(f.result,f.before),f.result);
 });
-test('a recovered TLS attempt cannot override the matching completed native response',t=>{
+test('a recovered TLS attempt cannot override the matching completed native response',async t=>{
  const f=fixture(t),result={...f.result,error:'API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": local error: tls: bad record MAC'};
- assert.equal(reconcileAgyTurnResult(result,f.before).status,'SUCCESS');
+ assert.equal((await reconcileAgyTurnResultAsync(result,f.before)).status,'SUCCESS');
  f.insert(12,17,bytes(24,bytes(3,bytes(1,result.error))));
- assert.equal(reconcileAgyTurnResult(result,f.before),result);
+ assert.equal(await reconcileAgyTurnResultAsync(result,f.before),result);
 });
-test('a stale TLS error with no final response is reconciled only against its completed streamed step',t=>{
+test('a stale TLS error with no final response is reconciled only against its completed streamed step',async t=>{
  const f=fixture(t),result={...f.result,response:'',error:'API error (attempt 1): request failed: local error: tls: bad record MAC'};
- const fixed=reconcileAgyTurnResult(result,f.before,new Map([['11','本轮完整答复']]));
+ const fixed=await reconcileAgyTurnResultAsync(result,f.before,new Map([['11','本轮完整答复']]));
  assert.equal(fixed.status,'SUCCESS');assert.equal(fixed.response,'本轮完整答复');
- assert.equal(reconcileAgyTurnResult(result,f.before,new Map([['11','不完整']])),result);
- assert.equal(reconcileAgyTurnResult(result,f.before,new Map([['12','本轮完整答复']])),result);
+ assert.equal(await reconcileAgyTurnResultAsync(result,f.before,new Map([['11','不完整']])),result);
+ assert.equal(await reconcileAgyTurnResultAsync(result,f.before,new Map([['12','本轮完整答复']])),result);
  f.insert(12,17,bytes(24,bytes(3,bytes(1,result.error))));
- assert.equal(reconcileAgyTurnResult(result,f.before,new Map([['11','本轮完整答复']])),result);
+ assert.equal(await reconcileAgyTurnResultAsync(result,f.before,new Map([['11','本轮完整答复']])),result);
 });
-test('a recovered EOF from the native error detail field 2 does not turn a complete answer into a failure',t=>{
+test('a recovered EOF from the native error detail field 2 does not turn a complete answer into a failure',async t=>{
  const f=fixture(t),error='API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF';
  f.db.prepare('DELETE FROM steps WHERE idx=11').run();
  f.insert(11,17,bytes(24,bytes(3,bytes(2,error))));f.insert(12,15,bytes(20,bytes(1,'本轮完整答复')));
  f.db.prepare('UPDATE executor_metadata SET data=?').run(Buffer.concat([number(1,4),number(3,12)]));
  const result={...f.result,response:'',error};
- assert.equal(reconcileAgyTurnResult(result,f.before,new Map([['12','本轮完整答复']])).status,'SUCCESS');
- assert.equal(reconcileAgyTurnResult(result,f.before,new Map([['12','不完整']])),result);
+ assert.equal((await reconcileAgyTurnResultAsync(result,f.before,new Map([['12','本轮完整答复']]))).status,'SUCCESS');
+ assert.equal(await reconcileAgyTurnResultAsync(result,f.before,new Map([['12','不完整']])),result);
  f.insert(13,17,bytes(24,bytes(3,bytes(2,error))));
- assert.equal(reconcileAgyTurnResult(result,f.before,new Map([['12','本轮完整答复']])),result);
+ assert.equal(await reconcileAgyTurnResultAsync(result,f.before,new Map([['12','本轮完整答复']])),result);
 });
-test('native failure and stale completion cannot turn an explicit CLI failure into success',t=>{
+test('native failure and stale completion cannot turn an explicit CLI failure into success',async t=>{
  const f=fixture(t);
- assert.equal(reconcileAgyTurnResult(f.result,{...f.before,step:11,executor:5}),f.result);
+ assert.equal(await reconcileAgyTurnResultAsync(f.result,{...f.before,step:11,executor:5}),f.result);
  f.db.prepare('UPDATE executor_metadata SET data=?').run(Buffer.concat([number(1,1),number(3,11),bytes(12,'TLS timeout')]));
- assert.equal(reconcileAgyTurnResult(f.result,f.before),f.result);
+ assert.equal(await reconcileAgyTurnResultAsync(f.result,f.before),f.result);
 });
-test('missing evidence, another conversation, mismatched text and unrelated errors remain failures',t=>{
+test('missing evidence, another conversation, mismatched text and unrelated errors remain failures',async t=>{
  const f=fixture(t);
- for(const result of [{...f.result,response:'不完整'},{...f.result,error:'another failure'},{...f.result,conversation_id:'other'}])assert.equal(reconcileAgyTurnResult(result,f.before),result);
- assert.equal(reconcileAgyTurnResult(f.result),f.result);
+ for(const result of [{...f.result,response:'不完整'},{...f.result,error:'another failure'},{...f.result,conversation_id:'other'}])assert.equal(await reconcileAgyTurnResultAsync(result,f.before),result);
+ assert.equal(await reconcileAgyTurnResultAsync(f.result),f.result);
 });

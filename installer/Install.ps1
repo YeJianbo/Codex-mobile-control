@@ -1,4 +1,4 @@
-param(
+﻿param(
  [string]$InstallDirectory=(Join-Path $env:USERPROFILE '.codex\tools\local-console'),
  [string]$CodexHome=(Join-Path $env:USERPROFILE '.codex'),
  [string]$DataDirectory=(Join-Path $env:USERPROFILE '.codex-mobile-control'),
@@ -170,6 +170,10 @@ try{
  $release=Get-Content -LiteralPath (Join-Path $staging 'release.json') -Raw -Encoding UTF8|ConvertFrom-Json
  foreach($field in @('version','gatewayVersion','consoleVersion','nodeVersion','platform')){if(-not $release.$field){throw "release.json 缺少 $field"}}
  foreach($relative in @('runtime\node.exe','src\server.mjs','src\relay-server.mjs','src\supervisor.mjs','gateway\dist\index.js','gateway\dist\services\hidden-console-launcher.exe','gateway\scripts\public-entry.mjs','installer\instance.mjs','installer\Start-Services.ps1')){if(-not (Test-Path -LiteralPath (Join-Path $staging $relative))){throw "安装包缺少 $relative"}}
+ foreach($binary in @('cmc-gateway.exe','cmc-read.exe','cmc-write-v2.exe','cmc-mcp-stdio.exe','mcp-catalog.json','mcp-agy-catalog.json')){
+  $entry=Get-Item -LiteralPath (Join-Path $staging "gateway\dist\services\$binary") -ErrorAction SilentlyContinue
+  if(-not $entry -or $entry.PSIsContainer -or $entry.Length -eq 0){throw "安装包缺少网关程序或文件为空：$binary"}
+ }
  $stagedNode=Join-Path $staging 'runtime\node.exe'
  $stagedNodeVersion=(& $stagedNode --version).Trim().TrimStart('v')
  if($LASTEXITCODE -ne 0 -or $stagedNodeVersion -ne $release.nodeVersion){throw 'staging 中的 Node 版本与 release.json 不一致'}
@@ -217,7 +221,7 @@ try{
   }finally{$probe.Dispose()}
   if($probeExit -eq 0){
    $state=$status|ConvertFrom-Json
-   if($state.runtime.pendingRequests -gt 0 -or @($state.threads|Where-Object{$_.status -eq 'running' -and ($state.runtime.transport -ne 'desktop' -or $_.id -match '^(claude|antigravity|grok|deepseek|hermes)-')}).Count){throw '网关仍有活动任务或请求，请稍后再安装'}
+   if($state.runtime.pendingRequests -gt 0 -or @($state.threads|Where-Object{$_.status -eq 'running' -and ($state.runtime.transport -ne 'desktop' -or $_.id -match '^(claude|antigravity|grok|deepseek|hermes|opencode|zcode|pi|commandcode|acp)-')}).Count){throw '网关仍有活动任务或请求，请稍后再安装'}
   }elseif(Get-NetTCPConnection -LocalPort $GatewayPort -State Listen -ErrorAction SilentlyContinue){throw '已有网关状态无法验证，未更新'}
   # Snapshot before stopping so a backup failure can still leave the old
   # service untouched. The installation tree is static while it runs.
@@ -264,6 +268,19 @@ try{
    $shortcut.TargetPath=Join-Path $env:WINDIR 'System32\wscript.exe'
    $shortcut.Arguments='//B //Nologo "'+(Join-Path $InstallDirectory 'installer\Open-Console.vbs')+'"'
    $shortcut.WorkingDirectory=$InstallDirectory;$shortcut.Description='打开本地控制台';$shortcut.Save()
+   if($manageUserCliOverride -and !$SkipDesktopBridge){
+    $launcher=Join-Path $InstallDirectory 'gateway\scripts\start-shared-desktop.ps1'
+    $sharedLink=Join-Path $folder 'Codex（共享）.lnk'
+    $shared=$shell.CreateShortcut($sharedLink)
+    if(!(Test-Path -LiteralPath $sharedLink) -or $shared.WorkingDirectory -eq $InstallDirectory){
+     $shared.TargetPath=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+     $shared.Arguments='-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$launcher+'"'
+     $shared.WorkingDirectory=$InstallDirectory
+     $shared.IconLocation=$newShim+',0'
+     $shared.Description='用手机和电脑共用的后端打开 Codex'
+     $shared.Save()
+    }
+   }
   }
  }
  Write-Output "安装完成：$InstallDirectory"

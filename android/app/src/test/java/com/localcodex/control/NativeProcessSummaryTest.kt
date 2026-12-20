@@ -47,6 +47,70 @@ class NativeProcessSummaryTest {
         assertEquals("思考摘要",nativeActivitySummary(expanded))
     }
 
+    @Test fun reasoningKeepsItsCollapsedTitleWhenTheBodyIsHydrated(){
+        val thought=ChatEvent(
+            type="reasoning.summary",threadId="fixture",eventId="thought",turnId="turn",
+            text="Read the implementation and verify how preview returns to its default mode.",
+        )
+        val collapsed=thought.copy(text="",title="思考摘要",activityGroupId="thought|thought",
+            activitySummary="Checking preview behavior",activityCount=0,detailsDeferred=true)
+        val before=nativeActivitySummary(listOf(collapsed))
+        val hydrated=hydrateNativeActivities(listOf(collapsed),mapOf(("fixture" to "thought|thought") to listOf(thought)),emptyMap())
+        assertEquals("Checking preview behavior",before)
+        assertEquals(before,nativeActivitySummary(hydrated))
+        assertEquals(thought.text,nativeActivityItems(hydrated).single().detail)
+    }
+
+    @Test fun mixedCompactPlaceholderWhoseFirstEventIsReasoningIsNotPureReasoning(){
+        // 服务器占位复用组首事件：首条 reasoning.summary 但组内有 1 个操作，
+        // 不能按纯思考行渲染（回填会变工具行、展开态 kind 也会翻面）。
+        val mixed=ChatEvent(
+            type="reasoning.summary",threadId="fixture",eventId="rs1",
+            activityGroupId="rs1|t2",activityCount=1,detailsDeferred=true,
+        )
+        assertFalse(nativeIsReasoningGroup(listOf(mixed)))
+        // 标题同样按操作数走：回填前与回填后都是「1 项操作」，行不跳字。
+        assertEquals("1 项操作",nativeActivitySummary(listOf(mixed)))
+        val hydrated=listOf(
+            ChatEvent(type="reasoning.summary",threadId="fixture",eventId="rs1",itemId="rs",turnId="turn-1",text="The"),
+            ChatEvent(type="tool.started",threadId="fixture",eventId="s1",itemId="call-1",turnId="turn-1",title="Read"),
+            ChatEvent(type="tool.completed",threadId="fixture",eventId="e1",itemId="call-1",status="ok"),
+        )
+        assertFalse(nativeIsReasoningGroup(hydrated))
+        assertEquals("1 项操作",nativeActivitySummary(hydrated))
+        // 纯思考占位（上报 0）与普通纯思考仍是纯思考组。
+        assertTrue(nativeIsReasoningGroup(listOf(mixed.copy(activityCount=0))))
+        assertTrue(nativeIsReasoningGroup(listOf(hydrated.first())))
+    }
+
+    @Test fun compactPureReasoningPreviewShowsServerSummaryAndNeverInventsCopy(){
+        val placeholder=ChatEvent(
+            type="reasoning.summary",threadId="fixture",eventId="thought",title="思考摘要",
+            activityGroupId="thought|thought",activitySummary="Checking preview behavior",
+            activityCount=0,detailsDeferred=true,
+        )
+        assertEquals("Checking preview behavior",nativeCompactReasoningPreview(listOf(placeholder)))
+        // 没有服务端摘要时用可读的占位标题。
+        assertEquals(
+            "Checking the preview behavior carefully",
+            nativeCompactReasoningPreview(listOf(placeholder.copy(activitySummary="",title="Checking the preview behavior carefully"))),
+        )
+        // 仅签名、通用计数、无组混合：没有可见摘要就不渲染，绝不造文案。
+        assertEquals("",nativeCompactReasoningPreview(listOf(placeholder.copy(activitySummary="",title="",text="<signature>abc</signature>"))))
+        assertEquals("",nativeCompactReasoningPreview(listOf(placeholder.copy(activitySummary="2 项操作",title=""))))
+        assertEquals("",nativeCompactReasoningPreview(listOf(placeholder.copy(activityCount=1))))
+        assertEquals("",nativeCompactReasoningPreview(listOf(placeholder.copy(activityGroupId=""))))
+    }
+
+    @Test fun aCompletedContainerCanUnwrapItsSingleReasoningGroup(){
+        val event=ChatEvent(type="reasoning.summary",threadId="fixture",text="Check the preview.")
+        val reasoning=NativeBlock("thought",event,activities=listOf(event))
+        val completion=NativeBlock("completed",event,children=listOf(reasoning),endedAt="end-time")
+        assertTrue(nativeIsReasoningGroup(reasoning.activities))
+        assertEquals(reasoning.copy(endedAt="end-time"),nativeSingleProcessChild(completion))
+        assertNull(nativeSingleProcessChild(completion.copy(children=listOf(reasoning,reasoning.copy(key="next")))))
+    }
+
     @Test fun unkeyedReasoningSegmentsSplitInHeaderAndExpandedRows(){
         val first=ChatEvent(
             type="reasoning.summary",threadId="zcode-fixture",text="分析当前配置。",

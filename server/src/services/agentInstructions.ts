@@ -3,12 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import {z} from 'zod';
 import {codexHome} from './paths.js';
 import {threadAgent,publicAgentAllowed,type Agent} from './agentProtocol.js';
-import {assertControllableThread} from './cloudSnapshots.js';
+import {isPublicProxyRequest} from '../routes/auth.js';
 
-const agents=z.enum(['codex','claude','antigravity','grok','deepseek','hermes','opencode','zcode','pi','commandcode']);
 const locks=new Map<string,Promise<unknown>>();
 const version=(content:string)=>createHash('sha256').update(content).digest('hex');
 const home=()=>os.homedir();
@@ -41,10 +39,21 @@ async function save(file:string,content:string,expected:string){
   });
   locks.set(file,current);try{return await current;}finally{if(locks.get(file)===current)locks.delete(file);}
 }
-export function registerAgentInstructions(app:FastifyInstance,authorizeThread:(request:FastifyRequest,id:string)=>Promise<string>,publicSecret:string|undefined){
+export function registerAgentInstructions(app:FastifyInstance,authorizeThread:(request:FastifyRequest,id:string)=>Promise<string>){
+  // Transcript workers only need stripSessionInstructionPrefix. Load the
+  // HTTP schemas and access checks when the gateway registers these routes.
+  const routes=Promise.all([import('zod'),import('./cloudSnapshots.js')]).then(([{z},{assertControllableThread}])=>{
+    const agents=z.enum(['codex','claude','antigravity','grok','deepseek','hermes','opencode','zcode','pi','commandcode']);
+    return {
+      assertControllableThread,
+      query:z.object({scope:z.enum(['global','project','session']),agent:agents,threadId:z.string().max(140).optional()}).strict(),
+      body:z.object({content:z.string().max(200000),revision:z.string().regex(/^[a-f0-9]{64}$/)}).strict(),
+    };
+  });
   const resolve=async(request:FastifyRequest)=>{
-    const query=z.object({scope:z.enum(['global','project','session']),agent:agents,threadId:z.string().max(140).optional()}).strict().parse(request.query);
-    const viaPublic=publicSecret!=null&&request.headers['x-public-proxy-secret']===publicSecret;
+    const {query:schema,assertControllableThread}=await routes;
+    const query=schema.parse(request.query);
+    const viaPublic=isPublicProxyRequest(request.headers);
     if(viaPublic&&!publicAgentAllowed(query.agent))throw Error('此助手的公网访问已关闭');
     if(query.scope==='global')return {file:globalInstructionFile(query.agent),scope:query.scope};
     const id=query.threadId||'';assertControllableThread(id);
@@ -58,7 +67,7 @@ export function registerAgentInstructions(app:FastifyInstance,authorizeThread:(r
   });
   app.put('/api/agent-instructions',async request=>{
     const {file,scope}=await resolve(request);
-    const body=z.object({content:z.string().max(200000),revision:z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(request.body);
+    const body=(await routes).body.parse(request.body);
     return save(file,body.content,body.revision);
   });
 }

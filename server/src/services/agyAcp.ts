@@ -13,9 +13,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {acpFileChanges,editedFilePaths} from './agentFileChanges.js';
 import {attemptAcpPrompt,createAcpDispatch,type AcpDispatch} from './acpPromptDispatch.js';
-import {subagentMcpServers} from './harnessAcp.js';
+import {peerOnlyMcpServers,subagentMcpServers} from './harnessAcp.js';
 import type {PickerModel} from './modelCatalog.js';
 import {agentChildEnvironment} from './agentChildEnv.js';
+import {SubmissionNotStartedError} from './commandReceipts.js';
+import {SubmissionFailure} from './submissionErrors.js';
 import {agyProcess} from './agyProcess.js';
 import {agyCliIsolation} from './agyCliProfile.js';
 
@@ -215,7 +217,13 @@ function rescueErrorUpdate(update:any):string|undefined{
   return 'Antigravity ACP 返回错误更新';
 }
 
-export async function readAgyAcpCatalog(cwd:string,launch:typeof execa=execa,terminate:typeof execa=execa):Promise<{models:PickerModel[];supportsImages:boolean}>{
+function supportsAgySteer(init:any):boolean{
+  const version=/^(\d+)\.(\d+)\./.exec(init?.agentInfo?.version||'');
+  return init?.agentInfo?.name==='Antigravity ACP Server'&&!!version&&
+    (Number(version[1])>1||Number(version[1])===1&&Number(version[2])>=5);
+}
+
+export async function readAgyAcpCatalog(cwd:string,launch:typeof execa=execa,terminate:typeof execa=execa):Promise<{models:PickerModel[];supportsImages:boolean;supportsPlan:boolean;supportsResume:boolean;supportsSteer:boolean}>{
   const executable=agyAcpExecutable();
   const child=launch(executable.command,executable.args,{cwd,env:agentChildEnvironment('antigravity',{},agyCliIsolation().systemModels?.[0]),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
   let sequence=0,exited=false,sessionId:string|undefined,canClose=false;
@@ -265,7 +273,13 @@ export async function readAgyAcpCatalog(cwd:string,launch:typeof execa=execa,ter
     if(!sessionId)throw Error('Antigravity ACP 未返回目录会话');
     const result=buildCatalogModels(state);
     if(!result.length)throw Error('Antigravity ACP 未返回可用模型目录');
-    return {models:result,supportsImages:init?.agentCapabilities?.promptCapabilities?.image===true};
+    return {
+      models:result,
+      supportsSteer:supportsAgySteer(init),
+      supportsImages:init?.agentCapabilities?.promptCapabilities?.image===true,
+      supportsPlan:availableModeIds(state,state.configOptions).includes('plan'),
+      supportsResume:init?.agentCapabilities?.sessionCapabilities?.resume!=null||init?.agentCapabilities?.loadSession===true,
+    };
   }finally{
     if(canClose&&sessionId)await request('session/close',{sessionId},3000).catch(()=>{});
     for(const waiter of pending.values())clearTimeout(waiter.timer);
@@ -299,6 +313,12 @@ class AgyAcpConnection {
   idleAt=0;
   sessionId?:string;
   initCapabilities:any;
+  supportsOverlap=false;
+  pendingApprovals=0;
+  private latestPrompt=0;
+  get acceptingPrompt(){
+    return this.supportsOverlap&&this.usable&&!this.pendingApprovals&&this.pending.has(this.latestPrompt);
+  }
   configOptions:any[]=[];
   availableModes:string[]=[];
   currentModeId?:string;
@@ -310,12 +330,12 @@ class AgyAcpConnection {
     command:string,
     args:string[],
     cwd:string,
-    env:Record<string,string>,
+    env:Record<string,string|undefined>,
     private readonly launch:typeof execa,
     private readonly terminate:typeof execa,
     private readonly onRemoved:()=>void,
   ){
-    this.child=this.launch(command,args,{cwd,env,windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
+    this.child=this.launch(command,args,{cwd,env:env as Record<string,string>,windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
     this.child.stdin?.on('error',(err:Error)=>{
       const error=Error(`Antigravity ACP 输入流错误：${err?.message||err}`);
       this.failPending(error);
@@ -381,7 +401,8 @@ class AgyAcpConnection {
   }
 
   attemptPrompt(params:any){
-    return attemptAcpPrompt(this.child.stdin,++this.sequence,params,this.pending,'Antigravity ACP');
+    this.latestPrompt=++this.sequence;
+    return attemptAcpPrompt(this.child.stdin,this.latestPrompt,params,this.pending,'Antigravity ACP');
   }
 
   private handleLine(line:string){
@@ -409,7 +430,10 @@ class AgyAcpConnection {
       });
       if(turn.stopped)respond(false);
       else if(turn.permission==='full'||turn.permission==='auto'&&workspaceEdit)respond(true);
-      else void turn.approve(params).then(respond,()=>respond(false));
+      else {
+        this.pendingApprovals++;
+        void turn.approve(params).then(respond,()=>respond(false)).finally(()=>{this.pendingApprovals--;});
+      }
       return;
     }
     if(message.id!==undefined&&message.method){
@@ -620,14 +644,31 @@ function resolveAgyModeId(availableModes:string[],requestedMode?:string,permissi
 }
 
 export function agyAcp(
-  options:{agent:'antigravity';cwd:string;session?:string;model?:string;effort?:string;mode?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>;parentThreadId?:string;subagentMcp?:boolean},
+  options:{agent:'antigravity';cwd:string;session?:string;model?:string;effort?:string;mode?:string;permission?:string;content:any[];approve:(params:any)=>Promise<boolean>;parentThreadId?:string;subagentMcp?:boolean;peerOnlyMcpThreadId?:string;peerProof?:string},
   launch:typeof execa=execa,
   terminate:typeof execa=execa,
   pool:AgyAcpPool=defaultAgyAcpPool,
 ){
   const executable=agyAcpExecutable();
   const isolation=agyCliIsolation(options.model);
-  const signature=JSON.stringify([executable.command,executable.args,options.cwd,options.parentThreadId||'',Boolean(options.subagentMcp),isolation.environment,isolation.revision]);
+  const peerOnly=Boolean(options.peerOnlyMcpThreadId);
+  const effectiveParentThreadId=peerOnly?undefined:options.parentThreadId;
+  const effectiveSubagentMcp=peerOnly?false:Boolean(options.subagentMcp);
+  const mcpServers=peerOnly
+    ?peerOnlyMcpServers(options.peerOnlyMcpThreadId,undefined,options.peerProof)
+    :subagentMcpServers(effectiveParentThreadId,effectiveSubagentMcp,options.peerProof);
+  const signature=JSON.stringify([
+    executable.command,
+    executable.args,
+    options.cwd,
+    effectiveParentThreadId||'',
+    options.peerProof||'',
+    effectiveSubagentMcp,
+    options.peerOnlyMcpThreadId||'',
+    mcpServers,
+    isolation.environment,
+    isolation.revision,
+  ]);
   const stdout=new PassThrough(),stderr=new PassThrough();
   stdout.on('error',()=>{});stderr.on('error',()=>{});
   const dispatch=createAcpDispatch();
@@ -641,6 +682,31 @@ export function agyAcp(
   const fatalPromise=new Promise<never>((_,reject)=>{rejectFatal=reject;});
   fatalPromise.catch(()=>{});
   let updateError:string|undefined;
+  const prompts:Promise<any>[]=[];
+  const canSteer=()=>Boolean(!stopped&&!turn.turnCompleted&&turn.promptStarted&&session&&conn?.acceptingPrompt);
+  async function steer(text:string,images:{type:'image';mimeType:string;data:string}[]=[]){
+    if(!canSteer()||!conn)throw new SubmissionNotStartedError('本轮暂不可引导，请排队发送');
+    if(images.length&&conn.initCapabilities?.promptCapabilities?.image!==true)throw new SubmissionNotStartedError('当前 AGY ACP 不支持图片引导');
+    const previous=prompts.at(-1)!;
+    const next=conn.attemptPrompt({sessionId:session,prompt:[...(text.trim()?[{type:'text',text}]:[]),...images]});
+    // A later request may reject before the preceding response is drained.
+    next.request.catch(()=>{});
+    if(next.phase==='not_started')throw new SubmissionNotStartedError(next.error);
+    if(next.phase==='uncertain')throw new SubmissionFailure('uncertain','AGY 引导写入结果未知');
+    prompts.push(next.request);
+    // The predecessor closes when AGY takes over the next prompt: its
+    // stopReason 'cancelled' is the normal handoff acknowledgement, not a
+    // failure. Keep the same transport-handoff confirmation without retrying.
+    let timer:NodeJS.Timeout|undefined;
+    try{
+      await Promise.race([
+        previous.then(result=>{if(result?.error)throw Error('引导前的请求异常终止');}),
+        next.request.then(result=>{if(result?.error||result?.stopReason==='cancelled')throw Error('引导请求已终止');}),
+        new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error('等待引导确认超时')),5000);}),
+      ]);
+    }catch(error){throw new SubmissionFailure('uncertain',String((error as Error).message));}
+    finally{clearTimeout(timer);}
+  }
 
   const turn:TurnContext={
     cwd:options.cwd,
@@ -662,12 +728,21 @@ export function agyAcp(
     try{
       const pooled=session?await pool.checkout(session,signature):undefined;
       const reused=Boolean(pooled);
+      const childEnv:Record<string,string|undefined>=agentChildEnvironment(
+        'antigravity',
+        effectiveParentThreadId?{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:effectiveParentThreadId}:{},
+        options.model,
+      );
+      // AGY may use its installed plugin instead of the per-session descriptor.
+      // A peer-only workflow must never export its binding to that general plugin.
+      childEnv.CODEX_MOBILE_CONTROL_PARENT_THREAD_ID=effectiveParentThreadId;
+      childEnv.CODEX_MOBILE_CONTROL_PEER_PROOF=effectiveParentThreadId?options.peerProof:undefined;
       const activeConn=pooled??new AgyAcpConnection(
         signature,
         executable.command,
         executable.args,
         options.cwd,
-        agentChildEnvironment('antigravity',options.parentThreadId?{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:options.parentThreadId}:{},options.model),
+        childEnv,
         launch,
         terminate,
         ()=>{if(session)pool.removeIfSame(session,activeConn);},
@@ -678,6 +753,8 @@ export function agyAcp(
       if(!reused){
         const init=await activeConn.request('initialize',{protocolVersion:1,clientCapabilities:{fs:{readTextFile:false,writeTextFile:false},terminal:false},clientInfo:{name:'codex-mobile-control',version:'0.6.0'}});
         activeConn.initCapabilities=init?.agentCapabilities;
+        // AGY 1.5+ implements overlapping session/prompt, not _session/steering.
+        activeConn.supportsOverlap=supportsAgySteer(init);
         if(options.content.some(c=>c.type==='image')&&activeConn.initCapabilities?.promptCapabilities?.image!==true){
           throw Error('Google Antigravity ACP 当前未声明图片输入能力');
         }
@@ -689,8 +766,9 @@ export function agyAcp(
         const state=await activeConn.request(session?(canResume?'session/resume':'session/load'):'session/new',{
           ...(session?{sessionId:session}:{}),
           cwd:options.cwd,
-          mcpServers:subagentMcpServers(options.parentThreadId,options.subagentMcp),
+          mcpServers,
         });
+        if(session&&state?.sessionId&&state.sessionId!==session)throw Error('AGY 恢复的会话 ID 不匹配，消息未发送');
         session=session||state?.sessionId;
         if(!session)throw Error('Google Antigravity ACP 未返回会话 ID');
         activeConn.sessionId=session;
@@ -760,13 +838,27 @@ export function agyAcp(
       });
       phase=attempt.phase;dispatchError=attempt.error;settleDispatch();
 
-      const result=await Promise.race([attempt.request,fatalPromise]);
-      if(result?.stopReason==='cancelled'&&!stopped)throw Error('Google Antigravity ACP 任务已被取消');
-      if(result?.error)throw Error(typeof result.error==='string'?result.error:JSON.stringify(result.error));
-      if(updateError&&!result?.stopReason)throw Error(updateError);
-
+      // Each overlapping prompt ends the preceding RPC, not the CMC turn.
+      // Keep receiving session updates until the last submitted prompt settles.
+      prompts.push(attempt.request);
+      let result:any;
+      let u:Record<string,number>|undefined;
+      for(let i=0;i<prompts.length;i++){
+        result=await Promise.race([prompts[i],fatalPromise]);
+        // Overlapping prompts close their predecessor with cancelled when the
+        // next prompt is accepted; only a cancelled final prompt ends the turn.
+        if(result?.stopReason==='cancelled'&&!stopped&&i===prompts.length-1)throw Error('Google Antigravity ACP 任务已被取消');
+        if(result?.error)throw Error(typeof result.error==='string'?result.error:JSON.stringify(result.error));
+        if(updateError&&!result?.stopReason)throw Error(updateError);
+        const usage=result?.usage||result?._meta?.usage;
+        if(usage){
+          u??={};
+          for(const key of ['inputTokens','outputTokens','totalTokens','cachedReadTokens','cachedWriteTokens','thoughtTokens']){
+            if(Number.isFinite(usage[key]))u[key]=(u[key]??0)+usage[key];
+          }
+        }
+      }
       turn.turnCompleted=true;
-      const u=result?.usage||result?._meta?.usage;
       emit({
         type:'result',
         session_id:session,
@@ -829,6 +921,7 @@ export function agyAcp(
     stdout,
     stderr,
     promptDispatch:dispatch.promise,
+    get steer(){return canSteer()?steer:undefined;},
     then:done.then.bind(done),
     interrupt,
     kill(){void interrupt();return true;},

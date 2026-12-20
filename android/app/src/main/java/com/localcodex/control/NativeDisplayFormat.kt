@@ -5,6 +5,8 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+internal fun nativeMessageTime(value:String)=nativeRunEndLabel(value).removePrefix("今天 ")
+
 internal fun nativeRunEndLabel(value:String):String {
     val zone=ZoneId.systemDefault()
     val ended=runCatching{Instant.parse(value).atZone(zone)}.getOrNull()?:return ""

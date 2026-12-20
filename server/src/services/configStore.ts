@@ -14,6 +14,10 @@ function serialize<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 async function writeConfig(config: ServerConfig): Promise<void> {
+  if(typeof config.host!=='string'||!config.host.trim()||!Number.isInteger(config.port)||config.port<1||config.port>65535||
+     typeof config.token!=='string'||!config.token.trim()||!Array.isArray(config.projectRoots)||!config.projectRoots.every(root=>typeof root==='string')){
+    throw new Error('网关配置不完整，已保留原文件');
+  }
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   const temporary = `${configPath}.${process.pid}.tmp`;
   try {

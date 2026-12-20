@@ -17,5 +17,8 @@ if(process.platform==='win32'){
   const piResult=spawnSync(compiler,['/nologo','/target:winexe','/define:PI_NODE_LAUNCHER','/out:'+piNode,path.join(root,'hidden-console-launcher.cs')],{encoding:'utf8',windowsHide:true});
   if(piResult.error||piResult.status!==0)throw Error('Pi 启动器编译失败：'+(piResult.stderr||piResult.stdout||piResult.error?.message));
   fs.copyFileSync(path.resolve(root,'../vendor/vncfree/vncfree-server.exe'),path.resolve(root,'../dist/services/vncfree-server.exe'));
+  // A linked Windows binary can crash in startup before main. Exercise the packaged server over loopback.
+  const handshake=spawnSync(process.execPath,['--test','--test-name-pattern=^VNC server binds loopback',path.join(root,'remote-desktop.test.mjs')],{encoding:'utf8',windowsHide:true,timeout:20000});
+  if(handshake.error||handshake.status!==0)throw Error('远程桌面启动握手失败：'+(handshake.error?.message||handshake.stdout+handshake.stderr));
   fs.copyFileSync(path.resolve(root,'../../components/vncfree/LICENSE'),path.resolve(root,'../dist/services/vncfree-LICENSE.txt'));
 }

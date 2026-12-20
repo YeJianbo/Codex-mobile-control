@@ -12,8 +12,14 @@
  *    因此这不是完整生产网关 E2E。
  * 3. 生产 /api/usage 依赖 UsageReader + CodexAppServerClient，真实“详细统计”路由在
  *    components/local-console（harness-analytics/server.mjs，独立 local-console 数据库）。
- *    本夹具只在同一 state.sqlite 上实现【等价形状】的读取（全表 JSON 解析、无索引筛选、
- *    分页聚合）来模拟负载形态；真实统计 HTTP 路由的 P95 需要主线程另行实测，此处不作证据。
+ *    services 模式调用 HarnessAnalytics.activity 和 SessionTokenLedger.combineAsync，
+ *    使用隔离的合成索引和父子账本，不涉及用户目录或真实 HTTP 控制器。
+ *    默认在同一 state.sqlite 上实现【等价形状】的读取（全表 JSON 解析、无索引筛选、
+ *    分页聚合）来模拟负载形态；其中详细统计的全表扫描与用量聚合在【独立 worker 线程】
+ *    执行，复刻真实独立统计服务进程的隔离边界与生产用量读取的异步/卸载形态（生产
+ *    /api/usage 为异步文件读取+缓存+部分 Rust 卸载，不在网关主线程同步全表扫描），
+ *    两类扫描均不占用网关主线程；
+ *    真实统计 HTTP 路由的 P95 需要主线程另行实测，此处不作证据。
  * 4. 所有负载数据由固定 seed 的 PRNG 生成，不发送任何真实模型请求。
  * 5. store.appendEvent 上包了一层仅计时的 wrapper（记录每事件落库完成延迟），
  *    属于测量插桩，不改变行为；报告中标注。
@@ -22,9 +28,80 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {createServer} from 'node:net';
+import {once} from 'node:events';
 import {performance, monitorEventLoopDelay} from 'node:perf_hooks';
 import {DatabaseSync} from 'node:sqlite';
 import {WebSocket, WebSocketServer} from 'ws';
+import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
+
+// ---------------------------------------------------------------- 统计 worker 入口
+// 独立统计服务的等价隔离：详细统计全表扫描在本 worker 线程执行（自有只读连接、
+// 逐行 JSON.parse、无索引筛选、分页切片，与原主线程实现逐字一致），主线程只转发参数
+// 并等待结果。本文件其余部分仅为函数/类定义，worker 加载时不会启动夹具网关。
+if (!isMainThread && workerData.activity) {
+  const {HarnessAnalytics} = await import('../../components/local-console/src/harness-analytics.mjs');
+  const {home, rows} = workerData.activity;
+  const analytics = new HarnessAnalytics(home, {home, environment: {}});
+  // Build the production index once, outside the timed region. All ranges
+  // include the same calls; changing the lower bound exercises cold aggregation.
+  const dir = path.join(home, '.pi', 'agent', 'sessions');
+  fs.mkdirSync(dir, {recursive: true});
+  const fd = fs.openSync(path.join(dir, 'stress.jsonl'), 'w');
+  const day = new Date();
+  day.setHours(0, 0, 0, 0);
+  day.setDate(day.getDate() - 1);
+  try {
+    for (let i = 0; i < rows; i++) {
+      const call = {type: 'toolCall', id: String(i), name: i % 2 ? 'read' : 'bash'};
+      fs.writeSync(fd, JSON.stringify({type:'message', sessionId:'pi-' + i % workerData.activity.children,
+        timestamp:day.getTime() + i % 3600000, message:{role:'assistant', content:[call]}}) + '\n');
+    }
+  } finally { fs.closeSync(fd); }
+  await analytics.scan('pi');
+  const date = d => [d.getFullYear(), String(d.getMonth()+1).padStart(2,'0'), String(d.getDate()).padStart(2,'0')].join('-');
+  parentPort.on('message', async ({id, offset}) => {
+    try {
+      const from = new Date(day);
+      from.setDate(from.getDate() - offset);
+      const result = await analytics.activity('pi', 'custom', {from:date(from), to:date(day)});
+      if (result.totals.toolCalls !== rows || result.totals.reads !== Math.floor(rows/2)) {
+        throw Error('unexpected activity totals: ' + JSON.stringify(result.totals));
+      }
+      parentPort.postMessage({id, result});
+    } catch (error) { parentPort.postMessage({id, error:String(error)}); }
+  });
+  parentPort.postMessage({ready:true});
+} else if (!isMainThread) {
+  const workerDb = new DatabaseSync(workerData.dbPath, {readOnly: true});
+  workerDb.exec('PRAGMA busy_timeout=2000');
+  parentPort.on('message', message => {
+    const {id} = message;
+    try {
+      if (message.kind === 'usage') {
+        // 用量聚合（原主线程 SQL 逐字保留）：json_extract 全表聚合，无索引。
+        const rows = workerDb.prepare(
+          "SELECT json_extract(payload,'$.model') model, COUNT(*) n, SUM(json_extract(payload,'$.usage.total')) tokens FROM agent_history WHERE json_extract(payload,'$.createdAt')>=? GROUP BY model",
+        ).all(message.since);
+        parentPort.postMessage({id, result: {source: 'fixture-sql-aggregate', rows}});
+        return;
+      }
+      const {limit, offset, model, day} = message;
+      const parsed = [];
+      let scanned = 0;
+      for (const row of workerDb.prepare('SELECT payload FROM agent_history').iterate()) {
+        scanned++;
+        const event = JSON.parse(row.payload); // 无索引筛选 → 全表逐行解析（问题形状复现）
+        if (model && event.model !== model) continue;
+        if (day && !(event.createdAt || '').startsWith(day)) continue;
+        parsed.push(event);
+      }
+      parentPort.postMessage({id, result: {scanned, matched: parsed.length, rows: parsed.slice(offset, offset + limit)}});
+    } catch (error) {
+      parentPort.postMessage({id, error: String(error?.message || error)});
+    }
+  });
+}
 
 // ---------------------------------------------------------------- 基础工具
 
@@ -281,7 +358,8 @@ export class IntegrityLedger {
       const thread = this.threads.get(threadId);
       const expected = thread?.seqCount ?? 0;
       out[threadId] = {
-        received: st.count, expected, missing: Math.max(0, expected - st.count),
+        received: st.count, expected, missing: Math.max(0, expected - (st.coverage?.size ?? st.seen.size)),
+        ...(st.coverage ? {coveredAfterReplay:st.coverage.size} : {}),
         duplicates: st.dup.size, gaps: st.gap, orderErrors: st.orderErr,
         lastSeq: st.last, lastEventAt: st.lastEventAt,
       };
@@ -326,7 +404,13 @@ export class StressClient {
       this.socket = socket;
       const timer = setTimeout(() => { socket.terminate(); reject(new Error(`${this.name}: connect timeout`)); }, 15000);
       timer.unref?.(); // pending socket 自身有 ref 句柄撑着事件循环，abort 定时器不该成为进程存续原因
+      const failedHandshake = error => {
+        clearTimeout(timer);
+        reject(new Error(`${this.name}: ${error.message}`));
+      };
+      socket.once('error', failedHandshake);
       socket.once('open', () => {
+        socket.off('error', failedHandshake);
         clearTimeout(timer);
         this.stats.opens++;
         this.stats.lastOpenMs = performance.now() - t0;
@@ -470,7 +554,10 @@ export class ResourceSampler {
       const mem = process.memoryUsage();
       const sample = {
         t: Math.round(now),
+        at: new Date().toISOString(),
         rssMb: Math.round(mem.rss / 1048576 * 10) / 10, heapMb: Math.round(mem.heapUsed / 1048576 * 10) / 10,
+        externalMb: Math.round(mem.external / 1048576 * 10) / 10,
+        arrayBuffersMb: Math.round(mem.arrayBuffers / 1048576 * 10) / 10,
         cpuUserMs: Math.round(cpu.user / 1000), cpuSysMs: Math.round(cpu.system / 1000),
         eluUtil: Math.round(elu.utilization * 1000) / 1000,
         // monitorEventLoopDelay 百分位/max 单位为纳秒：ms = ns/1e6。
@@ -479,6 +566,9 @@ export class ResourceSampler {
         loopDelayP50Ms: Math.round(this.hist.percentile(50) / 1e3) / 1000,
         loopDelayP99Ms: Math.round(this.hist.percentile(99) / 1e3) / 1000,
         loopDelayMaxMs: Math.round(this.hist.max / 1e3) / 1000,
+        // 本区间 histogram 的观测条数：0 = 无观测（此时上面的 percentile/max 是空直方图哨兵值），
+        // >0 = 实测（实测 0 与无观测靠此字段区分，见 evaluateEventLoopStalls）。
+        loopDelayCount: typeof this.hist.count === 'number' && Number.isFinite(this.hist.count) ? this.hist.count : null,
       };
       this.hist.reset();
       if (this.hub) sample.hub = this.hub.performanceStatus();
@@ -493,18 +583,131 @@ export class ResourceSampler {
   stop() { if (this.timer) clearInterval(this.timer); this.hist.disable(); }
 }
 
+/**
+ * 长停顿统一判定：合并 ResourceSampler 的 monitorEventLoopDelay 与
+ * EventHub heartbeat stall 两路来源（此前 strict 只看 heartbeat stall，
+ * 25s 心跳周期内的短 block 完全测不到，例如 loopDelayMaxMs=2774.532ms、
+ * heartbeatDelayMs 最大仅 454ms、stalls=[] 的样本）。
+ *
+ * - 阈值 stallFailMs 与既有 heartbeat 判定一致（>= 门槛即超长事件循环），
+ *   单位 ms；loopDelay*Ms 保留 ResourceSampler 原始值/单位（仅时间/来源为新增字段）。
+ * - 无观测与实测 0 严格区分：新样本用 loopDelayCount（>0 实测、0 无观测）；
+ *   旧样本无该字段时，空直方图的哨兵形状（max=0 且 p50/p99<1ms，源于
+ *   percentile 空返回 511ns→0.001ms）判为无观测。无观测样本不参与
+ *   loopDelayMax/P99 最大值计算，更不判为卡顿；全体无观测时最大值返回 null。
+ * - 两路命中同一物理卡顿时只产出一个合并 incident（sources 同时含
+ *   event-loop-delay 与 heartbeat；loop 区间按相邻采样时刻界定，heartbeat
+ *   的 at 落入该区间、或在区间末尾一个采样间隔内被观测到时合并），
+ *   调用方据此把两个来源合并成一条 event-loop-stall 违规，避免重复判定。
+ * - heartbeat 侧只认 stalls 回调记录（delayMs>=门槛的真实心跳迟到事件）；
+ *   采样里的 hub.heartbeatDelayMs 是'最近一次心跳延迟'的重复保持值，
+ *   只用于 maxHeartbeatDelayMs 汇总，不逐样本当独立 incident。
+ */
+export function evaluateEventLoopStalls({samples = [], stalls = [], stallFailMs, sampleIntervalMs = null, timeOriginMs = null} = {}) {
+  const finite = v => typeof v === 'number' && Number.isFinite(v);
+  const threshold = finite(stallFailMs) ? stallFailMs : null;
+  const wallMsOf = s => {
+    if (typeof s?.at === 'string' && Number.isFinite(Date.parse(s.at))) return Date.parse(s.at);
+    if (finite(timeOriginMs) && finite(s?.t)) return timeOriginMs + s.t;
+    return null;
+  };
+  const loopObserved = s => {
+    if (!s || typeof s !== 'object') return false;
+    if (finite(s.loopDelayCount)) return s.loopDelayCount > 0 && finite(s.loopDelayMaxMs);
+    if (!finite(s.loopDelayMaxMs)) return false;
+    if (s.loopDelayMaxMs === 0 && finite(s.loopDelayP50Ms) && finite(s.loopDelayP99Ms) && s.loopDelayP50Ms < 1 && s.loopDelayP99Ms < 1) return false;
+    return true;
+  };
+
+  let loopDelayObservedSamples = 0, loopDelayUnobservedSamples = 0;
+  let loopDelayMaxMs = null, loopDelayMaxAt = null, loopDelayMaxTms = null, loopDelayP99MaxMs = null;
+  let heartbeatObservedSamples = 0, heartbeatUnobservedSamples = 0, maxHeartbeatDelayMs = null;
+  const incidents = [];
+
+  (samples ?? []).forEach((s, idx, arr) => {
+    const hbValue = finite(s?.hub?.maxHeartbeatDelayMs) ? s.hub.maxHeartbeatDelayMs
+      : finite(s?.hub?.heartbeatDelayMs) ? s.hub.heartbeatDelayMs : null;
+    if (hbValue === null) heartbeatUnobservedSamples++;
+    else {
+      heartbeatObservedSamples++;
+      if (maxHeartbeatDelayMs === null || hbValue > maxHeartbeatDelayMs) maxHeartbeatDelayMs = hbValue;
+    }
+    if (!loopObserved(s)) { loopDelayUnobservedSamples++; return; }
+    loopDelayObservedSamples++;
+    if (loopDelayMaxMs === null || s.loopDelayMaxMs > loopDelayMaxMs) {
+      loopDelayMaxMs = s.loopDelayMaxMs;
+      loopDelayMaxAt = typeof s.at === 'string' ? s.at : null;
+      loopDelayMaxTms = finite(s.t) ? s.t : null;
+    }
+    if (finite(s.loopDelayP99Ms) && (loopDelayP99MaxMs === null || s.loopDelayP99Ms > loopDelayP99MaxMs)) loopDelayP99MaxMs = s.loopDelayP99Ms;
+    if (threshold === null || s.loopDelayMaxMs < threshold) return;
+    const endMs = wallMsOf(s);
+    const prevWallMs = idx > 0 ? wallMsOf(arr[idx - 1]) : null;
+    const startMs = prevWallMs ?? (endMs !== null ? endMs - (finite(sampleIntervalMs) && sampleIntervalMs > 0 ? sampleIntervalMs : s.loopDelayMaxMs) : null);
+    incidents.push({
+      delayMs: s.loopDelayMaxMs,
+      sources: ['event-loop-delay'],
+      at: typeof s.at === 'string' ? s.at : null,
+      sampleTms: finite(s.t) ? s.t : null,
+      intervalStartTms: idx > 0 && finite(arr[idx - 1]?.t) ? arr[idx - 1].t : null,
+      eventLoopDelayMaxMs: s.loopDelayMaxMs,
+      eventLoopDelayP50Ms: finite(s.loopDelayP50Ms) ? s.loopDelayP50Ms : null,
+      eventLoopDelayP99Ms: finite(s.loopDelayP99Ms) ? s.loopDelayP99Ms : null,
+      loopDelayCount: finite(s.loopDelayCount) ? s.loopDelayCount : null,
+      _startMs: startMs, _endMs: endMs, _sortMs: endMs ?? (finite(s.t) ? s.t : null),
+    });
+  });
+
+  const seenHeartbeat = new Set();
+  for (const stall of stalls ?? []) {
+    if (!stall || threshold === null || !finite(stall.delayMs) || stall.delayMs < threshold) continue;
+    const key = `${stall.at ?? ''}|${stall.delayMs}`;
+    if (seenHeartbeat.has(key)) continue;
+    seenHeartbeat.add(key);
+    const hbMs = typeof stall.at === 'string' && Number.isFinite(Date.parse(stall.at)) ? Date.parse(stall.at) : null;
+    const graceMs = finite(sampleIntervalMs) && sampleIntervalMs > 0 ? sampleIntervalMs : 1000;
+    const target = hbMs === null ? undefined
+      : incidents.find(inc => inc._startMs !== null && inc._endMs !== null && hbMs >= inc._startMs && hbMs <= inc._endMs + graceMs);
+    if (target) {
+      if (!target.sources.includes('heartbeat')) target.sources.push('heartbeat');
+      target.delayMs = Math.max(target.delayMs, stall.delayMs);
+      if (!finite(target.heartbeatDelayMs) || stall.delayMs > target.heartbeatDelayMs) target.heartbeatDelayMs = stall.delayMs;
+      if (typeof stall.at === 'string') target.heartbeatAt = stall.at;
+      continue;
+    }
+    incidents.push({
+      delayMs: stall.delayMs,
+      sources: ['heartbeat'],
+      at: typeof stall.at === 'string' ? stall.at : null,
+      heartbeatDelayMs: stall.delayMs,
+      heartbeatAt: typeof stall.at === 'string' ? stall.at : null,
+      _sortMs: hbMs,
+    });
+  }
+
+  incidents.sort((a, b) => (a._sortMs ?? Infinity) - (b._sortMs ?? Infinity));
+  return {
+    stallFailMs: threshold,
+    incidents: incidents.map(({_startMs, _endMs, _sortMs, ...rest}) => rest),
+    loopDelayObservedSamples, loopDelayUnobservedSamples,
+    heartbeatObservedSamples, heartbeatUnobservedSamples,
+    loopDelayMaxMs, loopDelayMaxAt, loopDelayMaxTms, loopDelayP99MaxMs,
+    maxHeartbeatDelayMs,
+  };
+}
+
 // ------------------------------------------------------------------ 测试宿主
 
 /**
  * 隔离测试宿主：真实 StateStore + EventHub + WebSocketServer + Fastify。
  * 路由注释标明与生产 index.ts 的对应与差异。
  */
-export async function startFixtureGateway({home, token, heartbeatMs, port = 0, seedStatsDb = false}) {
+export async function startFixtureGateway({home, token, heartbeatMs, port = 0, activity, rustBinaryPath}) {
   const services = await loadRealServices({home, heartbeatMs});
   const {stateStoreModule, eventHubModule, historyWorkersModule} = services;
   const diagnostics = [];
   const stalls = [];
-  const store = new stateStoreModule.StateStore();
+  const store = stateStoreModule.StateStore.forGateway();
   await store.load();
 
   // 测量插桩：仅计时，记录每事件 appendEvent 完成（含批事务等待）延迟。
@@ -521,11 +724,48 @@ export async function startFixtureGateway({home, token, heartbeatMs, port = 0, s
   const hub = new eventHubModule.EventHub(store, () => false, rec => diagnostics.push(rec), rec => stalls.push(rec));
 
   const Fastify = (await import('fastify')).default;
-  const app = Fastify({logger: false, disableRequestLogging: true, bodyLimit: 16 * 1024 * 1024});
+  const rust = rustBinaryPath && (await import('../dist/transport/rustGateway.js')).createRustGateway({binaryPath:rustBinaryPath});
+  const app = Fastify({logger: false, disableRequestLogging: true, bodyLimit: 16 * 1024 * 1024,
+    ...(rust ? {serverFactory:rust.serverFactory} : {})});
 
-  // 夹具专用统计/用量只读连接（真实 local-console 路由使用独立数据库，见文件头边界声明）。
-  const statsDb = new DatabaseSync(path.join(home, 'state.sqlite'), {readOnly: true});
-  statsDb.exec('PRAGMA busy_timeout=2000');
+  // 统计/用量扫描不在主线程持有只读连接：连接归各 worker 所有（见文件顶部入口）。
+
+  // 独立统计/用量 worker：复用本文件（worker 入口见文件顶部），各自自有只读连接执行扫描。
+  // 按 id 等待响应；worker 报错/退出时拒绝所有在途请求（路由随之 500 并记为 http-error，不静默吞掉）。
+  // 详细统计与用量聚合各用一个 worker：同一队列会让用量排在两轮全表扫描之后（>1s），
+  // 真实独立服务与生产用量异步路径互不排队，故分开。
+  const makeWorkerClient = worker => {
+    let seq = 0;
+    const pending = new Map();
+    const rejectAll = error => { for (const entry of pending.values()) entry.reject(error); pending.clear(); };
+    worker.on('message', message => {
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      if (message.error) entry.reject(new Error(message.error)); else entry.resolve(message.result);
+    });
+    worker.on('error', rejectAll);
+    worker.on('exit', code => { if (code !== 0) rejectAll(new Error(`fixture worker exited with code ${code}`)); });
+    return payload => new Promise((resolve, reject) => {
+      const id = ++seq;
+      pending.set(id, {resolve, reject});
+      worker.postMessage({id, ...payload});
+    });
+  };
+  const dbPath = path.join(home, 'state.sqlite');
+  const statsWorker = new Worker(new URL(import.meta.url), {workerData: {dbPath, activity}});
+  if (activity) {
+    await once(statsWorker, 'message');
+    const ledger = store.sessionUsage;
+    const children = Array.from({length:activity.children}, (_, i) => ({
+      threadId:'pi-' + i, parentThreadId:'pi-parent', name:'child-' + i, agent:'pi',
+    }));
+    ledger.relateMany(children);
+    for (const child of children) ledger.record(child.threadId, {input:100, cached:80, output:50, total:150});
+  }
+  const usageWorker = activity ? null : new Worker(new URL(import.meta.url), {workerData: {dbPath}});
+  const runStatsDetailed = makeWorkerClient(statsWorker);
+  const runUsageFixture = usageWorker && makeWorkerClient(usageWorker);
 
   app.get('/health', async () => ({ok: true}));
 
@@ -555,18 +795,25 @@ export async function startFixtureGateway({home, token, heartbeatMs, port = 0, s
   app.get('/api/approvals', async () => ({approvals: store.approvals}));
 
   // 夹具用量读取：SQL json_extract 聚合（形状近似真实用量查询负载；真实 /api/usage
-  // 依赖 UsageReader+CodexAppServerClient，未在此覆盖 —— 见报告“缺失证据”）。
+  // 依赖 UsageReader+CodexAppServerClient，为异步读取+缓存+卸载，未在此覆盖 —— 见报告“缺失证据”）。
+  // 聚合本体在用量 worker 线程执行（文件顶部入口，SQL 与原主线程实现一致），主线程仅转发参数。
   app.get('/api/usage-fixture', async request => {
+    if (activity) {
+      const result = await store.sessionUsage.combineAsync('pi-parent', {input:10, cached:5, output:2, total:12});
+      if (result.total !== 12 + 150 * activity.children || result.subagents?.knownCount !== activity.children) {
+        throw Error('unexpected session usage totals');
+      }
+      const {threads, ...subagents} = result.subagents;
+      return {...result, subagents};
+    }
     const days = Math.min(Math.max(Number(request.query?.days ?? 7) || 7, 1), 60);
     const since = new Date(Date.now() - days * 86400000).toISOString();
-    const rows = statsDb.prepare(
-      "SELECT json_extract(payload,'$.model') model, COUNT(*) n, SUM(json_extract(payload,'$.usage.total')) tokens FROM agent_history WHERE json_extract(payload,'$.createdAt')>=? GROUP BY model",
-    ).all(since);
-    return {source: 'fixture-sql-aggregate', rows};
+    return await runUsageFixture({kind: 'usage', since});
   });
 
   // 夹具“详细统计”读取：全表 JSON.parse + JS 过滤 + 分页，形状模拟
   // components/local-console/src/harness-analytics.mjs 的逐行 JSON.parse 模式。
+  // 扫描本体在独立 worker 线程（文件顶部入口，代码与原主线程实现一致），主线程仅转发参数。
   // 真实统计 HTTP 路由（server.mjs + harness-analytics，独立 DB）需要主线程实测。
   app.get('/api/stats-detailed-fixture', async request => {
     const q = request.query ?? {};
@@ -574,16 +821,7 @@ export async function startFixtureGateway({home, token, heartbeatMs, port = 0, s
     const offset = Math.max(Number(q.offset ?? 0) || 0, 0);
     const model = typeof q.model === 'string' ? q.model : null;
     const day = typeof q.day === 'string' ? q.day : null;
-    const parsed = [];
-    let scanned = 0;
-    for (const row of statsDb.prepare('SELECT payload FROM agent_history').iterate()) {
-      scanned++;
-      const event = JSON.parse(row.payload); // 无索引筛选 → 全表逐行解析（问题形状复现）
-      if (model && event.model !== model) continue;
-      if (day && !(event.createdAt || '').startsWith(day)) continue;
-      parsed.push(event);
-    }
-    return {scanned, matched: parsed.length, rows: parsed.slice(offset, offset + limit)};
+    return await runStatsDetailed({kind: 'stats', limit, offset, model, day});
   });
 
   app.get('/internal/status', async () => ({
@@ -592,11 +830,6 @@ export async function startFixtureGateway({home, token, heartbeatMs, port = 0, s
     persistence: hub.persistenceStatus(),
     ring: store.events.length, threads: store.threads.length,
   }));
-
-  await app.listen({host: '127.0.0.1', port});
-  const address = app.server.address();
-  const portUsed = typeof address === 'object' ? address.port : port;
-  const base = `http://127.0.0.1:${portUsed}`;
 
   // ---- WS：复刻 index.ts 的 /ws 升级、token 校验、connection.ping、thread.focus ----
   const wss = new WebSocketServer({noServer: true});
@@ -634,8 +867,9 @@ export async function startFixtureGateway({home, token, heartbeatMs, port = 0, s
     });
   });
 
-  return {
-    base, port: portUsed, store, hub, app, wss, socketNames, diagnostics, stalls, appendLatencies,
+  const host = '127.0.0.1';
+  const fixture = {
+    store, hub, app, wss, socketNames, diagnostics, stalls, appendLatencies,
     status: () => ({
       hub: hub.performanceStatus(),
       history: historyWorkersModule.historyWorkerStatus(),
@@ -644,18 +878,38 @@ export async function startFixtureGateway({home, token, heartbeatMs, port = 0, s
     async stop() {
       for (const client of wss.clients) client.terminate();
       await new Promise(resolve => wss.close(resolve));
+      await rust?.close();
       await app.close();
-      statsDb.close();
+      await statsWorker.terminate();
+      await usageWorker?.terminate();
       store.appendEvent = originalAppend;
+      await store.flushEventsAsync();
       store.close();
       await historyWorkersModule.closeHistoryWorkers();
     },
   };
+  try {
+    await app.listen({host, port:rust ? 0 : port});
+    const upstreamPort = app.server.address().port;
+    if (rust) {
+      if (!port) {
+        const reservation = createServer().listen(0, host);
+        await once(reservation, 'listening');
+        port = reservation.address().port;
+        await new Promise(resolve => reservation.close(resolve));
+      }
+      await rust.start({host, port, upstreamPort});
+    } else port = upstreamPort;
+    return {...fixture, port, base:`http://${host}:${port}`};
+  } catch (error) {
+    await fixture.stop();
+    throw error;
+  }
 }
 
 // 断线恢复：从真实历史读取路由回填，进入同一 IntegrityLedger 按稳定 eventId 去重，
 // 验证 live+history 合并后不缺片、不错序（对应任务书“分别记录 live 与 history，按稳定 ID 去重”）。
-export async function backfillHistory({base, threadId, ledger, timeoutMs = 30000}) {
+export async function backfillHistory({base, threadId, ledger, plan, timeoutMs = 30000}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -663,6 +917,27 @@ export async function backfillHistory({base, threadId, ledger, timeoutMs = 30000
     if (!response.ok) throw new Error(`history backfill HTTP ${response.status}`);
     const body = await response.json();
     for (const event of body.events ?? []) ledger.observe(event, performance.now());
+    // A folded turn has only its first delta ID. Count coverage of the
+    // planned fragments only after checking the complete body and identity;
+    // never manufacture received frames. Raw IDs are audited in SQLite.
+    const state = ledger.state.get(threadId);
+    if (plan && state) {
+      const coverage = state.coverage = new Set(state.seen);
+      const thread = ledger.threads.get(threadId);
+      const turns = new Map(plan.perTurn.filter(t => t.threadId === threadId).map(t => [t.turnId, t]));
+      const verified = new Set();
+      for (const e of body.events ?? []) {
+        const turn = turns.get(e.turnId);
+        if (!turn || e.threadId !== threadId || e.type !== 'message.delta' || e.itemId !== turn.itemId ||
+            e.eventId !== `${thread.eventIdPrefix}-e${turn.firstSeq + 1}` || typeof e.text !== 'string') continue;
+        if (Buffer.byteLength(e.text) === turn.textBytes && crypto.createHash('sha256').update(e.text).digest('hex') === turn.textHash)
+          verified.add(turn.turnIdx);
+      }
+      for (const item of plan.schedule) {
+        if (item.threadIdx === thread.threadIdx && item.kind === 'delta' && verified.has(item.turnIdx))
+          coverage.add(`${thread.eventIdPrefix}-e${item.seq}`);
+      }
+    }
     return (body.events ?? []).length;
   } finally { clearTimeout(timer); }
 }

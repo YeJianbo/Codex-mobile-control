@@ -72,8 +72,28 @@ function gatewayConnection() {
   };
 }
 
-/** GET a gateway route, accepting the gateway's own certificate. */
-function gatewayGetJson(pathname, timeoutMs) {
+/**
+ * The gateway's plain business errors are written for the user ("OpenAI 授权未完成：…"),
+ * so a single bounded line is forwarded; anything else (stacks, zod issue
+ * dumps, oversized bodies) collapses to a generic line. The raw body and
+ * any credential in it never reach the browser.
+ */
+function gatewayFailure(status, raw) {
+  let message = '';
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.error === 'string') message = parsed.error.trim();
+  } catch { /* not JSON: generic line below */ }
+  if (!message || message === 'bad_request' || message.length > 300 || /[\r\n\0]/.test(message)) {
+    message = `网关请求失败（HTTP ${status}）`;
+  }
+  const error = Error(message);
+  error.statusCode = status >= 400 && status < 500 ? status : 502;
+  return error;
+}
+
+/** One JSON call to the gateway, authenticated with the server.json token. */
+function gatewayRequestJson(method, pathname, body, timeoutMs) {
   const {base, token, secure, caPath} = gatewayConnection();
   return new Promise((resolve, reject) => {
     let ca;
@@ -85,30 +105,48 @@ function gatewayGetJson(pathname, timeoutMs) {
         return;
       }
     }
+    const payload = body === undefined ? undefined : JSON.stringify(body);
     const request = (secure ? https : http).request(
       `${base}${pathname}`,
-      {method: 'GET', headers: {authorization: `Bearer ${token}`}, ...(ca ? {ca, servername: 'localhost'} : {}), timeout: timeoutMs},
+      {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(payload ? {'content-type': 'application/json', 'content-length': Buffer.byteLength(payload)} : {}),
+        },
+        ...(ca ? {ca, servername: 'localhost'} : {}),
+        timeout: timeoutMs,
+      },
       (response) => {
-        let body = '';
+        let text = '';
         response.setEncoding('utf8');
-        response.on('data', (part) => { body += part; });
+        response.on('data', (part) => {
+          text += part;
+          if (text.length > 2 * 1024 * 1024) request.destroy(Error('网关返回内容过大'));
+        });
         response.on('end', () => {
           if (response.statusCode !== 200) {
-            reject(Error(`网关读取失败（HTTP ${response.statusCode}）`));
+            reject(gatewayFailure(response.statusCode ?? 502, text));
             return;
           }
           try {
-            resolve(JSON.parse(body));
+            resolve(JSON.parse(text));
           } catch {
             reject(Error('网关返回了无法识别的内容'));
           }
         });
       },
     );
-    request.on('error', () => reject(Error('无法连接网关，请确认电脑控制台正在运行')));
+    request.on('error', (error) => reject(error.message === '网关返回内容过大' ? error : Error('无法连接网关，请确认电脑控制台正在运行')));
     request.on('timeout', () => request.destroy(Error('网关读取超时')));
+    if (payload) request.write(payload);
     request.end();
   });
+}
+
+/** GET a gateway route, accepting the gateway's own certificate. */
+function gatewayGetJson(pathname, timeoutMs) {
+  return gatewayRequestJson('GET', pathname, undefined, timeoutMs);
 }
 
 // Pi's models.json references credentials by variable name ($ECNU_API_KEY); the
@@ -391,3 +429,82 @@ export const piProviders = {
     return {models, message: `已获取 ${models.length} 个模型` + (skipped > 0 ? `（已过滤 ${skipped} 个非对话模型）` : '')};
   },
 };
+
+// --- ChatGPT authorization (Pi `openai` provider) ---------------------------
+//
+// The OAuth flow itself lives in the gateway (Pi binds a fixed loopback
+// callback port there); this console only forwards, with the server.json
+// token, so the page on this port offers the same sign-in as the gateway's
+// own console. Results are whitelisted to the gateway contract fields
+// (status / authorizationUrl / instructions / models): a token-shaped field
+// added upstream would stop here instead of reaching the browser.
+
+export const PI_OPENAI_LOCAL_ONLY_MESSAGE = 'ChatGPT 授权仅限本机访问，请在电脑上打开 25818 登录';
+
+/** True only for a socket peer on this machine: 127.0.0.1, ::1, or the IPv4-mapped form. */
+export function isLoopbackRemoteAddress(address) {
+  const value = String(address ?? '').split('%')[0].trim().toLowerCase().replace(/^::ffff:/, '');
+  return value === '127.0.0.1' || value === '::1';
+}
+
+function pickPiOpenAIResult(value) {
+  const result = {};
+  if (!value || typeof value !== 'object') return result;
+  if ('status' in value) result.status = value.status;
+  if (typeof value.authorizationUrl === 'string') result.authorizationUrl = value.authorizationUrl;
+  if (typeof value.instructions === 'string') result.instructions = value.instructions;
+  if (Array.isArray(value.models)) result.models = value.models;
+  return result;
+}
+
+export const piOpenAI = {
+  async status() {
+    return pickPiOpenAIResult(await gatewayRequestJson('GET', '/api/pi/openai/status', undefined, 30000));
+  },
+
+  async signIn(body) {
+    const payload = {};
+    if (typeof body?.agentName === 'string' && body.agentName.trim()) payload.agentName = body.agentName.trim().slice(0, 60);
+    return pickPiOpenAIResult(await gatewayRequestJson('POST', '/api/pi/openai/sign-in', payload, 30000));
+  },
+
+  async submitCallback(url) {
+    const value = String(url ?? '').trim();
+    if (!value || value.length > 8000) throw Error('请粘贴浏览器最终的跳转地址');
+    return pickPiOpenAIResult(await gatewayRequestJson('POST', '/api/pi/openai/sign-in/callback', {url: value}, 120000));
+  },
+
+  async cancel() {
+    return pickPiOpenAIResult(await gatewayRequestJson('POST', '/api/pi/openai/sign-in/cancel', {}, 30000));
+  },
+
+  async refreshModels() {
+    return pickPiOpenAIResult(await gatewayRequestJson('POST', '/api/pi/openai/models/refresh', {}, 180000));
+  },
+
+  async signOut() {
+    return pickPiOpenAIResult(await gatewayRequestJson('POST', '/api/pi/openai/sign-out', {}, 30000));
+  },
+};
+
+/**
+ * Route one `/api/pi/openai/*` call: loopback peers only, forwarded to the
+ * gateway route of the same name. Unknown method/path pairs under the prefix
+ * are a 404; the loopback refusal is a 403 carrying the local-only message.
+ *
+ * @param {{method:string, pathname:string, remoteAddress?:string, body?:unknown}} request
+ */
+export async function handlePiOpenAIRequest({method, pathname, remoteAddress, body}) {
+  if (!isLoopbackRemoteAddress(remoteAddress)) {
+    throw Object.assign(Error(PI_OPENAI_LOCAL_ONLY_MESSAGE), {statusCode: 403});
+  }
+  if (method === 'GET' && pathname === '/api/pi/openai/status') return piOpenAI.status();
+  if (method === 'POST') {
+    if (pathname === '/api/pi/openai/sign-in') return piOpenAI.signIn(body);
+    if (pathname === '/api/pi/openai/sign-in/callback') return piOpenAI.submitCallback(body?.url);
+    if (pathname === '/api/pi/openai/sign-in/cancel') return piOpenAI.cancel();
+    if (pathname === '/api/pi/openai/models/refresh') return piOpenAI.refreshModels();
+    if (pathname === '/api/pi/openai/sign-out') return piOpenAI.signOut();
+  }
+  throw Object.assign(Error('未找到 ChatGPT 授权接口'), {statusCode: 404});
+}

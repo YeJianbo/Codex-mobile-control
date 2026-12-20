@@ -69,7 +69,7 @@ test('timeouts and interrupted receipts cannot silently re-execute',async()=>{
 function sessionFixture(){
  const codex=new EventEmitter(),calls=[],threads=[],events=[];let count=0;
  codex.request=async(method,p)=>{calls.push({method,p});if(method==='thread/start')return {thread:{id:'local-'+(++count)}};if(method==='thread/resume')return {thread:{id:p.threadId,turns:[]}};if(method==='model/list')return {data:['gpt-6-sol','gpt-6.1-sol','gpt-6-astra'].map(model=>({model,supportedReasoningEfforts:['medium','high'].map(reasoningEffort=>({reasoningEffort})),defaultReasoningEffort:'medium'}))};if(method==='turn/start'){await new Promise(r=>setTimeout(r,10));return {turn:{id:'turn-1'}};}return {};};
- const store={threads,approvals:[],readAgentMeta(){},async upsertThread(row){let previous=threads.find(t=>t.id===row.id);if(previous)Object.assign(previous,row);else threads.push(previous={...row});return previous;}};
+ const store={threads,approvals:[],readAgentMeta(){},isThreadHidden(){return false;},async upsertThread(row){let previous=threads.find(t=>t.id===row.id);if(previous)Object.assign(previous,row);else threads.push(previous={...row});return previous;}};
  const manager=new SessionManager(codex,{publish:e=>events.push(e)},store);managers.push(manager);return {manager,codex,calls,threads,events};
 }
 
@@ -135,6 +135,19 @@ test('a desktop thread notification does not replace this client resuming the th
  const f=sessionFixture();f.codex.emit('notification',{method:'thread/started',params:{thread:{id:'desktop',status:{type:'idle'}}}});
  await f.manager.handleClientCommand({type:'turn.start',threadId:'desktop',text:'continue'});
  assert.equal(f.calls.filter(call=>call.method==='thread/resume').length,1);
+});
+
+test('native Codex thread/started notice carries the host-stamped subagent parent into the store record',async()=>{
+ const f=sessionFixture();
+ f.codex.emit('notification',{method:'thread/started',params:{thread:{id:'native-child',cwd:'F:/fixture/native',name:'原生子代理',status:{type:'idle'},source:{subagent:{thread_spawn:{parent_thread_id:'native-parent',agent_nickname:'worker',agent_role:'reviewer',agent_path:'/审查/worker'}}}}}});
+ const row=f.threads.find(t=>t.id==='native-child');
+ assert.deepEqual(row.subagent,{parentThreadId:'native-parent',nickname:'worker',role:'reviewer',task:'worker'});
+ assert.equal(row.projectPath,'F:/fixture/native');
+ const started=f.events.find(e=>e.type==='thread.started'&&e.threadId==='native-child');
+ assert.equal(started.thread.subagent.parentThreadId,'native-parent');
+ // A later notice without spawn metadata retains the stamped parent link.
+ f.codex.emit('notification',{method:'thread/started',params:{thread:{id:'native-child',cwd:'F:/fixture/native',status:{type:'idle'}}}});
+ assert.equal(f.threads.find(t=>t.id==='native-child').subagent.parentThreadId,'native-parent');
 });
 
 test('explicit missing-thread rejection resumes once with the same turn input',async()=>{

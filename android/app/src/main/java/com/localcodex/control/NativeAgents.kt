@@ -21,8 +21,10 @@ internal fun nativeThreadBelongsToHarness(thread:ThreadRecord,harness:String):Bo
     if(nativeIsAgy(harness))return thread.harness==harness
     return nativeThreadAgent(thread)==harness
 }
-internal fun nativeModelBelongsToHarness(model:NativeModel,harness:String):Boolean=when(harness){
-    "antigravity"->model.harness=="antigravity"&&model.id.startsWith("antigravity::")&&!model.id.startsWith("antigravity::desktop/")&&!model.id.startsWith("antigravity::acp/")
+internal fun nativeModelBelongsToHarness(model:NativeModel,harness:String,boundModel:String=""):Boolean=when(harness){
+    // Show the transport-specific catalog only for existing explicit ACP sessions.
+    "antigravity"->model.harness=="antigravity"&&model.id.startsWith("antigravity::")&&!model.id.startsWith("antigravity::desktop/")&&
+        model.id.startsWith("antigravity::acp/")==boundModel.startsWith("antigravity::acp/")
     "agy-desktop"->model.harness=="agy-desktop"&&model.id.startsWith("antigravity::desktop/")
     else->model.harness==harness
 }
@@ -51,7 +53,16 @@ internal fun nativeModelProviderLabel(model:NativeModel):String {
 }
 internal fun nativeModelRouteHints(models:List<NativeModel>):Map<String,String> = models
     .distinctBy{it.id}.groupBy{Triple(it.harness,nativeModelProviderId(it),nativeModelDisplayName(it).lowercase())}
-    .values.filter{it.size>1}.flatMap{rows->rows.map{it.id to it.id.substringAfter("::").substringAfterLast('/')}}.toMap()
+    .values.filter{it.size>1}.flatMap{rows->
+        val tails=rows.associateWith{it.id.substringAfter("::").substringAfterLast('/')}
+        val counts=tails.values.groupingBy{it.lowercase()}.eachCount()
+        rows.map{row->
+            val tail=tails.getValue(row)
+            // When two aliases share the same tail, show the full id so the
+            // provider namespace still tells them apart.
+            row.id to if((counts[tail.lowercase()]?:0)==1) tail else row.id
+        }
+    }.toMap()
 internal data class NativeModelGroup(val id:String,val name:String,val models:List<NativeModel>)
 internal fun nativeModelGroupKey(model:NativeModel)=nativeModelProviderId(model).ifBlank{model.providerName.trim()}
 internal fun nativeModelGroups(models:List<NativeModel>):List<NativeModelGroup>{
@@ -105,6 +116,8 @@ internal fun nativeBackendStatusLabel(reason:String):String=when{
     Regex("网络|超时|模型目录|连接|timeout|network",RegexOption.IGNORE_CASE).containsMatchIn(reason)->"连接或模型目录异常"
     else->"不可用"
 }
+internal fun nativeBackendCanStart(agent:String,backends:List<NativeBackend>):Boolean=
+    backends.find{it.agent==agent}?.canStart==true
 internal fun nativePlanAvailable(agent:String,backends:List<NativeBackend>):Boolean=
     backends.find{it.agent==agent}?.supportsPlanMode?: (agent in setOf("codex","claude","antigravity"))
 internal fun nativeSnapshotStatus(status:String)=when(status){"running"->"进行中";"completed"->"已完成";"error"->"错误";"interrupted"->"已中断";else->"未知"}

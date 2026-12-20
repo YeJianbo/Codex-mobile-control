@@ -1,14 +1,24 @@
+import {rustWorkerPort,type RustChannel} from './rustTransport.js';
 import {Worker} from 'node:worker_threads';
+import {warmRustReader,rustRead} from './rustRead.js';
+import {threadAgent} from './agentProtocol.js';
+import {nativeZcodeTokenBatch} from './zcodeUsage.js';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
+import os from 'node:os';
 
-const tsxLoader=(()=>{try{return pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href;}catch{return 'tsx';}})();
+function tsxLoader(){try{return pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href;}catch{return 'tsx';}}
 
 type ReadPriority='interactive'|'background';
 type Job={id:number;key:string;affinity:string;method:string;args:unknown[];env:Record<string,string|undefined>;priority:ReadPriority;waiters:number;retained:boolean;createdAt:number;startedAt?:number;resolve:(value:any)=>void;reject:(error:Error)=>void;timer?:NodeJS.Timeout};
 type Lane={worker?:Worker;current?:Job;queue:Job[];lastInteractive?:boolean;idleTimer?:NodeJS.Timeout;keepWarm:boolean};
-type Assignment={lane:Lane;pending:number;revision:number};
-type PoolOptions={idleReclaimMs?:number;keepWarmLanes?:number};
+type Assignment={lane:Lane;pending:number;revision:number;overlay:boolean};
+type PoolOptions={idleReclaimMs?:number;keepWarmLanes?:number;maxQueueWaitMs?:number};
+// A lane blocked by one slow cold read (a multi-GB rollout rescan) must not
+// then burn its recovered capacity executing reads queued so long ago that
+// clients have already re-polled past them. Expired queued reads are
+// rejected at dispatch instead of running.
+const DEFAULT_MAX_QUEUE_WAIT_MS=20_000;
 
 // A resident worker retains its V8 isolate plus every module-level history and
 // metadata cache. Reclaim slots that stay idle so a gateway left running only
@@ -19,11 +29,13 @@ const DEFAULT_IDLE_RECLAIM_MS=60_000;
 
 export class HistoryWorkerPool {
 private readonly lanes:Lane[];
+private readonly channels=new Set<RustChannel>();
 private readonly assignments=new Map<string,Assignment>();
 private readonly pending=new Map<string,Promise<any>>();
 private readonly pendingJobs=new Map<string,Job>();
 private readonly idleReclaimMs:number;
 private readonly keepWarmLanes:number;
+private readonly maxQueueWaitMs:number;
 private sequence=0;
 private closed=false;
 private completed=0;
@@ -50,25 +62,33 @@ status(){
 constructor(private readonly workerUrl=new URL(`./historyWorker.${import.meta.url.endsWith('.ts')?'ts':'js'}`,import.meta.url),laneCount=2,options:PoolOptions={}){
   this.idleReclaimMs=options.idleReclaimMs??DEFAULT_IDLE_RECLAIM_MS;
   this.keepWarmLanes=Math.min(options.keepWarmLanes??0,laneCount);
+  this.maxQueueWaitMs=options.maxQueueWaitMs??DEFAULT_MAX_QUEUE_WAIT_MS;
   this.lanes=Array.from({length:laneCount},(_,index)=>({queue:[],keepWarm:index<this.keepWarmLanes}));
 }
 
-private laneFor(key:string):Assignment{
+private laneFor(key:string,agyPage:boolean,overlay:boolean):Assignment{
   const existing=this.assignments.get(key);
   if(existing){this.assignments.delete(key);this.assignments.set(key,existing);return existing;}
   // Balance new conversations by outstanding work, rather than hashing IDs.
   // Preserve affinity so reads and invalidations share the same append cursor.
   // A warm lane with no outstanding work wins ties so an idle gateway still
   // serves the next conversation-open read from a resident worker.
-  const assigned=(lane:Lane)=>[...this.assignments.values()].filter(value=>value.lane===lane).length;
-  const load=(lane:Lane)=>lane.queue.length+Number(Boolean(lane.current));
+  // Count the two cursor families separately. Otherwise pairs always tie,
+  // binding every expensive trajectory to the first lane and overlays to the second.
+  const assigned=(lane:Lane)=>[...this.assignments.values()].filter(value=>value.lane===lane&&value.overlay===overlay).length;
+  // After idle reclamation, don't start a parser (200-740ms) for a small
+  // pair. Larger bursts can still use the full pool.
+  const warmBurst=agyPage&&this.lanes.filter(lane=>lane.worker).length>1&&this.lanes.every(({current})=>!current||
+    current.method==='readAgyDesktopPage'||current.method==='readStoredThreadEvents');
+  const load=(lane:Lane)=>lane.queue.length+Number(Boolean(lane.current))+
+    (warmBurst&&!lane.keepWarm&&!lane.worker?2:0);
   const lane=this.lanes.reduce((best,lane)=>{
     const current=load(lane),chosen=load(best);
     if(current!==chosen)return current<chosen?lane:best;
     if(lane.keepWarm!==best.keepWarm)return lane.keepWarm?lane:best;
     return assigned(lane)<assigned(best)?lane:best;
   });
-  const assignment={lane,pending:0,revision:0};this.assignments.set(key,assignment);
+  const assignment={lane,pending:0,revision:0,overlay};this.assignments.set(key,assignment);
   return assignment;
 }
 private finish(lane:Lane,error?:Error,value?:unknown){
@@ -91,6 +111,7 @@ private finish(lane:Lane,error?:Error,value?:unknown){
 }
 private dispatch(lane:Lane){
   if(this.closed||lane.current)return;
+  for(;;){
   let next=0;
   // Alternate interactive work with the oldest queued call. A conversation's
   // own reads and invalidations must still run in their original order.
@@ -103,7 +124,19 @@ private dispatch(lane:Lane){
     });
     if(interactive>=0)next=interactive;
   }
-  const job=lane.queue.splice(next,1)[0];if(!job){lane.worker?.unref();this.scheduleIdleReclaim(lane);return;}
+  const job=lane.queue[next];if(!job){lane.worker?.unref();this.scheduleIdleReclaim(lane);return;}
+  // Invalidations are exempt: dropping one would let a later read serve the
+  // cache it was meant to clear. Every other read that waited out the queue
+  // budget has been superseded by the client's next poll.
+  if(job.method!=='invalidateCodexHistory'&&performance.now()-job.createdAt>this.maxQueueWaitMs){
+    lane.queue.splice(next,1);
+    const assignment=this.assignments.get(job.affinity);if(assignment)assignment.pending--;
+    this.discarded++;this.timeouts++;
+    if(this.pendingJobs.get(job.key)===job){this.pending.delete(job.key);this.pendingJobs.delete(job.key);}
+    job.reject(new Error('历史读取超时，请稍后重试'));
+    continue;
+  }
+  lane.queue.splice(next,1);
   this.clearIdleTimer(lane);
   lane.lastInteractive=job.priority==='interactive';
   job.startedAt=performance.now();this.maxQueueMs=Math.max(this.maxQueueMs,job.startedAt-job.createdAt);
@@ -117,18 +150,24 @@ private dispatch(lane:Lane){
     this.finish(lane,new Error('历史读取超时，请稍后重试'));
   },30000);
   worker.postMessage({id:job.id,method:job.method,args:job.args,env:job.env});
+  return;
+  }
 }
-
 private spawnWorker(lane:Lane):void{
+  const cmcRustPort=rustWorkerPort(this.channels);
   const worker=new Worker(this.workerUrl,{
+    workerData:{cmcRustPort},transferList:[cmcRustPort],
     // Test loaders may expand execArgv with process-only V8 flags. A worker
     // needs only the TS loader in source runs, and no flags after compilation.
-    execArgv:this.workerUrl.pathname.endsWith('.ts')?['--import',tsxLoader]:[],
+    execArgv:this.workerUrl.pathname.endsWith('.ts')?['--import',tsxLoader()]:[],
     resourceLimits:{maxOldGenerationSizeMb:384},
   });
   lane.worker=worker;this.residentWorkers++;
-  worker.on('message',(message:{id:number;value?:unknown;error?:string})=>{
-    if(lane.worker===worker&&lane.current?.id===message.id)this.finish(lane,message.error?new Error(message.error):undefined,message.value);
+  worker.on('message',(message:{id:number;value?:unknown;error?:string;statusCode?:number})=>{
+    if(lane.worker!==worker||lane.current?.id!==message.id)return;
+    const error=message.error?new Error(message.error):undefined;
+    if(error&&message.statusCode===503)Object.assign(error,{statusCode:503});
+    this.finish(lane,error,message.value);
   });
   const failed=()=>{
     if(lane.worker!==worker)return;
@@ -198,9 +237,13 @@ private observe<T>(job:Job,result:Promise<T>,signal?:AbortSignal):Promise<T>{
 call<T>(method:string,args:unknown[],priority:ReadPriority='interactive',signal?:AbortSignal):Promise<T>{
   if(signal?.aborted)return Promise.reject(new DOMException('历史读取已取消','AbortError'));
   if(this.closed)return Promise.reject(new Error('历史读取工作线程池已关闭'));
-  const env={CODEX_HOME:process.env.CODEX_HOME,CODEX_MOBILE_CONTROL_HOME:process.env.CODEX_MOBILE_CONTROL_HOME,DSH_HOME:process.env.DSH_HOME,ZCODE_STORAGE_DIR:process.env.ZCODE_STORAGE_DIR,ZCODE_DATA_BASE_DIR:process.env.ZCODE_DATA_BASE_DIR};
-  const affinity=JSON.stringify([env,String(args[0]||'')]);
-  const assignment=this.laneFor(affinity),lane=assignment.lane;
+  const env={PI_CODING_AGENT_DIR:process.env.PI_CODING_AGENT_DIR,CODEX_HOME:process.env.CODEX_HOME,CODEX_MOBILE_CONTROL_HOME:process.env.CODEX_MOBILE_CONTROL_HOME,DSH_HOME:process.env.DSH_HOME,ZCODE_STORAGE_DIR:process.env.ZCODE_STORAGE_DIR,ZCODE_DATA_BASE_DIR:process.env.ZCODE_DATA_BASE_DIR};
+  const id=String(args[0]||'');
+  // Desktop trajectory and gateway ledger maintain independent cursors.
+  // Never split the Codex rollout from its invalidations.
+  const agyOverlay=method==='readStoredThreadEvents'&&id.startsWith('antigravity-')&&!args[3];
+  const affinity=JSON.stringify([env,id,agyOverlay]);
+  const assignment=this.laneFor(affinity,agyOverlay||method==='readAgyDesktopPage'&&Boolean(args[1]),agyOverlay),lane=assignment.lane;
   // A read requested after an invalidation must run behind it, even when an
   // identical earlier read is still pending. Keep deduplication within each revision.
   const revision=assignment.revision+Number(method==='invalidateCodexHistory');
@@ -221,15 +264,12 @@ call<T>(method:string,args:unknown[],priority:ReadPriority='interactive',signal?
   this.pending.set(key,result);return this.observe(job,result,signal);
 }
 
-/** Boot the lanes that stay resident before the first read. Spawning a worker
- * and loading the history module measured ~320-740ms, which the first
- * conversation open paid on top of its own read. Only the keep-warm lane is
- * worth that cost: every other slot rebuilds on demand and is reclaimed again
- * when idle, so prewarming it would only delay its eventual release. */
-async warm():Promise<void>{
+/** The transcript pool can prewarm its burst slot for reconnects without
+ * keeping it resident after the initial idle window. */
+async warm(withReader=false,count=this.keepWarmLanes):Promise<void>{
   if(this.closed)return;
-  const lanes=this.lanes.slice(0,this.keepWarmLanes);
-  await Promise.all(lanes.map((_,index)=>this.call('ping',[`warm-${index}`],'background').catch(()=>{})));
+  const lanes=this.lanes.slice(0,count);
+  await Promise.all(lanes.map((_,index)=>this.call('ping',[`warm-${index}`,withReader],'background').catch(()=>{})));
 }
 async close():Promise<void>{
   this.closed=true;
@@ -241,32 +281,73 @@ async close():Promise<void>{
     for(const job of lane.queue.splice(0))job.reject(new Error('历史读取工作线程池已关闭'));
   }
   this.assignments.clear();await Promise.all(workers);
+  // Terminating the Node worker does not stop a native request in progress.
+  await Promise.all([...this.channels].map(ch=>new Promise<void>(resolve=>{
+    ch.once('stop',()=>resolve());
+    ch.close();
+  })));
 }
 }
 
-// The main pool serves conversation opens, so one lane stays warm; the other
-// lane starts on demand and is reclaimed once its work drains.
-const pool=new HistoryWorkerPool(undefined,2,{keepWarmLanes:1});
+// Keep a single transcript parser ready. Additional V8 isolates and their
+// per-conversation caches are needed only while opens overlap.
+const mainLaneCount=os.cpus().length>2?3:2;
+const pool=new HistoryWorkerPool(undefined,mainLaneCount,{keepWarmLanes:1});
+// The Codex SQLite window and rollout have independent cursors. Sharing
+// thread affinity serialized both reads even when another worker was idle.
+// Start this lightweight SQLite reader on first use, without the CLI parsers.
+const livePool=new HistoryWorkerPool(undefined,1);
 // Token snapshots and sidebar metadata must not queue behind transcript parsing.
-// Neither is needed to open a conversation, so both start lazily and rebuild
-// only when their own read arrives.
 const metadataPool=new HistoryWorkerPool(undefined,1);
-// Directory/sidebar reads cannot queue behind a compressed usage snapshot.
-// This worker never decodes transcripts or archived rollouts. It stays resident
-// because a cold spawn costs over 400ms, and the sidebar's first-paint budget is
-// 400ms: rebuilding it returns an empty thread list on reconnect. Keeping one
-// sidebar lane holds the first screen's data at a measured 31ms per read.
-const sidebarPool=new HistoryWorkerPool(undefined,1,{keepWarmLanes:1});
+// Hourly pruning yields the SQLite writer between chunks, but occupies a
+// worker until its entire slice ends. Don't queue usage or goals behind it.
+const retentionPool=new HistoryWorkerPool(undefined,1,{idleReclaimMs:10_000});
+// Approval probes can fall back to reading a whole turn. Keep them off the
+// quota/goal queue even when both requests address the same conversation.
+// Start this lane on the first targeted poll or known pending question.
+const approvalPool=new HistoryWorkerPool(undefined,1);
 // Native ZCode discovery can cold-read hundreds of session revisions. It must
 // never occupy Codex usage/completion capacity while its index warms up, and
 // its source read is likewise budgeted per sidebar refresh.
 const nativeMetadataPool=new HistoryWorkerPool(undefined,1);
-export function historyWorkerStatus(){
-  const main=pool.status(),metadata=metadataPool.status(),sidebar=sidebarPool.status(),nativeMetadata=nativeMetadataPool.status();
-  return {...main,residentWorkers:main.residentWorkers+metadata.residentWorkers+sidebar.residentWorkers+nativeMetadata.residentWorkers,
-    metadata,sidebar,nativeMetadata};
+// AGY's generation blobs and model-wide compaction history can take seconds
+// to scan on cold disks. Keep both caches in one lane away from chat and sidebar.
+const agyPool=new HistoryWorkerPool(undefined,1);
+export function agyWorkerCall<T>(method:'readAgySessionTokens'|'readAgyThreadTokens'|'agyContextWindow',args:unknown[]):Promise<T|null>{
+  let timer:NodeJS.Timeout|undefined;
+  return Promise.race([
+    agyPool.call<T>(method,args).catch(()=>null),
+    new Promise<null>(resolve=>{timer=setTimeout(()=>resolve(null),2000);}),
+  ]).finally(()=>clearTimeout(timer));
 }
-export async function warmHistoryWorkers(){await Promise.all([pool.warm(),metadataPool.warm(),sidebarPool.warm(),nativeMetadataPool.warm()]);}
-export async function closeHistoryWorkers(){await Promise.all([pool.close(),metadataPool.close(),sidebarPool.close(),nativeMetadataPool.close()]);}
-export function historyWorkerCall<T>(method:string,args:unknown[],priority:ReadPriority='interactive',signal?:AbortSignal):Promise<T>{return pool.call<T>(method,args,priority,signal);}
-export function metadataWorkerCall<T>(method:string,args:unknown[]):Promise<T>{return (method==='readDesktopSidebar'?sidebarPool:method==='readZcodeNativeMetadata'?nativeMetadataPool:metadataPool).call<T>(method,args);}
+export function historyWorkerStatus(){
+  const main=pool.status(),live=livePool.status(),metadata=metadataPool.status(),approvals=approvalPool.status(),nativeMetadata=nativeMetadataPool.status(),agy=agyPool.status();
+  const retention=retentionPool.status();
+  // The dedicated AGY-status sidebar lane was retired with
+  // readAgyDesktopStatuses; keep a zeroed diagnostic slot so the external
+  // status shape (including the `sidebar` key) is unchanged.
+  const sidebar={completed:0,failed:0,deduplicated:0,discarded:0,timeouts:0,reclaimed:0,residentWorkers:0,idleReclaimMs:60_000,keepWarmLanes:0,maxQueueMs:0,maxRunMs:0,methods:{} as Record<string,unknown>,lanes:[] as unknown[]};
+  return {...main,residentWorkers:main.residentWorkers+live.residentWorkers+metadata.residentWorkers+approvals.residentWorkers+nativeMetadata.residentWorkers+agy.residentWorkers+retention.residentWorkers,
+    live,metadata,approvals,sidebar,nativeMetadata,agy,retention};
+}
+export async function warmHistoryWorkers(){await Promise.all([warmRustReader(),pool.warm(true),nativeZcodeTokenBatch([])]);}
+let storedHistoryUsed=false;
+export async function closeHistoryWorkers(){
+  await Promise.all([pool.close(),livePool.close(),metadataPool.close(),approvalPool.close(),nativeMetadataPool.close(),agyPool.close(),retentionPool.close()]);
+  if(storedHistoryUsed){
+    const result=await rustRead<{released:boolean}>('stored_history',{release:true});
+    if(!result?.released)throw Error('历史数据库连接未确认释放');
+    storedHistoryUsed=false;
+  }
+}
+export function historyWorkerCall<T>(method:string,args:unknown[],priority:ReadPriority='interactive',signal?:AbortSignal):Promise<T>{
+  if(method==='readStoredThreadEvents')storedHistoryUsed=true;
+  const live=method==='readStoredThreadEvents'&&!args[3]&&threadAgent(String(args[0]))==='codex';
+  return (live?livePool:pool).call<T>(method,args,priority,signal);
+}
+export function metadataWorkerCall<T>(method:string,args:unknown[]):Promise<T>{
+  if(method==='retentionInventory'||method==='pruneRetiredHistory')return retentionPool.call<T>(method,args,'background');
+  if(method==='readCodexQuestionEvents')return approvalPool.call<T>(method,args);
+  if(method==='readZcodeNativeMetadata')return nativeMetadataPool.call<T>(method,args);
+  return metadataPool.call<T>(method,args);
+}

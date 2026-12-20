@@ -3,10 +3,14 @@ import type {GatewayEvent} from '../types.js';
 import {coalesceMessageDeltas} from './historyEventFold.js';
 
 type HistoryTable='codex_live_events'|'agent_history';
-type CachedHistory={events:GatewayEvent[];snapshots:Map<string,number>;bytes:number;lastSeq:number;afterSeq:number;dirty:boolean};
+type HistoryRow={seq:number;payload:string;folded?:boolean};
+type CachedHistory={events:GatewayEvent[];snapshots:Map<string,number>;bytes:number;lastSeq:number;afterSeq:number;dirty:boolean;deferredOnly:boolean};
 // JSON byte length misses object headers, array slots and separately allocated
 // property strings. Thousands of tiny deltas can cost far more than their text.
-const maxBytes=8*1024*1024,maxThreads=24;
+// A gateway serving many concurrent conversations rotated the same parsed
+// transcripts in and out of a 8MB / 24-thread cache, so every poll re-parsed its
+// whole table; the larger budget keeps the active set warm.
+const maxBytes=24*1024*1024,maxThreads=48;
 // One visibly active thread may fold to 20MB+ (Pi keeps 8.9MB of tool output
 // even after merging every token fragment). Refusing to cache it made every
 // poll re-parse the whole table; allow a single oversized entry by evicting
@@ -26,16 +30,24 @@ export class ParsedEventHistory {
     const cached=this.reads.get(`${table}:${threadId}`);if(cached)cached.dirty=true;
   }
   invalidate(table:HistoryTable,threadId:string):void{this.evict(`${table}:${threadId}`);}
+  clear():void{this.reads.clear();this.bytes=0;}
+  pageStart(table:HistoryTable,threadId:string,deferOutput:boolean){
+    const page=this.reads.get(`${table}:${threadId}`);
+    return page?.deferredOnly&&!deferOutput?undefined:page?.afterSeq;
+  }
   private evict(key:string):void{
     const cached=this.reads.get(key);if(cached)this.bytes-=cached.bytes;
     this.reads.delete(key);
   }
-  read(table:HistoryTable,threadId:string,afterSeq=0):GatewayEvent[]{
+  read(table:HistoryTable,threadId:string,afterSeq=0,seed?:readonly HistoryRow[],deferOutput=false):GatewayEvent[]{
     // A transaction-local view may contain uncommitted inserts or deletes.
     // Never let a rollback leave that view in the shared parsed cache.
     const transactional=this.db.isTransaction,key=`${table}:${threadId}`;
     let cached=transactional?undefined:this.reads.get(key);
-    if(cached&&cached.afterSeq!==afterSeq){this.evict(key);cached=undefined;}
+    // A full page can serve a preview, never the other way round.
+    // Retain the previous window until its replacement fits. An oversized
+    // full read must not evict the same conversation's compact mobile page.
+    if(cached&&(cached.afterSeq!==afterSeq||(!deferOutput&&cached.deferredOnly)))cached=undefined;
     if(cached&&!cached.dirty){this.reads.delete(key);this.reads.set(key,cached);return cached.events.slice();}
     let statement=this.statements.get(table);
     if(!statement){
@@ -44,42 +56,72 @@ export class ParsedEventHistory {
     }
     // Stream database rows: a long turn can contain hundreds of MB of replaced
     // diff snapshots. Materializing every payload before parsing multiplies RAM.
-    const snapshots=new Map(cached?.snapshots),positions=new Map<string,number>();
+    const rows=seed&&!cached&&!transactional?seed:statement.iterate(threadId,cached?.lastSeq??afterSeq) as Iterable<HistoryRow>;
     let bytes=cached?.bytes??0,lastSeq=cached?.lastSeq??afterSeq;
-    const events:(GatewayEvent|undefined)[]=cached?.events.slice()??[];
-    events.forEach((event,index)=>{if(event?.type==='diff.updated'&&event.turnId)positions.set(event.turnId,index);});
-    for(const row of statement.iterate(threadId,lastSeq) as Iterable<{seq:number;payload:string}>){
-      const event=JSON.parse(row.payload) as GatewayEvent,size=eventBytes(row.payload);
+    const snapshots=new Map(cached?.snapshots),positions=new Map<string,number>();
+    const events:(GatewayEvent|undefined)[]=[];
+    let replacesCachedDiff=false;
+    let deferredOnly=cached?.deferredOnly??false;
+    const folded=table==='agent_history';
+    const stream=(event:GatewayEvent)=>event.type==='message.delta'||event.type==='reasoning.summary';
+    const premerged=seed?new Set<GatewayEvent>():undefined;
+    for(const row of rows){
+      const event=JSON.parse(row.payload) as GatewayEvent;
+      let size=eventBytes(row.payload);
+      // Match the Rust preview for SQLite reads, appends and richer payloads.
+      // Keep hidden entries in place until the mobile visibility filter runs.
+      if(deferOutput&&event.type==='tool.output'&&event.eventId){
+        if(event.text){
+          event.text=event.text.includes('codex_internal_context')?'codex_internal_context':'';
+          size=eventBytes(JSON.stringify(event));
+        }
+        deferredOnly=true;
+      }
+      if(row.folded)premerged!.add(event);
       if(event.type==='diff.updated'&&event.turnId){
         const previous=positions.get(event.turnId);
-        if(previous!==undefined){events[previous]=undefined;bytes-=snapshots.get(event.turnId)!;}
+        if(previous!==undefined)events[previous]=undefined;
+        else if(cached?.snapshots.has(event.turnId))replacesCachedDiff=true;
+        bytes-=snapshots.get(event.turnId)??0;
         positions.set(event.turnId,events.length);snapshots.set(event.turnId,size);
       }
-      bytes+=size;events.push(event);lastSeq=row.seq;
+      // Unfolded rows already have a serialized size. Re-encoding every
+      // command body to weigh the cache costs more than parsing it.
+      if(!folded||!stream(event))bytes+=size;
+      events.push(event);lastSeq=row.seq;
     }
-    // A diff replaces the same turn's previous snapshot. Full originals remain
-    // on disk for exact event-ID reads; message and tool fragments stay intact.
-    const retained=events.filter((event):event is GatewayEvent=>event!==undefined);
-    // Pi stores one reasoning.summary row per token fragment (41k rows / 12.7MB
-    // in one measured session). Folding before the cache decision keeps the
-    // decoded transcript inside the 8MB budget, so polls after the first one no
-    // longer re-parse the whole table; exact event-id reads still hit SQLite.
-    if(table==='agent_history'){
-      const folded=coalesceMessageDeltas(retained);
-      const foldedBytes=folded.reduce((sum,event)=>sum+512+JSON.stringify(event).length*2,0);
-      if(cached)this.evict(key);
-      if(!transactional&&foldedBytes<=maxSingleBytes){
-        while(this.reads.size&&(this.reads.size>=maxThreads||this.bytes+foldedBytes>maxBytes))this.evict(this.reads.keys().next().value!);
-        this.reads.set(key,{events:folded,snapshots,bytes:foldedBytes,lastSeq,afterSeq,dirty:false});this.bytes+=foldedBytes;
-      }
-      return folded.slice();
+    if(cached&&lastSeq===cached.lastSeq){
+      cached.dirty=false;
+      this.reads.delete(key);this.reads.set(key,cached);
+      return cached.events.slice();
     }
-    if(cached)this.evict(key);
-    if(!transactional&&bytes<=maxBytes){
+    const added=events.filter((event):event is GatewayEvent=>event!==undefined);
+    let page:GatewayEvent[];
+    if(cached&&folded&&!replacesCachedDiff&&cached.events.length){
+      // Only the last stream can continue across an append. The folder
+      // copies it on change, so previous readers keep their original view.
+      const tail=cached.events[cached.events.length-1];
+      const suffix=coalesceMessageDeltas([tail,...added],premerged);
+      page=cached.events.slice(0,-1).concat(suffix);
+      bytes=cached.bytes;
+      if(suffix[0]!==tail)bytes-=eventBytes(JSON.stringify(tail));
+      for(let i=suffix[0]===tail?1:0;i<suffix.length;i++)bytes+=eventBytes(JSON.stringify(suffix[i]));
+    }else{
+      // Removing a cached diff can join runs anywhere in the old page.
+      const prefix=replacesCachedDiff?cached!.events.filter(event=>
+        event.type!=='diff.updated'||!event.turnId||!positions.has(event.turnId)):cached?.events;
+      const retained=prefix?prefix.concat(added):added;
+      page=folded?coalesceMessageDeltas(retained,premerged):retained;
+      if(replacesCachedDiff&&folded)bytes=page.reduce((sum,event)=>sum+eventBytes(JSON.stringify(event)),0);
+      else if(folded)for(const event of page)if(stream(event))bytes+=eventBytes(JSON.stringify(event));
+    }
+    const fits=!transactional&&bytes<=(folded?maxSingleBytes:maxBytes);
+    if(cached||fits)this.evict(key);
+    if(fits){
       while(this.reads.size&&(this.reads.size>=maxThreads||this.bytes+bytes>maxBytes))this.evict(this.reads.keys().next().value!);
-      this.reads.set(key,{events:retained,snapshots,bytes,lastSeq,afterSeq,dirty:false});this.bytes+=bytes;
+      this.reads.set(key,{events:page,snapshots,bytes,lastSeq,afterSeq,dirty:false,deferredOnly});this.bytes+=bytes;
     }
     // Extending the private cache cannot change an earlier caller's array.
-    return retained.slice();
+    return page.slice();
   }
 }

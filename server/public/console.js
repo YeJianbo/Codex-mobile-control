@@ -6,6 +6,8 @@ import {createSettingsController} from './settings-controller.js';
 import {createPiProviderManager} from './pi-provider-manager.js';
 import {createManagementController} from './management-controller.js';
 import {createThreadTools} from './console-thread-tools.js';
+import {createThreadPanels} from './console-thread-panels.js';
+import {createThreadWorkflows} from './console-workflows.js';
 import {renderProcessBody} from './console-process.js';
 import {displayThreadTitle,displayPath} from './console-core.js';
 import {modelHarness,compactModelName} from './model-identity.js';
@@ -52,6 +54,7 @@ import {
   sessionUsageValues,
   dshActivityModel,
   dshProcessSummary,
+  processRowCount,
   reasoningText,
 } from "./console-core.js";
 
@@ -216,6 +219,9 @@ function readDrafts() {
     return {};
   }
 }
+// Declared before the first render: the chat header/composer hooks are wired
+// after the controller exists, but early renders call updateContext().
+let threadWorkflows = null;
 const state = {
   harness:['codex','claude','antigravity','agy-desktop','grok','deepseek','hermes','opencode','zcode','pi','commandcode','acp'].includes(safeRead('cmc.harness'))?safeRead('cmc.harness'):'codex',
   imageDrafts: (()=>{try{return JSON.parse(safeRead('cmc.imageDrafts')||'{}')}catch{return {}}})(),
@@ -228,6 +234,9 @@ const state = {
   backends: [],
   showWarnings: safeRead('cmc.showWarnings') === 'true',
   sidebarProjects:[],
+  // WorkflowStudio runs per project, keyed by normalized project path. Empty
+  // whenever the gateway cannot report them (old build, disconnected socket).
+  projectRuns:new Map(),
   token: safeRead("cmc.token"),
   sessionAuthed: false,
   sessionCookieActive: false,
@@ -867,6 +876,8 @@ async function connectSocket(generation) {
         state.manualDisconnect = true;
         toast("访问凭据已失效，请重新连接。", true);
       }
+      // Run badges belong to the connection that reported them.
+      clearProjectRuns();
       if (state.pending) {
         restorePendingDraft();
         renderConversation();
@@ -925,6 +936,7 @@ function disconnect() {
   state.ws?.close();
   state.connected = false;
   state.connecting = false;
+  clearProjectRuns();
   queueThreadMatches();
   restorePendingDraft();
   if (state.sessionCookieActive) {
@@ -934,6 +946,7 @@ function disconnect() {
   state.sessionAuthed = false;
   state.sessionCookieActive = false;
   safeRemove("cmc.token");
+  threadWorkflows?.reset();
   updateConnection();
   renderConversation();
 }
@@ -1105,6 +1118,9 @@ function receiveEvent(event) {
     if (thread) thread.status = event.status;
     queueThreadRefresh();
     queueCompletionNotice(event);
+    // 轮次结束是工作流可能已收尾的真实信号：重读一次状态，让已完成的运行
+    // 立即从会话主体收起，而不是等下一个轮询周期。
+    threadWorkflows?.changed(event);
   }
   if(event.type==='approval.requested')queueApprovalNotice(event);
   if(event.type==='approval.resolved')cancelApprovalNotice(id,event.approvalId);
@@ -1173,6 +1189,87 @@ async function readProjects() {
   const error=sidebarResult.status==='rejected'?errorMessage(sidebarResult.reason):'';
   if(error&&error!==state.sidebarProjectsError)toast('已加载授权项目，侧边栏读取失败：'+error,true);
   state.sidebarProjectsError=error;
+  // Run badges ride along with the project read but never delay it: the sidebar
+  // is already painted above, and the badge lands when the answer arrives.
+  void refreshProjectRuns();
+}
+// One bounded read covers every project, so the sidebar never issues per-row
+// requests. Only `running`/`waiting_approval` runs count, as the studio reports.
+function projectRunKey(projectPath) {
+  return String(projectPath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+function projectRunsReadable() {
+  return state.connected && state.capabilities.includes('workflow-project-activity');
+}
+function setProjectRuns(next) {
+  const unchanged = next.size === state.projectRuns.size &&
+    [...next].every(([key, run]) => sameConversationData(state.projectRuns.get(key), run));
+  if (unchanged) return;
+  state.projectRuns = next;
+  renderProjects();
+}
+let projectRunRead = null, projectRunReadAt = 0;
+function clearProjectRuns() {
+  // A reconnect must be able to read at once instead of waiting out the cap.
+  projectRunReadAt = 0;
+  if (state.projectRuns.size) setProjectRuns(new Map());
+}
+function refreshProjectRuns({force = false} = {}) {
+  if (!projectRunsReadable()) {
+    clearProjectRuns();
+    return null;
+  }
+  if (projectRunRead) return projectRunRead;
+  // Run state moves on the order of minutes, while this rides the desktop
+  // refresh that drops to 2.5s mid-turn: cap the read rate instead of polling.
+  if (!force && Date.now() - projectRunReadAt < 5000) return null;
+  projectRunReadAt = Date.now();
+  const generation = state.generation;
+  const read = (async () => {
+    try {
+      const result = await api('/api/console-management/workflow-studio/project-activity', {timeout: 8000});
+      if (generation !== state.generation || !projectRunsReadable()) return;
+      const next = new Map();
+      for (const row of Array.isArray(result?.projects) ? result.projects : []) {
+        const projectPath = typeof row?.projectPath === 'string' ? row.projectPath.trim() : '';
+        const runId = typeof row?.runId === 'string' ? row.runId.trim() : '';
+        const runState = row?.state === 'waiting_approval' ? 'waiting_approval' : row?.state === 'running' ? 'running' : '';
+        if (!projectPath || !runId || !runState) continue;
+        const key = projectRunKey(projectPath), count = Number(row.activeCount);
+        const activeCount = Number.isFinite(count) && count > 0 ? Math.trunc(count) : 1;
+        const entry = next.get(key);
+        if (!entry) {
+          next.set(key, {workflowId: String(row.workflowId || ''), runId, state: runState, activeCount});
+          continue;
+        }
+        entry.activeCount += activeCount;
+        // An approval wait is the run that needs the user, so it wins the row.
+        if (runState === 'waiting_approval' && entry.state !== 'waiting_approval') {
+          entry.workflowId = String(row.workflowId || '');
+          entry.runId = runId;
+          entry.state = runState;
+        }
+      }
+      setProjectRuns(next);
+    } catch {
+      // A failed read is not evidence that runs finished, but a badge that
+      // cannot be re-confirmed must not stay on screen: drop it silently.
+      if (generation === state.generation) clearProjectRuns();
+    } finally {
+      projectRunRead = null;
+    }
+  })();
+  projectRunRead = read;
+  return read;
+}
+function projectRunLink(project, run) {
+  const query = new URLSearchParams({workflowId: run.workflowId, runId: run.runId});
+  const link = el('a', 'project-run', '工作流运行中');
+  link.href = '/manage/?' + query.toString() + '#workflows';
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.title = `打开 ${project.name} 的工作流运行${run.state === 'waiting_approval' ? '（等待审批）' : ''}`;
+  return link;
 }
 function renderProjects() {
   const query = $("search").value.toLowerCase();
@@ -1192,7 +1289,13 @@ function renderProjects() {
         el("span", "project-letter", project.name.slice(0, 1).toUpperCase()),
         el("span", "label", project.name),
       );
-      return row;
+      const run = state.projectRuns.get(projectRunKey(project.path));
+      if (!run) return row;
+      // The run link stays a sibling of the row button: nesting a link inside a
+      // button is invalid and would swallow the project-selection click.
+      const group = el("div", "project-row-group");
+      group.append(row, projectRunLink(project, run));
+      return group;
     }),
   );
   if (!visible.length)
@@ -1229,6 +1332,29 @@ function conversationThreadKey(thread) {
   return JSON.stringify([thread?.status,thread?.title,thread?.goal,thread?.readOnly,
     thread?.snapshotUpdatedAt,thread?.snapshotStatus,thread?.snapshotContentKind,thread?.snapshotStale]);
 }
+// The fields thread-list consumers actually read (sidebar rows/groups, header,
+// goal dock, composer gates, read receipts and subagent lineage). Record
+// metadata nobody reads (timestamps, ephemeral/fork markers) must not decide
+// whether a live local edit survives an in-flight list response, so the
+// snapshot compares these values directly instead of serializing whole rows.
+function threadListSnapshot(thread) {
+  const goal=thread.goal,subagent=thread.subagent;
+  return [thread.status,thread.title,thread.projectPath,thread.source,thread.readOnly,thread.harness,thread.pinnedIndex,thread.unread,thread.completedAt,
+    thread.snapshotUpdatedAt,thread.snapshotStatus,thread.snapshotContentKind,thread.snapshotStale,
+    goal?[goal.objective,goal.status,goal.tokensUsed,goal.tokenBudget,goal.timeUsedSeconds,goal.goalId]:null,
+    subagent?[subagent.parentThreadId,subagent.nickname,subagent.role,subagent.task]:null];
+}
+function sameThreadListSnapshot(before,after) {
+  if(before===after)return true;
+  if(!before||!after||before.length!==after.length)return false;
+  for(let index=0;index<before.length;index++){
+    const first=before[index],second=after[index];
+    if(Array.isArray(first)||Array.isArray(second)){
+      if(!Array.isArray(first)||!Array.isArray(second)||first.length!==second.length||first.some((value,offset)=>value!==second[offset]))return false;
+    }else if(first!==second)return false;
+  }
+  return true;
+}
 function startThreadPreview(generation){
   if(state.threads.length)return;
   const harness=state.harness,selection=state.selection,request=state.threadListRequest=(state.threadListRequest||0)+1;
@@ -1264,7 +1390,7 @@ function refreshThreads({changed=true}={}) {
 async function readThreads() {
   const request=state.threadListRequest=(state.threadListRequest||0)+1;
   const generation=state.generation,selection=state.selection;
-  const prior=new Map(state.threads.map(thread=>[thread.id,JSON.stringify(thread)]));
+  const prior=new Map(state.threads.map(thread=>[thread.id,threadListSnapshot(thread)]));
   let threads,subagentHistory;
   const include=[...new Set([state.threadId,readConversationAddress()].filter(Boolean))];
   const params={...(include.length?{include:include.join(',')}:{}),...(lazySubagents()?{subagents:'running'}:{})};
@@ -1275,7 +1401,7 @@ async function readThreads() {
   const before=state.threads.find(t=>t.id===state.threadId),beforeKey=conversationThreadKey(before);
   // Keep records changed by live events or authoritative history while this list
   // request was in flight. A response must not evict a newly selected thread.
-  const changed=new Map(state.threads.filter(thread=>prior.get(thread.id)!==JSON.stringify(thread)||
+  const changed=new Map(state.threads.filter(thread=>!sameThreadListSnapshot(prior.get(thread.id),threadListSnapshot(thread))||
     (selection!==state.selection&&thread.id===state.threadId)).map(thread=>[thread.id,thread]));
   const incoming=(threads||[]).map(thread=>knownThreadRead(changed.has(thread.id)?{...changed.get(thread.id),subagent:thread.subagent}:thread));
   const ids=new Set(incoming.map(thread=>thread.id));
@@ -2490,6 +2616,7 @@ function updateContext() {
               ? state.fileProject
               : state.terminalProject),
         )?.name || "我的电脑";
+  threadWorkflows?.render();
 }
 const outputImageGrants=new BoundedLruMap(128);
 const outputImageDimensions=new BoundedLruMap(256);
@@ -2512,6 +2639,7 @@ function resolveOutputFile(href,projectId,basePath,source){
     const query=new URLSearchParams({eventId:source.eventId,path:target});
     if(!state.sessionCookieActive&&state.token)query.set('token',state.token);
     if(source.documentPath)query.set('source',source.documentPath);
+    else if(source.itemId&&/\.(png|jpe?g|webp|gif)$/i.test(name))query.set('itemId',source.itemId);
     return {path:localFilePath(target),sourcePath:target,url:`/api/threads/${encodeURIComponent(source.threadId)}/output-file/${encodeURIComponent(name)}?${query}`};
   }
 }
@@ -2525,7 +2653,7 @@ function wrapMarkdownTables(node) {
     scroll.append(table);
   });
 }
-function markdownNode(text,projectId=state.chatProject,basePath='',source=null) {
+function markdownNode(text,projectId=state.chatProject,basePath='',source=null,{streaming=false}={}) {
   const node = el("div", "markdown");
   const renderer=new marked.Renderer();
   renderer.image=function(token) {
@@ -2538,15 +2666,19 @@ function markdownNode(text,projectId=state.chatProject,basePath='',source=null) 
     const safe=encodeURIComponent(token.href);
     return `<a href="#output-file" data-output-file="${safe}">${this.parser.parseInline(token.tokens)}</a>`;
   };
-  node.innerHTML = DOMPurify.sanitize(
+  const html = DOMPurify.sanitize(
     marked.parse(text || "", { breaks: true,renderer }),
     {
       FORBID_TAGS: ["style", "iframe", "form", "input", "button"],
       FORBID_ATTR: ["style"],
     },
   );
-  wrapMarkdownTables(node);
-  node.querySelectorAll("a").forEach((a) => {
+  node.innerHTML = html;
+  // The sanitized markup already says which passes can find anything; skip
+  // the DOM scans when it cannot, instead of rescanning a node that the
+  // next streaming delta discards.
+  if(html.includes('<table'))wrapMarkdownTables(node);
+  if(html.includes('<a'))node.querySelectorAll("a").forEach((a) => {
     if(a.dataset.outputFile) {
       a.onclick=event=>{event.preventDefault();run(()=>openOutputFile(decodeURIComponent(a.dataset.outputFile),projectId,basePath,source));};
       return;
@@ -2554,13 +2686,19 @@ function markdownNode(text,projectId=state.chatProject,basePath='',source=null) 
     a.target = "_blank";
     a.rel = "noopener noreferrer";
   });
-  renderMath(node);
-  node.querySelectorAll('pre > code').forEach(code=>{
-    highlightCodeElement(code);
+  // A streaming delta is rebuilt on every frame until its block settles.
+  // Tokenizing code and rendering KaTeX for text that is about to change is
+  // the expensive part of that rebuild, so the active reply defers both;
+  // the settled render (signature flip below) applies them in full. A
+  // deferred formula still shows its source text: the placeholder span
+  // carries only the data-formula attribute and would read as a blank gap.
+  if(html.includes('data-formula'))renderMath(node,{sourceOnly:streaming});
+  if(html.includes('<pre'))node.querySelectorAll('pre > code').forEach(code=>{
+    if(!streaming)highlightCodeElement(code);
     const pre=code.parentElement;
     if(pre)pre.append(button('复制',()=>copy(code.textContent),'code-copy glyph-action'));
   });
-  node.querySelectorAll('[data-output-image]').forEach(holder=>{
+  if(html.includes('data-output-image'))node.querySelectorAll('[data-output-image]').forEach(holder=>{
     const href=decodeURIComponent(holder.dataset.outputImage);
     try {
       const file=resolveOutputFile(href,projectId,basePath,source),generation=state.generation,key=JSON.stringify(file);
@@ -2838,6 +2976,16 @@ function renderActivityWhenOpen(node,render){
   if(parents.every(detail=>detail.open))paint();
   else for(const detail of parents)detail.addEventListener('toggle',paint);
 }
+async function openThreadById(id){
+  let thread=state.threads.find(row=>row.id===id);
+  if(!thread){
+    const {threads}=await api('/api/threads?'+new URLSearchParams({limit:'1',include:id}));
+    thread=(threads||[]).find(row=>row.id===id);
+    if(thread)state.threads=[...state.threads,thread];
+  }
+  if(!thread)throw Error('子会话暂不可用');
+  await openThread(thread);
+}
 function operationActivityDetails(node,expanded,activity,threadId,onRendered,headingTitle){
   return lazyActivityDetails(node,expanded,body=>{
     const content=el('div','tool-entry-body dsh-tool-bodyWrap');body.append(content);
@@ -2849,16 +2997,7 @@ function operationActivityDetails(node,expanded,activity,threadId,onRendered,hea
       if(headingTitle&&model.title&&headingTitle.textContent!==model.title)headingTitle.textContent=model.title;
       content.replaceChildren(renderProcessBody({...model,text:model.text||text,diff:model.diff||loaded.diff},{
         el,button,markdownNode,diffCode,copy:value=>run(()=>copy(value)),onOpenFile:path=>run(()=>openOutputFile(path)),
-        onOpenThread:id=>run(async()=>{
-          let thread=state.threads.find(row=>row.id===id);
-          if(!thread){
-            const {threads}=await api('/api/threads?'+new URLSearchParams({limit:'1',include:id}));
-            thread=(threads||[]).find(row=>row.id===id);
-            if(thread)state.threads=[...state.threads,thread];
-          }
-          if(!thread)throw Error('子会话暂不可用');
-          await openThread(thread);
-        }),
+        onOpenThread:id=>run(()=>openThreadById(id)),
         onShowChanges:(files,patch)=>showChangeDialog(loaded.title,files,patch),
       }));
       onRendered?.(events);
@@ -3023,6 +3162,23 @@ function renderConversation({ followLatest = false } = {}) {
   }
   const createBlock = (event, inProcess = false) => {
     if(event.type==='run.ended'){const label=runEndLabel(event.endedAt);return el('div','run-ended',label?`结束于 ${label}`:'');}
+    if(event.subagentNotification){
+      // The receipt is its own row even inside the process fold: it names the
+      // finished agent and opens that conversation. Folded into a generic tool
+      // group, "子代理已完成" lost both the name and the way back to the result.
+      const row=el('details','activity-block subagent-receipt');
+      row.dataset.activityKey=event.eventId||`subagent-receipt:${event.itemId||''}`;
+      row.open=expanded.get(row.dataset.activityKey)||false;
+      const outcome=event.status==='error'?'执行失败':event.status==='cancelled'||event.status==='stopped'?'已停止':'已返回';
+      const source=event.messageSource,name=source?.name&&source.name!=='子代理'?source.name:'';
+      const summary=el('summary','subagent-receipt-title');
+      summary.append(el('span','subagent-receipt-label',`子代理${outcome}${name?` · ${name}`:''}`));
+      row.append(summary);
+      return lazyActivityDetails(row,expanded,content=>{
+        if(event.detail)content.append(markdownNode(event.detail));
+        if(source?.threadId)content.append(button('查看子会话',()=>run(()=>openThreadById(source.threadId)),'button secondary compact'));
+      });
+    }
     if(event.type==='process.completed'||event.type==='process.running'){
       const node=el('details','activity-block completed-process dsh-process-root');
       node.dataset.activityKey=event.eventId;
@@ -3030,9 +3186,13 @@ function renderConversation({ followLatest = false } = {}) {
       const summary=el('summary','dsh-process-title');
       summary.setAttribute('aria-label','展开或收起详情');
       const activities=event.children.flatMap(child=>child.activities||[child]);
-      const process=dshProcessSummary(activities,{running:event.type==='process.running'});
+      const process=dshProcessSummary(activities,{running:event.type==='process.running',rowCount:processRowCount(event.children)});
       const leading=el('span','dsh-process-leading');leading.append(iconNode('chevron-down'));
       summary.append(leading,el('span','status-label',process.title));
+      if(process.state==='error'||process.state==='stopped'){
+        summary.dataset.processState=process.state;
+        summary.append(el('span','dsh-process-state',process.state==='error'?'失败':'已停止'));
+      }
       if(event.type==='process.completed'&&event.title&&event.title!==process.title)summary.append(el('span','dsh-process-duration',event.title));
       node.append(summary);
       return lazyActivityDetails(node,expanded,content=>{
@@ -3119,7 +3279,9 @@ function renderConversation({ followLatest = false } = {}) {
     if(event.type==='subagent.resumed'){
       const row=el('div','event-meta subagent-resumed');
       row.dataset.activityKey=event.eventId||`subagent-resumed:${event.turnId||''}`;
-      row.append(el('span','subagent-resumed-label',event.text||'子代理已返回，继续处理'));
+      const name=event.messageSource?.name;
+      const outcome=event.status==='error'?'执行失败':event.status==='cancelled'?'已停止':'已返回';
+      row.append(el('span','subagent-resumed-label',`子代理${outcome}${name&&name!=='子代理'?` · ${name}`:''}`));
       return row;
     }
     if(event.type==='context.compaction'){
@@ -3185,7 +3347,7 @@ function renderConversation({ followLatest = false } = {}) {
         node.dataset.replyGroup = event.replyGroupId;
         node.dataset.replyGroupTail = event.replyGroupTail ? "true" : "false";
       }
-      node.append(markdownNode(event.text,state.chatProject,'',{threadId:event.threadId||state.threadId,eventId:event.eventId}));
+      node.append(markdownNode(event.text,state.chatProject,'',{threadId:event.threadId||state.threadId,eventId:event.eventId,itemId:event.itemId},{streaming:running&&!inProcess&&blocks.at(-1)===event}));
       return inProcess ? node : prepareMessage(node,event);
     }
     if (event.type === "approval.requested" && event.approvalType === "question") return questionCard(event);
@@ -3193,14 +3355,17 @@ function renderConversation({ followLatest = false } = {}) {
     if (event.type === "turn.completed" && ["error","failed"].includes(event.status)) {
       // A failed turn now survives the fold. Its reason arrives as text; without
       // it the chat just looked like the reply stopped for no reason.
+      // When the reason arrived as a separate error row, this marker has nothing
+      // to disclose, so it stays a plain status line instead of an empty fold.
+      if(!event.text)return el('div','run-ended turn-failed-line','本轮失败');
       const node = el("details", "activity-block turn-failed");
       node.dataset.eventType = event.type;
       node.dataset.activityKey = event.eventId || `turn-failed:${event.turnId||""}:${event.createdAt||""}`;
       node.open = true;
       node.append(el("summary", null, "本轮失败"));
       return lazyActivityDetails(node, expanded, (content) => {
-        if (event.text) content.append(el("pre", null, event.text));
-        if (event.text) content.append(button("复制错误详情", () => run(() => copy(event.text)), "button secondary compact"));
+        content.append(el("pre", null, event.text));
+        content.append(button("复制错误详情", () => run(() => copy(event.text)), "button secondary compact"));
       });
     }
     const node = el("details", "activity-block");
@@ -3262,7 +3427,8 @@ function renderConversation({ followLatest = false } = {}) {
     // serializing unchanged text, command output and patches into large strings.
     const signature=event.type==='user.message'?userMessageSignature(event):JSON.stringify([state.generation,state.chatProject,
       event.type==='approval.requested'?state.approvals.find(a=>a.id===event.approvalId):null,
-      event.type==='approval.requested'?approvalFeedback.get(approvalKey(event)):null]);
+      event.type==='approval.requested'?approvalFeedback.get(approvalKey(event)):null,
+      event.type==='message.delta'&&running&&index===blocks.length-1?'streaming':null]);
     const previous=conversationCache.get(key);
     const unchanged=previous?.signature===signature&&(event.type==='user.message'||sameConversationData(previous.event,event));
     const appended=!unchanged&&previous?.signature===signature&&activityGroupAppenders.get(previous.node)?.(event);
@@ -3318,13 +3484,19 @@ function openManagement(page='overview'){
 }
 const sessionUsageCache=new BoundedLruMap(16),sessionUsageReads=new Map(),sessionUsageVersions=new BoundedLruMap(32);
 let sessionUsageTimer=null,sessionUsageSeenKey='',sessionContextActivity={id:'',generation:-1,running:false};
-async function readSessionUsage(id,{fresh=false}={}){
+async function readSessionUsage(id,{fresh=false,summary=false}={}){
   const generation=state.generation,cached=sessionUsageCache.get(id),key=generation+':'+id;
-  if(!fresh&&cached?.generation===generation&&Date.now()-cached.captured<5000)return cached.result;
-  if(sessionUsageReads.has(key))return sessionUsageReads.get(key);
+  const sufficient=value=>summary||!value.tokens?.subagents?.count||Array.isArray(value.tokens.subagents.threads);
+  if(!fresh&&cached?.generation===generation&&Date.now()-cached.captured<5000&&sufficient(cached.result))return cached.result;
+  if(sessionUsageReads.has(key)){
+    const value=await sessionUsageReads.get(key);
+    if(sufficient(value))return value;
+    if(generation!==state.generation)throw Object.assign(Error('连接已改变，请重新读取用量'),{stale:true});
+    return readSessionUsage(id,{fresh:true});
+  }
   const version=sessionUsageVersions.get(id)||0;
   const reading=(async()=>{
-    const result=await api('/api/usage?'+new URLSearchParams({threadId:id,tokensOnly:'1'}));
+    const result=await api('/api/usage?'+new URLSearchParams({threadId:id,tokensOnly:'1',...(summary?{summary:'1'}:{})}));
     if(generation!==state.generation)throw Object.assign(Error('连接已改变，请重新读取用量'),{stale:true});
     const value={tokens:result.tokens||null};
     sessionUsageCache.set(id,{generation,captured:version===(sessionUsageVersions.get(id)||0)?Date.now():0,result:value});
@@ -3340,7 +3512,7 @@ function scheduleSessionUsage(delay=400){
   clearTimeout(sessionUsageTimer);sessionUsageTimer=null;
   const id=state.threadId,generation=state.generation;
   if(!id||!state.connected||document.hidden||state.page!=='chat'||activeThread()?.readOnly)return;
-  sessionUsageTimer=setTimeout(()=>{sessionUsageTimer=null;if(generation===state.generation&&id===state.threadId&&!document.hidden&&state.connected&&state.page==='chat')void readSessionUsage(id,{fresh:true}).catch(()=>{});},delay);
+  sessionUsageTimer=setTimeout(()=>{sessionUsageTimer=null;if(generation===state.generation&&id===state.threadId&&!document.hidden&&state.connected&&state.page==='chat')void readSessionUsage(id,{fresh:true,summary:true}).catch(()=>{});},delay);
 }
 function updateSessionStatus(){
   const id=state.threadId,cached=sessionUsageCache.get(id),tokens=cached?.generation===state.generation?cached.result.tokens:null;
@@ -3351,8 +3523,10 @@ function updateSessionStatus(){
   const button=$('contextUsageBtn');button.hidden=!show;
   const values=sessionUsageValues(tokens);
   const hasWindow=known&&typeof tokens?.contextWindow==='number'&&Number.isFinite(tokens.contextWindow)&&tokens.contextWindow>0;
+  // AGY Desktop reports its own native estimate as 'reported'; other harnesses only use 'estimated'.
+  const estimatedWindow=tokens?.contextState==='estimated'||(tokens?.contextState==='reported'&&harnessForThread(id)==='agy-desktop');
   const text=compacting?'正在压缩':awaiting?'更新中':hasWindow?`${values.context}/${values.contextWindow}`:values.context;
-  const label=compacting?'正在压缩':awaiting?'更新中':hasWindow?`${values.context} / ${tokens?.contextState==='estimated'?'估算窗口 ':''}${values.contextWindow}`:values.context;
+  const label=compacting?'正在压缩':awaiting?'更新中':hasWindow?`${values.context} / ${estimatedWindow?'估算窗口 ':''}${values.contextWindow}`:values.context;
   $('contextCount').textContent=show?text:'';button.classList.toggle('context-pending',compacting||awaiting);
   button.setAttribute('aria-label','上下文 '+label+'，查看本会话用量');button.title='上下文 '+label+' · 本会话用量';
   $('sessionStatus').dataset.connected=String(state.connected);
@@ -3374,6 +3548,10 @@ function showUsage(){
   const context=el('div','session-usage-context');
   function metric(root,key,label){const item=el('div'),value=el('strong',null,'—');item.append(el('small',null,label),value);root.append(item);fields.set(key,value);}
   metric(context,'context','当前上下文');metric(context,'contextWindow','上下文窗口');
+  const contextBreakdown=el('div','session-usage-context-breakdown');contextBreakdown.hidden=true;context.append(contextBreakdown);
+  const breakdownFields=new Map();
+  function breakdownMetric(key,label){const item=el('div'),value=el('strong',null,'—');item.hidden=true;item.append(el('small',null,label),value);contextBreakdown.append(item);breakdownFields.set(key,{item,value});}
+  for(const [key,label]of [['instructionsAndTools','指令和工具'],['conversation','对话'],['free','剩余']])breakdownMetric(key,label);
   metric(summary,'total','总 Token');metric(summary,'cacheHit','缓存命中率');
   const breakdown=el('div','session-usage-summary');breakdown.hidden=true;
   metric(breakdown,'selfTotal','主会话 Token');metric(breakdown,'subagentTotal','子代理 Token');
@@ -3384,10 +3562,18 @@ function showUsage(){
   more.append(extra,childRows);const feedback=el('p','session-usage-feedback');feedback.setAttribute('role','status');
   body.append(title,identity,context,summary,breakdown,counts,more,feedback);dialog.append(heading,body);closeOnBackdrop(dialog);document.body.append(dialog);dialog.showModal();
   function renderTokens(tokens){
+    renderedTokens=tokens||null;
     const values=sessionUsageValues(tokens);
+    const estimated=tokens?.contextState==='estimated'||(tokens?.contextState==='reported'&&agyDesktop);
     for(const [key,node]of fields){
-      node.textContent=key==='contextWindow'&&tokens?.contextState==='estimated'&&values[key]!=='—'?`${values[key]} (估算)`:values[key];
+      node.textContent=key==='contextWindow'&&estimated&&values[key]!=='—'?`${values[key]} (估算)`:values[key];
     }
+    // The AGY context split only exists when the desktop reports it; missing fields stay hidden, 0 renders.
+    let splitVisible=false;
+    for(const [key,{item,value}]of breakdownFields){
+      const text=values[key];item.hidden=text==null;if(text!=null){value.textContent=text;splitVisible=true;}
+    }
+    contextBreakdown.hidden=!splitVisible;
     breakdown.hidden=!(tokens?.subagents?.count>0);
     childRows.replaceChildren();
     for(const child of tokens?.subagents?.threads||[]){
@@ -3395,22 +3581,43 @@ function showUsage(){
       row.append(name,el('strong',null,sessionUsageValues(child).total));childRows.append(row);
     }
   }
-  let pending=false,loaded=false,updateTimer,refreshAgain=false;
+  let pending=false,loaded=false,updateTimer,refreshAgain=false,liveTimer,renderedTokens=null;
+  const agyDesktop=thread.harness==='agy-desktop';
   const cached=sessionUsageCache.get(thread.id);if(cached?.generation===generation){renderTokens(cached.result.tokens);loaded=true;}
-  const owner={id:thread.id,dialog,reload,schedule(){if(updateTimer||!dialog.open)return;updateTimer=setTimeout(()=>{updateTimer=undefined;void reload();},1000);}};openUsage=owner;
-  dialog.addEventListener('close',()=>{clearTimeout(updateTimer);if(openUsage===owner)openUsage=null;dialog.remove();},{once:true});
-  async function reload(){
-    if(!dialog.open)return;if(pending){refreshAgain=true;return;}
+  const owner={id:thread.id,dialog,reload,pauseLive(){clearTimeout(liveTimer);liveTimer=undefined;},schedule(){if(updateTimer||!dialog.open)return;updateTimer=setTimeout(()=>{updateTimer=undefined;void reload({quiet:agyDesktop});},1000);},scheduleLive};openUsage=owner;
+  function scheduleLive(){clearTimeout(liveTimer);liveTimer=undefined;if(!agyDesktop||!dialog.open||document.hidden||state.threadId!==thread.id)return;liveTimer=setTimeout(()=>{liveTimer=undefined;if(!dialog.open||document.hidden||state.threadId!==thread.id)return;void reload({quiet:true});},8000);}
+  dialog.addEventListener('close',()=>{clearTimeout(updateTimer);clearTimeout(liveTimer);liveTimer=undefined;if(openUsage===owner)openUsage=null;dialog.remove();},{once:true});
+  async function reload({quiet=false}={}){
+    if(!dialog.open)return;if(pending){if(!quiet)refreshAgain=true;return;}
     if(generation!==state.generation){feedback.textContent='连接已改变，请重新打开本会话用量';return;}
-    pending=true;refresh.disabled=true;refresh.textContent='更新中';refresh.setAttribute('aria-busy','true');feedback.textContent='';
+    if(quiet&&(state.threadId!==thread.id||document.hidden))return;
+    pending=true;if(!quiet){refresh.disabled=true;refresh.textContent='更新中';refresh.setAttribute('aria-busy','true');feedback.textContent='';}
     try{
+      if(quiet){
+        // The live context card only needs occupancy and the budget split. A
+        // context-only read skips the whole generator history, and its fields
+        // are merged into what was last rendered so cumulative totals and quota
+        // stay intact.
+        const result=await api(`/api/threads/${encodeURIComponent(thread.id)}/usage?contextOnly=1`);
+        if(!dialog.open||generation!==state.generation||state.threadId!==thread.id||document.hidden)return;
+        if(result?.available!==true)return;
+        const merged={...(renderedTokens||{})};
+        if('context'in result)merged.context=result.context;
+        // An explicit null capacity must clear the previous limit instead of
+        // leaving a stale one on screen.
+        if('contextWindow'in result)merged.contextWindow=result.contextWindow??null;
+        if('contextState'in result)merged.contextState=result.contextState;
+        if('contextBreakdown'in result)merged.contextBreakdown=result.contextBreakdown;else delete merged.contextBreakdown;
+        renderTokens(merged);loaded=true;
+        return;
+      }
       const result=await readSessionUsage(thread.id,{fresh:true});
       if(!dialog.open)return;
       if(generation!==state.generation){feedback.textContent='连接已改变，请重新打开本会话用量';return;}
       renderTokens(result.tokens);loaded=true;
       feedback.textContent=result.tokens?.partial?'部分用量尚未报告，当前显示已记录合计':result.tokens?'':'该会话暂未返回用量';
-    }catch(error){if(dialog.open)feedback.textContent=(loaded?'更新失败，已保留上次数据：':'读取失败：')+errorMessage(error);}
-    finally{pending=false;refresh.disabled=false;refresh.textContent='更新用量';refresh.removeAttribute('aria-busy');if(refreshAgain){refreshAgain=false;owner.schedule();}}
+    }catch(error){if(!quiet&&dialog.open)feedback.textContent=(loaded?'更新失败，已保留上次数据：':'读取失败：')+errorMessage(error);}
+    finally{pending=false;if(!quiet){refresh.disabled=false;refresh.textContent='更新用量';refresh.removeAttribute('aria-busy');}if(refreshAgain){refreshAgain=false;void reload();}else if(dialog.open)scheduleLive();}
   }
   void reload();
 }
@@ -5046,98 +5253,11 @@ async function archiveSelectedThread(thread){
   state.threads=state.threads.filter(row=>row.id!==thread.id);
   renderThreads();renderConversation();updateControls();toast('已归档，可在已归档会话中恢复');
 }
-function threadManagementDialog(title){  const dialog=el('dialog','output-modal thread-management-dialog'),heading=el('div','output-heading'),body=el('div','output-body');
-  heading.append(el('h2',null,title),button('关闭',()=>dialog.close()));
-  dialog.append(heading,body);closeOnBackdrop(dialog);document.body.append(dialog);
-  dialog.addEventListener('close',()=>dialog.remove(),{once:true});dialog.showModal();
-  return {dialog,body};
-}
-/** Finished agents for one conversation, read page by page so opening the
- * menu never pulls the whole archived subtree. */
-async function showSubagentHistory(parentId){
-  const generation=state.generation,{dialog,body}=threadManagementDialog('已结束子代理');
-  const list=el('div','thread-list'),more=el('div','thread-list-more');
-  body.append(list,more);
-  let cursor='',rows=[],loading=false,error='';
-  const paint=()=>{
-    if(generation!==state.generation){dialog.close();return;}
-    list.replaceChildren(...rows.map(thread=>{
-      const row=el('div','archived-thread-row'),label=el('div','archived-thread-label');
-      label.append(el('strong',null,subagentLabel(thread)),el('small',null,`${statusLabel(thread.status)} · ${displayThreadTitle(thread.title)||thread.id}`));
-      row.append(label,button('打开',()=>{dialog.close();return run(()=>openThread(thread));}));
-      return row;
-    }));
-    if(!rows.length&&!error&&!loading)list.append(el('p',null,'暂无已结束子代理'));
-    if(error)more.replaceChildren(el('p','error',error),button('重试',()=>run(load),'button secondary compact'));
-    else if(loading)more.replaceChildren(el('p','muted','正在加载…'));
-    else if(cursor)more.replaceChildren(button('加载更多',()=>run(load),'button secondary compact'));
-    else more.replaceChildren();
-  };
-  const load=async()=>{
-    if(loading||generation!==state.generation||!lazySubagents())return;
-    loading=true;error='';paint();
-    try{
-      const params={subagents:'history',parent:parentId,limit:'20',...(cursor?{cursor}:{})};
-      const result=await api('/api/threads?'+new URLSearchParams(params));
-      if(generation!==state.generation||!dialog.isConnected)return;
-      rows=mergeSubagentHistory(rows,result.threads||[]);
-      cursor=result.hasMore&&result.nextCursor?result.nextCursor:'';
-    }catch(failure){if(generation===state.generation)error='加载失败：'+errorMessage(failure);}
-    finally{if(generation===state.generation&&dialog.isConnected){loading=false;paint();}}
-  };
-  paint();
-  await load();
-}
-async function moveSelectedThread(thread){
-  const generation=state.generation,{dialog,body}=threadManagementDialog('移动会话');
-  let moving=false;
-  const move=async payload=>{
-    if(moving)return;
-    if(generation!==state.generation)throw new Error('连接已改变，请重新打开窗口');
-    moving=true;
-    try{
-      await api(`/api/threads/${encodeURIComponent(thread.id)}/move`,{method:'POST',body:payload});
-      if(generation!==state.generation)return;
-      dialog.close();
-      try{await refreshThreads();toast('会话已移动');}
-      catch(error){toast('会话已移动，列表刷新失败：'+errorMessage(error),true);}
-    }finally{moving=false;}
-  };
-  body.append(el('h3',null,'项目'));
-  for(const project of state.projects)body.append(button(project.name,()=>move({projectPath:project.path}),'thread-management-choice'));
-  if(!state.projects.length)body.append(el('p',null,'请先在侧栏添加项目'));
-  body.append(el('h3',null,'分区'));
-  const sections=el('div');body.append(sections);
-  sections.textContent='正在加载分区…';
-  try{
-    const result=await api('/api/thread-sections');
-    if(generation!==state.generation||!dialog.isConnected)return;
-    sections.replaceChildren(button('默认分区',()=>move({sectionId:null}),'thread-management-choice'),...(result.sections||[]).map(section=>button(section.name,()=>move({sectionId:section.id}),'thread-management-choice')));
-  }catch(error){if(dialog.isConnected)sections.textContent='无法加载分区：'+errorMessage(error);}
-}
-async function showArchivedThreads(){
-  const generation=state.generation,{dialog,body}=threadManagementDialog('已归档会话');
-  body.textContent='正在加载…';
-  let threads;
-  try{({threads}=await api('/api/threads/archived'));}
-  catch(error){if(dialog.isConnected)body.textContent='无法加载归档会话：'+errorMessage(error);return;}
-  if(generation!==state.generation||!dialog.isConnected)return;
-  body.replaceChildren();
-  const archived=(threads||[]).filter(thread=>harnessForThread(thread.id)===state.harness);
-  if(!archived.length)body.append(el('p',null,'暂无已归档会话'));
-  for(const thread of archived){
-    const row=el('div','archived-thread-row'),label=el('div','archived-thread-label');
-    label.append(el('strong',null,displayThreadTitle(thread.title)),el('small',null,displayPath(thread.projectPath)||thread.id));
-    row.append(label,button('恢复',async()=>{
-      if(generation!==state.generation)throw new Error('连接已改变，请重新打开窗口');
-      await api(`/api/threads/${encodeURIComponent(thread.id)}/unarchive`,{method:'POST',body:{}});
-      if(generation!==state.generation)return;
-      row.remove();if(!body.children.length)body.append(el('p',null,'暂无已归档会话'));
-      try{await refreshThreads();toast('会话已恢复');}
-      catch(error){toast('会话已恢复，列表刷新失败：'+errorMessage(error),true);}
-    }));body.append(row);
-  }
-}
+const {showSubagentHistory,moveSelectedThread,showArchivedThreads}=createThreadPanels({api,run,toast,refreshThreads,openThread,harnessForThread,lazySubagents,el,button,closeOnBackdrop,getState:()=>state});
+// 会话工作流入口：运行中的条子和右上角入口都在这里维护。收起提示不停止
+// 任务，运行结束后自动从会话主体消失，历史仍在入口里。先声明后赋值，
+// 因为 renderConversation 在模块初始化早期就可能经 updateContext 调到它。
+threadWorkflows=createThreadWorkflows({api,run,el,button,toast,errorMessage,getState:()=>state,markdownNode});
 function openProjectDialog() {
   if (!onlineRequired()) return;
   showInline("projectError", "");
@@ -5293,7 +5413,7 @@ $('projectCreate').onchange=()=>{
   const creating=$('projectCreate').checked;
   $('projectCreateFields').hidden=!creating;
   $('projectName').required=creating;
-  $('projectPath').placeholder=creating?'父目录，例如 C:\\Projects':'例如 C:\\Projects\\my-project';
+  $('projectPath').placeholder=creating?'父目录，例如 F:\\Code':'例如 F:\\Code\\my-project';
   const parents=[...new Set(state.projects.map(p=>p.path.replaceAll('\\','/').replace(/\/[^/]+\/?$/,'')))];
   $('projectParent').replaceChildren(new Option('手动输入路径',''),...parents.map(p=>new Option(p,p)));
 };
@@ -5439,12 +5559,13 @@ $('editGoal').onclick=()=>run(async()=>{
   const thread=activeThread();if(!thread?.goal)return;
   if(changingGoals.has(thread.id))return;
   const generation=state.generation;
-  await askText('编辑目标',thread.goal.objective,200000,async objective=>{
-    if(objective===thread.goal.objective)return;
+  const expectedObjective=thread.goal.objective;
+  await askText('编辑目标',expectedObjective,200000,async objective=>{
+    if(objective.trim()===expectedObjective.trim())return;
     if(changingGoals.has(thread.id))throw new Error('目标操作尚未完成，请稍后保存');
     changingGoals.add(thread.id);updateGoalControls();
     try{
-    const result=await api(`/api/threads/${encodeURIComponent(thread.id)}/goal`,{method:'PATCH',body:{objective}});
+    const result=await api(`/api/threads/${encodeURIComponent(thread.id)}/goal`,{method:'PATCH',body:{objective,expectedObjective}});
     if(!result.goal)throw new Error('电脑未返回目标状态，输入已保留');
     if(generation!==state.generation)return;
     state.threads=state.threads.map(row=>row.id===thread.id?{...row,goal:{...row.goal,...result.goal}}:row);renderConversation();
@@ -5520,12 +5641,20 @@ async function showCrossHarnessTasks(){
   model.addEventListener('change',efforts);
   const harnessLabel=task=>{const model=task.model||'';const harness=model.startsWith('antigravity::desktop/')?'agy-desktop':/^(?:claude|grok|deepseek|hermes|opencode|antigravity|pi|zcode|commandcode|acp)::/.test(model)?model.split('::',1)[0]:'codex';return harnessNames[harness]||harness;};
   const usageText=usage=>{if(!usage)return '用量未上报';const value=key=>typeof usage[key]==='number'?usage[key]:'?';return `Token 输入 ${value('input')} · 输出 ${value('output')} · 合计 ${value('total')}`;};
-  async function reload(){
+  let listRevision=0;
+  async function reload(cursor){
+    const revision=++listRevision;
     feedback.textContent='';
-    const [reply]=await Promise.all([api('/api/subagents/tasks?'+new URLSearchParams({parentId:parent.id})),models()]);
-    if(!dialog.open)return;
-    list.replaceChildren();
-    for(const task of reply.tasks||[]){
+    const query=new URLSearchParams({parentId:parent.id,limit:'20',...(cursor?{cursor}:{})});
+    const [reply]=await Promise.all([api('/api/subagents/tasks?'+query),cursor?undefined:models()]);
+    if(!dialog.open||revision!==listRevision)return;
+    if(!cursor)list.replaceChildren();
+    else list.querySelector('.cross-task-more')?.remove();
+    for(const task of reply.tasks||[])list.append(taskCard(task));
+    if(reply.nextCursor)list.append(button('加载更早的任务',()=>reload(reply.nextCursor),'button secondary cross-task-more'));
+    if(!list.childNodes.length)list.append(el('p','cross-task-empty','暂无任务'));
+  }
+  function taskCard(task){
       const card=el('section','cross-task-card'),head=el('div','cross-task-card-head');
       head.append(el('strong',null,`${catalog.find(item=>item.model===task.model)?.displayName||`${harnessLabel(task)} · ${task.model}`}`),el('span',null,({starting:'提交中',running:'进行中',waiting_approval:'等待审批',completed:'已完成',failed:'失败',interrupted:'已停止',unknown:'状态待确认'})[task.state]||task.state));card.append(head);
       const details=[task.execution==='native-schedule'?`原生定时 · ${task.schedule?.label||task.schedule?.status||'已提交'}`:'',task.effort?`思考强度 ${task.effort}`:'',task.actualModel?`实际模型 ${task.actualModel}`:'',usageText(task.usage)].filter(Boolean).join(' · ');
@@ -5534,16 +5663,27 @@ async function showCrossHarnessTasks(){
       if(task.result)card.append(el('p','cross-task-message',task.result));
       const row=el('div','cross-task-actions');
       if(task.childId)row.append(button('打开会话',()=>run(async()=>{await refreshThreads();const thread=state.threads.find(item=>item.id===task.childId);if(thread){dialog.close();await openThread(thread);}else toast('会话正在同步，请稍后重试',true);}), 'button secondary compact'));
-      if(['running','waiting_approval'].includes(task.state))row.append(button('停止',()=>run(async()=>{await api(`/api/subagents/tasks/${encodeURIComponent(task.id)}/stop`,{method:'POST',body:{parentId:parent.id}});await reload();}),'button secondary compact'));
+      if(['running','waiting_approval'].includes(task.state))row.append(button('停止',async()=>{
+        const result=await api(`/api/subagents/tasks/${encodeURIComponent(task.id)}/stop`,{method:'POST',body:{parentId:parent.id}});
+        card.replaceWith(taskCard(result.task));
+      },'button secondary compact'));
       if(['completed','failed','interrupted'].includes(task.state)){
         const follow=el('textarea');follow.placeholder='继续交代任务';follow.setAttribute('aria-label','继续交代任务');card.append(follow);
-        let id=requestId();
-        row.append(button('继续',()=>run(async()=>{if(!follow.value.trim())return;const result=await api(`/api/subagents/tasks/${encodeURIComponent(task.id)}/followup`,{method:'POST',body:{id,parentId:parent.id,text:follow.value.trim()}});if(result.task?.state==='failed')throw Error(result.task.error||'提交失败');id=requestId();await reload();await refreshThreads();}),'button secondary compact'));
-        row.append(button('关闭',()=>run(async()=>{await api(`/api/subagents/tasks/${encodeURIComponent(task.id)}/hide`,{method:'POST',body:{parentId:parent.id}});await reload();await refreshThreads();}),'button secondary compact'));
+        const id=requestId();
+        row.append(button('继续',async()=>{
+          if(!follow.value.trim())return;
+          const result=await api(`/api/subagents/tasks/${encodeURIComponent(task.id)}/followup`,{method:'POST',body:{id,parentId:parent.id,text:follow.value.trim()}});
+          if(result.task?.state==='failed')throw Error(result.task.error||'提交失败');
+          card.replaceWith(taskCard(result.task));await refreshThreads();
+        },'button secondary compact'));
+        row.append(button('关闭',async()=>{
+          await api(`/api/subagents/tasks/${encodeURIComponent(task.id)}/hide`,{method:'POST',body:{parentId:parent.id}});
+          card.remove();
+          if(!list.childNodes.length)list.append(el('p','cross-task-empty','暂无任务'));
+          await refreshThreads();
+        },'button secondary compact'));
       }
-      card.append(row);list.append(card);
-    }
-    if(!list.childNodes.length)list.append(el('p','cross-task-empty','暂无任务'));
+      card.append(row);return card;
   }
   form.onsubmit=event=>{event.preventDefault();run(async()=>{
     const text=prompt.value.trim();if(!text||!model.value)return;
@@ -5814,7 +5954,8 @@ document.addEventListener("visibilitychange", () => {
   scheduleDesktopRefresh(0);
   if(!document.hidden)closeDesktopNotifications();
   else if($('taskNotice')){$('taskNotice').hidden=true;clearTimeout(taskNoticeTimer);}
-  if(!document.hidden)scheduleSessionUsage(300);else{clearTimeout(sessionUsageTimer);sessionUsageTimer=null;}
+  if(!document.hidden){scheduleSessionUsage(300);}else{clearTimeout(sessionUsageTimer);sessionUsageTimer=null;openUsage?.pauseLive();}
+  if(!document.hidden&&openUsage?.dialog.open)openUsage.scheduleLive();
   if(!document.hidden){updateGoalRuntime();if(state.connected&&state.page==='terminal'){clearTimeout(terminalTimer);terminalTimer=null;void refreshTerminals({quiet:true});}}
 });
 window.addEventListener('storage',event=>{

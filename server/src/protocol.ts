@@ -49,6 +49,8 @@ export const CONTROL_CAPABILITIES = [
   "queue-draft-recovery",
   "desktop-task-progress",
   "local-console-management",
+  "workflow-project-activity",
+  "workflow-thread-activity",
   "cloud-snapshot-readonly",
   "cloud-thread-history",
   "message-source",

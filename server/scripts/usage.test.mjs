@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {quotaWindows,tokenCounts,UsageReader,decimateTrend,TREND_MAX_POINTS} from '../src/services/usage.ts';
+import {quotaWindows,tokenCounts,UsageReader,TREND_MAX_POINTS} from '../src/services/usage.ts';
 import {UsageTrends} from '../src/services/usageTrends.ts';
 
 test('quota periods and missing values are preserved; percentages are remaining',()=>{
@@ -42,24 +42,24 @@ test('token snapshot updates incrementally and cache fallback uses the active ac
     assert.deepEqual(result.quotaTrend.filter(row=>row.at<=historyAt*1000+300000).map(row=>[row.durationMins,row.remainingPercent]),[[10080,67],[300,80]]);
     await fs.writeFile(path.join(directory,'quota-current.json'),JSON.stringify({...saved,accountKey:'other'}));
     assert.equal((await failed().read()).quota.windows.length,0);
-  }finally{readers.forEach(reader=>reader.close());if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;if(previousApp===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previousApp;if(path.dirname(home)===os.tmpdir())await fs.rm(home,{recursive:true,force:true});}
+  }finally{await Promise.all(readers.map(reader=>reader.close()));if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;if(previousApp===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previousApp;if(path.dirname(home)===os.tmpdir())await fs.rm(home,{recursive:true,force:true});}
 });
 test('quota trend stores real samples, replaces the same five-minute bucket and filters time ranges',async()=>{
   const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-trend-')),previous=process.env.CODEX_MOBILE_CONTROL_HOME;
   process.env.CODEX_MOBILE_CONTROL_HOME=home;
   const trends=new UsageTrends();const now=Date.now();
   try{
-    trends.record([{name:'Codex',durationMins:10080,remainingPercent:90}],now-2*86400000);
-    trends.record([{name:'Codex',durationMins:10080,remainingPercent:80}],now);
-    trends.record([{name:'Codex',durationMins:10080,remainingPercent:79}],now);
-    assert.deepEqual(trends.read(1,now).map(row=>row.remainingPercent),[79]);
-    assert.deepEqual(trends.read(7,now).map(row=>row.remainingPercent),[90,79]);
-  }finally{trends.close();if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
+    await trends.record([{name:'Codex',durationMins:10080,remainingPercent:90}],now-2*86400000);
+    await trends.record([{name:'Codex',durationMins:10080,remainingPercent:80}],now);
+    await trends.record([{name:'Codex',durationMins:10080,remainingPercent:79}],now);
+    assert.deepEqual((await trends.read(1,now)).map(row=>row.remainingPercent),[79]);
+    assert.deepEqual((await trends.read(7,now)).map(row=>row.remainingPercent),[90,79]);
+  }finally{await trends.close();if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
 });
 
 test('quota history shares concurrent reads and refreshes after file or account changes',async()=>{
   const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-quota-read-'));
-  const previous=process.env.CODEX_HOME,previousApp=process.env.CODEX_MOBILE_CONTROL_HOME,readFile=fs.readFile;
+  const previous=process.env.CODEX_HOME,previousApp=process.env.CODEX_MOBILE_CONTROL_HOME;
   process.env.CODEX_HOME=home;process.env.CODEX_MOBILE_CONTROL_HOME=home;
   const directory=path.join(home,'codexmate','local-console'),file=path.join(directory,'quota-history.jsonl');
   const at=Math.floor(Date.now()/1000)-1800;
@@ -69,8 +69,9 @@ test('quota history shares concurrent reads and refreshes after file or account 
     await fs.mkdir(directory,{recursive:true});
     await fs.writeFile(path.join(home,'auth.json'),JSON.stringify({tokens:{account_id:'A'}}));
     await fs.writeFile(file,[row('A',-2*86400,20),row('A',0,30),row('B',0,90),'malformed'].join('\n'));
-    fs.readFile=async function(target,...args){if(target===file){reads++;if(fail){fail=false;throw Error('temporary read failure');}}return readFile.call(this,target,...args);};
     reader=new UsageReader({request:async()=>({rateLimits:{}})});
+    const history=reader.history,load=history.load.bind(history);
+    history.load=async function(target,account){reads++;if(fail){fail=false;throw Error('temporary read failure');}return load(target,account);};
     const results=await Promise.all(Array.from({length:20},()=>reader.read(undefined,7)));
     assert.equal(reads,1);
     for(const result of results)assert.deepEqual(result.quotaTrend.map(row=>row.remainingPercent),[80,70]);
@@ -86,9 +87,9 @@ test('quota history shares concurrent reads and refreshes after file or account 
     assert.deepEqual((await reader.read()).quotaTrend,[]);
     assert.deepEqual((await reader.read()).quotaTrend.map(row=>row.remainingPercent),[45]);
     assert.equal(reads,5,'A failed read is retried instead of caching empty results or returning the old file');
-    console.log(JSON.stringify({concurrentUsageReads:20,historyFileReads:1,rangeChangeExtraReads:0,appendAndAccountSwitch:true,truncateAndRetry:true}));
+    console.log(JSON.stringify({concurrentUsageReads:20,historyLoads:1,rangeChangeExtraReads:0,appendAndAccountSwitch:true,truncateAndRetry:true}));
   }finally{
-    fs.readFile=readFile;reader?.close();
+    await reader?.close();
     if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;
     if(previousApp===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previousApp;
     assert(path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep));
@@ -107,19 +108,19 @@ test('trend migration preserves unattributed samples and separates accounts in t
     old.prepare('INSERT INTO quota_samples VALUES (?,?,?,?)').run(bucket,'Codex',300,93);old.close();
     trends=new UsageTrends();
     const sample=remainingPercent=>[{name:'Codex',durationMins:300,remainingPercent}];
-    assert.deepEqual(trends.read(1,now,'A'),[]);
-    assert.deepEqual(trends.read(1,now).map(row=>row.remainingPercent),[93]);
-    trends.record(sample(80),now,'A');trends.record(sample(20),now,'B');trends.record(sample(79),now,'A');
-    assert.deepEqual(trends.read(1,now,'A').map(row=>row.remainingPercent),[79]);
-    assert.deepEqual(trends.read(1,now,'B').map(row=>row.remainingPercent),[20]);
-    trends.close();trends=new UsageTrends();
-    assert.deepEqual(trends.read(1,now,'B').map(row=>row.remainingPercent),[20]);
-    assert.deepEqual(trends.read(1,now).map(row=>row.remainingPercent),[93]);
+    assert.deepEqual(await trends.read(1,now,'A'),[]);
+    assert.deepEqual((await trends.read(1,now)).map(row=>row.remainingPercent),[93]);
+    await trends.record(sample(80),now,'A');await trends.record(sample(20),now,'B');await trends.record(sample(79),now,'A');
+    assert.deepEqual((await trends.read(1,now,'A')).map(row=>row.remainingPercent),[79]);
+    assert.deepEqual((await trends.read(1,now,'B')).map(row=>row.remainingPercent),[20]);
+    await trends.close();trends=new UsageTrends();
+    assert.deepEqual((await trends.read(1,now,'B')).map(row=>row.remainingPercent),[20]);
+    assert.deepEqual((await trends.read(1,now)).map(row=>row.remainingPercent),[93]);
     const db=new DatabaseSync(file,{readOnly:true});
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM quota_samples').get().count,3);
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');db.close();
   }finally{
-    trends?.close();if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;
+    await trends?.close();if(previous===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previous;
     assert(path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep));await fs.rm(home,{recursive:true,force:true});
   }
 });
@@ -154,18 +155,33 @@ test('account switches invalidate cached quota and late RPCs cannot populate the
     assert.deepEqual(a.quotaTrend.map(row=>row.remainingPercent),[90]);assert.equal(calls,3);
     console.log(JSON.stringify({accountSwitch:'A-B-A',lateRpcDiscarded:true,trendAccountsIsolated:true}));
   }finally{
-    reader?.close();if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;
+    await reader?.close();if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;
     if(previousApp===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previousApp;
     assert(path.resolve(home).startsWith(path.resolve(os.tmpdir())+path.sep));await fs.rm(home,{recursive:true,force:true});
   }
 });
 
-test('trend decimation keeps endpoints, extremes and time order',()=>{
+test('trend decimation keeps endpoints, extremes and time order',async t=>{
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-decimation-'));
+  t.after(()=>fs.rm(home,{recursive:true,force:true}));
+  const trends=new UsageTrends();
+  const decimate=async rows=>{
+    const file=path.join(home,'quota-history.jsonl');
+    const lines=rows.map(({at,durationMins,remainingPercent})=>JSON.stringify({
+      accountKey:'sample',timestamp:at/1000,
+      [durationMins===300?'primaryUsedPercent':'secondaryUsedPercent']:100-remainingPercent,
+    }));
+    await fs.writeFile(file,lines.join('\n'));
+    const chart=await trends.readChartAsync({days:7,now:1200*300000,accountKey:'sample',
+      historyFile:file,historyKey:String(rows.length),account:'sample',includeLocal:false,
+      liveCredit:null,maxPoints:TREND_MAX_POINTS});
+    return chart.quotaTrend;
+  };
   // 1,200 five-minute samples: the 7-day response used to ship all of them.
   const rows=[];
   // A dip to 5 and a jump to 95 inside one bucket, with 60 as the baseline.
   for(let index=0;index<1200;index++)rows.push({at:index*300000,name:'Codex',durationMins:10080,remainingPercent:index===600?5:index===601?95:60});
-  const points=decimateTrend(rows,TREND_MAX_POINTS,row=>String(row.durationMins),row=>row.remainingPercent);
+  const points=await decimate(rows);
   assert.ok(points.length<=TREND_MAX_POINTS,`expected <=${TREND_MAX_POINTS} points, got ${points.length}`);
   assert.ok(points.length>0);
   assert.equal(points[0].at,rows[0].at,'the oldest sample anchors the line');
@@ -175,9 +191,9 @@ test('trend decimation keeps endpoints, extremes and time order',()=>{
   for(let index=1;index<points.length;index++)assert.ok(points[index].at>points[index-1].at,'points stay time-ordered and distinct');
   // Each series gets its own budget, so a short series is never crowded out.
   const mixed=[...rows,...rows.slice(-20).map(row=>({...row,durationMins:300,remainingPercent:40}))];
-  const both=decimateTrend(mixed,TREND_MAX_POINTS,row=>String(row.durationMins),row=>row.remainingPercent);
+  const both=await decimate(mixed);
   assert.ok(both.some(row=>row.durationMins===300),'the smaller series keeps its points');
   assert.ok(both.some(row=>row.durationMins===10080));
   // A short trend is returned untouched.
-  assert.equal(decimateTrend(rows.slice(0,10),TREND_MAX_POINTS,row=>String(row.durationMins),row=>row.remainingPercent).length,10);
+  assert.equal((await decimate(rows.slice(0,10))).length,10);
 });

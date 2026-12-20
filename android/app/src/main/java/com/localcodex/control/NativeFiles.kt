@@ -70,16 +70,95 @@ internal fun nativeFileEndpointForPath(state:NativeState,path:String):String {
     val relative=if(absolute)file.substring(nativePath(project.path).length+1)else file
     return "/raw/projects/${project.id}/file?path=${URLEncoder.encode(relative,"UTF-8")}" 
 }
-internal fun nativeMarkdownTarget(sourcePath:String,href:String):String {
-    if(href.startsWith("#"))return href
-    val normalized=href.replace('\\','/')
-    val base=sourcePath.replace('\\','/').substringBeforeLast('/',"")
-    val absolute=normalized.startsWith('/')||Regex("^[A-Za-z]:/").containsMatchIn(normalized)||normalized.contains("://")
-    return if(absolute||base.isBlank())normalized else "$base/$normalized"
+private val nativeMarkdownExternalScheme=Regex("^([A-Za-z][A-Za-z0-9+.-]*):")
+private fun nativeMarkdownExternalHref(normalized:String):Boolean{
+    if(normalized.contains("://"))return true
+    val scheme=nativeMarkdownExternalScheme.find(normalized)?.groupValues?.get(1)?:return false
+    // A one-letter scheme is a Windows drive path (C:/...), not a URL scheme.
+    return scheme.length>1
 }
-fun nativeThreadOutputEndpoint(threadId:String,eventId:String,href:String,sourcePath:String=""):String {
+private fun nativeMarkdownHrefSplit(href:String):Pair<String,String>{
+    val cut=href.indexOfFirst{it=='?'||it=='#'}
+    return if(cut<0)href to "" else href.substring(0,cut) to href.substring(cut)
+}
+// Decode only the separators a traversal can hide behind (%2e/%2f/%5c). Other
+// percent escapes stay untouched so the one decode downstream performs on the
+// final href remains the only decode for literal '%' filenames.
+private fun nativeMarkdownPathForJoin(path:String):String=
+    path.replace(Regex("(?i)%2f|%5c"),"/").replace(Regex("(?i)%2e"),".").replace('\\','/')
+private fun nativeNormalizeAbsoluteMarkdownPath(path:String):String{
+    val drive=Regex("^[A-Za-z]:/").find(path)?.value.orEmpty()
+    val prefix=when{
+        drive.isNotEmpty()->drive
+        path.startsWith("//")->"//"
+        path.startsWith("/")->"/"
+        else->""
+    }
+    val segments=mutableListOf<String>()
+    for(segment in path.substring(prefix.length).split('/')){
+        when(segment){
+            "","."->Unit
+            ".."->if(segments.isNotEmpty())segments.removeAt(segments.lastIndex)
+            else->segments.add(segment)
+        }
+    }
+    return prefix+segments.joinToString("/")
+}
+private fun nativeIsAbsoluteMarkdownPath(path:String)=path.startsWith('/')||Regex("^[A-Za-z]:/").containsMatchIn(path)
+internal fun nativeMarkdownTarget(sourcePath:String,href:String):String {
+    if(href.isBlank()||href.startsWith("#"))return href
+    val normalized=href.replace('\\','/')
+    if(nativeMarkdownExternalHref(normalized))return href
+    val (rawPath,suffix)=nativeMarkdownHrefSplit(normalized)
+    val path=nativeMarkdownPathForJoin(rawPath)
+    if(nativeIsAbsoluteMarkdownPath(path))return nativeNormalizeAbsoluteMarkdownPath(path)+suffix
+    val base=sourcePath.replace('\\','/').substringBeforeLast('/',"")
+    if(base.isBlank())return normalized
+    val combined=base.trimEnd('/')+"/"+path.trimStart('/')
+    return nativeNormalizeAbsoluteMarkdownPath(combined)+suffix
+}
+/**
+ * Resolve a chat Markdown href against the session working directory.
+ * External links, fragments and absolute paths pass through (absolute paths
+ * are dot-normalized and still gated by the authorized-project endpoint).
+ * A relative href that would escape the session directory returns "" so the
+ * caller renders/clicks it as inert text instead of opening an outside file.
+ */
+internal fun nativeSessionMarkdownTarget(sessionDirectory:String,href:String):String{
+    if(sessionDirectory.isBlank()||href.isBlank()||href.startsWith("#"))return href
+    val normalized=href.replace('\\','/')
+    if(nativeMarkdownExternalHref(normalized))return href
+    val (rawPath,suffix)=nativeMarkdownHrefSplit(normalized)
+    val path=nativeMarkdownPathForJoin(rawPath)
+    if(nativeIsAbsoluteMarkdownPath(path))return nativeNormalizeAbsoluteMarkdownPath(path)+suffix
+    val base=sessionDirectory.replace('\\','/').trimEnd('/').ifBlank{"/"}
+    val baseSegments=base.split('/').filter{it.isNotBlank()&&it!="."}
+    val segments=baseSegments.toMutableList()
+    for(segment in path.split('/')){
+        when(segment){
+            "","."->Unit
+            ".."->{
+                if(segments.size<=baseSegments.size)return ""
+                segments.removeAt(segments.lastIndex)
+            }
+            else->segments.add(segment)
+        }
+    }
+    val joined=segments.joinToString("/")
+    val resolved=when{
+        base.startsWith("//")->"//"+joined
+        base.startsWith("/")->"/"+joined
+        else->joined
+    }
+    return resolved+suffix
+}
+fun nativeThreadOutputEndpoint(threadId:String,eventId:String,href:String,sourcePath:String="",itemId:String=""):String {
     val name=nativeOutputLinkName(href)
-    return "/api/threads/${Uri.encode(threadId)}/output-file/${Uri.encode(name)}?eventId=${Uri.encode(eventId)}&path=${Uri.encode(href)}"+if(sourcePath.isBlank())"" else "&source=${Uri.encode(sourcePath)}"
+    return "/api/threads/${Uri.encode(threadId)}/output-file/${Uri.encode(name)}?eventId=${Uri.encode(eventId)}&path=${Uri.encode(href)}"+when {
+        sourcePath.isNotBlank()->"&source=${Uri.encode(sourcePath)}"
+        itemId.isNotBlank()&&nativeOutputMime(name).startsWith("image/")->"&itemId=${Uri.encode(itemId)}"
+        else->""
+    }
 }
 internal fun nativeThreadDirectoryEndpoint(directory:NativeOutputDirectory,path:String,browse:Boolean=false):String =
     nativeThreadOutputEndpoint(directory.threadId,directory.eventId,path)+"&directory=${Uri.encode(directory.href)}"+if(browse)"&browse=1" else ""

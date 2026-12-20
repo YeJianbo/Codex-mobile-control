@@ -1,0 +1,27 @@
+{
+  "name": "@cmc/session-tools",
+  "version": "0.1.0",
+  "description": "Android-parity session/workspace context menus in DSH: move session to project/section, toggle fast mode, auto-continue presets and open a side chat from the session menu, copy workspace path from the workspace menu; all operations go through the gateway thread routes allowlisted in dsh-app/android-session.cjs and only report success after the gateway confirms (or the open-session ack confirms navigation), with project/section choices as native menu submenus instead of custom overlays",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-context-menu"
+      ],
+      "external": []
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

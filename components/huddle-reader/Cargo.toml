@@ -1,0 +1,8 @@
+[package]
+name = "huddle-reader"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only AGY transcript tail reader (byte-offset seek, USER_INPUT boundary)"
+
+[dependencies]
+serde_json = "1.0"

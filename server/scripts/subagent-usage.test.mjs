@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {SessionTokenLedger} from '../src/services/sessionTokenLedger.ts';
 import {UsageReader} from '../src/services/usage.ts';
+import {closeHistoryWorkers} from '../src/services/historyWorkers.ts';
 
 test('unchanged and older usage polling does not acquire the agent host writer lock',async()=>{
   const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-ledger-lock-')),file=path.join(home,'state.sqlite');
@@ -23,6 +24,29 @@ test('unchanged and older usage polling does not acquire the agent host writer l
       ledger.record('child',{input:1,output:1,total:2},'2026-11-03T00:00:00Z');
     });
   }finally{other.exec('ROLLBACK');other.close();db.close();await fs.rm(home,{recursive:true,force:true});}
+});
+
+test('file ledger isolates rejected snapshots without per-row replay or false parent updates',async()=>{
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-usage-isolation-'));
+  const file=path.join(home,'state.sqlite'),db=new DatabaseSync(file);
+  const ledger=new SessionTokenLedger(db,undefined,file),parents=[],errors=[];
+  const reader=new UsageReader(new EventEmitter(),id=>parents.push(id),ledger);
+  try{
+    ledger.relate('child-3','rejected-parent');
+    ledger.relate('child-4','parent');
+    ledger.relate('child-5','parent');
+    db.exec("CREATE TRIGGER reject_one BEFORE INSERT ON session_usage_tokens WHEN NEW.thread_id='child-3' BEGIN SELECT RAISE(ABORT,'bad snapshot'); END");
+    reader.logLedgerError=(_site,error)=>errors.push(error);
+    ledger.recordSnapshotAsync=ledger.ancestors=()=>assert.fail('unexpected per-row replay');
+    const ops=Array.from({length:256},(_,i)=>({kind:'snapshot',threadId:'child-'+i,
+      snapshot:{updatedAt:'2026-12-19T00:00:00Z',info:{total_token_usage:{total_tokens:i+1}}}}));
+    await reader.applyLedgerOps(ops);
+    assert.equal(db.prepare('SELECT count(*) n FROM session_usage_tokens').get().n,255);
+    assert.equal(errors.length,1);
+    assert.deepEqual(parents,['parent']);
+  }finally{
+    await reader.close();db.close();await fs.rm(home,{recursive:true,force:true,maxRetries:3});
+  }
 });
 
 test('family totals count each descendant once and leave parent context unchanged',()=>{
@@ -93,6 +117,7 @@ test('archived children survive native deletion, repeated reads and ledger resta
     assert.equal((await reader.read('root')).tokens.total,160);
   }finally{
     reader?.close();db?.close();native?.close();
+    await closeHistoryWorkers();
     if(oldHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=oldHome;
     if(oldApp===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=oldApp;
     await fs.rm(home,{recursive:true,force:true});

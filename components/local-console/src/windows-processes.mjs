@@ -19,7 +19,9 @@ export function sharedBackendTargets(processes,{endpoint,directory,ownPid=proces
   if(!owner||!server||server.parent!==owner.id||!/^node(?:\.exe)?$/i.test(owner.name)||!/^codex(?:\.exe)?$/i.test(server.name))return [];
   if(!command.includes(root+'/shared-backend.mjs')||!command.includes('--serve')||!command.includes(root+'/config.json'))return [];
   if(!/^ws:\/\/127\.0\.0\.1:\d+$/.test(endpoint.url||'')||!server.command?.includes(endpoint.url)||!server.command?.includes('app-server')||!normalized(server.command).includes(root+'/transport-token-'+owner.id))return [];
-  const protectedIds=new Set(processes.filter(p=>p.id===ownPid||/[\\/]tools[\\/]local-console[\\/]/i.test(p.command||'')).map(p=>p.id));
+  // The verified bridge can run on the bundled console Node executable.
+  // Keep protecting the console itself without excluding the bridge's tree.
+  const protectedIds=new Set(processes.filter(p=>p.id===ownPid||(p.id!==owner.id&&/[\\/]tools[\\/]local-console[\\/]/i.test(p.command||''))).map(p=>p.id));
   const descendants=new Map([[owner.id,{...owner,depth:0,managedBackend:true}]]);let changed=true;
   while(changed){changed=false;for(const p of processes){
     if(protectedIds.has(p.parent))protectedIds.add(p.id);

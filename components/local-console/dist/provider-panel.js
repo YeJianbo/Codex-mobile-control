@@ -37,47 +37,34 @@ const BRANDS = {
   pi: {label: 'Pi', color: '#5f3dc4'},
 };
 
-// 与 app.js 里的品牌解析保持同一顺序：ecnu 的别名先于 deepseek/qwen，
-// 因为 ecnu-plus 跑在 Qwen、ecnu-max 跑在 DeepSeek 上。
-function brandOf(model) {
-  const text = String(model || '').toLowerCase();
-  const tail = text.split('::').at(-1).split('/').at(-1);
-  if (/(^|[/:"])ecnu(?:-plus|-max)?($|[/"])/.test(text)) return 'ecnu';
-  if (tail === 'ecnu-plus' || text.includes('qwen')) return 'qwen';
-  if (tail === 'ecnu-max' || text.includes('deepseek')) return 'deepseek';
-  if (text.includes('hermes')) return 'hermes';
-  if (text.includes('gpt') || text.includes('openai') || text.includes('codex')) return 'openai';
-  if (text.includes('claude')) return 'claude';
-  if (text.includes('gemini') || text.includes('gemma')) return 'gemini';
-  if (text.includes('grok')) return 'grok';
-  if (text.includes('glm')) return 'glm';
-  if (/^hy[0-9]/.test(tail) || text.includes('hunyuan')) return 'hy';
-  if (text.includes('longcat')) return 'longcat';
-  if (text.includes('muse')) return 'muse';
-  if (text.includes('minimax')) return 'minimax';
-  if (text.includes('nemotron')) return 'nvidia';
-  if (text.includes('mimo')) return 'xiaomi';
-  if (text.includes('moonshot')) return 'moonshot';
-  if (text.includes('step-')) return 'step';
-  if (text.startsWith('pi-') || text.endsWith('::pi')) return 'pi';
-  return '';
-}
+// 品牌色只给两家有明确主题色的自有服务，其余第三方中转统一中性色。
+// 之前按"卡里最多的模型品牌"上色，会把 Krill（挂了 grok/gemini/deepseek）
+// 标成 xAI、把 HC 标成 OpenAI——那是模型家的色，不是这家供应商的，
+// 而且模型一增删颜色就变。中转什么模型都可能有，用模型反推没有意义。
+const PROVIDER_BRANDS = [
+  ['ecnu', /(^|[\s._-])ecnu($|[\s._-])|华东师范/i, /(^|\.)ecnu\.(edu\.)?cn$/i, 'ECNU', '#285c46'],
+  ['opencode', /opencode/i, /(^|\.)opencode\.ai$/i, 'OpenCode', '#e07b39'],
+];
 
 function accentOf(provider) {
-  const counts = new Map();
-  for (const model of provider.models || []) {
-    const key = brandOf(model);
-    if (key) counts.set(key, (counts.get(key) || 0) + 1);
+  const name = String(provider.name || '');
+  const urls = [provider.baseUrl, ...(provider.endpoints || [])].filter(Boolean).map(String);
+  for (const [key, nameRe, hostRe, label, color] of PROVIDER_BRANDS) {
+    const byHost = urls.some((url) => {
+      try {
+        return hostRe.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    });
+    if (byHost || nameRe.test(name)) return {key, label, color};
   }
-  let best = '';
-  let bestCount = 0;
-  for (const [key, count] of counts) {
-    if (count > bestCount) {
-      best = key;
-      bestCount = count;
-    }
-  }
-  return BRANDS[best] ? {key: best, ...BRANDS[best]} : {key: 'relay', label: '中转', color: '#7b8a80'};
+    // relay 没有品牌色，但全部涂成同一种灰会让十几张卡看起来一模一样。
+  // 按名称做一次小哈希，在同一组明亮色相里取一个稳定值。
+  const RELAY_ACCENTS = ['#3b82f6', '#8b5cf6', '#ec4899', '#14b8a6', '#f59e0b', '#0ea5e9', '#10b981', '#f43f5e'];
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  return {key: 'relay', label: '中转', color: RELAY_ACCENTS[hash % RELAY_ACCENTS.length], slot: hash % RELAY_ACCENTS.length};
 }
 
 const capacity = (value) => {
@@ -102,6 +89,7 @@ const ready = (provider) => provider.enabled && provider.hasKey;
 // 最后挂载的实例。面板同时只存在一个可见实例（#providers 或
 // #modelAccounts 的 Codex 分区），「添加供应商」按钮据此找到目标。
 let livePanel = null;
+let panelSeq = 0;
 
 // 前端只负责把完整记录送回去；合并与校验在 store.updateProvider 里。
 // keys 只在编辑弹窗里随 apiKey 一起提交，行内改启用状态时不传，
@@ -126,24 +114,24 @@ function cardHtml(provider) {
   const onCount = models.filter((model) => modelOn(provider, model)).length;
   const open = provider.enabled ? onCount : 0;
   const status = !provider.hasKey ? ['is-error', '缺密钥'] : !provider.enabled ? ['is-off', '已停用'] : ['is-on', '已启用'];
-  return `<article class="pv-card ${provider.enabled ? '' : 'is-off'}" data-pv-id="${esc(provider.id)}" data-brand="${esc(brand.key)}">
+  return `<article class="pv-card ${provider.enabled ? '' : 'is-off'}" data-pv-id="${esc(provider.id)}" data-brand="${esc(brand.key)}" data-accent="${brand.slot ?? ''}">
     <header class="pv-head">
       <span class="pv-mark" aria-hidden="true">${esc(String(provider.name || '?').slice(0, 2))}</span>
-      <div class="pv-id"><h3>${esc(provider.name)}</h3><p class="pv-url" title="${esc(provider.baseUrl)}">${esc(hostOf(provider.baseUrl))}</p></div>
-      <span class="pv-brand" title="主要模型来自 ${esc(brand.label)}">${esc(brand.label)}</span>
+      <div class="pv-id"><h3 title="${esc(provider.name)}">${esc(provider.name)}</h3><p class="pv-url" title="${esc(provider.baseUrl)}">${esc(hostOf(provider.baseUrl))}</p></div>
+      <span class="pv-brand">${esc(brand.label)}</span>
       <span class="pv-stat" title="${models.length} 个模型，${onCount} 个可用">${open}/${models.length} 模型</span>
       <span class="pv-state ${status[0]}">${status[1]}</span>
-      <label class="pv-switch" title="${provider.enabled ? '停用此供应商' : '启用此供应商'}"><input type="checkbox" data-pv-toggle ${provider.enabled ? 'checked' : ''}><span></span></label>
-      <button type="button" class="pv-more" data-pv-menu aria-haspopup="true" aria-expanded="false" aria-label="${esc(provider.name)} 更多操作">⋯</button>
-      <div class="pv-menu" hidden><button type="button" data-pv-edit>编辑供应商</button><button type="button" class="is-danger" data-pv-delete>删除供应商</button></div>
+      <label class="pv-switch" title="${provider.enabled ? '停用此供应商' : '启用此供应商'}"><input type="checkbox" data-pv-toggle aria-label="${provider.enabled ? '停用' : '启用'} ${esc(provider.name)}" ${provider.enabled ? 'checked' : ''}><span></span></label>
+      <button type="button" class="pv-more" data-pv-menu aria-haspopup="menu" aria-expanded="false" aria-label="${esc(provider.name)} 更多操作">⋯</button>
+      <div class="pv-menu" role="menu" hidden><button type="button" role="menuitem" data-pv-edit>编辑供应商</button><button type="button" role="menuitem" class="is-danger" data-pv-delete>删除供应商</button></div>
     </header>
     <ul class="pv-models">${models.map((model) => modelRowHtml(provider, model)).join('')}</ul>
     <details class="pv-extra"><summary>地址与密钥<small>${(provider.endpoints || []).length} 个地址 · ${provider.keyCount || 0} 个密钥</small></summary>
       <div class="pv-extra-body">
-        <section><h4>请求地址</h4><ul>${(provider.endpoints || []).map((url) => `<li data-pv-endpoint="${esc(url)}"><code title="${esc(url)}">${esc(url)}</code>${(provider.endpoints || []).length > 1 ? '<button type="button" data-pv-endpoint-remove>移除</button>' : ''}</li>`).join('')}</ul>
-          <form data-pv-endpoint-add><input name="endpoint" type="url" placeholder="https://api.example.com/v1" required><button type="submit">添加地址</button></form></section>
-        <section><h4>密钥</h4><ul>${(provider.keys || []).map((key) => `<li data-pv-key="${esc(key.id)}"><span>${esc(key.label)}</span><code class="pv-secret" hidden></code><button type="button" data-pv-key-reveal>查看</button><button type="button" data-pv-key-remove>删除</button></li>`).join('')}</ul>
-          <form data-pv-key-add><input name="label" maxlength="40" placeholder="名称（可选）" autocomplete="off"><input name="value" type="text" class="secret-mask" placeholder="API Key" autocomplete="off" spellcheck="false" required><button type="submit">添加密钥</button></form></section>
+        <section><h4>请求地址</h4><ul>${(provider.endpoints || []).map((url) => `<li data-pv-endpoint="${esc(url)}"><code title="${esc(url)}">${esc(url)}</code>${(provider.endpoints || []).length > 1 ? `<button type="button" data-pv-endpoint-remove aria-label="移除地址 ${esc(url)}">移除</button>` : ''}</li>`).join('')}</ul>
+          <form data-pv-endpoint-add><input name="endpoint" type="url" placeholder="https://api.example.com/v1" aria-label="新请求地址" required><button type="submit">添加地址</button></form></section>
+        <section><h4>密钥</h4><ul>${(provider.keys || []).map((key) => `<li data-pv-key="${esc(key.id)}"><span title="${esc(key.label)}">${esc(key.label)}</span><code class="pv-secret" hidden></code><button type="button" data-pv-key-reveal aria-pressed="false" aria-label="查看密钥 ${esc(key.label)}">查看</button><button type="button" data-pv-key-remove aria-label="删除密钥 ${esc(key.label)}">删除</button></li>`).join('')}</ul>
+          <form data-pv-key-add><input name="label" maxlength="40" aria-label="新密钥名称" placeholder="名称（可选）" autocomplete="off"><input name="value" type="text" class="secret-mask" aria-label="新密钥" placeholder="API Key" autocomplete="off" spellcheck="false" required><button type="submit">添加密钥</button></form></section>
       </div>
     </details>
   </article>`;
@@ -154,15 +142,17 @@ function modelRowHtml(provider, model) {
   const on = modelOn(provider, model);
   const alias = settings.displayName && settings.displayName !== model ? settings.displayName : '';
   const context = settings.contextWindow || provider.contextWindow;
+  // 收起状态只显示一个名字：有显示名就用显示名，否则退回模型 ID。
+  // 完整 ID 放进展开后的表单，不在行里重复一遍。
   return `<li class="pv-model ${on ? '' : 'is-off'}" data-pv-model="${esc(model)}">
-    <button type="button" class="pv-model-open" data-pv-model-open aria-expanded="false" aria-label="编辑 ${esc(model)}">
-      <span class="pv-model-name" title="${esc(model)}">${esc(model)}</span>
-      ${alias ? `<span class="pv-model-alias" title="${esc(alias)}">${esc(alias)}</span>` : ''}
+    <button type="button" class="pv-model-open" data-pv-model-open aria-expanded="false" aria-label="编辑 ${esc(alias ? `${alias}（${model}）` : model)}" title="${esc(model)}">
+      <span class="pv-model-label">${esc(alias || model)}</span>
     </button>
     <span class="pv-ctx" title="上下文窗口 ${esc(context)}">${capacity(context)}</span>
     <label class="pv-key" title="此模型使用的密钥"><select data-pv-model-key aria-label="${esc(model)} 使用的密钥"><option value="">自动</option>${(provider.keys || []).map((key) => `<option value="${esc(key.id)}" ${settings.keyId === key.id ? 'selected' : ''}>${esc(key.label)}</option>`).join('')}</select></label>
-    <label class="pv-switch pv-switch-sm" title="${on ? '停用此模型' : '启用此模型'}"><input type="checkbox" data-pv-model-toggle ${on ? 'checked' : ''}><span></span></label>
+    <label class="pv-switch pv-switch-sm" title="${on ? '停用此模型' : '启用此模型'}"><input type="checkbox" data-pv-model-toggle aria-label="${on ? '停用' : '启用'} ${esc(alias || model)}" ${on ? 'checked' : ''}><span></span></label>
     <form class="pv-model-form" hidden data-pv-model-form>
+      <label>模型 ID<input value="${esc(model)}" readonly></label>
       <label>显示名称<input name="displayName" maxlength="160" placeholder="留空使用模型 ID" value="${esc(alias)}"></label>
       <label>上下文窗口<input name="contextWindow" type="number" min="4096" max="2000000" step="1" required value="${esc(context)}"></label>
       <label>使用的密钥<select name="keyId"><option value="">自动</option>${(provider.keys || []).map((key) => `<option value="${esc(key.id)}" ${settings.keyId === key.id ? 'selected' : ''}>${esc(key.label)}</option>`).join('')}</select></label>
@@ -179,16 +169,17 @@ function modelRowHtml(provider, model) {
 export function mountProviderPanel(container) {
   if (!container || container.dataset.pvMounted) return null;
   container.dataset.pvMounted = '1';
-  const state = {providers: [], search: '', filter: 'all', error: '', loading: true};
+  const state = {providers: [], search: '', filter: 'all', loading: true, loaded: false, failed: false};
+  const panelId = ++panelSeq;
   let dialog = null;
 
   container.innerHTML = `<div class="pv-toolbar">
-      <input type="search" data-pv-search aria-label="搜索供应商" placeholder="搜索供应商、地址或模型">
+      <input type="search" data-pv-search aria-label="搜索供应商" placeholder="搜索供应商、地址或模型" autocomplete="off" spellcheck="false">
       <select data-pv-filter aria-label="供应商状态"><option value="all">全部状态</option><option value="on">已启用</option><option value="off">未启用</option><option value="error">缺密钥</option></select>
       <span class="pv-count" data-pv-count role="status"></span>
     </div>
     <p class="pv-error" data-pv-error role="alert" hidden></p>
-    <div class="pv-list" data-pv-list><p class="pv-empty" role="status">正在读取供应商…</p></div>`;
+    <div class="pv-list" data-pv-list aria-busy="true"><p class="pv-empty" role="status">正在读取供应商…</p></div>`;
 
   const list = container.querySelector('[data-pv-list]');
   const errorNode = container.querySelector('[data-pv-error]');
@@ -199,6 +190,12 @@ export function mountProviderPanel(container) {
     errorNode.textContent = message || '';
   }
 
+  function providerSearchText(provider) {
+    const aliases = (provider.models || []).map((model) => provider.modelSettings?.[model]?.displayName || '');
+    return [provider.name, provider.baseUrl, ...(provider.endpoints || []), ...(provider.models || []), ...aliases]
+      .filter(Boolean).join(' ').toLowerCase();
+  }
+
   function visibleProviders() {
     const query = state.search.trim().toLowerCase();
     return state.providers.filter((provider) => {
@@ -206,7 +203,7 @@ export function mountProviderPanel(container) {
       if (state.filter === 'off' && provider.enabled) return false;
       if (state.filter === 'error' && provider.hasKey) return false;
       if (!query) return true;
-      return [provider.name, provider.baseUrl, ...(provider.models || [])].join(' ').toLowerCase().includes(query);
+      return providerSearchText(provider).includes(query);
     });
   }
 
@@ -215,31 +212,67 @@ export function mountProviderPanel(container) {
     const rows = visibleProviders();
     const total = state.providers.length;
     const usable = state.providers.filter(ready).length;
-    countNode.textContent = state.loading ? '读取中…' : `${total} 家 · ${usable} 家可用`;
+    const filtering = Boolean(state.search.trim()) || state.filter !== 'all';
+    const failedEmpty = !state.loaded && state.failed && !state.loading;
+    countNode.textContent = state.loading
+      ? '读取中…'
+      : failedEmpty
+        ? '读取失败'
+        : filtering
+          ? `${rows.length} / ${total} 家`
+          : `${total} 家 · ${usable} 家可用`;
     list.setAttribute('aria-busy', String(state.loading));
     if (!rows.length) {
-      list.innerHTML = `<p class="pv-empty">${total ? '没有匹配的供应商' : '还没有供应商，点右上角「添加供应商」开始。'}</p>`;
+      if (state.loading) {
+        list.innerHTML = '<p class="pv-empty" role="status">正在读取供应商…</p>';
+      } else if (failedEmpty) {
+        list.innerHTML = '<div class="pv-empty"><p>无法读取供应商</p><button type="button" data-pv-retry>重新读取</button></div>';
+      } else if (!total) {
+        list.innerHTML = '<div class="pv-empty"><p>还没有供应商</p><button type="button" data-pv-add-provider>添加供应商</button></div>';
+      } else {
+        list.innerHTML = `<div class="pv-empty"><p>没有匹配的供应商</p>${filtering ? '<button type="button" data-pv-clear-filters>清除筛选</button>' : ''}</div>`;
+      }
       return;
     }
     list.innerHTML = rows.map(cardHtml).join('');
+    [...list.querySelectorAll('[data-pv-id]')].forEach((card, index) => {
+      const trigger = card.querySelector('[data-pv-menu]');
+      const menu = card.querySelector('.pv-menu');
+      if (!trigger || !menu) return;
+      const menuId = `pv-menu-${panelId}-${index}`;
+      menu.id = menuId;
+      trigger.setAttribute('aria-controls', menuId);
+    });
   }
 
+  // 每次读取按发起顺序编号。保存后的 reload 可能和另一次 reload 同时在飞，
+  // 只有编号仍是最新的请求才能写供应商、错误、loading 或重绘。
+  let latestRequest = 0;
+
   async function reload() {
-    const mine = state.providers;
+    const ticket = ++latestRequest;
+    const current = () => container.isConnected && ticket === latestRequest;
+    // 新一轮读取把面板标回读取中；先发起的旧请求完成时不得清掉这个状态。
+    state.loading = true;
+    countNode.textContent = '读取中…';
+    list.setAttribute('aria-busy', 'true');
     try {
       const data = await api('state');
-      // 一次请求期间可能已经又触发了一次 reload，后到的旧结果直接丢弃。
-      if (!container.isConnected) return;
+      if (!current()) return;
       state.providers = data.providers || [];
-      state.error = '';
+      state.loaded = true;
+      state.failed = false;
       showError('');
     } catch (error) {
-      if (!container.isConnected) return;
-      state.providers = mine;
+      if (!current()) return;
+      // 失败保留画面上最后一次成功的数据，只显示这次读取的错误。
+      state.failed = true;
       showError(error.message);
     } finally {
-      state.loading = false;
-      render();
+      if (current()) {
+        state.loading = false;
+        render();
+      }
     }
   }
 
@@ -257,6 +290,40 @@ export function mountProviderPanel(container) {
   function cardOf(node) {
     const card = node?.closest?.('[data-pv-id]');
     return card ? {card, provider: findProvider(card.dataset.pvId)} : null;
+  }
+
+  function closeMenus(focusTarget = null) {
+    container.querySelectorAll('.pv-menu').forEach((node) => (node.hidden = true));
+    container.querySelectorAll('[data-pv-menu]').forEach((node) => node.setAttribute('aria-expanded', 'false'));
+    if (focusTarget?.isConnected) focusTarget.focus({preventScroll: true});
+  }
+
+  function openMenu(trigger, edge = 'first') {
+    closeMenus();
+    const menu = trigger.closest('[data-pv-id]')?.querySelector('.pv-menu');
+    if (!menu) return;
+    menu.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    const items = [...menu.querySelectorAll('[role="menuitem"]')];
+    (edge === 'last' ? items[items.length - 1] : items[0])?.focus({preventScroll: true});
+  }
+
+  function hideRevealedSecrets(root = container) {
+    for (const button of root.querySelectorAll('[data-pv-key-reveal][aria-pressed="true"]')) {
+      const cell = button.closest('[data-pv-key]');
+      const code = cell?.querySelector('.pv-secret');
+      const label = cell?.querySelector('span')?.textContent || '';
+      if (code) {
+        code.textContent = '';
+        code.hidden = true;
+      }
+      if (cell) cell.querySelector('span')?.removeAttribute('hidden');
+      button.textContent = '查看';
+      button.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-label', `查看密钥 ${label}`);
+      button.dataset.revealed = 'false';
+      button.removeAttribute('title');
+    }
   }
 
   // ---- 列表交互 ----
@@ -294,11 +361,13 @@ export function mountProviderPanel(container) {
       const model = modelKey.closest('[data-pv-model]')?.dataset.pvModel;
       if (!found?.provider || !model) return;
       const settings = {...(found.provider.modelSettings || {})};
+      const previousKey = found.provider.modelSettings?.[model]?.keyId || '';
       settings[model] = {...(settings[model] || {}), keyId: modelKey.value};
       modelKey.disabled = true;
       try {
         await saveProvider(found.provider, {modelSettings: settings});
       } catch (error) {
+        modelKey.value = previousKey;
         showError(error.message);
       } finally {
         modelKey.disabled = false;
@@ -307,24 +376,42 @@ export function mountProviderPanel(container) {
   });
 
   container.addEventListener('click', async (event) => {
-    const menuTrigger = event.target.closest('[data-pv-menu]');
-    if (menuTrigger) {
-      const menu = menuTrigger.parentElement.querySelector('.pv-menu');
-      const willOpen = menu.hidden;
-      container.querySelectorAll('.pv-menu').forEach((node) => (node.hidden = true));
-      container.querySelectorAll('[data-pv-menu]').forEach((node) => node.setAttribute('aria-expanded', 'false'));
-      menu.hidden = !willOpen;
-      menuTrigger.setAttribute('aria-expanded', String(willOpen));
+    const addProvider = event.target.closest('[data-pv-add-provider]');
+    if (addProvider) {
+      openEditor(null);
       return;
     }
-    if (!event.target.closest('.pv-menu')) {
-      container.querySelectorAll('.pv-menu').forEach((node) => (node.hidden = true));
-      container.querySelectorAll('[data-pv-menu]').forEach((node) => node.setAttribute('aria-expanded', 'false'));
+    const retry = event.target.closest('[data-pv-retry]');
+    if (retry) {
+      retry.disabled = true;
+      void reload();
+      return;
     }
+    const clearFilters = event.target.closest('[data-pv-clear-filters]');
+    if (clearFilters) {
+      state.search = '';
+      state.filter = 'all';
+      const search = container.querySelector('[data-pv-search]');
+      const filter = container.querySelector('[data-pv-filter]');
+      if (search) search.value = '';
+      if (filter) filter.value = 'all';
+      render();
+      search?.focus();
+      return;
+    }
+    const menuTrigger = event.target.closest('[data-pv-menu]');
+    if (menuTrigger) {
+      if (menuTrigger.getAttribute('aria-expanded') === 'true') closeMenus(menuTrigger);
+      else openMenu(menuTrigger, 'first');
+      return;
+    }
+    if (!event.target.closest('.pv-menu')) closeMenus();
 
     const edit = event.target.closest('[data-pv-edit]');
     if (edit) {
       const found = cardOf(edit);
+      const trigger = edit.closest('[data-pv-id]')?.querySelector('[data-pv-menu]');
+      closeMenus(trigger);
       if (found?.provider) openEditor(found.provider);
       return;
     }
@@ -334,6 +421,7 @@ export function mountProviderPanel(container) {
       const found = cardOf(remove);
       if (!found?.provider) return;
       const provider = found.provider;
+      closeMenus(found.card.querySelector('[data-pv-menu]'));
       const ok = await confirmModal({
         title: '删除供应商',
         description: `将删除「${provider.name}」及其 ${(provider.endpoints || []).length} 个地址、${provider.keyCount || 0} 个密钥、${(provider.models || []).length} 个模型配置。仍在使用的供应商无法删除。`,
@@ -368,7 +456,9 @@ export function mountProviderPanel(container) {
     if (cancel) {
       const row = cancel.closest('[data-pv-model]');
       row.querySelector('[data-pv-model-form]').hidden = true;
-      row.querySelector('[data-pv-model-open]')?.setAttribute('aria-expanded', 'false');
+      const opener = row.querySelector('[data-pv-model-open]');
+      opener?.setAttribute('aria-expanded', 'false');
+      opener?.focus({preventScroll: true});
       return;
     }
 
@@ -414,13 +504,19 @@ export function mountProviderPanel(container) {
       if (!found?.provider || !keyId) return;
       const cell = keyReveal.closest('li');
       const code = cell.querySelector('.pv-secret');
+      const label = found.provider.keys?.find((key) => key.id === keyId)?.label || keyId;
       if (keyReveal.dataset.revealed === 'true') {
+        code.textContent = '';
         code.hidden = true;
         cell.querySelector('span').hidden = false;
         keyReveal.textContent = '查看';
         keyReveal.dataset.revealed = 'false';
+        keyReveal.setAttribute('aria-pressed', 'false');
+        keyReveal.setAttribute('aria-label', `查看密钥 ${label}`);
+        keyReveal.removeAttribute('title');
         return;
       }
+      hideRevealedSecrets(found.card);
       keyReveal.disabled = true;
       try {
         const value = await api('providers/key', {id: found.provider.id, keyId});
@@ -429,8 +525,13 @@ export function mountProviderPanel(container) {
         cell.querySelector('span').hidden = true;
         keyReveal.textContent = '隐藏';
         keyReveal.dataset.revealed = 'true';
+        keyReveal.setAttribute('aria-pressed', 'true');
+        keyReveal.setAttribute('aria-label', `隐藏密钥 ${label}`);
       } catch (error) {
         showError(error.message);
+        keyReveal.textContent = '重试';
+        keyReveal.setAttribute('aria-label', `重新读取密钥 ${label}`);
+        keyReveal.title = error.message;
       } finally {
         keyReveal.disabled = false;
       }
@@ -536,11 +637,69 @@ export function mountProviderPanel(container) {
     }
   });
 
-  // 菜单在点击面板之外时收起。
+  // Escape 关闭当前打开的菜单并把焦点还给触发器；没有菜单打开时不拦截，
+  // 让外层（弹窗、页面）自己处理这个键。
+  container.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented) return;
+    const target = event.target?.closest ? event.target : null;
+    if (!target) return;
+    if (event.key === 'Escape') {
+      const menu = [...container.querySelectorAll('.pv-menu')].find((node) => !node.hidden);
+      if (menu) {
+        const trigger = menu.closest('[data-pv-id]')?.querySelector('[data-pv-menu]');
+        closeMenus(trigger);
+        event.preventDefault();
+        return;
+      }
+      const form = target.closest('[data-pv-model-form]');
+      if (form && !form.hidden) {
+        const row = form.closest('[data-pv-model]');
+        form.hidden = true;
+        const opener = row?.querySelector('[data-pv-model-open]');
+        opener?.setAttribute('aria-expanded', 'false');
+        opener?.focus({preventScroll: true});
+        event.preventDefault();
+      }
+      return;
+    }
+    const openMenuEl = [...container.querySelectorAll('.pv-menu')].find((node) => !node.hidden);
+    if (openMenuEl && openMenuEl.contains(target)) {
+      const items = [...openMenuEl.querySelectorAll('[role="menuitem"]')];
+      const index = items.indexOf(target);
+      if (!items.length || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? items.length - 1
+          : event.key === 'ArrowDown'
+            ? (index + 1 + items.length) % items.length
+            : (index - 1 + items.length) % items.length;
+      items[next]?.focus();
+      return;
+    }
+    const trigger = target.closest('[data-pv-menu]');
+    if (trigger && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault();
+      openMenu(trigger, event.key === 'ArrowUp' || event.key === 'End' ? 'last' : 'first');
+    }
+  });
+
+  container.addEventListener('toggle', (event) => {
+    if (event.target?.matches?.('.pv-extra') && !event.target.open) {
+      hideRevealedSecrets(event.target.closest('[data-pv-id]') || container);
+    }
+  }, true);
+
+  // 菜单在点击面板之外时收起；钩子挂在 document 上，仅在面板仍连接时处理。
   document.addEventListener('click', (event) => {
+    if (!container.isConnected) return;
     if (!event.target.closest?.('[data-pv-menu],[data-pv-id]')) {
-      container.querySelectorAll('.pv-menu').forEach((node) => (node.hidden = true));
-      container.querySelectorAll('[data-pv-menu]').forEach((node) => node.setAttribute('aria-expanded', 'false'));
+      const open = [...container.querySelectorAll('.pv-menu')].find((node) => !node.hidden);
+      const focusTarget = open && open.contains(document.activeElement)
+        ? open.closest('[data-pv-id]')?.querySelector('[data-pv-menu]')
+        : null;
+      closeMenus(focusTarget);
     }
   });
 
@@ -557,21 +716,23 @@ export function mountProviderPanel(container) {
     const node = document.createElement('dialog');
     dialog = node;
     node.className = 'pv-dialog';
+    const titleId = `pv-dialog-title-${panelId}`;
+    node.setAttribute('aria-labelledby', titleId);
     node.innerHTML = `<form>
-      <header class="pv-dialog-head"><div><h2>${saved ? '编辑供应商' : '添加供应商'}</h2><p>地址、密钥与模型</p></div><button type="button" data-pv-close aria-label="关闭">✕</button></header>
+      <header class="pv-dialog-head"><h2 id="${titleId}">${saved ? '编辑供应商' : '添加供应商'}</h2><button type="button" data-pv-close aria-label="关闭">✕</button></header>
       <div class="pv-dialog-body">
         <div class="pv-fields">
           <label>名称<input name="name" required maxlength="100" placeholder="例如 HC" value="${esc(saved?.name || '')}"></label>
           <label>API 地址<input name="baseUrl" type="url" required placeholder="https://api.example.com/v1" value="${esc(saved?.baseUrl || '')}"></label>
-          <label>API 密钥<span class="pv-secret-field"><input name="apiKey" type="text" class="secret-mask" autocomplete="off" spellcheck="false" placeholder="${saved?.hasKey ? '留空保留已保存密钥' : '粘贴 API 密钥'}"><button type="button" data-pv-reveal>显示</button></span></label>
+          <label>API 密钥<span class="pv-secret-field"><input name="apiKey" type="text" class="secret-mask" autocomplete="off" spellcheck="false" placeholder="${saved?.hasKey ? '留空保留已保存密钥' : '粘贴 API 密钥'}"><button type="button" data-pv-reveal aria-pressed="false">显示</button></span></label>
           <label class="pv-check"><input name="enabled" type="checkbox" ${!saved || saved.enabled ? 'checked' : ''}>启用此供应商</label>
         </div>
         <section class="pv-dialog-models">
           <header><h3>模型 <small data-pv-selected-count></small></h3><button type="button" data-pv-discover>拉取模型</button></header>
           <p class="pv-discovery" data-pv-discovery role="status"></p>
-          <div class="pv-search-row"><input type="search" data-pv-model-search aria-label="搜索可选模型" placeholder="搜索模型 ID 或显示名"><button type="button" data-pv-select-visible>全选筛选结果</button></div>
+          <div class="pv-search-row"><input type="search" data-pv-model-search aria-label="搜索可选模型" placeholder="搜索模型 ID 或显示名" autocomplete="off" spellcheck="false"><button type="button" data-pv-select-visible>全选筛选结果</button></div>
           <div class="pv-discovered" data-pv-discovered></div>
-          <details class="pv-manual"><summary>手动添加模型</summary><textarea data-pv-manual rows="3" placeholder="每行一个模型 ID，也可用逗号分隔"></textarea><button type="button" data-pv-add-models>添加</button></details>
+          <details class="pv-manual"><summary>手动添加模型</summary><textarea data-pv-manual rows="3" aria-label="手动添加模型 ID" placeholder="每行一个模型 ID，也可用逗号分隔"></textarea><button type="button" data-pv-add-models>添加</button></details>
           <div class="pv-selected" data-pv-selected></div>
         </section>
       </div>
@@ -586,7 +747,7 @@ export function mountProviderPanel(container) {
       node.querySelector('[data-pv-selected-count]').textContent = selected.size ? `${selected.size} 个已选` : '未选';
       const shown = discovered.filter(matches);
       const results = node.querySelector('[data-pv-discovered]');
-      results.innerHTML = shown.slice(0, 100).map((id) => `<label><input type="checkbox" data-pv-model-choice="${esc(id)}" ${selected.has(id) ? 'checked' : ''}><span>${esc(id)}</span></label>`).join('');
+      results.innerHTML = shown.slice(0, 100).map((id) => `<label><input type="checkbox" data-pv-model-choice="${esc(id)}" ${selected.has(id) ? 'checked' : ''}><span title="${esc(id)}">${esc(id)}</span></label>`).join('');
       if (shown.length > 100) results.insertAdjacentHTML('beforeend', '<p class="pv-hint">显示前 100 项，输入关键词缩小范围</p>');
       const parent = node.querySelector('[data-pv-selected]');
       for (const row of [...parent.children]) if (!selected.has(row.dataset.model)) row.remove();
@@ -596,9 +757,7 @@ export function mountProviderPanel(container) {
         row.className = 'pv-selected-model';
         row.dataset.model = id;
         const setting = settings[id] || {};
-        row.innerHTML = `<div><strong>${esc(id)}</strong><button type="button" data-pv-remove>移除</button></div>
-          <label>显示名称<input data-pv-name value="${esc(setting.displayName || '')}" placeholder="${esc(id)}"></label>
-          <details><summary>更多设置</summary><label>上下文窗口<input type="number" min="4096" max="2000000" step="1" data-pv-context value="${esc(setting.contextWindow || saved?.contextWindow || 272000)}"></label><label class="pv-check"><input type="checkbox" data-pv-enabled ${setting.enabled !== false ? 'checked' : ''}>在模型列表中显示</label></details>`;
+        row.innerHTML = `<div class="pv-pick-head"><strong title="${esc(id)}">${esc(id)}</strong><input data-pv-name maxlength="160" value="${esc(setting.displayName || '')}" placeholder="显示名称（留空用 ID）" aria-label="${esc(id)} 显示名称"><label class="pv-check"><input type="checkbox" data-pv-enabled ${setting.enabled !== false ? 'checked' : ''}>显示</label><details><summary>上下文</summary><label>Token 数<input type="number" min="4096" max="2000000" step="1" data-pv-context value="${esc(setting.contextWindow || saved?.contextWindow || 272000)}"></label></details><button type="button" data-pv-remove aria-label="移除 ${esc(id)}">移除</button></div>`;
         parent.append(row);
       }
       for (const row of parent.children) row.hidden = !matches(row.dataset.model);
@@ -620,6 +779,8 @@ export function mountProviderPanel(container) {
       if (event.target.matches('[data-pv-model-search]')) {
         query = event.target.value;
         renderModels();
+      } else if (event.target.matches('[name="apiKey"]')) {
+        delete event.target.dataset.fetched;
       } else if (event.target.closest('.pv-selected-model')) {
         collect();
       }
@@ -634,22 +795,33 @@ export function mountProviderPanel(container) {
       }
       if (target.hasAttribute('data-pv-reveal')) {
         const input = form.elements.apiKey;
-        if (input.classList.contains('is-revealed')) {
-          input.classList.remove('is-revealed');
+        if (input.classList.contains('revealed')) {
+          input.classList.remove('revealed');
+          if (input.dataset.fetched === '1') {
+            input.value = '';
+            delete input.dataset.fetched;
+          }
           target.textContent = '显示';
+          target.setAttribute('aria-pressed', 'false');
           return;
         }
         if (!input.value && saved?.id) {
+          target.disabled = true;
           try {
             const value = await api('providers/key', {id: saved.id});
             input.value = String(value?.key || '');
-          } catch {
-            target.textContent = '读取失败';
+            input.dataset.fetched = '1';
+          } catch (error) {
+            target.textContent = '重试读取';
+            target.title = error.message;
             return;
+          } finally {
+            target.disabled = false;
           }
         }
-        input.classList.add('is-revealed');
+        input.classList.add('revealed');
         target.textContent = '隐藏';
+        target.setAttribute('aria-pressed', 'true');
         return;
       }
       if (target.dataset.pvModelChoice !== undefined) {
@@ -680,21 +852,31 @@ export function mountProviderPanel(container) {
       }
       if (target.hasAttribute('data-pv-discover')) {
         target.disabled = true;
+        target.setAttribute('aria-busy', 'true');
         const status = node.querySelector('[data-pv-discovery]');
         const address = form.elements.baseUrl.value;
         const key = form.elements.apiKey.value;
+        status.classList.remove('is-error');
         status.textContent = '正在读取模型列表…';
         try {
           const value = await api('providers/discover', {id: saved?.id, baseUrl: address, apiKey: key}, controller.signal);
-          if (!node.open || address !== form.elements.baseUrl.value || key !== form.elements.apiKey.value) return;
+          if (!node.open) return;
+          if (address !== form.elements.baseUrl.value || key !== form.elements.apiKey.value) {
+            status.textContent = '地址或密钥已更改，重新拉取模型';
+            return;
+          }
           collect();
           discovered = value.models || [];
           renderModels();
           status.textContent = `发现 ${discovered.length} 个模型，勾选后加入配置${value.truncated ? ' · 列表已截取前 500 项' : ''}`;
         } catch (error) {
-          if (error.name !== 'AbortError') status.textContent = error.message;
+          if (error.name !== 'AbortError') {
+            status.classList.add('is-error');
+            status.textContent = error.message;
+          }
         } finally {
           target.disabled = false;
+          target.removeAttribute('aria-busy');
         }
       }
     });
@@ -744,6 +926,7 @@ export function mountProviderPanel(container) {
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      presetObserver.disconnect();
       controller.abort();
       form.reset();
       node.remove();
@@ -756,8 +939,31 @@ export function mountProviderPanel(container) {
       if (event.newState === 'closed') cleanup();
     });
     renderModels();
+    // 常用地址预设条由 endpoint-presets.js 异步注入（它在订阅路由后插入），
+    // 这里创建弹窗时还读不到。用 MutationObserver 等它出现再挂展开开关：
+    // 20 多个 chip 全铺开要占三行，把名称/地址/密钥拆散，默认只留两行。
+    const attachPresetToggle = () => {
+      const presets = form.querySelector('.ep-presets');
+      if (!presets || form.querySelector('.ep-presets-toggle')) return;
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'ep-presets-toggle';
+      toggle.textContent = '全部常用地址';
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.addEventListener('click', () => {
+        const open = !presets.classList.contains('is-open');
+        presets.classList.toggle('is-open', open);
+        toggle.textContent = open ? '收起常用地址' : '全部常用地址';
+        toggle.setAttribute('aria-expanded', String(open));
+      });
+      presets.after(toggle);
+    };
+    attachPresetToggle();
+    const presetObserver = new MutationObserver(attachPresetToggle);
+    presetObserver.observe(form, {childList: true, subtree: true});
     document.body.append(node);
     node.showModal();
+    form.elements.name.focus({preventScroll: true});
   }
 
   const instance = {reload, openEditor, container, get providers() { return state.providers; }};

@@ -180,6 +180,14 @@ svg[viewBox="0 0 24 24"] { width: 20px; height: 20px; display: block; flex-shrin
 .project-row.active, .thread-row.active, .nav-item.active { background: var(--tone-e9e9e9,#e9e9e9); }
 .project-row .label, .thread-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .project-letter { display: grid; place-items: center; width: 20px; height: 20px; flex-shrink: 0; border: 1px solid var(--tone-dddddd,#ddd); border-radius: 5px; font-size: var(--text-xs); color: var(--tone-555555,#555); background: var(--tone-ffffff,white); }
+/* A live run keeps the project row selectable and adds one sibling link: nesting
+   a link inside the row button is invalid, and shifting the badge inline would
+   truncate ordinary project names. The badge gets its own line under the name. */
+.project-row-group { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.project-row-group > .project-row { width: 100%; }
+.project-run { margin-left: 39px; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: var(--text-xs); line-height: 1.8; white-space: nowrap; text-decoration: none; }
+.project-run:hover { color: var(--ink); border-color: var(--ink); background: var(--accent-soft); }
+.project-run:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .thread-indicator { flex-shrink: 0; width: 5px; height: 5px; border-radius: 50%; background: var(--tone-bfbfbf,#bfbfbf); }
 .thread-row.running .thread-indicator { background: #32815b; animation: dot-pulse 1.6s ease-in-out infinite; }
 .goal-row { align-items: flex-start; }
@@ -1347,6 +1355,8 @@ input[type=checkbox]:checked { background: var(--ink); border-color: var(--ink);
 .session-usage-context { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; padding:0 0 18px; margin:0 0 18px; border-bottom:1px solid var(--line); }
 .session-usage-context small { color:var(--muted); font-size:12px; }
 .session-usage-context strong { display:block; margin-top:6px; font-size:22px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.session-usage-context-breakdown { grid-column:1 / -1; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+.session-usage-context-breakdown strong { font-size:15px; font-weight:500; margin-top:4px; }
 .session-usage-summary {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;padding:18px 0;border-block:1px solid var(--line)}
 .session-usage-summary strong {display:block;font-size:clamp(24px,6vw,32px);font-weight:600;margin-top:8px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .session-usage-counts {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;padding:20px 0}
@@ -1445,7 +1455,7 @@ input[type=checkbox]:checked { background: var(--ink); border-color: var(--ink);
 :root[data-theme="dark"] { --code-kw:#c678dd; --code-str:#98c379; --code-num:#d19a66; --code-com:#7f848e; --code-fn:#61afef; --code-tag:#e06c75; --code-attr:#d19a66; }
 
 /* Brand marks from Lobe Icons (MIT); source and license in public/icons. */
-.harness-mark::before {content:'';width:24px;height:24px;background:currentColor;mask:var(--harness-icon) center/contain no-repeat;-webkit-mask:var(--harness-icon) center/contain no-repeat;} 
+.harness-mark::before {content:'';width:24px;height:24px;background:currentColor;mask:var(--harness-icon) center/contain no-repeat;-webkit-mask:var(--harness-icon) center/contain no-repeat;}
 .harness-mark[data-harness='codex'] {--harness-icon:url("data:image/svg+xml,%3Csvg%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%0A%3Cpath%20d%3D%22M16.0005%2013.5992C16.4972%2013.5995%2016.9007%2014.0029%2016.9009%2014.4996C16.9009%2014.9965%2016.4974%2015.3997%2016.0005%2015.4H13.0005C12.5035%2015.4%2012.1002%2014.9967%2012.1002%2014.4996C12.1004%2014.0027%2012.5036%2013.5992%2013.0005%2013.5992H16.0005Z%22%20fill%3D%22currentColor%22%2F%3E%0A%3Cpath%20d%3D%22M8.03765%208.72811C8.46377%208.47284%209.01638%208.61074%209.27203%209.03671L10.6177%2011.2789C10.8836%2011.7221%2010.8834%2012.277%2010.6177%2012.7203L9.27203%2014.9625C9.01633%2015.3887%208.46385%2015.5267%208.03765%2015.2711C7.61143%2015.0153%207.47333%2014.4629%207.72906%2014.0367L8.95074%2011.9996L7.72906%209.96249C7.47341%209.53628%207.61146%208.98382%208.03765%208.72811Z%22%20fill%3D%22currentColor%22%2F%3E%0A%3Cpath%20fill-rule%3D%22evenodd%22%20clip-rule%3D%22evenodd%22%20d%3D%22M9.3316%202.03768C11.1644%201.54688%2013.0268%202.04668%2014.356%203.20174C16.0859%202.86512%2017.9511%203.36418%2019.2935%204.70663C20.6356%206.04882%2021.1326%207.91288%2020.7964%209.64217C21.9527%2010.9716%2022.4534%2012.8349%2021.9625%2014.6685C21.4711%2016.5025%2020.1051%2017.8657%2018.439%2018.439C17.8658%2020.1047%2016.503%2021.47%2014.6695%2021.9615C12.8356%2022.4528%2010.9727%2021.9519%209.64312%2020.7955C7.91371%2021.1319%206.04993%2020.635%204.70757%2019.2926C3.36558%2017.9505%202.86659%2016.0866%203.20269%2014.357C2.04693%2013.0273%201.54757%2011.1638%202.03863%209.33065C2.52997%207.49759%203.89436%206.13282%205.56011%205.55917C6.13382%203.8935%207.49837%202.52891%209.3316%202.03768ZM13.2623%204.63534C12.3606%203.80149%2011.067%203.4361%209.79742%203.77596C8.52745%204.11626%207.58924%205.0796%207.22515%206.25253C7.08145%206.71575%206.71753%207.07928%206.25445%207.22323C5.08133%207.58702%204.11844%208.52622%203.77789%209.79647C3.43759%2011.0667%203.80148%2012.3606%204.63531%2013.2623C4.96467%2013.6184%205.09776%2014.1154%204.99078%2014.5885C4.71939%2015.7864%205.05109%2017.0891%205.98101%2018.0191C6.91085%2018.949%208.21345%2019.2801%209.41168%2019.0084L9.58941%2018.9791C9.94695%2018.9432%2010.3065%2019.0397%2010.5982%2019.2496L10.7378%2019.3639L10.9117%2019.5142C11.8015%2020.2407%2013.0127%2020.5413%2014.2037%2020.2223C15.4733%2019.8818%2016.4111%2018.9191%2016.775%2017.7457C16.9189%2017.2824%2017.2832%2016.9186%2017.7466%2016.775L17.9634%2016.6998C19.0376%2016.2923%2019.9051%2015.3936%2020.2242%2014.2027C20.5641%2012.9328%2020.1989%2011.6385%2019.3648%2010.7369C19.0353%2010.3806%2018.9021%209.88399%2019.0093%209.41073L19.0533%209.18514C19.2372%208.0514%2018.8917%206.85176%2018.0201%205.98006C17.0901%205.05003%2015.7865%204.71826%2014.5884%204.98983C14.1153%205.09712%2013.6186%204.96467%2013.2623%204.63534Z%22%20fill%3D%22currentColor%22%2F%3E%0A%3C%2Fsvg%3E%0A");}
 .harness-mark[data-harness='claude'] {--harness-icon:url("data:image/svg+xml,%3Csvg%20fill%3D%22currentColor%22%20fill-rule%3D%22evenodd%22%20height%3D%221em%22%20style%3D%22flex%3Anone%3Bline-height%3A1%22%20viewBox%3D%220%200%2024%2024%22%20width%3D%221em%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Ctitle%3EClaude%3C%2Ftitle%3E%3Cpath%20d%3D%22M4.709%2015.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0%2011.784l.055-.352.48-.321.686.06%201.52.103%202.278.158%201.652.097%202.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686%201.908%201.476%202.491%201.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97%202.97%200%2001-.104-.729L6.283.134%206.696%200l.996.134.42.364.62%201.414%201.002%202.229%201.555%203.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286%201.851-.559%202.903-.364%201.942h.212l.243-.242.985-1.306%201.652-2.064.73-.82.85-.904.547-.431h1.033l.76%201.129-.34%201.166-1.064%201.347-.881%201.142-1.264%201.7-.79%201.36.073.11.188-.02%202.856-.606%201.543-.28%201.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061%201.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093%201.068%202.006%201.81%202.509%202.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649%202.345%203.521.122%201.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674%207.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434%201.967-2.18%202.945-1.726%201.845-.414.164-.717-.37.067-.662.401-.589%202.388-3.036%201.44-1.882.93-1.086-.006-.158h-.055L4.132%2018.56l-1.13.146-.487-.456.061-.746.231-.243%201.908-1.312-.006.006z%22%3E%3C%2Fpath%3E%3C%2Fsvg%3E");}
 .harness-mark[data-harness='antigravity'], .harness-mark[data-harness='agy-desktop'] {--harness-icon:url("data:image/svg+xml,%3Csvg%20fill%3D%22currentColor%22%20fill-rule%3D%22evenodd%22%20height%3D%221em%22%20style%3D%22flex%3Anone%3Bline-height%3A1%22%20viewBox%3D%220%200%2024%2024%22%20width%3D%221em%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Ctitle%3EAntigravity%3C%2Ftitle%3E%3Cpath%20d%3D%22M21.751%2022.607c1.34%201.005%203.35.335%201.508-1.508C17.73%2015.74%2018.904%201%2012.037%201%205.17%201%206.342%2015.74.815%2021.1c-2.01%202.009.167%202.511%201.507%201.506%205.192-3.517%204.857-9.714%209.715-9.714%204.857%200%204.522%206.197%209.714%209.715z%22%3E%3C%2Fpath%3E%3C%2Fsvg%3E");}
@@ -1853,6 +1863,14 @@ html[data-input="keyboard"] .page { animation:none; }
 .turn-failed { border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
 .turn-failed > summary { color: var(--danger,#b42318); }
 .turn-failed > details > pre, .turn-failed pre { white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;font-size:12px;color:var(--text,#1f2328); }
+/* No reason payload: one status line, not an empty disclosure. */
+.turn-failed-line { color: var(--danger,#b42318); }
+/* A finished subagent receipt keeps the agent name and offers the way back to
+   its conversation; previously it was an anonymous tool row inside the fold. */
+.subagent-receipt{margin:4px 0;padding:2px 0;border:0;background:none}
+.subagent-receipt > summary{min-height:34px;padding:4px 0}
+.subagent-receipt-label{font-size:13px;color:var(--muted)}
+.subagent-receipt[open] > summary .subagent-receipt-label{color:var(--ink)}
 
 
 
@@ -1869,6 +1887,13 @@ html[data-input="keyboard"] .page { animation:none; }
 .pi-provider-form{border:1px solid var(--border);border-radius:12px;padding:14px;background:var(--surface);margin-top:14px;}
 .pi-provider-form h3{margin:0 0 12px;font-size:16px;}
 .pi-provider-form h4{margin:16px 0 8px;font-size:14px;}
+.pi-openai-auth{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--surface);margin:12px 0;}
+.pi-openai-auth-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;}
+.pi-openai-auth-head strong{font-size:15px;}
+.pi-openai-auth>p{margin:6px 0 0;font-size:13px;}
+.pi-openai-auth-rows{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:10px;}
+.pi-openai-auth-rows label{flex:1 1 260px;font-size:13px;}
+.pi-openai-auth-rows input{width:100%;}
 .pi-model-rows{display:grid;gap:8px;}
 .pi-model-row{display:grid;grid-template-columns:minmax(120px,1.4fr) minmax(110px,1.2fr) 96px 96px auto auto auto;gap:6px;align-items:center;}
 .pi-model-row input[type=text],.pi-model-row input:not([type]){min-width:0;}
@@ -1929,8 +1954,11 @@ html[data-input="keyboard"] .page { animation:none; }
   background: var(--line);
 }
 .subagent-resumed-label {
-  flex: none;
-  white-space: nowrap;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--ink);
+  font-weight: 600;
 }
 
 
@@ -1999,1094 +2027,162 @@ html[data-input="keyboard"] .page { animation:none; }
   .recents-toggle, .projects-toggle { border: 1px solid ButtonBorder; color: ButtonText; }
 }
 
-/* DSH-STYLES-BEGIN */
-/*
-MIT License
-
-Copyright (c) 2026 DeepSeek
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-Sources: https://github.com/deepseek-ai/deepseek-harness/tree/fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159/packages/client
-DOM integration: Codex Mobile Control.
-*/
-
-/* ToolRow.module.css; CSS-module names scoped for the gateway DOM. */
-/* Tool summary row (figma 122:9479): 24px single line at the default size —
-   [16 leading] gap6 [title 13/24] gap8 [2x2 dot] gap8 [summary FILL truncate].
-   The Settings font-size preference rides the body-published axis: the shared
-   DisclosureRow chrome scales the row height and leading glyph by the body px
-   delta; the title and the summary texts here read the secondary tier
-   (--dsh-content-font-size-secondary: one step under the body — setting −1 at
-   ≤14, setting −2 above), matching think text. */
-
-.dsh-tool-root {
-  display: flex;
-  flex-direction: column;
-}
-
-.dsh-tool-leading {
-  flex-shrink: 0;
-}
-
-.dsh-tool-root[data-tool^='cordis_'] .dsh-tool-title {
-  font-weight: 500;
-}
-
-.dsh-tool-title {
-  font-weight: 400;
-}
-
-.dsh-tool-sep {
-  flex: none;
-  width: 2px;
-  height: 2px;
-  border-radius: 1px;
-  margin: 0 8px;
-  background: var(--dsw-alias-label-caption);
-}
-
-.dsh-tool-summary {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-}
-
-/* Trailing summary fragment kept out of .dsh-tool-summary's ellipsis, for a count whose
-   whole value is that it survives a narrow row (the todo row's parallel-active
-   `+n`). Repeats .dsh-tool-summary's type because it sits beside that text, and its
-   `nowrap` too: `flex: none` stops the box shrinking but not the text wrapping,
-   which would break the one-line row in the narrow case the slot exists for. */
-.dsh-tool-summarySuffix {
-  flex: none;
-  margin-left: 4px;
-  white-space: nowrap;
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-}
-
-/* Diff-row +/- totals: the code font, matching the diff body the numbers
-   summarize; a wider gap keeps the digits from reading as part of the path.
-   Two px under the secondary tier (still riding the axis): mono digits read
-   optically larger than the sans path at the same size. The
-   half-pixel nudge closes the baseline gap the size difference leaves under
-   the row's box-centering (a transform, so flex layout is untouched). */
-.dsh-tool-diffStat {
-  margin-left: 10px;
-  font-family: var(--ds-font-family-code);
-  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 2px);
-  transform: translateY(0.5px);
-}
-
-.dsh-tool-row[aria-expanded='true'] .dsh-tool-diffAdded {
-  color: var(--dsw-alias-state-success-primary);
-}
-
-@media (hover: hover) {
-  .dsh-tool-row:hover .dsh-tool-diffAdded {
-    color: var(--dsw-alias-state-success-primary);
-  }
-}
-
-.dsh-tool-row[aria-expanded='true'] .dsh-tool-diffRemoved {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-@media (hover: hover) {
-  .dsh-tool-row:hover .dsh-tool-diffRemoved {
-    color: var(--dsw-alias-state-error-primary);
-  }
-}
-
-/* File-tool path: same type as .dsh-tool-summary, with a persistent link affordance.
-   Dotted dimmed underline: visible enough to say "clickable", light enough
-   that a long path doesn't read as one heavy rule under the row. Shrink-to-fit
-   (flex 0): the click target ends where the path text ends — the row's empty
-   remainder stays the expand/collapse toggle. */
-.dsh-tool-fileLink {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  margin: 0;
-  padding: 0;
-  border: none;
-  background: none;
-  font: inherit;
-  text-align: left;
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-  color: inherit;
-}
-
-/* Multi-file patch summary: one ellipsized line of plain separators and per-file
-   links. Shrink-to-fit like .dsh-tool-fileLink, so the row's empty remainder stays the
-   expand/collapse toggle. */
-.dsh-tool-fileLinks {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-}
-
-/* One file inside .dsh-tool-fileLinks: .dsh-tool-fileLink's affordance without its own box, so the
-   line keeps flowing and the parent's ellipsis applies. */
-.dsh-tool-fileTargetLink {
-  display: inline;
-  margin: 0;
-  padding: 0;
-  border: none;
-  background: none;
-  font: inherit;
-  color: inherit;
-}
-
-/* Path link affordance shared by the whole-summary and per-file links. */
-.dsh-tool-fileLink,
-.dsh-tool-fileTargetLink {
-  text-decoration: underline dotted;
-  text-decoration-color: currentColor;
-  text-decoration-thickness: 1px;
-  text-underline-offset: 3px;
-  cursor: pointer;
-}
-
-/* Pointing at one file of a multi-file patch brightens that file alone: the
-   row keeps its idle color and diff totals instead of the whole-row hover. */
-@media (hover: hover) {
-  .dsh-tool-row:has(.dsh-tool-fileTargetLink:hover) {
-    color: var(--dsw-alias-label-tertiary);
-  }
-
-  .dsh-tool-row:not([aria-expanded='true']):has(.dsh-tool-fileTargetLink:hover) .dsh-tool-diffAdded,
-  .dsh-tool-row:not([aria-expanded='true']):has(.dsh-tool-fileTargetLink:hover) .dsh-tool-diffRemoved {
-    color: inherit;
-  }
-
-  .dsh-tool-fileTargetLink:hover {
-    color: var(--dsw-alias-label-secondary);
-  }
-}
-
-/* Error row's collapsed summary: the failure's first line in the error color. */
-.dsh-tool-errorSummary {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-/* Interrupted rows retain their business glyph and replace the summary with a visible warning. */
-.dsh-tool-stoppedSummary {
-  color: var(--dsw-alias-state-warn-label);
-}
-
-/* Expanded body + Inspect pill wrapper (sibling of .dsh-tool-row: clicks never toggle). */
-.dsh-tool-bodyWrap {
-  display: flex;
-  flex-direction: column;
-}
-
-/* Hover-revealed jump to the trajectory record: a small pill in real flow
-   under the expanded body's bottom-left corner (it reserves its line, so
-   revealing never shifts layout); revealed by hovering anywhere on the tool
-   call — title row included — or by keyboard focus. */
-.dsh-tool-inspectButton {
-  display: inline-flex;
-  align-self: flex-start;
-  align-items: center;
-  gap: 4px;
-  margin: 4px 0 2px 4px;
-  padding: 2px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: 999px;
-  corner-shape: round;
-  /* Base background, not bg-overlay: the overlay token is a raised dark
-     surface and reads too heavy for a quiet in-flow affordance. */
-  background: var(--dsw-alias-bg-base);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 11px;
-  line-height: 16px;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 100ms ease;
-}
-
-.dsh-tool-inspectButton:focus-visible {
-  opacity: 1;
-}
-
-@media (hover: hover) {
-  .dsh-tool-root:hover .dsh-tool-inspectButton {
-    opacity: 1;
-  }
-}
-
-.dsh-tool-detailsBodyWrap {
-  position: relative;
-}
-
-.dsh-tool-detailsBodyWrap .dsh-tool-inspectButton {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  margin: 0;
-}
-
-/* Solid hover fill (a translucent token would let content bleed through). */
-@media (hover: hover) {
-  .dsh-tool-inspectButton:hover {
-    background: var(--dsw-alias-interactive-bg-hover-solid);
-    color: var(--dsw-alias-label-primary);
-  }
-}
-
-/* Expanded-body scroll wrapper for the run_code CodeBlock; the IN/OUT card
-   and the terminal card scroll INSIDE their own surface instead, so the
-   scrollbar sits within the rounded card. */
-.dsh-tool-bodyScroll {
-  max-height: 260px;
-  overflow-y: auto;
-}
-
-/* Expanded input/output card (figma 1249:35657): the code-block surface and
-   radius from the TerminalBlock/CodeBlock family. The card itself is a plain
-   column — the padding and the IN/OUT gutter-label grid live on each section
-   so the divider spans the full card width and each section scrolls alone. */
-.dsh-tool-ioCard {
-  display: flex;
-  flex-direction: column;
-  margin: 4px 0 4px 4px;
-  border: 0.5px solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-markdown-code-block);
-  font: var(--dsw-font-markdown-code-block-small);
-}
-
-/* One card section (IN or OUT): the gutter-label grid, capped and scrolling
-   independently so a long input never buries a short output (and vice versa). */
-.dsh-tool-ioSection {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  column-gap: 14px;
-  align-items: baseline;
-  padding: 12px 16px;
-  max-height: 150px;
-  overflow-y: auto;
-}
-
-/* Card-internal scrollbar: a 2px transparent border clips the thumb inward so
-   it floats off the rounded card edge instead of hugging it (the terminal
-   card's own output scroller carries the same treatment in TerminalBlock). */
-.dsh-tool-ioSection::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  border-radius: var(--dsw-radius-sm);
-}
-
-/* Track end-margins keep the thumb's travel out of the rounded corners. */
-.dsh-tool-ioSection::-webkit-scrollbar-track {
-  margin: 6px 0;
-}
-
-/* Caption (not tertiary): one step dimmer than the payload text so the
-   gutter labels read as labels, not as part of the content. Sticky against
-   the section's own scroll so the label stays readable while its payload
-   scrolls underneath (top 0 = the section's padding edge inside the
-   scrollport; start-aligned because sticky needs a block-start anchor). */
-.dsh-tool-ioLabel {
-  position: sticky;
-  top: 0;
-  align-self: start;
-  color: var(--dsw-alias-label-caption);
-}
-
-/* l2 hairline between the IN and OUT sections, spanning the full card width
-   (it sits between the padded sections, not inside their grid). */
-.dsh-tool-ioDivider {
-  flex: none;
-  height: 0.5px;
-  background: var(--dsw-alias-border-l2);
-}
-
-.dsh-tool-ioText {
-  min-width: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--dsw-alias-label-secondary);
-}
-
-/* A failed call's OUT text shares the collapsed summary's error color. */
-.dsh-tool-ioText[data-error] {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-/* The block-shaped expanded bodies: the code variant's run_code program
-   through CodeBlock (shiki-highlighted TypeScript), a terminal card's command
-   output through TerminalBlock, a diff card through DiffBlock, a read card's
-   line-numbered window through ReadBlock, a search card's grouped matches or
-   path list through SearchBlock, and a web card's citation/source list through
-   WebBlock. All are drawn by the shared primitive, so only the row's
-   indentation is this file's concern — the margin also replaces each
-   primitive's own standalone vertical spacing with the flow's row rhythm. */
-.dsh-tool-codeBody,
-.dsh-tool-terminalBody,
-.dsh-tool-diffBody,
-.dsh-tool-readBody,
-.dsh-tool-imageBody,
-.dsh-tool-searchBody,
-.dsh-tool-webBody {
-  margin: 4px 0 4px 4px;
-}
-
-/* The recovery footer for a capped search: the result text (its `Full … stored
-   at …` locator) below the card in the muted tone, since the card holds only the
-   retained rows. Same column indent as the card body. */
-.dsh-tool-searchRecovery {
-  margin: 4px 0 4px 4px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font: var(--dsw-font-xs-13);
-  color: var(--dsw-alias-label-tertiary);
-}
-
-/* The image card's full path and size lines under the gallery, in the small
-   code font of the expanded IN/OUT card. When the attachment slot renders
-   nothing, these lines are the only evidence an image was returned. pre-wrap
-   keeps repeated whitespace in a path. The enclosing .dsh-tool-imageBody already carries
-   the row indent. */
-.dsh-tool-imageMeta {
-  margin-top: 4px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font: var(--dsw-font-markdown-code-block-small);
-  color: var(--dsw-alias-label-tertiary);
-}
-
-/* Text blocks other than the envelope (for example, appended by a post-execute
-   hook), in the muted tone the search recovery footer uses. */
-.dsh-tool-imageExtra {
-  margin-top: 4px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font: var(--dsw-font-xs-13);
-  color: var(--dsw-alias-label-tertiary);
-}
-
-/* The terminal card scrolls its OUTPUT inside its own surface (same l1
-   hairline as the IN/OUT card): the banner stays pinned and the scrollbar
-   never rides over it. 224px = the 260px card cap minus the ~36px banner. */
-.dsh-tool-terminalBody {
-  --dsl-terminal-font: var(--dsw-font-markdown-code-block-small);
-  --dsl-terminal-line-height: 18px;
-  --dsl-terminal-output-max-height: 224px;
-  --dsl-terminal-command-whitespace: pre-wrap;
-  border: 0.5px solid var(--dsw-alias-border-l1);
-}
-
-/* Visually hidden run-state label for assistive technology: the business icon
-   and animated text treatment do not name the state, so this text carries the
-   running/failed/interrupted state to a screen reader. */
-.dsh-tool-visuallyHidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
-
-@media (hover: none) {
-  .dsh-tool-inspectButton { opacity: 1; }
-}
-
-
-/* ChatGroupSeat.module.css; CSS-module names scoped for the gateway DOM. */
-.dsh-process-root {
-  min-width: 0;
-}
-
-.dsh-process-title {
-  display: flex;
-  max-width: 100%;
-  align-items: center;
-  gap: 6px;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--dsw-alias-label-tertiary);
-  font: inherit;
-  font-size: var(--dsh-content-font-size, 14px);
-  /* One process-row height, so a header fills the slot the running status keeps for it. */
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-  text-align: left;
-  cursor: pointer;
-  transition: color 100ms ease;
-}
-
-@media (hover: hover) {
-  .dsh-process-title:hover {
-    color: var(--dsw-alias-label-secondary);
-  }
-}
-
-/* The leading box and its glyph ride the body font-size delta so the icon
-   keeps its optical share of the row at every Settings size. */
-.dsh-process-leading {
-  position: relative;
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: calc(16px + var(--dsh-content-font-delta, 0px));
-  height: calc(16px + var(--dsh-content-font-delta, 0px));
-  color: inherit;
-}
-
-.dsh-process-leading svg {
-  width: calc(14px + var(--dsh-content-font-delta, 0px));
-  height: calc(14px + var(--dsh-content-font-delta, 0px));
-}
-
-.dsh-process-leading svg[width="16"] {
-  width: calc(16px + var(--dsh-content-font-delta, 0px));
-  height: calc(16px + var(--dsh-content-font-delta, 0px));
-}
-
-.dsh-process-activityIcon,
-.dsh-process-chevron {
-  position: absolute;
-  inset: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: opacity 100ms ease;
-}
-
-.dsh-process-activityIcon {
-  opacity: 1;
-}
-
-.dsh-process-chevron {
-  opacity: 0;
-}
-
-.dsh-process-title:focus-visible .dsh-process-activityIcon {
-  opacity: 0;
-}
-
-@media (hover: hover) {
-  .dsh-process-title:hover .dsh-process-activityIcon {
-    opacity: 0;
-  }
-}
-
-.dsh-process-title:focus-visible .dsh-process-chevron {
-  opacity: 1;
-}
-
-@media (hover: hover) {
-  .dsh-process-title:hover .dsh-process-chevron {
-    opacity: 1;
-  }
-}
-
-.dsh-process-title[aria-expanded="true"] .dsh-process-activityIcon {
-  opacity: 0;
-}
-
-.dsh-process-title[aria-expanded="true"] .dsh-process-chevron {
-  opacity: 1;
-}
-
-.dsh-process-title[aria-expanded="true"] {
-  padding-bottom: 8px;
-}
-
-.dsh-process-body {
-  --dsh-chat-flow-gap: 4px;
-  max-height: min(400px, 50vh);
-  overflow-y: auto;
-  overscroll-behavior-y: auto;
-  scrollbar-gutter: stable;
-}
-
-.dsh-process-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dsh-process-fadeTop {
-  mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 100%);
-}
-
-.dsh-process-fadeBottom {
-  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 24px), transparent 100%);
-}
-
-.dsh-process-fadeTop.dsh-process-fadeBottom {
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    #000 24px,
-    #000 calc(100% - 24px),
-    transparent 100%
-  );
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .dsh-process-title,
-  .dsh-process-activityIcon,
-  .dsh-process-chevron {
-    transition: none;
-  }
-}
-
-.dsh-process-content {
-  display: flex;
-  flex-direction: column;
-}
-.dsh-process-content > * { flex-shrink: 0; }
-.dsh-process-content > :not([hidden]):not(:empty) ~ :not([hidden]):not(:empty) {
-  margin-top: var(--dsh-chat-flow-gap, 4px);
-}
-.dsh-process-expandedBody {
-  max-height: none;
-  overflow: visible;
-  scrollbar-gutter: auto;
-}
-
-/* Member spacing changes share the closing body's timing. */
-[data-chat-motion] .dsh-process-content > :not([data-chat-motion]) {
-  transition: margin-top 160ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  [data-chat-motion] .dsh-process-content > :not([data-chat-motion]) {
-    transition: none;
-  }
-}
-
-
-/* ReasoningRow.module.css; CSS-module names scoped for the gateway DOM. */
-.dsh-think-root {
-  display: flex;
-  flex-direction: column;
-}
-
-.dsh-think-root:not([data-expanded]) {
-  contain: size layout;
-  height: calc(24px + var(--dsh-content-font-delta, 0px));
-}
-
-.dsh-think-row {
+/* ── 会话工作流：运行中的条子 + 右上角入口 + 详情面板 ──
+   条子只在有活动运行时出现；收起只隐藏这一次的提示，不停止任务。
+   已完成/已停止的运行不会再留在会话主体里，入口与历史仍在。 */
+.cwf-entry {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 32px; padding: 5px 10px;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--muted);
+  font-size: var(--text-xs); white-space: nowrap;
+}
+.cwf-entry:hover { color: var(--ink); border-color: var(--ink); }
+.cwf-entry[hidden] { display: none; }
+.cwf-entry svg { width: 15px; height: 15px; flex: none; }
+.cwf-entry b {
+  display: inline-grid; place-items: center;
+  min-width: 17px; height: 17px; padding: 0 4px;
+  border-radius: 999px; background: var(--ui-blue, #1677e8); color: #fff;
+  font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+
+.cwf-dock {
+  display: flex; flex-direction: column; gap: 6px;
+  width: min(100% - 32px, 880px);
+  margin: 0 auto 6px;
+}
+.cwf-dock[hidden] { display: none; }
+.cwf-row {
+  display: flex; align-items: stretch; gap: 2px;
+  border: 1px solid var(--glass-line); border-radius: var(--radius-card);
+  background: var(--surface);
+  background: color-mix(in oklab, var(--surface) 82%, transparent);
+  backdrop-filter: saturate(140%) blur(14px);
+  -webkit-backdrop-filter: saturate(140%) blur(14px);
+  box-shadow: 0 10px 24px -20px #0006;
   overflow: hidden;
 }
-
-/* The uncapped body scrolls with the conversation; keep its collapse toggle
-   reachable. Compact Markdown code banners stay in flow below this header. */
-.dsh-think-root[data-expanded] [data-open] [data-disclosure-header] {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--dsw-alias-bg-base);
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .cwf-row { background: var(--surface); }
 }
-
-.dsh-think-leading {
-  flex-shrink: 0;
+.cwf-row-main {
+  display: flex; align-items: center; gap: 10px;
+  flex: 1; min-width: 0; min-height: 46px;
+  padding: 8px 10px 8px 13px;
+  text-align: left; background: transparent; border: 0; cursor: pointer;
 }
-
-.dsh-think-title {
-  font-weight: 400;
+.cwf-row-main:hover { background: var(--wash); }
+.cwf-row-main:hover { background: color-mix(in oklab, var(--wash) 60%, transparent); }
+.cwf-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--muted); }
+.cwf-dot[data-state="running"] { background: #32815b; animation: dot-pulse 1.6s ease-in-out infinite; }
+.cwf-dot[data-state="waiting_approval"], .cwf-dot[data-state="uncertain"] { background: #b07d17; }
+@media (prefers-reduced-motion: reduce) { .cwf-dot[data-state="running"] { animation: none; } }
+.cwf-row-text { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.cwf-row-text strong { font-size: var(--text-sm); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cwf-row-text small { color: var(--muted); font-size: var(--text-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cwf-row-state { flex: none; color: var(--muted); font-size: var(--text-xs); font-weight: 500; }
+.cwf-row-state[data-state="running"] { color: #2b7452; }
+.cwf-row-state[data-state="waiting_approval"], .cwf-row-state[data-state="uncertain"] { color: #8a6413; }
+.cwf-row-state[data-state="failed"] { color: var(--danger); }
+.cwf-dismiss {
+  flex: none; width: 40px; min-height: 44px;
+  display: grid; place-items: center;
+  color: var(--muted); background: transparent; border: 0; cursor: pointer;
 }
+.cwf-dismiss:hover { color: var(--ink); background: var(--wash); }
+.cwf-dismiss svg { width: 14px; height: 14px; }
 
-.dsh-think-separator {
-  flex: none;
-  width: 2px;
-  height: 2px;
-  margin: 0 8px;
-  border-radius: 1px;
-  background: var(--dsw-alias-label-caption);
-}
-
-/* Think text reads the secondary tier — one step under the body size
-   (setting −1 at ≤14, setting −2 above), shared with every flow-row title
-   and summary. */
-.dsh-think-summary {
-  min-width: 0;
-  overflow: hidden;
-  flex: 1 1 auto;
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
-  white-space: nowrap;
-}
-
-.dsh-think-summaryText {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.dsh-think-summary[data-streaming] {
-  mask-image: linear-gradient(to right, black calc(100% - 48px), transparent);
-}
-
-.dsh-think-summary[data-streaming] .dsh-think-summaryText {
-  overflow: visible;
-  text-overflow: clip;
-}
-
-.dsh-think-root:not([data-preview]) .dsh-think-separator,
-.dsh-think-root:not([data-preview]) .dsh-think-summary {
-  display: none;
-}
-
-.dsh-think-thinkBody {
-  /* Indent under the title, which starts at leading (16 + delta) + gap 6. */
-  padding: 4px 0 4px calc(22px + var(--dsh-content-font-delta, 0px));
-  min-width: 0;
-}
-
-
-/* DisclosureRow.module.css; CSS-module names scoped for the gateway DOM. */
-/* Shared disclosure header: [16px leading] gap 6 [title 13/24] at the default
-   size. The Settings font-size preference moves the row through the
-   body-published axis: title size follows the secondary tier
-   (--dsh-content-font-size-secondary: one step under the body — setting −1 at
-   ≤14, setting −2 above), and the row height, leading box, and glyph edge
-   shift by the body px delta so the icon keeps its optical share of the
-   line. */
-
-.dsh-disclosure-root {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  min-width: 0;
-}
-
-.dsh-disclosure-header {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
-
-.dsh-disclosure-header[data-has-accessory] {
-  gap: 8px;
-}
-
-.dsh-disclosure-header[data-has-accessory] .dsh-disclosure-row {
-  flex: 0 1 auto;
-}
-
-.dsh-disclosure-row {
-  flex: 1 1 auto;
-  position: relative;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  height: calc(24px + var(--dsh-content-font-delta, 0px));
-  min-width: 0;
-  color: var(--dsw-alias-label-tertiary);
-  transition: color 100ms ease;
-}
-
-.dsh-disclosure-row[data-expandable] {
-  cursor: pointer;
-}
-
-@media (hover: hover) {
-  .dsh-disclosure-row:hover {
-    color: var(--dsw-alias-label-secondary);
-  }
-}
-
-.dsh-disclosure-leading {
-  position: relative;
-  flex: none;
-  width: calc(16px + var(--dsh-content-font-delta, 0px));
-  height: calc(16px + var(--dsh-content-font-delta, 0px));
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-right: 6px;
-  padding: 0;
-  border: none;
-  background: none;
-  color: inherit;
-}
-
-/* Flow-row glyphs render at 14px inside the 16px box; the CSS edge overrides
-   each svg's own width/height attributes so every registered icon scales
-   without a per-callsite size prop. StateDot (its svg carries data-state)
-   stays at its fixed figma size — it is a status mark, not text furniture. */
-.dsh-disclosure-leading svg:not([data-state]) {
-  width: calc(14px + var(--dsh-content-font-delta, 0px));
-  height: calc(14px + var(--dsh-content-font-delta, 0px));
-}
-
-button.dsh-disclosure-leading {
-  cursor: pointer;
-}
-
-.dsh-disclosure-iconIdle {
-  display: inline-flex;
-  opacity: 1;
-  transition: opacity 100ms ease;
-}
-
-.dsh-disclosure-chevronHover {
-  position: absolute;
-  inset: 0;
-  margin: auto;
-  opacity: 0;
-  transition: opacity 100ms ease;
-}
-
-@media (hover: hover) {
-  .dsh-disclosure-row:hover .dsh-disclosure-iconIdle {
-    opacity: 0;
-  }
-
-  .dsh-disclosure-row:hover .dsh-disclosure-chevronHover {
-    opacity: 1;
-  }
-}
-
-.dsh-disclosure-title {
-  flex: none;
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-  color: inherit;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .dsh-disclosure-row {
-    transition: none;
-  }
-}
-
-
-/* TerminalBlock.module.css; CSS-module names scoped for the gateway DOM. */
-.dsh-terminal-block {
-  --dsl-terminal-radius: var(--dsw-radius-lg);
-  --dsl-terminal-line-height: 22px;
-  /* Rebindable by consumers (CodeBlock's --dsl-code-block-content-font
-     pattern): a surface wanting the smaller code size rebinds this together
-     with --dsl-terminal-line-height on its own container. */
-  --dsl-terminal-font: var(--dsw-font-markdown-code-block);
-  /* The card's own left inset, holding the run-state dot in a column of its own
-     so it never competes with the commands for horizontal space. */
-  --dsl-terminal-gutter: 30px;
-
-  position: relative;
-  margin: 16px 0;
-  /* The gutter is the card's OWN padding, not a margin: every consumer rewrites
-     `margin` wholesale (each render site sets its own indent), which silently
-     cancelled the reservation and let the dot fall outside the card into a
-     container that clips it. Owning the reservation here keeps the invariant
-     with the component that depends on it. */
-  padding-left: var(--dsl-terminal-gutter);
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-markdown-code-block);
-  border-radius: var(--dsl-terminal-radius);
-  /* Clip the banner to the card's own radius: when a consumer adds a border,
-     the banner's equal corner radius no longer nests inside it and leaves a
-     notch at the corner. Nothing inside renders out of the box. */
+.cwf-dialog {
+  width: min(720px, calc(100vw - 20px));
+  max-height: min(84vh, 820px);
+  padding: 0; border: 1px solid var(--glass-line); border-radius: var(--radius-panel);
+  background: var(--surface); color: var(--ink);
+  box-shadow: 0 24px 64px -24px #0007;
   overflow: hidden;
 }
-
-/* The status pill and copy control top-align to the FIRST prompt row (their
-   heights are capped to the prompt line, so on a multi-line command they sit
-   with the first command instead of floating mid-banner). */
-.dsh-terminal-header {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  /* Pulled back across the card's gutter padding so the banner spans the FULL
-     surface, then re-inset by the same amount so the prompt text and the dot
-     keep their positions. The banner shares the card's own surface (no banner
-     token): the l2 divider below is the section boundary. */
-  margin-left: calc(-1 * var(--dsl-terminal-gutter));
-  padding: 9px 14px 9px var(--dsl-terminal-gutter);
-  border-top-left-radius: var(--dsl-terminal-radius);
-  border-top-right-radius: var(--dsl-terminal-radius);
-  /* A long multi-line command scrolls inside the banner (same cap as the
-     IN/OUT card's sections) instead of pushing the output off screen. */
-  max-height: 150px;
-  overflow-y: auto;
+.cwf-dialog::backdrop { background: #0006; backdrop-filter: blur(3px); }
+.cwf-sheet { display: flex; flex-direction: column; max-height: min(84vh, 820px); }
+.cwf-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 16px 16px 12px; border-bottom: 1px solid var(--line); flex: none;
 }
-
-/* Banner scrollbar floats off the card edge like the output's. */
-.dsh-terminal-header::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  border-radius: var(--dsw-radius-sm);
+.cwf-head-text { display: grid; gap: 3px; min-width: 0; }
+.cwf-head h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.cwf-head-status { margin: 0; color: var(--muted); font-size: var(--text-xs); }
+.cwf-close {
+  flex: none; width: 34px; height: 34px; display: grid; place-items: center;
+  border: 1px solid var(--line); border-radius: var(--radius-control);
+  background: transparent; color: var(--muted); cursor: pointer;
 }
-
-.dsh-terminal-header::-webkit-scrollbar-track {
-  margin: 6px;
+.cwf-close:hover { color: var(--ink); border-color: var(--ink); }
+.cwf-close svg { width: 15px; height: 15px; }
+.cwf-body { display: flex; flex-direction: column; gap: 14px; padding: 14px 16px 20px; overflow: auto; }
+.cwf-empty { margin: 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.7; }
+.cwf-error { color: var(--danger); }
+.cwf-list { display: grid; gap: 8px; }
+.cwf-list-row {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  min-height: 52px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: var(--radius-card);
+  background: transparent; text-align: left; cursor: pointer;
 }
-
-/* Full-width l2 hairline between the command banner and the body — the same
-   divider the IN/OUT card draws between its sections. A banner-only card (a
-   running command that has printed nothing yet) draws none. */
-.dsh-terminal-block[data-body] .dsh-terminal-header {
-  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+.cwf-list-row:hover { background: var(--wash); }
+.cwf-nodes { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; }
+.cwf-node {
+  flex: 0 0 auto; display: grid; gap: 3px;
+  min-width: 132px; max-width: 210px; min-height: 54px;
+  padding: 9px 11px; text-align: left;
+  border: 1px solid var(--line); border-radius: var(--radius-control);
+  background: transparent; cursor: pointer;
 }
-
-/* One row per command line. The prompt column is the only element allowed to
-   shrink; the status pill and the copy control keep their intrinsic width. */
-.dsh-terminal-prompt {
-  display: flex;
-  flex-direction: column;
+.cwf-node:hover { border-color: var(--ink); }
+.cwf-node[aria-pressed="true"] { border-color: var(--ui-blue); box-shadow: inset 0 0 0 1px var(--ui-blue); }
+.cwf-node[data-state="failed"] { border-color: var(--danger); }
+.cwf-node-title { font-size: var(--text-sm); font-weight: 600; line-height: 1.35; }
+.cwf-node-status { color: var(--muted); font-size: 11.5px; }
+.cwf-node-activity {
+  color: var(--muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.cwf-node-model { overflow-wrap: anywhere; }
+.cwf-card {
+  display: grid; gap: 8px; padding: 13px;
+  border: 1px solid var(--line); border-radius: var(--radius-card);
+  background: var(--wash);
   min-width: 0;
-  flex: 1;
-  font: var(--dsl-terminal-font);
 }
-
-.dsh-terminal-promptLine {
-  position: relative;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  line-height: var(--dsl-terminal-line-height);
+.cwf-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.cwf-card-head strong { font-size: var(--text-ui); font-weight: 600; overflow-wrap: anywhere; }
+.cwf-meta { margin: 0; color: var(--muted); font-size: var(--text-xs); line-height: 1.6; overflow-wrap: anywhere; }
+.cwf-output summary { cursor: pointer; color: var(--muted); font-size: var(--text-xs); }
+.cwf-messages .cwf-message-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.cwf-message { display: grid; gap: 5px; min-width: 0; }
+.cwf-route { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--muted); font-size: 11.5px; }
+.cwf-route b { color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
+.cwf-arrow { opacity: .65; }
+.cwf-md { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-sm); line-height: 1.68; }
+.cwf-md > :first-child { margin-top: 0; }
+.cwf-md > :last-child { margin-bottom: 0; }
+.cwf-md p { margin: 0 0 .6em; }
+.cwf-md ul, .cwf-md ol { margin: 0 0 .6em; padding-left: 1.3em; }
+.cwf-md pre { margin: .5em 0; padding: 9px 11px; overflow: auto; border-radius: 9px; background: var(--wash); font-size: 12.5px; }
+.cwf-md code { font-family: var(--mono); font-size: .93em; }
+.cwf-parallel { display: grid; gap: 5px; flex: 0 0 auto; min-width: 0; padding: 7px; border: 1px dashed var(--line); border-radius: var(--radius-control); }
+.cwf-parallel-label { color: var(--muted); font-size: 11px; line-height: 1.4; }
+.cwf-parallel-nodes { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 1px; }
+.cwf-parallel-nodes .cwf-node { min-width: 118px; }
+.cwf-card-head { flex-wrap: wrap; }
+.cwf-open-session, .cwf-back { flex: none; }
+.cwf-session-list { display: grid; gap: 10px; min-width: 0; max-height: 46vh; overflow: auto; }
+/* 会话独立视图：打开参与者会话后隐藏节点条与协作消息，只剩会话卡；返回后原位恢复。 */
+.cwf-dialog.cwf-session-mode .cwf-nodes,
+.cwf-dialog.cwf-session-mode .cwf-messages { display: none; }
+.cwf-dialog.cwf-session-mode .cwf-session-list { max-height: 58vh; }
+@media(max-width: 720px) {
+  .cwf-dock { width: calc(100% - 20px); }
+  .cwf-dialog { width: calc(100vw - 12px); max-height: 88vh; }
+  .cwf-sheet { max-height: 88vh; }
+  .cwf-body { padding: 12px 12px 18px; }
+  .cwf-node { min-width: 124px; }
 }
-
-/* Out of flow inside the card's own gutter padding, so the reservation and the
-   dot move together and no consumer margin can pull them apart; the dot neither
-   indents its command nor depends on the command's text metrics to line up.
-   Centered against the first visual line box, not the code font's baseline. */
-.dsh-terminal-runState {
-  position: absolute;
-  left: calc(-1 * var(--dsl-terminal-gutter) + 8px);
-  top: calc(var(--dsl-terminal-line-height) / 2);
-  transform: translateY(-50%);
-}
-
-/* The dot is aria-hidden; this is its text label for assistive technology. */
-.dsh-terminal-runStateLabel {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-.dsh-terminal-cwd {
-  flex: none;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-/* Each authored command line scrolls independently of its prompt and status.
-   `pre` preserves whitespace; hosts can opt into wrapping with `pre-wrap`. */
-.dsh-terminal-command {
-  --dsl-command-whitespace: var(--dsl-terminal-command-whitespace, pre);
-  color: var(--dsw-alias-label-primary);
-}
-
-/* Capped to the prompt's line height (Pill's own 24px height would exceed a
-   smaller-font prompt row and stretch the banner). Sticky against the
-   banner's own scroll so the pill and the copy control stay in reach while a
-   long command scrolls underneath. */
-.dsh-terminal-status {
-  flex: none;
-  position: sticky;
-  top: 0;
-  height: var(--dsl-terminal-line-height);
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.dsh-terminal-copyButton {
-  flex: none;
-  position: sticky;
-  top: 0;
-  /* Card surface, not transparent: the control is sticky over the banner's
-     own scroll, so scrolled command text must not bleed through it. */
-  background-color: var(--dsw-alias-markdown-code-block);
-  border: none;
-  padding: 0;
-  margin: 0;
-  color: var(--dsw-alias-label-secondary);
-  cursor: pointer;
-  font: var(--dsw-font-xs-13);
-  line-height: var(--dsl-terminal-line-height);
-}
-
-/* Vertical scrolling lives on the OUTPUT, not the card root: a root scroller
-   would run its scrollbar over the banner (and the copy control), while here
-   the banner stays pinned and the bar sits inside the output's right padding.
-   Unset, the max-height is none and the auto overflow never engages. */
-.dsh-terminal-output {
-  max-height: var(--dsl-terminal-output-max-height, none);
-  padding: 12px 14px 12px 0;
-  font: var(--dsl-terminal-font);
-  overflow-x: auto;
-  overflow-y: auto;
-}
-
-/* Both output scrollbars (vertical cap, horizontal pre overflow) float 2px
-   off the card edge: a transparent border clips the thumb inward so it never
-   hugs the rounded corner. */
-.dsh-terminal-output::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  border-radius: var(--dsw-radius-sm);
-}
-
-/* Track end-margins keep the thumb's travel out of the card's rounded
-   corners in both directions. */
-.dsh-terminal-output::-webkit-scrollbar-track {
-  margin: 6px;
-}
-
-/* Default `pre`: alignment is the payload of terminal output. Hosts opt
-   into wrapping long lines by rebinding the variable to `pre-wrap`, which
-   also keeps the output region from ever scrolling sideways; overflow-wrap
-   is inert while white-space stays `pre`. */
-.dsh-terminal-line {
-  min-height: var(--dsl-terminal-line-height);
-  white-space: var(--dsl-terminal-line-whitespace, pre);
-  overflow-wrap: anywhere;
-}
-
-.dsh-terminal-expand {
-  display: block;
-  width: 100%;
-  padding: 0;
-  border: none;
-  background-color: transparent;
-  color: var(--dsw-alias-label-tertiary);
-  cursor: pointer;
-  font: inherit;
-  text-align: left;
-}
-
-@media (hover: hover) {
-  .dsh-terminal-expand:hover {
-    color: var(--dsw-alias-label-secondary);
-  }
-}
-
-.dsh-terminal-empty {
-  padding: 12px 14px 12px 0;
-  font: var(--dsl-terminal-font);
-  color: var(--dsw-alias-label-tertiary);
-}
-
-
-/* Token and native-details adaptation for the copied DSH components. */
-.dsh-flow {
-  --dsw-alias-label-primary:var(--ink); --dsw-alias-label-secondary:var(--ink);
-  --dsw-alias-label-tertiary:var(--muted); --dsw-alias-label-caption:var(--muted);
-  --dsw-alias-bg-base:var(--surface); --dsw-alias-markdown-code-block:var(--code-bg,var(--surface));
-  --dsw-alias-border-l1:var(--line); --dsw-alias-border-l2:var(--line); --dsw-alias-border-l3:var(--line);
-  --dsw-alias-state-success-primary:var(--success,#25824d); --dsw-alias-state-error-primary:var(--danger,#b42318);
-  --dsw-alias-state-warn-label:var(--muted); --dsw-alias-interactive-bg-hover-solid:var(--accent-soft);
-  --dsw-radius-lg:10px; --dsw-radius-sm:4px;
-  --ds-font-family-code:var(--mono); --dsw-font-xs-13:13px/1.6 var(--font,sans-serif);
-  --dsw-font-markdown-code-block-small:13px/1.65 var(--mono);
-  --dsw-font-markdown-code-block:13px/1.65 var(--mono);
-  --dsh-content-font-size:16px; --dsh-content-font-size-secondary:14px;
-  --dsh-content-font-delta:2px; --dsh-content-font-delta-secondary:1px;
-}
-.dsh-flow details.dsh-tool-root,.dsh-flow details.dsh-think-root {
-  display:block; min-width:0; margin:4px 0; padding:0; border:0; background:none;
-}
-.dsh-flow .dsh-tool-root > .dsh-disclosure-row,.dsh-flow .dsh-think-root > .dsh-disclosure-row {
-  display:flex; gap:0; min-height:30px; height:auto; padding:3px 0; border-radius:5px; line-height:1.7;
-}
-.dsh-flow .dsh-tool-root > summary::before,.dsh-flow .dsh-think-root > summary::before,
-.dsh-flow .dsh-process-root > summary::before {display:none;}
-.dsh-flow .dsh-disclosure-row:hover {background:none;}
-.dsh-flow .dsh-disclosure-leading {width:18px;height:18px;margin-right:7px;}
-.dsh-flow .dsh-disclosure-iconIdle svg,.dsh-flow .dsh-disclosure-chevronHover svg {width:16px;height:16px;}
-.dsh-flow .dsh-disclosure-title {font-weight:400;font-size:14px;white-space:nowrap;}
-.dsh-flow .dsh-disclosure-row:focus-visible {outline:2px solid var(--accent);outline-offset:3px;}
-.dsh-flow details[open] > summary .dsh-disclosure-iconIdle {opacity:0;}
-.dsh-flow details[open] > summary .dsh-disclosure-chevronHover {opacity:1;transform:rotate(180deg);}
-.dsh-flow .dsh-disclosure-row:focus-visible .dsh-disclosure-iconIdle {opacity:0;}
-.dsh-flow .dsh-disclosure-row:focus-visible .dsh-disclosure-chevronHover {opacity:1;}
-.dsh-flow .dsh-tool-summary,.dsh-flow .dsh-think-summary {font-size:14px;line-height:1.7;}
-.dsh-flow .dsh-tool-sep,.dsh-flow .dsh-think-separator {margin:0 9px;opacity:.65;}
-.dsh-flow .dsh-tool-bodyWrap {padding-left:25px;min-width:0;}
-.dsh-flow .dsh-tool-ioCard {margin:5px 0 8px;overflow:hidden;}
-.dsh-flow .dsh-tool-ioSection {max-height:240px;min-width:0;}
-.dsh-flow .dsh-tool-ioText {font:13px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;}
-.dsh-flow .dsh-tool-ioText pre {margin:0;border:0;background:none;padding:0;max-height:none;}
-.dsh-flow .dsh-terminal-block {--dsl-terminal-output-max-height:260px;--dsl-terminal-command-whitespace:pre-wrap;margin:5px 0 8px;border:1px solid var(--line);}
-.dsh-flow pre.dsh-terminal-output {margin:0;border:0;border-radius:0;background:none;max-height:260px;white-space:pre;font:13px/1.65 var(--mono);}
-.dsh-flow .dsh-terminal-command {white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 var(--mono);min-width:0;}
-.dsh-flow .dsh-terminal-status {font-size:12px;white-space:nowrap;}
-.dsh-flow .dsh-terminal-copyButton {font-size:12px;line-height:22px;}
-.dsh-flow .dsh-terminal-runState {width:6px;height:6px;border-radius:50%;background:var(--muted);}
-.dsh-flow [data-state=ok] .dsh-terminal-runState {background:var(--success,#25824d);}
-.dsh-flow [data-state=error] .dsh-terminal-runState {background:var(--danger,#b42318);}
-.dsh-flow [data-state=running] .dsh-terminal-runState {background:var(--accent);}
-.dsh-flow .dsh-think-thinkBody {padding-left:0;color:var(--muted);font-size:14px;line-height:1.8;}
-.dsh-flow .dsh-think-thinkBody .markdown {font-size:inherit;color:inherit;}
-.dsh-flow .dsh-think-root {height:auto;contain:none;}
-.dsh-flow .dsh-think-root[open] .dsh-think-summary,.dsh-flow .dsh-think-root[open] .dsh-think-separator {display:none;}
-.dsh-flow .dsh-process-root {padding:4px 0;margin:8px 0;border:0;background:none;}
-.dsh-flow .dsh-process-root[open] {background:none;}
-.dsh-flow .dsh-process-root > summary {white-space:normal;overflow:visible;}
-.dsh-flow .dsh-process-title {padding:3px 0;min-height:30px;font-size:14px;gap:7px;}
-.dsh-flow .dsh-process-leading {width:18px;height:18px;}
-.dsh-flow .dsh-process-title .status-label {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.dsh-flow .dsh-process-root > .tool-entry {margin-left:0;}
-.dsh-flow .dsh-tool-state {margin-left:8px;flex:none;font-size:12px;color:var(--muted);}
-.dsh-flow [data-state=error] .dsh-tool-state {color:var(--danger,#b42318);}
-.dsh-flow .dsh-process-duration {margin-left:auto;flex:none;font-size:12px;white-space:nowrap;}
-.dsh-flow .dsh-plan-list {margin:5px 0 10px;padding:0;list-style:none;}
-.dsh-flow .dsh-plan-item {display:flex;align-items:baseline;gap:9px;margin:7px 0;font-size:14px;line-height:1.7;}
-.dsh-flow .dsh-plan-state {flex:none;width:16px;color:var(--muted);}
-.dsh-flow .dsh-plan-item[data-state=done] .dsh-plan-state {color:var(--success,#25824d);}
-.dsh-flow .dsh-plan-item[data-state=running] .dsh-plan-state {color:var(--accent);}
-.dsh-flow .dsh-tool-diffStat {margin-left:auto;font-size:12px;}
-.dsh-flow .dsh-tool-diffAdded {color:var(--success,#25824d);}
-.dsh-flow .dsh-tool-diffRemoved {color:var(--danger,#b42318);}
-.process-content {min-width:0;}
-.process-section {margin:8px 0 12px;min-width:0;}
-.process-section-label {color:var(--muted);font-size:12px;margin-bottom:5px;}
-.process-preview {min-width:0;}
-.process-output {margin:0;max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 var(--mono);}
-.process-metadata {display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:8px 0;font-size:12px;}
-.process-metadata dt {color:var(--muted);}
-.process-metadata dd {margin:0;overflow-wrap:anywhere;white-space:pre-wrap;}
-.process-paths {display:flex;flex-wrap:wrap;gap:6px;margin:6px 0;}
-.process-paths button {max-width:100%;overflow-wrap:anywhere;text-align:left;white-space:normal;}
-.process-raw {margin:8px 0;color:var(--muted);font-size:12px;}
-.process-raw > summary {cursor:pointer;}
-.process-raw .process-preview {margin-top:6px;}
-.dsh-flow [data-state=preparing] .dsh-tool-state {color:var(--muted);}
-.dsh-flow [data-state=running] .dsh-tool-state {color:var(--accent);}
-.dsh-flow [data-state=stopped] .dsh-terminal-runState {background:var(--muted);}
-@media (pointer:coarse) {.dsh-flow .dsh-disclosure-row,.dsh-flow .dsh-process-title{min-height:44px;}}
-@media (max-width:640px) {.dsh-flow .dsh-tool-bodyWrap{padding-left:8px;}.dsh-flow .dsh-tool-ioSection{padding:10px;column-gap:10px;}.dsh-flow .dsh-process-title .status-label{white-space:normal;}}
-
-/* DSH-STYLES-END */

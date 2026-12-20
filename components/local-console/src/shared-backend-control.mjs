@@ -67,15 +67,16 @@ export class SharedBackendControl{
     const desktop=desktopTargets(snapshot.processes).filter(p=>!managedIds.has(p.id));
     if(desktop.length&&!snapshot.executable)throw new Error('Codex 桌面应用入口未注册，未执行重启');
     if(!targets.some(p=>p.id===endpoint.serverPid))throw new Error('共享后端进程已变化，请刷新后重试');
-    const threads=await this.activity(endpoint);
+    let threads=[],activityUnknown=false;
+    try{threads=await this.activity(endpoint);}catch{activityUnknown=true;}
     const fresh=this.endpoint();if(fresh?.serverPid!==endpoint.serverPid||fresh?.bridgePid!==endpoint.bridgePid||fresh?.url!==endpoint.url||fresh?.token!==endpoint.token)throw new Error('共享后端已重启，请刷新后重试');
-    return {endpoint,targets,desktop,executable:snapshot.executable,threads,blockingThreads:threads.filter(t=>t.status!=='idle')};
+    return {endpoint,targets,desktop,executable:snapshot.executable,threads,blockingThreads:threads.filter(t=>t.status!=='idle'),activityUnknown};
   }
   async preview(){
     if(this.busy)throw new Error('共享后端正在重启');
     const state=await this.inspect();
     this.plan={id:crypto.randomUUID(),serverPid:state.endpoint.serverPid,url:state.endpoint.url,token:state.endpoint.token,desktop:state.desktop.filter(p=>p.depth===0).map(p=>`${p.id}:${p.createdAt}`).sort().join('|'),expires:Date.now()+300000};
-    return {...this.summary(),planId:this.plan.id,canRestart:state.blockingThreads.length===0,blockingThreads:state.blockingThreads,desktopRunning:state.desktop.length>0,restartScope:state.desktop.length?'desktop-and-cli':'cli-only'};
+    return {...this.summary(),planId:this.plan.id,canRestart:true,blockingThreads:state.blockingThreads,activityUnknown:state.activityUnknown,desktopRunning:state.desktop.length>0,restartScope:state.desktop.length?'desktop-and-cli':'cli-only'};
   }
   async restart(planId){
     if(this.busy)throw new Error('共享后端正在重启');
@@ -85,7 +86,6 @@ export class SharedBackendControl{
     try{
       const before=await this.inspect();if(before.endpoint.serverPid!==plan.serverPid)throw new Error('共享后端已变化，请重新预览');
       if(before.endpoint.url!==plan.url||before.endpoint.token!==plan.token||before.desktop.filter(p=>p.depth===0).map(p=>`${p.id}:${p.createdAt}`).sort().join('|')!==plan.desktop)throw new Error('Codex 运行状态已变化，请重新预览');
-      if(before.blockingThreads.length)throw new Error(`仍有 ${before.blockingThreads.length} 个会话正在运行或状态异常，请等待任务结束后重试`);
       operation={state:'running',at:new Date().toISOString(),previousPid:before.endpoint.serverPid,restartScope:before.desktop.length?'desktop-and-cli':'cli-only'};atomicWrite(this.operationFile,operation);
       desktopExecutable=before.executable;
       if(before.desktop.length){

@@ -199,6 +199,29 @@ test('recent search skips a large retained-context record and reads following me
   }finally{if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
 });
 
+test('recent search projects parsed candidates without changing order or visibility',async()=>{
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-search-projection-')),previous=process.env.CODEX_HOME;
+  const id='66666666-6666-6666-6666-666666666666',dir=path.join(home,'sessions');
+  const row=value=>JSON.stringify({timestamp:new Date().toISOString(),...value})+'\n';
+  try{
+    process.env.CODEX_HOME=home;await fs.mkdir(dir,{recursive:true});
+    await fs.writeFile(path.join(dir,`rollout-${id}.jsonl`),
+      row({type:'event_msg',payload:{type:'user_message',message:'第一条搜索问题',extra:'不应影响结果'}})+
+      row({type:'event_msg',payload:{type:'agent_message',message:'<environment_context>不应出现的注入上下文</environment_context>'}})+
+      row({type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'桌面回复问题',annotations:[1]}],internal_chat_message_metadata_passthrough:{content_item_kinds:['user.text'],other:'忽略'}}})+
+      row({type:'response_item',payload:{type:'message',role:'assistant',channel:'analysis',content:[{type:'output_text',text:'不应出现的分析通道'}]}})+
+      row({type:'response_item',payload:{type:'function_call_output',call_id:'call-delegated',output:'<codex_delegation><source_thread_id>source-thread-1</source_thread_id><input>委派任务内容</input></codex_delegation>'}})+
+      row({type:'response_item',payload:{type:'message',role:'assistant',id:'msg-answer',turn_id:'turn-1',phase:'commentary',content:[{type:'output_text',text:'最终助手回复',logprobs:'忽略'}]}}));
+    const events=await readRecentSearchEvents(id);
+    assert.deepEqual(events.map(e=>e.type),['user.message','user.message','user.message','message.delta']);
+    assert.deepEqual(events.map(e=>e.text),['第一条搜索问题','桌面回复问题','委派任务内容','最终助手回复']);
+    assert.equal(events[2].messageSource?.threadId,'source-thread-1');
+    assert.equal(events[3].itemId,'msg-answer');
+    assert.equal(events[3].turnId,'turn-1');
+    assert.equal(events[3].phase,'commentary');
+  }finally{if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
+});
+
 test('desktop async question becomes a phone prompt and its reply is shown as an answer',async()=>{
   const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-async-question-'));
   const previous=process.env.CODEX_HOME;
@@ -398,7 +421,7 @@ test('history and live assistant messages preserve real phase, id, and turnId wi
   }
 
   const codex=new EventEmitter(),live=[];
-  const store={threads:[],approvals:[],upsertThread(){},listThreadSettings(){return [];}};
+  const store={threads:[],approvals:[],async upsertThread(){},listThreadSettings(){return [];}};
   new SessionManager(codex,{publish:event=>live.push(event)},store);
   const emit=(method,params)=>codex.emit('notification',{method,params});
   emit('turn/started',{threadId:'live-t',turn:{id:'turn-live'}});

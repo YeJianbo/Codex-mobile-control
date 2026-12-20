@@ -2,13 +2,55 @@
 export function createSettingsController({
   state, $, api, run, safeRead, loadModels, fillModelChoices, fillChatEfforts, updateControls, refreshCodex, toast, errorMessage,
 }) {
+  const huddle=$('huddleSettings'),huddleFields=huddle.querySelector('fieldset');
+  const huddlePath='/api/mobile-management/huddle/settings';
+  let currentHuddle,huddleDirty=false,huddleSaving=false,huddleRevision=0,huddleGeneration;
+  function fillHuddle(data){
+    currentHuddle=data;
+    for(const field of huddle.querySelectorAll('input')){
+      if(field.type==='checkbox')field.checked=data[field.name];
+      else field.value=data[field.name];
+    }
+    huddleFields.disabled=false;
+    huddleDirty=false;
+  }
+  huddle.oninput=()=>{huddleDirty=true;$('huddleStatus').textContent='有未保存的更改';};
+  huddle.onsubmit=event=>{
+    event.preventDefault();
+    if(!currentHuddle||huddleSaving)return;
+    const patch={};
+    for(const field of huddle.querySelectorAll('input')){
+      const value=field.type==='checkbox'?field.checked:field.valueAsNumber;
+      if(currentHuddle[field.name]!==value)patch[field.name]=value;
+    }
+    if(!Object.keys(patch).length){huddleDirty=false;$('huddleStatus').textContent='已保存';return;}
+    const generation=state.generation;
+    huddleRevision++;
+    huddleSaving=huddleFields.disabled=true;
+    $('huddleStatus').textContent='保存中…';
+    run(async()=>{
+      try{
+        const result=await api(huddlePath,{method:'POST',body:patch});
+        if(generation!==state.generation)return;
+        fillHuddle(result);
+        $('huddleStatus').textContent='已保存';
+      }catch(error){$('huddleStatus').textContent=errorMessage(error);}
+      finally{huddleSaving=false;huddleFields.disabled=generation!==state.generation;}
+    });
+  };
   async function loadSettings(afterSave=false) {
     if(state.settingsSaving&&!afterSave)return;
     const generation=state.generation,request=state.settingsRequest=(state.settingsRequest||0)+1;
     const initialSettings=!state.settingsLoaded;
     state.settingsLoaded=false;state.rawSettingsLoaded=false;updateControls();
     $('settingsLoadStatus').hidden=false;$('settingsLoadMessage').textContent='正在读取设置…';$('retrySettings').hidden=true;
-    const [modelsResult,settingsResult, rawResult, summaryResult, remoteApprovalResult, capacityRetryResult,harnessAccessResult] = await Promise.allSettled([
+    if(huddleGeneration!==generation){
+      huddleGeneration=generation;huddleRevision++;currentHuddle=undefined;huddleDirty=false;
+      huddle.reset();huddleFields.disabled=true;
+    }
+    const revision=huddleRevision;
+    if(!huddleDirty&&!huddleSaving)huddleFields.disabled=true;
+    const [modelsResult,settingsResult, rawResult, summaryResult, remoteApprovalResult, capacityRetryResult,harnessAccessResult,huddleResult] = await Promise.allSettled([
       loadModels(),
       api("/api/settings/user"),
       api("/api/settings/user/raw"),
@@ -16,6 +58,7 @@ export function createSettingsController({
       api("/api/settings/remote-approval"),
       api('/api/settings/capacity-retry'),
       api('/api/settings/harness-access'),
+      api(huddlePath),
     ]);
     if(generation!==state.generation||request!==state.settingsRequest)return;
     state.settingsLoaded=settingsResult.status==='fulfilled'&&modelsResult.status==='fulfilled';
@@ -36,8 +79,12 @@ export function createSettingsController({
     else $('approvalSummary').textContent='摘要读取失败';
     if(remoteApprovalResult.status==='fulfilled')$('settingRemoteAutoApproval').checked=remoteApprovalResult.value.desktopAutoApprove===true;
     if(capacityRetryResult.status==='fulfilled')$('settingCapacityRetry').checked=capacityRetryResult.value.enabled===true;
+    if(!huddleDirty&&!huddleSaving&&revision===huddleRevision){
+      if(huddleResult.status==='fulfilled'){fillHuddle(huddleResult.value);$('huddleStatus').textContent='';}
+      else $('huddleStatus').textContent='读取失败，请重试';
+    }
     if(harnessAccessResult.status==='fulfilled')renderHarnessAccess(harnessAccessResult.value);
-    const errors=[[modelsResult,'模型'],[settingsResult,'普通设置'],[rawResult,'完整配置'],[summaryResult,'审批摘要'],[remoteApprovalResult,'远程审批状态'],[capacityRetryResult,'自动重试']].filter(([result])=>result.status==='rejected').map(([result,label])=>label+'：'+errorMessage(result.reason));
+    const errors=[[huddleResult,'Huddle'],[modelsResult,'模型'],[settingsResult,'普通设置'],[rawResult,'完整配置'],[summaryResult,'审批摘要'],[remoteApprovalResult,'远程审批状态'],[capacityRetryResult,'自动重试']].filter(([result])=>result.status==='rejected').map(([result,label])=>label+'：'+errorMessage(result.reason));
     $('settingsLoadStatus').hidden=!errors.length;$('settingsLoadMessage').textContent=errors.length?'部分设置未读取成功。'+errors.join('；'):'';$('retrySettings').hidden=!errors.length;
     updateControls();
     await refreshCodex();

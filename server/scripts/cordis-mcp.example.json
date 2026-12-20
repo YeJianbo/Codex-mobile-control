@@ -1,0 +1,17 @@
+{
+  "$comment": "Example MCP client config for any harness that supports stdio MCP servers (the mcpServers shape). One-time runtime install (isolated, pinned exact official MIT packages, does not touch any user DSH install): npm install --prefix F:\\Code\\Codex-mobile-control\\server\\scripts\\cordis-mcp-runtime — or run the same manifest copy anywhere and point CMC_DSH_ROOT at that directory. The sidecar verifies the exact pinned versions (@deepseek-ai/cordis@4.1.0, @deepseek-ai/dsh-*@0.2.2-rc.1) and refuses to start on any other version. It opens no network port and writes state only under CMC_CORDIS_PROJECT_ROOT/.cordis-mcp/.",
+  "mcpServers": {
+    "dsh-cordis-todo": {
+      "command": "node",
+      "args": [
+        "F:\\Code\\Codex-mobile-control\\server\\scripts\\cordis-mcp-sidecar.mjs"
+      ],
+      "env": {
+        "CMC_DSH_ROOT": "F:\\Code\\Codex-mobile-control\\server\\scripts\\cordis-mcp-runtime",
+        "CMC_CORDIS_PROJECT_ROOT": "F:\\path\\to\\your-project",
+        "CMC_CORDIS_PLUGINS": "tool-todo",
+        "CMC_CORDIS_ALLOW_PARALLEL": "0"
+      }
+    }
+  }
+}

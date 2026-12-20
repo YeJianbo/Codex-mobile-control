@@ -80,7 +80,7 @@ function emittingLaunch(){
     const finish=()=>{if(finished)return;finished=true;stdout.end();stderr.end();resolveChild({exitCode:0});};
     stdin.on('finish',finish);
     const child={stdin,stdout,stderr,then:childPromise.then.bind(childPromise),kill(){finish();return true;}};
-    children.push({stdout,emit:record=>stdout.write(JSON.stringify(record)+'\n')});
+    children.push({stdin,stdout,emit:record=>stdout.write(JSON.stringify(record)+'\n')});
     return child;
   };
   return {children,launch};
@@ -222,26 +222,43 @@ test('AGY pure thinking phase refreshes on timer without stdout lines and stops 
   assert(!out.includes('停止后绝不泄露'));
 });
 
-test('AgyTurnThinkingReader skips completed steps on later reads and skips unchanged data_version',t=>{
+test('AGY CLI writes the next input only after the previous result has sealed',async t=>{
+  const {children,launch}=emittingLaunch();
+  const pool=new AgyCliPool(launch);t.after(()=>pool.close());
+  const run=text=>pool.run('single-input','agy',args,'workspace',JSON.stringify({event:'user',message:{content:text}})+'\n');
+  const first=(await run('first')).process;
+  const writes=[];children[0].stdin.on('data',chunk=>writes.push(JSON.parse(chunk.toString()).message.content));
+  await assert.rejects(run('second'),/仍有任务/);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(writes,['first']);
+  children[0].emit({event:'result',result:{status:'SUCCESS',response:'done'}});
+  await first;
+  const second=(await run('second')).process;
+  children[0].emit({event:'result',result:{status:'SUCCESS',response:'done again'}});
+  await second;
+  assert.deepEqual(writes,['first','second']);
+});
+
+test('AgyTurnThinkingReader skips completed steps on later reads and skips unchanged data_version',async t=>{
   const file=nativeHome(t);
   const db=new DatabaseSync(file);
   const reader=new AgyTurnThinkingReader(file,9);
   try{
     db.prepare('INSERT INTO steps VALUES(10,15,3,?)').run(bytes(20,bytes(3,'完结一')));
     db.prepare('INSERT INTO steps VALUES(11,15,2,?)').run(bytes(20,bytes(3,'未完结')));
-    assert.deepEqual(reader.read(false).map(c=>c.text),['完结一','未完结']);
+    assert.deepEqual((await reader.readAsync(false)).map(c=>c.text),['完结一','未完结']);
     const q1=agyThinkingReaderStats.stepQueries;
     // Unchanged DB version -> 0 step queries.
-    assert.deepEqual(reader.read(false),[]);
+    assert.deepEqual(await reader.readAsync(false),[]);
     assert.equal(agyThinkingReaderStats.stepQueries,q1);
     // Updating only active step 11 -> queries only pending step 11 + scan > 11 (never re-queries finished step 10).
     db.prepare('UPDATE steps SET status=3, step_payload=? WHERE idx=11').run(bytes(20,bytes(3,'未完结-补充')));
-    assert.deepEqual(reader.read(false).map(c=>c.text),['-补充']);
+    assert.deepEqual((await reader.readAsync(false)).map(c=>c.text),['-补充']);
     const q2=agyThinkingReaderStats.stepQueries;
     assert.equal(q2-q1,2,'only one pending step query + one incremental scan query');
     // Now step 11 is also finished (status=3); next DB change triggers only 1 incremental scan query, 0 pending queries.
     db.prepare('INSERT INTO steps VALUES(12,14,3,?)').run(Buffer.alloc(0));
-    assert.deepEqual(reader.read(false),[]);
+    assert.deepEqual(await reader.readAsync(false),[]);
     assert.equal(agyThinkingReaderStats.stepQueries-q2,1,'finished steps are never queried again');
   }finally{
     reader.close();
@@ -322,6 +339,27 @@ test('AGY interrupt settles pending turn even if child stdout stays open after e
   assert.equal(res.exitCode,1);
 });
 
+test('AGY process exit without a result recovers the completed native turn instead of hanging in thinking',async t=>{
+  const file=nativeHome(t);
+  const {children,launch}=emittingLaunch();
+  const pool=new AgyCliPool(launch,undefined,300000,4);t.after(()=>pool.close());
+  const turn=(await pool.run('recover-missing','agy',[...args,'--conversation','nativeid'],'workspace',input)).process;
+  let out='';turn.stdout.on('data',d=>out+=d);
+  // The native turn completes (final step + NO_TOOL_CALL executor) but the
+  // streamed result line never arrives; the process then exits cleanly.
+  const db=new DatabaseSync(file);
+  db.prepare('INSERT INTO steps VALUES(10,14,3,?)').run(Buffer.alloc(0));
+  db.prepare('INSERT INTO steps VALUES(11,15,3,?)').run(bytes(20,Buffer.concat([bytes(1,'原生完整答复'),bytes(3,'收尾思考')])));
+  db.prepare('INSERT INTO executor_metadata VALUES(5,?)').run(Buffer.concat([number(1,4),number(3,11)]));
+  db.close();
+  children[0].stdin.end();
+  assert.equal((await turn).exitCode,0);
+  const records=lines(out);
+  assert.deepEqual(resultRecord(out).result,{conversation_id:'nativeid',status:'SUCCESS',response:'原生完整答复'});
+  const thinkingIndex=records.findIndex(record=>record.step_update?.thinking_delta==='收尾思考');
+  const resultIndex=records.findIndex(record=>record.event==='result');
+  assert(thinkingIndex>=0&&resultIndex>thinkingIndex,'buffered thinking drains before the recovered result');
+});
 test('AGY stderr classifier distinguishes quota, busy, auth, and transient retry notices',()=>{
   assert.equal(classifyAgyStderrError('⚠ Individual quota reached. Resets in 48m.')?.kind,'quota');
   assert.equal(classifyAgyStderrError('API error: RESOURCE_EXHAUSTED (code 429): No capacity available')?.kind,'busy');

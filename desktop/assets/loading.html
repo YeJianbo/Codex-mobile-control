@@ -8,6 +8,10 @@
   :root{color-scheme:light;--ink:#1f2b25;--muted:#718078;--line:#dce6df;--green:#285c46;--paper:#f7faf7;--bad:#a2433a;--warn:#8a6a1f}
   *{box-sizing:border-box}
   html,body{height:100%;margin:0}
+  /* The Windows shell uses a hidden frame with native overlay buttons;
+     the empty page chrome is the drag area, controls stay clickable. */
+  body{-webkit-app-region:drag}
+  main,button,a{-webkit-app-region:no-drag}
   body{display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 35%,#ffffff 0,#f2f7f3 65%,#e9f1eb 100%);color:var(--ink);font:14px/1.65 "Microsoft YaHei UI","Segoe UI",sans-serif}
   main{width:min(600px,calc(100% - 48px));padding:34px 38px 30px;border:1px solid var(--line);border-radius:18px;background:#fff;box-shadow:0 24px 70px rgba(32,58,44,.12);text-align:center}
   .mark{width:54px;height:54px;margin:0 auto 18px;border-radius:15px;background:var(--green);color:#fff;display:grid;place-items:center;font:700 26px/1 Georgia,serif}

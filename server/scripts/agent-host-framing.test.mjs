@@ -180,13 +180,23 @@ test('a desktop-owned AGY turn is not claimed by the host that merely sent it',a
   // stayed hidden). Only the native summaries index may report their status.
   const desktopId='antigravity-1c2d3e4f-1111-2222-3333-444455556666';
   const cliId='antigravity-00000000-1111-2222-3333-444455556666';
-  const previous=agyDesktopSessions.isDesktopSession;
-  agyDesktopSessions.isDesktopSession=id=>id===desktopId;
+  const lateCliId='antigravity-22222222-1111-2222-3333-444455556666';
+  const lateDesktopId='antigravity-33333333-1111-2222-3333-444455556666';
+  const lateDoneId='antigravity-44444444-1111-2222-3333-444455556666';
+  const lateAgainId='antigravity-55555555-1111-2222-3333-444455556666';
+  // Ownership seam: the fresh watcher snapshot answers synchronously; with
+  // no snapshot the Rust verdict arrives asynchronously (deferred here).
+  const previousKnown=agyDesktopSessions.knownDesktopState;
+  const previousRust=agyDesktopSessions.isDesktopSessionRustAsync;
+  agyDesktopSessions.knownDesktopState=id=>id===desktopId?true:id===cliId?false:undefined;
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
   try{
-    let emit=()=>{};
-    const value=new RemoteAgentSessions(()=>{},events=>{
+    let emit=()=>{},snapshot=()=>{};
+    const value=new RemoteAgentSessions(()=>{},(events,running)=>{
       emit=events;
-      return {connected:true,outdated:false,request:async()=>{},restartIfIdle:async()=>{},close(){},connect:async()=>{}};
+      const client={runningIds:new Set(),connected:true,outdated:false,request:async()=>{},restartIfIdle:async()=>{},close(){},connect:async()=>{}};
+      snapshot=ids=>{client.runningIds=new Set(ids);running(ids);};
+      return client;
     });
     emit({type:'turn.started',threadId:desktopId});
     assert.equal(value.owns(desktopId),false,'a desktop turn must not be owned by the sending host');
@@ -195,7 +205,48 @@ test('a desktop-owned AGY turn is not claimed by the host that merely sent it',a
     assert.equal(value.owns(cliId),true);
     emit({type:'turn.completed',threadId:cliId,status:'completed'});
     assert.equal(value.owns(cliId),false);
+    // No snapshot: not owned while Rust is pending; a late CLI verdict
+    // claims the still-current turn.
+    let resolveLateCli;agyDesktopSessions.isDesktopSessionRustAsync=()=>new Promise(resolve=>resolveLateCli=resolve);
+    emit({type:'turn.started',threadId:lateCliId});
+    assert.equal(value.owns(lateCliId),false);
+    resolveLateCli(false);await flush();
+    assert.equal(value.owns(lateCliId),true);
+    emit({type:'turn.completed',threadId:lateCliId,status:'completed'});
+    assert.equal(value.owns(lateCliId),false);
+    // A late desktop verdict never claims the turn.
+    let resolveLateDesktop;agyDesktopSessions.isDesktopSessionRustAsync=()=>new Promise(resolve=>resolveLateDesktop=resolve);
+    emit({type:'turn.started',threadId:lateDesktopId});
+    resolveLateDesktop(true);await flush();
+    assert.equal(value.owns(lateDesktopId),false);
+    emit({type:'turn.completed',threadId:lateDesktopId,status:'completed'});
+    // Completed before the late verdict: the turn must not be resurrected.
+    let resolveLateDone;agyDesktopSessions.isDesktopSessionRustAsync=()=>new Promise(resolve=>resolveLateDone=resolve);
+    emit({type:'turn.started',threadId:lateDoneId});
+    emit({type:'turn.completed',threadId:lateDoneId,status:'completed'});
+    resolveLateDone(false);await flush();
+    assert.equal(value.owns(lateDoneId),false);
+    let resolveOldHost;
+    agyDesktopSessions.isDesktopSessionRustAsync=()=>new Promise(resolve=>resolveOldHost=resolve);
+    emit({type:'turn.started',threadId:lateDoneId});
+    snapshot([]);
+    resolveOldHost(false);await flush();
+    assert.equal(value.owns(lateDoneId),false,'reconnected host snapshot supersedes pending ownership');
+    // Superseded by a newer turn.started: only the latest verdict claims.
+    let resolveFirst;const first=new Promise(resolve=>resolveFirst=resolve);
+    agyDesktopSessions.isDesktopSessionRustAsync=()=>first;
+    emit({type:'turn.started',threadId:lateAgainId});
+    let resolveSecond;const second=new Promise(resolve=>resolveSecond=resolve);
+    agyDesktopSessions.isDesktopSessionRustAsync=()=>second;
+    emit({type:'turn.started',threadId:lateAgainId});
+    resolveFirst(false);await flush();
+    assert.equal(value.owns(lateAgainId),false);
+    resolveSecond(false);await flush();
+    assert.equal(value.owns(lateAgainId),true);
+    emit({type:'turn.completed',threadId:lateAgainId,status:'completed'});
+    assert.equal(value.owns(lateAgainId),false);
   }finally{
-    agyDesktopSessions.isDesktopSession=previous;
+    agyDesktopSessions.knownDesktopState=previousKnown;
+    agyDesktopSessions.isDesktopSessionRustAsync=previousRust;
   }
 });

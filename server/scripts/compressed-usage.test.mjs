@@ -10,7 +10,7 @@ import {readTokenSnapshot} from '../src/services/codexTokenUsage.ts';
 import {readCodexThreadUsage,readCodexThreadEvents,readCodexThreadEventById} from '../src/services/codexSessions.ts';
 import {tokenCounts,UsageReader} from '../src/services/usage.ts';
 import {ThreadEventCache} from '../public/thread-cache.js';
-import {compressedRolloutTail} from '../src/services/rolloutReader.ts';
+import {compressedRolloutEvents} from '../src/services/rolloutReader.ts';
 
 const info=(last=30920)=>({total_token_usage:{input_tokens:1712825353,cached_input_tokens:1684242176,output_tokens:4051077,reasoning_output_tokens:1580606,total_tokens:1716876430},last_token_usage:{input_tokens:0,cached_input_tokens:0,output_tokens:0,reasoning_output_tokens:0,total_tokens:last},model_context_window:380000});
 const row=(type,payload,at='2026-10-03T00:00:00Z')=>JSON.stringify({type,payload,timestamp:at})+'\n';
@@ -22,7 +22,11 @@ test('usage reads the indexed current rollout without a session directory scan',
   const db=new DatabaseSync(path.join(home,'state_5.sqlite'));
   try{db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT)');db.prepare('INSERT INTO threads VALUES(?,?)').run('indexed-usage',path.toNamespacedPath(file));}finally{db.close();}
   assert.equal((await readCodexThreadUsage('indexed-usage')).info.last_token_usage.total_tokens,30920);
- }finally{if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;await fs.rm(home,{recursive:true,force:true});}
+ }finally{
+  if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;
+  // Windows holds the worker's shared desktop index open for 1.5s after a read.
+  await fs.rm(home,{recursive:true,force:true,maxRetries:6,retryDelay:100});
+ }
 });
 test('post-compaction context estimate is separate from lifetime consumption and request tokens',()=>{
  const counts=tokenCounts(info());assert.equal(counts.total,1716876430);assert.equal(counts.context,30920);assert.equal(counts.last,null);assert.equal(counts.contextState,'compacted');assert(Math.abs(counts.contextPercent-8.1368)<0.001);
@@ -84,7 +88,11 @@ test('compressed tail stays within its byte budget, preserves absolute line IDs 
  try{
   const text=row('session_meta',{id:'large'})+row('unused',{padding:'x'.repeat(5*1024*1024)})+row('response_item',{type:'message',role:'assistant',content:[{text:'尾部正文'}]})+row('event_msg',{type:'token_count',info:info()});
   await fs.writeFile(file,zstdCompressSync(Buffer.from(text)));
-  const first=await compressedRolloutTail(file),second=await compressedRolloutTail(file);assert.strictEqual(first,second);assert(first.buffer.length<=4*1024*1024);assert.equal(first.startLine,2);assert.equal(first.totalLines,4);assert(first.buffer.toString().includes('尾部正文'));
+  const first=await compressedRolloutEvents(file),second=await compressedRolloutEvents(file);
+  assert.strictEqual(first,second);
+  assert(first.rows.reduce((n,row)=>n+Buffer.byteLength(row.text),0)<=4*1024*1024);
+  assert.equal(first.startLine,2);assert.equal(first.totalLines,4);assert.equal(first.truncated,true);
+  assert(first.rows.some(row=>row.line===3&&row.text.includes('尾部正文')));
   assert.equal(tokenCounts((await readTokenSnapshot(file)).info).context,30920);
  }finally{await fs.rm(dir,{recursive:true,force:true});}
 });

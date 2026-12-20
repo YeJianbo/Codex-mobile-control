@@ -1,0 +1,31 @@
+{
+  "name": "@cmc/activity",
+  "version": "0.1.0",
+  "description": "Global activity as a native DSH right-dock tab (kind cmcActivity through sidebarRightTabs, body/title in the sidebar.right.pane.tab seats): running entries from the gateway activity projection as a filterable record list, detail and peer messages on demand",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "external": [
+        "@deepseek-ai/dsh-client-ui-sidebar/client",
+        "@deepseek-ai/dsh-client-ui-sidebar-right/client"
+      ]
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

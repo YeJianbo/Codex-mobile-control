@@ -10,6 +10,14 @@ export function channelFailureMessage(error:unknown){
   if(/原会话仍在运行/.test(message))return '原会话仍在运行，结束后发送新消息即可切换助理模型。';
   if(/官方或中转接口/.test(message))return '助理模型接口已改变，请发送一条新消息开启对应会话。原会话保留在控制台。';
   if(/原会话|会话绑定已改变/.test(message))return '这条消息属于原会话，请发送一条新消息继续。';
+  if(/Dot 统筹暂不可用/.test(message))return 'Dot 统筹暂不可用，请检查电脑控制台。';
+  if(/Dot 会话记录缺失/.test(message))return 'Dot 会话记录缺失，请发送 /新会话 重新开始。';
+  if(/工作流不存在/.test(message))return '工作流不存在或已删除，请先在电脑工作台确认。';
+  if(/工作流已有运行中的任务/.test(message))return '这个工作流已有运行中的任务，请等待结束后重试。';
+  if(/请先把 Dot 的计划保存为工作流/.test(message))return '请先在电脑工作台把 Dot 的计划保存为工作流。';
+  if(/工作流没有项目目录|项目与工作流不一致/.test(message))return '工作流与项目目录不匹配，请在电脑工作台确认。';
+  if(/没有授权项目|授权项目内/.test(message))return '该操作不在当前通道账号的授权项目范围内。';
+  if(/仍在执行|等待确认/.test(message))return 'Dot 上一条任务仍在执行，请稍后再发送。';
   return '本次请求未完成，可在 QQ / 微信设置查看错误并重试。';
 }
 export function channelDelivery(service:ChannelService,accountId:string,signal:AbortSignal,send:SendText,report:(message:string)=>void){

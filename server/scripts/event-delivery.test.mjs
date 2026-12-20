@@ -33,6 +33,43 @@ test('a failed client cannot interrupt persistence, subscribers or other clients
   }finally{clearInterval(hub.heartbeatTimer);}
 });
 
+test('a rejected history flush closes explicitly with 1011 and a later add replays in order',async()=>{
+  let failFlush=true;
+  const store={events:[{type:'message.delta',threadId:'fixture',text:'one',eventId:'one'},{type:'message.delta',threadId:'fixture',text:'two',eventId:'two'}],appendEvent:async()=>{},hasPendingEvents:()=>failFlush,flushEventsAsync:async()=>{if(failFlush)throw Error('disk full');}};
+  const hub=new EventHub(store,()=>false),rejected=new Socket(),healthy=new Socket(),cursor=new Socket();
+  try{
+    await hub.add(rejected);
+    assert.equal(rejected.code,1011);assert.match(rejected.reason,/reconnect/);
+    assert.equal(rejected.sent.length,0,'no connected frame or partial replay after a flush failure');
+    failFlush=false;
+    await hub.add(healthy);
+    assert.equal(healthy.sent[0].type,'connected');
+    assert.deepEqual(healthy.sent.slice(1).map(event=>event.eventId),['one','two'],'replay keeps stored order');
+    assert(healthy.sent.slice(1).every(event=>event.replayed));
+    await hub.add(cursor,()=>true,false,undefined,'unknown','one');
+    assert.deepEqual(cursor.sent.slice(1).map(event=>event.eventId),['two'],'a reconnect cursor resumes after the last seen event');
+    hub.publish({type:'message.delta',threadId:'fixture',text:'three',eventId:'three'},false);
+    assert.equal(rejected.sent.length,0,'the flush-failed client was never registered');
+    assert.equal(healthy.sent.at(-1).eventId,'three');
+  }finally{clearInterval(hub.heartbeatTimer);}
+});
+
+test('a socket error during the history flush does not throw and never registers',async()=>{
+  let releaseFlush;const flushing=new Promise(resolve=>{releaseFlush=resolve;});
+  const store={events:[],appendEvent:async()=>{},hasPendingEvents:()=>true,flushEventsAsync:()=>flushing};
+  const hub=new EventHub(store,()=>false),client=new Socket();
+  try{
+    const adding=hub.add(client);
+    client.emit('error',Object.assign(Error('boom'),{code:'ECONNRESET'}));
+    client.readyState=3;
+    releaseFlush();
+    await adding;
+    assert.equal(client.sent.length,0);
+    hub.publish({type:'message.delta',threadId:'fixture',text:'x',eventId:'x1'},false);
+    assert.equal(client.sent.length,0,'a client lost during the flush is not registered');
+  }finally{clearInterval(hub.heartbeatTimer);}
+});
+
 test('backpressure closes explicitly instead of skipping a frame and continuing',()=>{
   const diagnostics=[],hub=new EventHub({events:[],appendEvent:async()=>{}},()=>false,row=>diagnostics.push(row));
   const slow=new Socket(),fast=new Socket();
@@ -84,6 +121,7 @@ test('a paused real client is isolated while complete ordered text survives SQLi
     assert.deepEqual(received.filter(row=>row.type==='message.delta').map(row=>row.eventId),ids);
     const prefix=slowRows.filter(row=>row.type==='message.delta').map(row=>row.eventId);assert(prefix.length<count);assert.deepEqual(prefix,ids.slice(0,prefix.length));
     assert.equal(diagnostics.filter(row=>row.cause==='backpressure').length,1);
+    await store.flushEventsAsync(true);
     assert.equal(hub.persistenceStatus().ok,true);
     store.close();await store.load();
     const recovered=store.eventsForThread('codex-fixture');assert.deepEqual(recovered.map(row=>row.eventId),ids);

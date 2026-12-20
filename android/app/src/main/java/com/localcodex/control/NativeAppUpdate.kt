@@ -34,14 +34,21 @@ internal class NativeAppUpdateController(
 ){
     private val prefs=context.getSharedPreferences("app-updates",0)
     private val directory=File(context.cacheDir,"outputs/app-update")
-    private var job:Job?=null
+    private var checkJob:Job?=null
+    private var downloadJob:Job?=null
+    private var installJob:Job?=null
+    private var checkSerial=0
     private var downloadSerial=0
+    private var installSerial=0
     private var lastAutomaticAttempt=0L
     var state by mutableStateOf(NativeAppUpdateState(autoCheck=prefs.getBoolean("automatic",true)));private set
     init {
         val cached=runCatching{NativeAppRelease.parse(JSONObject(prefs.getString("release","").orEmpty()),packageName)}.getOrNull()
         state=state.copy(release=cached,checkedAt=prefs.getLong("checkedAt",0))
-        directory.listFiles()?.filter{it.name.endsWith(".part")||it.name.removeSuffix(".apk").toLongOrNull()?.let{code->code<=currentCode}==true}?.forEach{it.delete()}
+        val startedAt=System.currentTimeMillis()
+        scope.launch(Dispatchers.IO){
+            directory.listFiles()?.filter{(it.name.endsWith(".part")&&it.lastModified()<startedAt)||it.name.removeSuffix(".apk").toLongOrNull()?.let{code->code<=currentCode}==true}?.forEach{it.delete()}
+        }
     }
     private suspend fun latest(api:GatewayClient):NativeAppRelease{
         val json=api.nativeJsonAsync("GET","/downloads/android.json")
@@ -53,27 +60,30 @@ internal class NativeAppUpdateController(
     }
     fun automatic(enabled:Boolean){prefs.edit().putBoolean("automatic",enabled).apply();state=state.copy(autoCheck=enabled);if(enabled)check(true)}
     fun check(automatic:Boolean=false){
-        if(job?.isCompleted==false)return
+        if(checkJob?.isActive==true)return
         val now=System.currentTimeMillis()
         if(automatic&&(!state.autoCheck||now-maxOf(state.checkedAt,lastAutomaticAttempt)<6*60*60*1000L))return
         val api=connection()?:run{if(!automatic)state=state.copy(error="连接电脑后检查更新");return}
         if(automatic)lastAutomaticAttempt=now
+        val serial=++checkSerial
         state=state.copy(checking=true,error="")
-        job=scope.launch{
+        checkJob=scope.launch{
             try{
                 val release=latest(api)
                 val ready=File(directory,"${release.code}.apk").takeIf{it.isFile&&it.length()==release.size}
                 state=state.copy(ready=ready)
             }catch(e:CancellationException){throw e}catch(e:Exception){if(!automatic)state=state.copy(error=e.message.orEmpty().ifBlank{"检查更新失败"})}
-            finally{state=state.copy(checking=false)}
+            finally{if(serial==checkSerial){state=state.copy(checking=false);checkJob=null}}
         }
     }
     fun download(){
-        if(job?.isCompleted==false)return
+        if(downloadJob?.isActive==true)return
+        // A manual download must not wait behind an in-flight automatic check.
+        checkSerial++;checkJob?.cancel();checkJob=null;state=state.copy(checking=false)
         val api=connection()?:run{state=state.copy(error="连接电脑后下载更新");return}
         state=state.copy(downloading=true,downloaded=0,total=0,ready=null,error="",requestInstall=false)
         val serial=++downloadSerial
-        job=scope.launch{
+        val job=scope.launch{
             try{
                 // A cached discovery is only for display; downloading always uses
                 // the currently published manifest, even within the auto-check window.
@@ -81,6 +91,7 @@ internal class NativeAppUpdateController(
                 if(release.code<=currentCode)return@launch
                 var activeAttempt=-1
                 for(attempt in 0..1){
+                    if(serial!=downloadSerial)return@launch
                     activeAttempt=attempt
                     val partial=File(directory,"${release.code}-$serial-$attempt.part")
                     state=state.copy(downloading=true,verifying=false,downloaded=0,total=release.size)
@@ -88,8 +99,10 @@ internal class NativeAppUpdateController(
                         api.nativeDownload("/downloads/android.apk",partial,maxBytes=release.size){done,_->
                             scope.launch{if(serial==downloadSerial&&attempt==activeAttempt&&state.downloading)state=state.copy(downloaded=done)}
                         }
+                        if(serial!=downloadSerial)return@launch
                         state=state.copy(downloading=false,verifying=true)
                         withContext(Dispatchers.IO){validate(partial,release)}
+                        if(serial!=downloadSerial)return@launch
                         val ready=File(directory,"${release.code}.apk")
                         check(withContext(Dispatchers.IO){partial.renameTo(ready)}){"无法保存更新包"}
                         directory.listFiles()?.filter{it!=ready}?.forEach{it.delete()}
@@ -108,20 +121,22 @@ internal class NativeAppUpdateController(
                         throw e
                     }finally{partial.delete()}
                 }
-            }catch(e:CancellationException){throw e}catch(e:Exception){state=state.copy(error=if(e is java.io.FileNotFoundException)"无法写入更新包，请重试下载" else e.message.orEmpty().ifBlank{"下载失败，请重试"})}
-            finally{state=state.copy(downloading=false,verifying=false)}
+            }catch(e:CancellationException){throw e}catch(e:Exception){if(serial==downloadSerial)state=state.copy(error=if(e is java.io.FileNotFoundException)"无法写入更新包，请重试下载" else e.message.orEmpty().ifBlank{"下载失败，请重试"})}
+            finally{if(serial==downloadSerial){state=state.copy(downloading=false,verifying=false);downloadJob=null}}
         }
+        downloadJob=job
     }
-    fun cancel(){downloadSerial++;job?.cancel();state=state.copy(checking=false,downloading=false,verifying=false,requestInstall=false)}
+    fun cancel(){checkSerial++;downloadSerial++;installSerial++;checkJob?.cancel();checkJob=null;downloadJob?.cancel();downloadJob=null;installJob?.cancel();installJob=null;state=state.copy(checking=false,downloading=false,verifying=false,requestInstall=false)}
     fun consumeInstallRequest(){state=state.copy(requestInstall=false)}
     fun install(open:(File)->Unit){
-        if(job?.isActive==true)return
+        if(downloadJob?.isActive==true||state.downloading||state.verifying)return
         val file=state.ready?:return;val release=state.release?:return
+        val serial=++installSerial
         state=state.copy(verifying=true,error="")
-        job=scope.launch{
+        installJob=scope.launch{
             try{withContext(Dispatchers.IO){validate(file,release)};open(file)}
-            catch(e:CancellationException){throw e}catch(e:Exception){file.delete();state=state.copy(ready=null,error=e.message.orEmpty().ifBlank{"无法安装更新"})}
-            finally{state=state.copy(verifying=false)}
+            catch(e:CancellationException){throw e}catch(e:Exception){if(serial==installSerial){file.delete();state=state.copy(ready=null,error=e.message.orEmpty().ifBlank{"无法安装更新"})}}
+            finally{if(serial==installSerial){state=state.copy(verifying=false);installJob=null}}
         }
     }
     @Suppress("DEPRECATION")

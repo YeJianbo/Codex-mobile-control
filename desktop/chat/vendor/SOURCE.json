@@ -1,0 +1,34 @@
+{
+  "upstream": "https://github.com/deepseek-ai/deepseek-harness",
+  "commit": "fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159",
+  "license": "MIT (see LICENSE in this directory)",
+  "brand": "Codex Mobile Control desktop shell (our own branding; upstream components keep their notices)",
+  "verbatim": [
+    "chat/ReasoningRow.tsx",
+    "chat/MessageItem.tsx",
+    "chat/TurnProcessNodeView.tsx",
+    "chat/AssistantMarkdown.tsx",
+    "chat/UserContent.tsx",
+    "chat/CompactionItem.tsx",
+    "chat/ContextInjectionRow.tsx",
+    "chat/MessageIconActions.tsx",
+    "chat/step-process.ts",
+    "chat/render-entry.ts",
+    "chat/message-chrome.ts",
+    "chat/token-format.ts",
+    "chat/use-disclosure.ts",
+    "chat/use-process-scroll.ts",
+    "chat/use-calendar-day.ts",
+    "chat/use-scroll-follow.ts",
+    "chat/ContextBody.tsx",
+    "reasoning-text.ts",
+    "markdown-labels.ts",
+    "contract/*.ts",
+    "chat/*.module.css"
+  ],
+  "notes": [
+    "Imports of @deepseek-ai/dsh-client-ui-primitives, dsh-util-values and dsh-util-workspace-path are rewired at build time to local shims in ../src (presentational primitives only; no Cordis/Host runtime is included or started).",
+    "chat-model.ts is a copy of server/vendor/deepseek-harness/chat-model.ts (upstream pure functions already vendored for the web console): classifyTool, deriveSummary, formatToolBody, reasoningText, processTitle.",
+    "ChatGroupSeat itself is adapted in ../src/GroupSeat.tsx: its header/title/scroll logic and CSS are upstream, but its host hook props are replaced with plain props because the full ChatFlow slot-hook contract (ChatFlowSlotProps) remains coupled to the DSH host store."
+  ]
+}

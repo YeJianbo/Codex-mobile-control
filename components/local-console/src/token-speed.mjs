@@ -9,6 +9,39 @@ function summarize(rows){
   return {samples:rows.length,outputTokens,durationMs,averageTPS:durationMs?outputTokens/durationMs*1000:null,p50TPS:percentile(speeds,.5),p95TPS:percentile(speeds,.95),p50DurationMs:percentile(durations,.5),p95DurationMs:percentile(durations,.95),firstOutputSamples:waits.length,p50FirstOutputMs:percentile(waits,.5),p95FirstOutputMs:percentile(waits,.95),firstTextSamples:textWaits.length,p50FirstTextMs:percentile(textWaits,.5),p95FirstTextMs:percentile(textWaits,.95)};
 }
 function matches(value,filter){return !filter||filter==='all'||(filter==='missing'?value==null:filter==='v:'+value);}
+// Daily counts and weighted rates are additive. Percentiles cannot be
+// reconstructed by averaging the daily percentiles.
+export function mergeDailySpeed(result,days){
+  const key=r=>JSON.stringify([r.model,r.provider,r.tier,r.effort,r.phase]);
+  const groups=new Map(result.groups.map(row=>[key(row),row]));
+  const options=Object.fromEntries(Object.entries(result.options).map(([field,list])=>[field,new Map(list.map(o=>[o.value,o]))]));
+  function combine(target,row){
+    for(const field of ['samples','outputTokens','durationMs','firstOutputSamples','firstTextSamples'])target[field]+=row[field];
+    target.averageTPS=target.outputTokens/target.durationMs*1000;
+    for(const field of ['p50TPS','p95TPS','p50DurationMs','p95DurationMs','p50FirstOutputMs','p50FirstTextMs'])target[field]=null;
+  }
+  for(const day of days)for(const bucket of day.speed){
+    const {coverage}=bucket;
+    result.coverage.excludedTests+=coverage.excludedTests;
+    result.coverage.excludedCompact+=coverage.excludedCompact;
+    if(!coverage.requests)continue;
+    for(const field of ['model','provider']){
+      const value=bucket[field]==null?'missing':'v:'+bucket[field];
+      options[field].set(value,{value,label:bucket[field]??'未记录'});
+    }
+    if(!matches(bucket.model,result.filters.model)||!matches(bucket.provider,result.filters.provider))continue;
+    for(const field of ['requests','failed','unmeasured'])result.coverage[field]+=coverage[field];
+    for(const row of bucket.groups){
+      combine(result.totals,row);
+      const id=key(row);
+      if(groups.has(id))combine(groups.get(id),row);
+      else groups.set(id,{...row});
+    }
+  }
+  result.groups=[...groups.values()].sort((a,b)=>b.samples-a.samples);
+  for(const field of ['model','provider'])result.options[field]=[...options[field].values()].sort((a,b)=>a.value.localeCompare(b.value));
+  return result;
+}
 export function tokenSpeedStats(records,filters={}){
   for(const field of ['model','provider']){const value=filters[field];if(value!=null&&(typeof value!=='string'||value.length>500||!(value==='all'||value==='missing'||value.startsWith('v:'))))throw new Error('速度筛选值无效');}
   // Archived request rows without a resource field predate explicit compact tagging.

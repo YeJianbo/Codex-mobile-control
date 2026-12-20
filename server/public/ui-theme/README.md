@@ -54,6 +54,7 @@
 ## 用法
 
 ```powershell
+cd F:\Code\Codex-mobile-control
 
 node scripts\apply-theme.mjs --deployed            # 安装（仓库 + 运行中的安装）
 node scripts\apply-theme.mjs --deployed --revert   # 全部撤销

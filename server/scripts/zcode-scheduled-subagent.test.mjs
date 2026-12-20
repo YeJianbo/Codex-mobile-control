@@ -54,6 +54,6 @@ try{
     await tasks.followup(task.id,{id:randomUUID(),text:'continue'});assert.equal(submitted.at(-1).execution,'native-schedule','followup preserves the native channel');
     assert.equal(submitted.at(-1).threadId,task.childId);
     await assert.rejects(tasks.create({...input,id:randomUUID(),readOnly:true,accessMode:'read'}),/完全访问/);
-  }finally{tasks.close();fs.unlinkSync(tasksFile);}
+  }finally{await tasks.close();fs.unlinkSync(tasksFile);}
   console.log('native schedule admission, round binding, bounded progress and usage: ok');
 }finally{db.close();runs.close();for(const file of Object.values(files))fs.unlinkSync(file);fs.rmdirSync(dir);}

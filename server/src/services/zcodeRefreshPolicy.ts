@@ -15,6 +15,6 @@ export function zcodeConfigFilesStamp():string{
 }
 // Five-minute slots include the 23:00 entitlement boundary. File changes also
 // invalidate the catalog after login, account or provider edits.
-export function zcodeConfigStamp(now=Date.now()):string{
-  return [Math.floor(now/300000),zcodeConfigFilesStamp()].join('|');
+export function zcodeConfigStamp(now=Date.now(),files=zcodeConfigFilesStamp()):string{
+  return [Math.floor(now/300000),files].join('|');
 }

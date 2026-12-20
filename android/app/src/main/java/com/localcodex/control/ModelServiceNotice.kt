@@ -4,11 +4,15 @@ internal enum class ModelServiceIssue { QUOTA, CAPACITY }
 
 data class ModelServiceNotice(val kind:String,val title:String,val message:String,val threadId:String="",val quotaSnapshot:Boolean=false,val quotaKeys:Set<String> = emptySet())
 
+// Compiled once: accept() funnels every error event through here.
+private val quotaIssuePattern=Regex("usage[_ -]limit[_ -](reached|exceeded)|insufficient[_ -]quota|quota[_ -](exceeded|exhausted)|exceeded.{0,30}(quota|usage limit)|hit.{0,30}usage limit|usage limit.{0,30}(reached|exceeded)|额度.{0,12}(用完|耗尽|不足)|配额.{0,12}(耗尽|不足|超出)")
+private val capacityIssuePattern=Regex("no capacity available|capacity.{0,30}(exhausted|unavailable)|insufficient capacity|overloaded[_ -]error|model.{0,30}overloaded|容量.{0,12}(不足|耗尽)|模型.{0,12}繁忙")
+
 internal fun modelServiceIssue(message:String):ModelServiceIssue? {
     val text=message.lowercase()
     return when {
-        Regex("usage[_ -]limit[_ -](reached|exceeded)|insufficient[_ -]quota|quota[_ -](exceeded|exhausted)|exceeded.{0,30}(quota|usage limit)|hit.{0,30}usage limit|usage limit.{0,30}(reached|exceeded)|额度.{0,12}(用完|耗尽|不足)|配额.{0,12}(耗尽|不足|超出)").containsMatchIn(text)->ModelServiceIssue.QUOTA
-        Regex("no capacity available|capacity.{0,30}(exhausted|unavailable)|insufficient capacity|overloaded[_ -]error|model.{0,30}overloaded|容量.{0,12}(不足|耗尽)|模型.{0,12}繁忙").containsMatchIn(text)->ModelServiceIssue.CAPACITY
+        quotaIssuePattern.containsMatchIn(text)->ModelServiceIssue.QUOTA
+        capacityIssuePattern.containsMatchIn(text)->ModelServiceIssue.CAPACITY
         else->null
     }
 }

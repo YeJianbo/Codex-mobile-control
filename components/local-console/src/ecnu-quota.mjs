@@ -84,7 +84,7 @@ export function quotaWindows(quota){
     for(const window of quota.windows.filter(row=>row.type===type)){
       const percent=remainingPercent(window.remaining,window.limit);
       if(percent===null)continue;
-      rows.push({name:WINDOW_NAMES[type]||'周期额度',remainingPercent:percent,resetsAt:window.resetAt,startedAt:window.startedAt,
+      rows.push({windowType:type,name:WINDOW_NAMES[type]||'周期额度',remainingPercent:percent,resetsAt:window.resetAt,startedAt:window.startedAt,
         used:window.used,limit:window.limit,remaining:window.remaining,unit:quota.unit,
         detail:`剩余 ${amount(window.remaining,quota.unit)} / ${amount(window.limit,quota.unit)}`});
     }
@@ -107,10 +107,30 @@ export class EcnuQuota{
   constructor({read,now=()=>Date.now(),cacheMs=CACHE_MS}={}){
     this.read=read||readNative;this.now=now;this.cacheMs=cacheMs;this.cached=[];this.until=0;this.pending=null;
   }
+  // Only fixed quota windows block dispatch. Resource packs are separate.
+  dispatchSample(){
+    const account=this.cached[0],now=this.now();
+    const windows=account?.windows.filter(w=>w.windowType)??[];
+    let exhaustedUntil=0;
+    let available=windows.length>0&&!account.stale&&!account.reason;
+    for(const w of windows){
+      const reset=Date.parse(w.resetsAt);
+      if(!Number.isFinite(w.remaining)||w.remaining<=0||reset<=now)available=false;
+      if(Number.isFinite(w.remaining)&&w.remaining<=0&&reset>now)exhaustedUntil=Math.max(exhaustedUntil,reset);
+    }
+    // A read already in flight at the time of a failure cannot clear it.
+    const availableAt=available?Math.min(this.sampleStartedAt,Date.parse(account.updatedAt))||0:0;
+    const weekly=windows.find(w=>w.windowType==='fixed_168h');
+    const quota=weekly&&weekly.limit>0&&Number.isFinite(weekly.remaining)&&Date.parse(weekly.resetsAt)>now
+      ?{used:weekly.limit-weekly.remaining,limit:weekly.limit,usedRate:1-weekly.remaining/weekly.limit,updatedAt:account.updatedAt}:null;
+    return {exhaustedUntil,availableAt,quota};
+  }
   async accounts(){if(this.pending)return this.pending;if(this.until>this.now())return this.cached;return this.refresh();}
   refresh(){
     if(this.pending)return this.pending;
+    const startedAt=this.now();
     this.pending=Promise.resolve().then(()=>this.read()).then(rows=>{
+      this.sampleStartedAt=startedAt;
       // A failed read keeps the last successful numbers visible and retries
       // sooner; the reason still rides along so the UI can say they are stale.
       const previous=this.cached;

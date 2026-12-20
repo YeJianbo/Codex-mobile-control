@@ -19,6 +19,9 @@ class NativeModelIdentityTest {
         val desktop=NativeModel("antigravity::desktop/gemini-4-hydrogen","Antigravity 路 Gemini 4 Hydrogen",emptyList(),"",harness="agy-desktop")
         assertTrue(nativeModelBelongsToHarness(cli,"antigravity"))
         assertFalse(nativeModelBelongsToHarness(acp,"antigravity"))
+        assertFalse(nativeModelBelongsToHarness(acp,"antigravity",cli.id))
+        assertFalse(nativeModelBelongsToHarness(cli,"antigravity",acp.id))
+        assertTrue(nativeModelBelongsToHarness(acp,"antigravity",acp.id))
         assertTrue(nativeModelBelongsToHarness(desktop,"agy-desktop"))
         assertFalse(nativeModelBelongsToHarness(desktop,"antigravity"))
         assertFalse(nativeModelBelongsToHarness(cli,"agy-desktop"))
@@ -46,33 +49,55 @@ class NativeModelIdentityTest {
 
     @Test fun compactLabelsKeepEveryBrandRecognizable(){
         fun label(id:String,name:String)=nativeCompactModelLabel(NativeModel(id,name,emptyList(),""))
+        // Marked families drop the prefix: icon plus version only.
         assertEquals(NativeModelCompactLabel("V41 Flash","DeepSeek","deepseek","DS"),label("deepseek::x","DeepSeek Harness · DeepSeek-V41-Flash"))
         assertEquals(NativeModelCompactLabel("Opus 5.5","Claude","claude","C"),label("claude::opus","Claude · Opus 5.5"))
         assertEquals(NativeModelCompactLabel("3.8 Flash","Gemini","gemini","G"),label("antigravity::gemini-3.8-flash","Antigravity · Gemini 3.8 Flash"))
         assertEquals(NativeModelCompactLabel("4.5","Grok","grok","G"),label("grok::grok-4.5","Grok Build · Grok 4.5 · grok-4.5"))
         assertEquals(NativeModelCompactLabel("6.1 Sol","GPT","openai","GPT"),label("gpt-6.1-sol","GPT-6.1-Sol"))
         assertEquals(NativeModelCompactLabel("3.8 Max","Qwen","qwen","Q"),label("opencode::opencode-go/qwen3.8-max","Qwen3.8 Max"))
-        assertEquals(NativeModelCompactLabel("K3.1 Pro","Kimi","kimi","K"),label("opencode::opencode-go/kimi-k3.1-pro","Kimi K3.1 Pro"))
         assertEquals(NativeModelCompactLabel("5.3","GLM","glm","G"),label("zcode::GLM-5.3","GLM-5.3"))
-        assertEquals(NativeModelCompactLabel("4 Scout","Llama","llama","L"),label("opencode::meta/llama-4-scout","Llama-4-Scout"))
-        assertEquals(NativeModelCompactLabel("Large 3","Mistral","mistral","M"),label("opencode::mistral/mistral-large-3","Mistral-Large-3"))
-        assertEquals(NativeModelCompactLabel("X2.6","Spark","","S"),label("zcode::spark-x2.6","spark-x2.6"))
-        assertEquals(NativeModelCompactLabel("Max","ECNU","ecnu","E"),label("deepseek::ecnu","DeepSeek Harness · ecnu-max"))
-        assertEquals(NativeModelCompactLabel("R1","EduChat","ecnu","ED"),label("opencode::ecnu/educhat-r1","educhat-r1"))
-        assertEquals(NativeModelCompactLabel("2.5 Free","LongCat","longcat","LC"),label("opencode::opencode-go/longcat-2.5-free","LongCat 2.5 Free"))
-        // Muse ships several families, and the raw id uses hyphens the two-word alias misses.
-        assertEquals(NativeModelCompactLabel("1.3 Contributor","Muse Spark","muse","MS"),label("opencode::meta/muse-spark-1.3-contributor","Muse Spark 1.3 Contributor"))
-        assertEquals(NativeModelCompactLabel("1.3","Muse Spark","muse","MS"),label("opencode::muse-spark-1.3","muse-spark-1.3"))
-        assertEquals(NativeModelCompactLabel("Ember","Muse","muse","MU"),label("opencode::meta/muse-ember-1.0","Muse Ember"))
-        // Free models carry real supplier marks now: ECNU's seal, GLM's Z, MiMo's Xiaomi,
-        // Nemotron's NVIDIA, Step, Moonshot and MiniMax.
-        assertEquals(NativeModelCompactLabel("Max","ECNU","ecnu","E"),label("deepseek::ecnu","DeepSeek Harness · ecnu-max"))
         assertEquals(NativeModelCompactLabel("5.3 Flash Free","GLM","glm","G"),label("opencode::opencode/glm-5.3-flash-free","glm-5.3-flash-free"))
-        assertEquals(NativeModelCompactLabel("V2.6 Flash Free","MiMo","xiaomi","MI"),label("opencode::opencode/mimo-v2.6-flash-free","mimo-v2.6-flash-free"))
-        assertEquals(NativeModelCompactLabel("3.5 lightning Free","Nemotron","nvidia","N"),label("opencode::opencode/nemotron-3.5-lightning-free","nemotron-3.5-lightning-free"))
-        assertEquals(NativeModelCompactLabel("M3.1 Flash Free","MiniMax","minimax","MM"),label("opencode::opencode/minimax-m3.1-flash-free","minimax-m3.1-flash-free"))
-        assertEquals(NativeModelCompactLabel("5 Preview Free","Step","step","ST"),label("opencode::opencode-go/step-5-preview-free","step-5-preview-free"))
-        assertEquals(NativeModelCompactLabel("Flash Free","Hunyuan","hy","HY"),label("opencode::opencode-go/hy4-flash-free","hy4-flash-free"))
+        // Unmarked families keep the catalog spelling: series token never drops.
+        assertEquals(NativeModelCompactLabel("Kimi K3.1 Pro","Kimi","kimi","K"),label("opencode::opencode-go/kimi-k3.1-pro","Kimi K3.1 Pro"))
+        assertEquals(NativeModelCompactLabel("Llama-4-Scout","Llama","llama","L"),label("opencode::meta/llama-4-scout","Llama-4-Scout"))
+        assertEquals(NativeModelCompactLabel("Mistral-Large-3","Mistral","mistral","M"),label("opencode::mistral/mistral-large-3","Mistral-Large-3"))
+        assertEquals(NativeModelCompactLabel("spark-x2.6","Spark","","S"),label("zcode::spark-x2.6","spark-x2.6"))
+        assertEquals(NativeModelCompactLabel("ecnu-max","ECNU","ecnu","E"),label("deepseek::ecnu","DeepSeek Harness · ecnu-max"))
+        assertEquals(NativeModelCompactLabel("educhat-r1","EduChat","ecnu","ED"),label("opencode::ecnu/educhat-r1","educhat-r1"))
+        assertEquals(NativeModelCompactLabel("LongCat 2.5 Free","LongCat","longcat","LC"),label("opencode::opencode-go/longcat-2.5-free","LongCat 2.5 Free"))
+        // Muse ships several families, and the raw id uses hyphens the two-word alias misses.
+        assertEquals(NativeModelCompactLabel("Muse Spark 1.3 Contributor","Muse Spark","muse","MS"),label("opencode::meta/muse-spark-1.3-contributor","Muse Spark 1.3 Contributor"))
+        assertEquals(NativeModelCompactLabel("muse-spark-1.3","Muse Spark","muse","MS"),label("opencode::muse-spark-1.3","muse-spark-1.3"))
+        assertEquals(NativeModelCompactLabel("Muse Ember","Muse","muse","MU"),label("opencode::meta/muse-ember-1.0","Muse Ember"))
+        // Free models keep supplier marks with full series names: ECNU's seal,
+        // MiMo's Xiaomi, Nemotron's NVIDIA, Step and MiniMax.
+        assertEquals(NativeModelCompactLabel("mimo-v2.6-flash-free","MiMo","xiaomi","MI"),label("opencode::opencode/mimo-v2.6-flash-free","mimo-v2.6-flash-free"))
+        assertEquals(NativeModelCompactLabel("nemotron-3.5-lightning-free","Nemotron","nvidia","N"),label("opencode::opencode/nemotron-3.5-lightning-free","nemotron-3.5-lightning-free"))
+        assertEquals(NativeModelCompactLabel("minimax-m3.1-flash-free","MiniMax","minimax","MM"),label("opencode::opencode/minimax-m3.1-flash-free","minimax-m3.1-flash-free"))
+        assertEquals(NativeModelCompactLabel("step-5-preview-free","Step","step","ST"),label("opencode::opencode-go/step-5-preview-free","step-5-preview-free"))
+        assertEquals(NativeModelCompactLabel("hy4-flash-free","HY4","hy","HY"),label("opencode::opencode-go/hy4-flash-free","hy4-flash-free"))
+    }
+
+    @Test fun seriesIdentitySurvivesAliasesRepetitionAndLookalikes(){
+        fun label(id:String,name:String)=nativeCompactModelLabel(NativeModel(id,name,emptyList(),""))
+        // ECNU models are ecnu-max / ecnu-plus, never bare Max / Plus.
+        assertEquals("ecnu-max",label("pi::ecnu/ecnu-max","Pi · ecnu / ecnu-max").text)
+        assertEquals("ecnu-plus",label("pi::ecnu/ecnu-plus","Pi · ecnu / ecnu-plus").text)
+        assertEquals("ecnu-max",label("deepseek::[\"deepseek-official\",\"ecnu-max\"]","DeepSeek Harness · ecnu-max").text)
+        // HY4 and LongCat keep the series token as well.
+        assertEquals("hy4-flash-free",label("opencode::opencode-go/hy4-flash-free","hy4-flash-free").text)
+        assertEquals("LongCat 2.5 Free",label("opencode::opencode-go/longcat-2.5-free","LongCat 2.5 Free").text)
+        // Relay aliases dedup without losing the family.
+        assertEquals("ecnu-max",label("deepseek::ecnu","DeepSeek Harness · ecnu-max · ecnu-max").text)
+        assertEquals("6.1 Sol",label("gpt-6.1-sol","GPT-6.1-Sol · gpt-6.1-sol").text)
+        // Repeated prefixes collapse once for marked families.
+        assertEquals("4.5",label("grok::grok-4.5","grok-grok-4.5").text)
+        // Lookalikes never borrow a family: hyper is not Hunyuan/HY4.
+        assertEquals(NativeModelCompactLabel("hyper-1.0"),label("hyper-1.0","hyper-1.0"))
+        // Unknown custom models keep spelling and punctuation with no invented brand.
+        assertEquals(NativeModelCompactLabel("my-acme-1.0_beta"),label("my-acme-1.0_beta","my-acme-1.0_beta"))
+        assertEquals("my-acme-1.0_beta",label("zcode::my-acme-1.0_beta","my-acme-1.0_beta").text)
     }
 
     @Test fun relayLabelsInferBrandFromTheModelId(){

@@ -7,7 +7,7 @@
  * `validateDeepSeekModels`), renamed `validateModels` for this module.
  * Source: https://github.com/deepseek-ai/deepseek-harness
  * (packages/client-ui-settings-models), local copy:
- * @deepseek-ai/dsh-client-ui-settings-models/lib/client.js
+ * D:/codex/tools/harnesses/deepseek/node_modules/@deepseek-ai/dsh-client-ui-settings-models/lib/client.js
  *
  * MIT License
  *

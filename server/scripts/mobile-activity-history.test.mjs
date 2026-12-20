@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {MobileActivityHistory} from '../src/services/mobileActivityHistory.ts';
+import {deferLiveActivityDetails} from '../src/services/mobileActivityDetails.ts';
 
 test('closed process ships one summary; its operation list still omits command bodies',()=>{
  const history=new MobileActivityHistory();
@@ -65,6 +66,51 @@ test('collapsed process takes a readable sentence from the complete thought inst
   {type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'why',text:'precisely.',eventId:'r2',detailsDeferred:true},
  ]);
  assert.notEqual(fragmented[0].activitySummary,'precisely.');
+});
+
+test('collapsed reasoning carries its headline before body hydration, including an empty completion frame',()=>{
+ const history=new MobileActivityHistory();
+ const common={type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'thought'};
+ const [row]=history.compact([
+  {...common,text:'**Checking ',eventId:'r1'},
+  {...common,detail:'preview behavior**\n\nRead the relevant implementation.',eventId:'r2'},
+  {...common,text:'',title:'思考摘要',textComplete:true,eventId:'r3'},
+ ]);
+ assert.equal(row.activitySummary,'Checking preview behavior');
+ assert.equal(row.activityCount,0);
+ assert.equal(row.text,undefined,'the collapsed history must not send the full thought');
+ assert.equal(history.group('t','r1|r3')[0].text,'**Checking ','opening the visible reasoning needs only the group request');
+ assert.equal(history.group('t','r1|r3')[0].detailsDeferred,undefined);
+});
+
+test('adjacent glued reasoning headings summarize as the first block only',()=>{
+ const history=new MobileActivityHistory();
+ const [row]=history.compact([
+  {type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'rs-a',text:'**Assessing root status**',eventId:'r1'},
+  {type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'rs-b',text:'**Preparing the full gateway**',eventId:'r2'},
+  {type:'reasoning.summary',threadId:'t',turnId:'turn',itemId:'rs-c',text:'**Checking release changes**',eventId:'r3'},
+ ]);
+ assert.equal(row.activitySummary,'Assessing root status');
+});
+
+test('subagent delivery remains a standalone receipt with its source and resume flag',()=>{
+ const history=new MobileActivityHistory();
+ const receipt={type:'tool.completed',threadId:'t',itemId:'subagent-notification:child',eventId:'b',status:'ok',
+  messageSource:{kind:'thread',name:'复核',threadId:'child',resumed:true},detail:'Result text'};
+ const rows=history.compact([
+  {type:'tool.started',threadId:'t',itemId:'read',eventId:'a'},receipt,
+  {type:'reasoning.summary',threadId:'t',text:'继续下一步。',eventId:'c'},
+ ]);
+ assert.equal(rows.length,3);
+ assert.deepEqual(rows[1],receipt);
+ assert.equal(rows[1].activityGroupId,undefined);
+ const [large]=history.compact([{...receipt,detail:'x'.repeat(9000)}]);
+ assert.deepEqual(large.messageSource,receipt.messageSource);
+ assert.equal(large.detailsDeferred,true);
+ assert.equal(large.detail.length,8000);
+ const live=deferLiveActivityDetails({...receipt,detail:'x'.repeat(9000)});
+ assert.deepEqual(live.messageSource,receipt.messageSource);
+ assert.equal(live.activityGroupId,undefined);
 });
 
 test('compact activityCount aligns with Android nativeActivityItems across missing-turnId receipts, cross-turn reuse, snapshots, and attached file changes',()=>{

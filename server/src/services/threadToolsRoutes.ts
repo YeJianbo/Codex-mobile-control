@@ -5,15 +5,15 @@ import type {SessionManager} from './sessionManager.js';
 import type {StateStore} from './stateStore.js';
 
 /** Each operation stays scoped to the same authorized local thread. */
-export function registerThreadToolsRoutes(app:FastifyInstance,dependencies:{codex:CodexAppServerClient;sessions:SessionManager;store:StateStore;authorize:(request:FastifyRequest,threadId:string)=>Promise<void>}){
+export function registerThreadToolsRoutes(app:FastifyInstance,dependencies:{codex:CodexAppServerClient;sessions:SessionManager;store:StateStore;authorize:(request:FastifyRequest,threadId:string,agent:'codex'|'pi')=>Promise<void>}){
   const {codex,sessions,store,authorize}=dependencies;
   const sideCreations=new Map<string,Promise<{thread:{id:string}}>>();
-  const identity=async(request:FastifyRequest)=>{
+  const identity=async(request:FastifyRequest,agent:'codex'|'pi'='codex')=>{
     // Thread ids are not all UUIDs: agent threads are `pi-<native>`,
     // `opencode-<id>`, `zcode-…`. Accepting only UUIDs rejected every Pi route
     // before it reached the handler.
     const {threadId}=z.object({threadId:z.string().min(1).max(200)}).parse(request.params);
-    await authorize(request,threadId);return threadId;
+    await authorize(request,threadId,agent);return threadId;
   };
   app.post('/api/threads/:threadId/fork',async request=>{
     const threadId=await identity(request);
@@ -22,7 +22,7 @@ export function registerThreadToolsRoutes(app:FastifyInstance,dependencies:{code
   });
   // The entries a Pi conversation can be branched from, in Pi's own identity.
   app.get('/api/threads/:threadId/branch-entries',async request=>{
-    const threadId=await identity(request);
+    const threadId=await identity(request,'pi');
     return {entries:await sessions.piBranchEntries(threadId)};
   });
   app.post('/api/threads/:threadId/side',async request=>{
@@ -34,7 +34,7 @@ export function registerThreadToolsRoutes(app:FastifyInstance,dependencies:{code
     if(!pending){
       pending=(async()=>{
         const result=await sessions.forkThread(parentId,{ephemeral:false});
-        store.bindSideChat(parentId,result.thread.id);
+        await store.bindSideChat(parentId,result.thread.id);
         return result;
       })();
       sideCreations.set(parentId,pending);

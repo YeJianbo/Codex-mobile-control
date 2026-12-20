@@ -95,7 +95,7 @@ test('Command Code conversation events use durable external history and survive 
   store=new StateStore();await store.load();await store.appendEvent(event);
   const db=new DatabaseSync(path.join(home,'state.sqlite'),{readOnly:true});
   try{assert.equal(db.prepare('SELECT count(*) AS n FROM agent_history WHERE thread_id=?').get(id).n,1);}finally{db.close();}
-  assert.equal(store.eventsForIds(id,['test-message'])[0].text,'persist me');
+  assert.equal((await store.eventsForIds(id,['test-message']))[0].text,'persist me');
   store.close();store=new StateStore();await store.load();
   assert((await store.readThreadEvents(id)).some(r=>r.text==='persist me'));
  }finally{

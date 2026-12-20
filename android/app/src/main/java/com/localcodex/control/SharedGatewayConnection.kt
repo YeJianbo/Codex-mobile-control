@@ -71,7 +71,15 @@ internal open class SharedGatewayCoordinator {
         extraBufferCapacity = 256,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
+    // High-frequency streaming frames get their own buffer so a fast reply can
+    // never evict approval/completion/lifecycle events needed by notifications.
+    private val streamingFlow = MutableSharedFlow<SharedGatewayEvent>(
+        replay = 0,
+        extraBufferCapacity = 256,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     val events: SharedFlow<SharedGatewayEvent> = eventFlow.asSharedFlow()
+    val streamingEvents: SharedFlow<SharedGatewayEvent> = streamingFlow.asSharedFlow()
 
     @Volatile
     private var currentClient: GatewayClient? = null
@@ -105,15 +113,30 @@ internal open class SharedGatewayCoordinator {
 
     fun transportCount(): Int = transportCache.size
 
-    fun clearTransports() {
+    private fun clearTransportCursors() {
+        transportCache.values.forEach { it.clearLastEventId() }
+        currentClient?.clearLastEventId()
+    }
+
+    private fun discardTransportsLocked() {
+        clearTransportCursors()
+        val clients = transportCache.values.toList()
         transportCache.clear()
-        currentClient = null
+        if (clients.any { it === currentClient }) currentClient = null
+        clients.forEach { runCatching { it.close() } }
+    }
+
+    fun clearTransports() {
+        synchronized(lock) {
+            discardTransportsLocked()
+            currentClient = null
+        }
     }
 
     internal fun resetForTest() {
         synchronized(lock) {
+            discardTransportsLocked()
             currentClient = null
-            transportCache.clear()
             seenCursors.clear()
             foregroundNotifiedKeys.clear()
             stateFlow.value = SharedConnectionState()
@@ -127,7 +150,7 @@ internal open class SharedGatewayCoordinator {
             if (bindingChanged) {
                 seenCursors.clear()
                 foregroundNotifiedKeys.clear()
-                transportCache.clear()
+                discardTransportsLocked()
                 currentClient = null
             }
             val nextGen = prev.generation + 1L
@@ -152,8 +175,12 @@ internal open class SharedGatewayCoordinator {
         synchronized(lock) {
             val cur = stateFlow.value
             if (cur.generation != generation) return
-            transportCache.clear()
-            stateFlow.value = cur.copy(binding = updated, credentialsRevoked = false)
+            // A token change is a login-identity change: replay cursors from
+            // the old token must not be sent under the new one.
+            discardTransportsLocked()
+            seenCursors.clear()
+            foregroundNotifiedKeys.clear()
+            stateFlow.value = cur.copy(binding = updated, credentialsRevoked = false, lastCursor = "")
         }
     }
 
@@ -168,7 +195,7 @@ internal open class SharedGatewayCoordinator {
             if (bindingChanged) {
                 seenCursors.clear()
                 foregroundNotifiedKeys.clear()
-                transportCache.clear()
+                discardTransportsLocked()
                 currentClient = null
             }
             val nextGen = cur.generation + 1L
@@ -267,11 +294,15 @@ internal open class SharedGatewayCoordinator {
         synchronized(lock) {
             val cur = stateFlow.value
             val client = currentClient
+            val clients = transportCache.values.toList()
+            clearTransportCursors()
             currentClient = null
             transportCache.clear()
             seenCursors.clear()
             foregroundNotifiedKeys.clear()
             client?.markEventDisconnect(reason)
+            client?.close()
+            clients.filter { it !== client }.forEach { runCatching { it.close() } }
             stateFlow.value = SharedConnectionState(
                 owner = ConnectionOwner.NONE,
                 binding = cur.binding,
@@ -315,6 +346,9 @@ internal open class SharedGatewayCoordinator {
         val emitted = synchronized(lock) {
             val cur = stateFlow.value
             if (cur.generation != generation) return false
+            // The coordinator keeps only its own dedup cursor here; each
+            // socket client's replay cursor advances on delivery to its
+            // own Flow collector, never from this shared bus.
             if (!event.replayed && event.type !in NON_CURSOR_EVENT_TYPES && cursor.isNotBlank()) {
                 if (!recordCursorLocked(cursor)) {
                     return false
@@ -330,7 +364,7 @@ internal open class SharedGatewayCoordinator {
                 cursor = cursor,
             )
         }
-        eventFlow.tryEmit(emitted)
+        if (event.type in STREAMING_EVENT_TYPES) streamingFlow.tryEmit(emitted) else eventFlow.tryEmit(emitted)
         return true
     }
 
@@ -347,14 +381,16 @@ internal open class SharedGatewayCoordinator {
 
     companion object {
         private const val MAX_SEEN_CURSORS = 512
-        private val NON_CURSOR_EVENT_TYPES = setOf(
-            "connection.opened",
-            "connection.closed",
-            "connection.failed",
+        private val STREAMING_EVENT_TYPES = setOf(
             "message.delta",
             "reasoning.summary",
             "tool.output",
             "terminal.output",
+        )
+        private val NON_CURSOR_EVENT_TYPES = STREAMING_EVENT_TYPES + setOf(
+            "connection.opened",
+            "connection.closed",
+            "connection.failed",
         )
 
         fun computeCursor(event: ChatEvent): String {

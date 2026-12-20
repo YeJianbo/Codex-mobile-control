@@ -20,13 +20,13 @@ const compareTuples=(a,b)=>{for(let i=0;i<a.length;i++){const order=compareValue
 export function tokenAnalytics(db,since,until,filters={},now=Date.now()){
   const params=[since,until];let where="kind='token' AND time>=? AND time<=?",filtered=false;
   for(const column of dimensionColumns){const value=filters[column];if(value==null||value==='all'||value==='')continue;filtered=true;if(typeof value!=='string'||value.length>500)throw new Error('Token 筛选值无效');if(value==='missing')where+=` AND dim_version>=2 AND ${column} IS NULL`;else if(value==='pending')where+=' AND dim_version<2';else if(value.startsWith('v:')){where+=` AND dim_version>=2 AND ${column}=?`;params.push(value.slice(2));}else throw new Error('Token 筛选值无效');}
-  const sums='COUNT(*) samples,COALESCE(SUM(input),0) input,COALESCE(SUM(cached),0) cached,COALESCE(SUM(output),0) output,COALESCE(SUM(reasoning),0) reasoning';
+  const sums='COALESCE(SUM(samples),0) samples,COALESCE(SUM(input),0) input,COALESCE(SUM(cached),0) cached,COALESCE(SUM(output),0) output,COALESCE(SUM(reasoning),0) reasoning';
   const enrich=r=>({...r,total:r.input+r.output,uncached:r.cached<=r.input?r.input-r.cached:null,cacheHitRate:r.input>0&&r.cached<=r.input?r.cached/r.input:null,reasoningShare:r.output>0&&r.reasoning<=r.output?r.reasoning/r.output:null,cacheAnomaly:r.cached>r.input});
   // 一次按本地小时和全部维度聚合，小时字符串前 10 位即本地日期；总量、按日、按小时模型和两类分组
   // 都由这批分组行汇总，同一过滤范围不再重复全表扫描。dimState 区分已回填和待回填（含 dim_version
   // 为 NULL 时 CASE 落到 ELSE 的情况），countInput/countOutput 记录原始列是否全为 NULL，用来复现
   // ORDER BY SUM(input)+SUM(output) 对 NULL 的排序。
-  const rows=db.prepare(`SELECT strftime('%Y-%m-%dT%H',time/1000,'unixepoch','localtime') hour,model,tier,effort,CASE WHEN dim_version>=2 THEN 2 WHEN dim_version<2 THEN 1 ELSE 0 END dimState,COUNT(input) countInput,COUNT(output) countOutput,${sums} FROM events WHERE ${where} GROUP BY hour,model,tier,effort,dimState`).all(...params);
+  const rows=db.prepare(`SELECT strftime('%Y-%m-%dT%H',time/1000,'unixepoch','localtime') hour,model,tier,effort,CASE WHEN dim_version>=2 THEN 2 WHEN dim_version<2 THEN 1 ELSE 0 END dimState,COUNT(input) countInput,COUNT(output) countOutput,${sums} FROM token_usage WHERE ${where} GROUP BY hour,model,tier,effort,dimState`).all(...params);
   const totals=emptySums(),dates=new Map(),hours=new Map(),groupsMap=new Map(),modelsMap=new Map(),optionSets={model:new Set(),tier:new Set(),effort:new Set()};let enrichedSamples=0;
   const store=(map,key,fields,row)=>{
     let item=map.get(key);
@@ -54,7 +54,7 @@ export function tokenAnalytics(db,since,until,filters={},now=Date.now()){
   // 筛选后的明细行只覆盖筛选子集，覆盖率与筛选项始终按整个时间范围统计。
   let coverage;
   if(filtered){
-    const meta=db.prepare("SELECT model,tier,effort,COUNT(*) samples,SUM(CASE WHEN dim_version>=2 THEN 1 ELSE 0 END) enriched FROM events WHERE kind='token' AND time>=? AND time<=? GROUP BY model,tier,effort").all(since,until);
+    const meta=db.prepare("SELECT model,tier,effort,COALESCE(SUM(samples),0) samples,SUM(CASE WHEN dim_version>=2 THEN samples ELSE 0 END) enriched FROM token_usage WHERE kind='token' AND time>=? AND time<=? GROUP BY model,tier,effort").all(since,until);
     coverage={samples:0,enriched:0};
     for(const row of meta){
       coverage.samples+=row.samples;coverage.enriched+=row.enriched||0;

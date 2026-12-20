@@ -2,6 +2,7 @@ import type {FastifyInstance,FastifyReply} from 'fastify';
 import {z} from 'zod';
 import type {ChannelService} from '../channels/service.js';
 import {LocalConsoleClient} from './localConsole.js';
+import {requireAdmin} from '../routes/roleAuth.js';
 
 type Data=Record<string,any>;
 type ManagementClient=Pick<LocalConsoleClient,'managementRequest'>;
@@ -60,28 +61,39 @@ export function registerMobileSessionsChannels(app:FastifyInstance,options:{clie
       projects:Array.isArray(raw.projects)?raw.projects.filter((value:unknown)=>typeof value==='string').map((value:string)=>value.slice(0,2000)):[],
       pageLogBytes:number(raw.pageLogBytes),unknownSizes:number(raw.unknownSizes)??0};
   }));
-  app.post('/api/mobile-management/sessions/delete-preview',async(request,reply)=>respond(reply,async()=>{
+  app.post('/api/mobile-management/sessions/delete-preview',async(request,reply)=>{
+    if(!await requireAdmin(request,reply,{message:'需要管理员权限才能管理会话'}))return;
+    return respond(reply,async()=>{
     const body=z.object({ids,source}).strict().parse(request.body);
     const raw=await client.managementRequest('/api/sessions/delete-preview',body,120000);
     return {threads:rows(raw.threads).map(session),affected:rows(raw.affected).map(session),planId:text(raw.planId,100)||null,
       logBytes:number(raw.logBytes),unknownSizes:number(raw.unknownSizes)??0};
-  }));
-  app.post('/api/mobile-management/sessions/change',async(request,reply)=>respond(reply,async()=>{
+  });});
+  app.post('/api/mobile-management/sessions/change',async(request,reply)=>{
+    if(!await requireAdmin(request,reply,{message:'需要管理员权限才能管理会话'}))return;
+    return respond(reply,async()=>{
     const body=z.object({ids,source,action:z.enum(['archive','restore','delete']),planId:z.string().uuid().optional()}).strict()
       .refine(value=>value.action!=='delete'||!!value.planId,{message:'请先预览删除范围'}).parse(request.body);
     const raw=await client.managementRequest('/api/sessions/change',body,120000);
     return {completed:number(raw.completed)??0,affectedCount:number(raw.affectedCount),results:rows(raw.results).map(row=>({id:text(row.id,100),ok:row.ok===true,error:text(row.error)}))};
-  }));
+  });});
 
-  app.get('/api/mobile-management/channels',async(request,reply)=>respond(reply,async()=>{
+  const channelAdmin={localOnly:true,localMessage:'请在本机控制台管理消息通道',message:'需要管理员权限才能管理消息通道'};
+  app.get('/api/mobile-management/channels',async(request,reply)=>{
+    if(!await requireAdmin(request,reply,channelAdmin))return;
+    return respond(reply,async()=>{
     empty.parse(request.query);return channelState(requireChannels());
-  }));
-  app.post('/api/mobile-management/channels/accounts',async(request,reply)=>respond(reply,async()=>{
+  });});
+  app.post('/api/mobile-management/channels/accounts',async(request,reply)=>{
+    if(!await requireAdmin(request,reply,channelAdmin))return;
+    return respond(reply,async()=>{
     const body=z.object({channel:z.enum(['qq','weixin']),label:z.string().trim().min(1).max(80)}).strict().parse(request.body);
     const channels=requireChannels(),account=channels.store.addAccount(body.channel,body.label);
     return {account:channelState(channels).accounts.find(row=>row.id===account.id)};
-  }));
-  app.post('/api/mobile-management/channels/accounts/:id/:action',async(request,reply)=>respond(reply,async()=>{
+  });});
+  app.post('/api/mobile-management/channels/accounts/:id/:action',async(request,reply)=>{
+    if(!await requireAdmin(request,reply,channelAdmin))return;
+    return respond(reply,async()=>{
     const params=z.object({id:z.string().trim().min(1).max(512),action:z.enum(['settings','credentials','login','connect','disconnect','remove','pair','revoke-access'])}).strict().parse(request.params);
     const channels=requireChannels();
     if(params.action==='pair'){
@@ -106,5 +118,5 @@ export function registerMobileSessionsChannels(app:FastifyInstance,options:{clie
       empty.parse(request.body??{});if(params.action==='connect')channels.begin(params.id);else await channels.stop(params.id);
     }
     return channelState(channels);
-  }));
+  });});
 }

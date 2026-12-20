@@ -21,8 +21,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -45,6 +50,78 @@ private fun usageSwitchLabel(harness:String,accountLabel:String?):String{
     val account=accountLabel?.takeIf{it.isNotBlank()&&it!="null"}
     val name=usageHarnessLabel(harness)
     return if(account==null)name else "$name · $account"
+}
+
+/** Server quota timestamps arrive as UTC ISO instants, occasionally with an
+ * explicit offset or as epoch values on older payloads. Every display path
+ * goes through this one parser so a "+08:00" offset or a seconds value
+ * cannot silently drop the sample time. */
+internal fun parseQuotaInstantMillis(value:String?):Long?{
+    val text=value?.trim()?.takeIf{it.isNotBlank()&&it!="null"}?:return null
+    try{return Instant.parse(text).toEpochMilli()}catch(_:Exception){}
+    try{return OffsetDateTime.parse(text).toInstant().toEpochMilli()}catch(_:Exception){}
+    val numeric=text.toDoubleOrNull()?.takeIf{it.isFinite()}?:return null
+    return if(kotlin.math.abs(numeric)<1e12)(numeric*1000).toLong() else numeric.toLong()
+}
+internal fun quotaInstantMillis(quota:JSONObject?,key:String):Long?{
+    if(quota==null||!quota.has(key)||quota.isNull(key))return null
+    return when(val raw=quota.opt(key)){
+        is Number->if(kotlin.math.abs(raw.toDouble())<1e12)(raw.toDouble()*1000).toLong() else raw.toLong()
+        is String->parseQuotaInstantMillis(raw)
+        else->parseQuotaInstantMillis(raw?.toString())
+    }
+}
+/** Most recent valid sample/check time on a quota payload, mirroring the Web
+ * overview: the top-level updatedAt/checkedAt/sampledAt plus each account's
+ * own updatedAt for provider sources. */
+internal fun quotaSampledAtMillis(quota:JSONObject?):Long?{
+    if(quota==null)return null
+    val candidates=mutableListOf<Long>()
+    for(key in listOf("updatedAt","checkedAt","sampledAt"))quotaInstantMillis(quota,key)?.let{candidates.add(it)}
+    val accounts=quota.optJSONArray("accounts")
+    for(i in 0 until (accounts?.length()?:0)){
+        val account=accounts?.optJSONObject(i)?:continue
+        for(key in listOf("updatedAt","checkedAt","sampledAt"))quotaInstantMillis(account,key)?.let{candidates.add(it)}
+    }
+    return candidates.maxOrNull()
+}
+internal fun formatQuotaLocalTime(millis:Long,zoneId:ZoneId=ZoneId.systemDefault()):String=
+    DateTimeFormatter.ofPattern("M月d日 HH:mm",Locale.ROOT).withZone(zoneId).format(Instant.ofEpochMilli(millis))
+internal fun quotaHasCachedAccounts(quota:JSONObject?):Boolean=(quota?.optJSONArray("accounts")?.length()?:0)>0
+internal fun quotaSourceRefreshing(source:JSONObject?,usageLoading:Boolean):Boolean{
+    if(source?.optBoolean("refreshing")==true)return true
+    return usageLoading&&(quotaHasCachedAccounts(source)||quotaSampledAtMillis(source)!=null)
+}
+internal data class QuotaStatusText(val refreshing:Boolean,val stale:Boolean,val sampledAtMillis:Long?,val notice:String?)
+/** While a refresh is in flight the settled failure of the previous attempt
+ * must stay hidden behind the refresh state and the last valid sample time;
+ * only a settled stale payload surfaces its reason. */
+internal fun quotaStatusText(quota:JSONObject?,usageLoading:Boolean,hasWindows:Boolean,isAgy:Boolean,hasCached:Boolean?=null):QuotaStatusText{
+    val sampled=quotaSampledAtMillis(quota)
+    val refreshing=quota?.optBoolean("refreshing")==true||(usageLoading&&(hasCached?:(hasWindows||sampled!=null)))
+    val stale=quota?.optBoolean("stale")==true
+    val notice=if(refreshing||!stale)null else{
+        val reason=if(isAgy&&quota!=null)agyJsonText(quota,"reason").takeIf{it.isNotBlank()} else null
+        reason?:if(hasWindows)"实时额度不可用，显示上次记录" else "额度暂不可用"
+    }
+    return QuotaStatusText(refreshing,stale,sampled,notice)
+}
+internal fun quotaRefreshingText(sampledAtMillis:Long?,zoneId:ZoneId=ZoneId.systemDefault()):String=
+    sampledAtMillis?.let{"刷新中 · 上次采样 ${formatQuotaLocalTime(it,zoneId)}"}?:"刷新中…"
+/** Copy a provider/ZCode payload for display while a refresh is in flight:
+ * the stale flags and the previous failure belong to the last settled
+ * attempt, so the shared footer must not render them as a live failure.
+ * The source payload itself is never mutated. */
+internal fun quotaForDisplay(quota:JSONObject?,refreshing:Boolean):JSONObject?{
+    if(quota==null||!refreshing)return quota
+    val copy=JSONObject(quota.toString())
+    copy.remove("error");copy.remove("reason");copy.put("stale",false);copy.put("refreshing",true)
+    val accounts=copy.optJSONArray("accounts")
+    for(i in 0 until (accounts?.length()?:0)){
+        val account=accounts?.optJSONObject(i)?:continue
+        account.remove("error");account.remove("reason");account.put("stale",false)
+    }
+    return copy
 }
 
 internal data class AgyWindowInput<T>(
@@ -131,6 +208,20 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
     }
 }
 
+/** Identity of one quota-history read: a late response from another gateway,
+ * harness, account or range must never replace the current chart. */
+private data class QuotaHistoryReadKey(
+    val gateway:String,
+    val certificateSha256:String,
+    val harness:String,
+    val source:String,
+    val accountId:String,
+    val days:Int,
+    val rangeStart:Long,
+    val rangeEnd:Long
+)
+private data class QuotaHistoryRead(val key:QuotaHistoryReadKey,val payload:QuotaHistoryPayload)
+
 @Composable internal fun NativeUsage(vm:NativeViewModel,onOpenAllQuotas:()->Unit={}){
     val s=vm.state
     val data=s.usage
@@ -153,15 +244,22 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
             AgyWindowInput(obj,agyJsonText(obj,"name"),poolId,group,agyJsonText(obj,"description"),agyJsonText(obj,"window"),obj.optDouble("durationMins",Double.NaN))
         })
     }
+    val accountHasWindows=if(nativeIsAgy(s.harness))agyGroups.isNotEmpty() else (windows?.length()?:0)>0
+    val quotaStatus=quotaStatusText(quota,s.usageLoading,accountHasWindows,nativeIsAgy(s.harness))
+    val anyProviderRefreshing=(0 until (providerSources?.length()?:0)).any{index->quotaSourceRefreshing(providerSources?.optJSONObject(index),s.usageLoading)}
     val trend=data?.optJSONArray("quotaTrend")
     val (start,now)=remember(data,s.usageDataDays){
         val end=System.currentTimeMillis()
         val begin=if(s.usageDataDays==1)java.util.Calendar.getInstance().apply{set(java.util.Calendar.HOUR_OF_DAY,0);set(java.util.Calendar.MINUTE,0);set(java.util.Calendar.SECOND,0);set(java.util.Calendar.MILLISECOND,0)}.timeInMillis else end-s.usageDataDays*86400000L
         begin to end
     }
-    val samples=remember(data,start,now){mutableStateOf<List<QuotaPoint>>(emptyList())}
+    // null means the inline series is still being parsed.
+    var samples by remember(data,start,now){
+        mutableStateOf<List<QuotaPoint>?>(if(trend==null||trend.length()==0)emptyList() else null)
+    }
     LaunchedEffect(data,start,now){
-        samples.value=if(trend==null||trend.length()==0)emptyList() else withContext(Dispatchers.Default){
+        if(trend==null||trend.length()==0)return@LaunchedEffect
+        samples=withContext(Dispatchers.Default){
             (0 until trend.length()).mapNotNull{index->
                 val item=trend.optJSONObject(index)?:return@mapNotNull null
                 val at=item.optLong("at");val remaining=item.optDouble("remainingPercent",Double.NaN)
@@ -172,7 +270,7 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
     val historySource=remember(s.harness,providerSources){
         when(s.harness){
             "codex"->"codex"
-            "agy","agy-desktop"->"agy"
+            "antigravity","agy-desktop"->"agy"
             "claude"->"claude"
             "zcode"->"zcode"
             "opencode"->"opencode"
@@ -183,46 +281,73 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
             else->""
         }
     }
-    var fallbackHistory by remember(vm,s.address,historySource,s.usageDataDays){mutableStateOf<QuotaHistoryPayload?>(null)}
-    LaunchedEffect(vm,s.connected,s.address,historySource,s.usageDataDays,samples.value,data){
-        if(!s.connected||historySource.isBlank()||samples.value.isNotEmpty()){fallbackHistory=null;return@LaunchedEffect}
-        val payload=runCatching{
-            val response=vm.managementRequest("/api/mobile-management/statistics/quotas/history?source=${android.net.Uri.encode(historySource)}&days=${s.usageDataDays}")
-            parseQuotaHistoryPayload(response)
-        }.getOrNull()
-        fallbackHistory=payload
+    // AGY history is account-scoped: the endpoint returns every account when
+    // accountId is omitted, so an unknown account must never trigger a read.
+    val agyAccountId=if(nativeIsAgy(s.harness))quota?.optString("accountId")?.takeIf{it.isNotBlank()&&it!="null"}.orEmpty() else ""
+    val historyKey=remember(vm,s.address,s.certificateSha256,s.harness,historySource,agyAccountId,s.usageDataDays,start,now){
+        QuotaHistoryReadKey(s.address,s.certificateSha256,s.harness,historySource,agyAccountId,s.usageDataDays,start,now)
     }
-    val effectivePoints=if(samples.value.isNotEmpty())samples.value else fallbackHistory?.points.orEmpty()
+    var fallbackHistory by remember(vm){mutableStateOf<QuotaHistoryRead?>(null)}
+    val latestHistoryKey by rememberUpdatedState(historyKey)
+    val needsFallback=samples?.isEmpty()==true
+    LaunchedEffect(vm,s.connected,historyKey,needsFallback){
+        if(!s.connected||!needsFallback||historySource.isBlank()||historySource=="agy"&&agyAccountId.isBlank()){
+            fallbackHistory=null
+            return@LaunchedEffect
+        }
+        val accountFilter=agyAccountId.takeIf{historySource=="agy"}
+        val payload=try{
+            val accountParam=accountFilter?.let{"&accountId=${android.net.Uri.encode(it)}"}.orEmpty()
+            val response=vm.managementRequest("/api/mobile-management/statistics/quotas/history?source=${android.net.Uri.encode(historySource)}&days=${s.usageDataDays}$accountParam")
+            withContext(Dispatchers.Default){
+                parseQuotaHistoryPayload(response,accountFilter,accountFilter?.let{start..now})
+            }
+        }catch(error:CancellationException){throw error}
+        catch(_:Exception){null}
+        if(payload!=null&&latestHistoryKey==historyKey)fallbackHistory=QuotaHistoryRead(historyKey,payload)
+    }
+    val fallbackRead=fallbackHistory?.takeIf{s.connected&&needsFallback&&it.key==historyKey}
+    val inlinePoints=samples.orEmpty()
+    val effectivePoints=inlinePoints.ifEmpty{fallbackRead?.payload?.points.orEmpty()}
     val hasQuotaTrend=effectivePoints.isNotEmpty()
 
     Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
         if(hasQuotaTrend||historySource=="zcode"||historySource=="opencode"||historySource=="ecnu"||historySource=="claude"){
             DashboardTabs(listOf("1" to "今天","7" to "近 7 天","30" to "近 30 天"),s.usageDays.toString(),{vm.loadUsage(it.toInt())})
         }
-        if(s.harness=="zcode")NativeZcodeUsageQuota(quota,s.usageLoading,usageHarnessLabel(s.harness))
+        if(s.harness=="zcode"){
+            val zcodeStatus=quotaStatusText(quota,s.usageLoading,hasWindows=false,isAgy=false,hasCached=quotaHasCachedAccounts(quota))
+            NativeZcodeUsageQuota(quotaForDisplay(quota,zcodeStatus.refreshing),s.usageLoading||zcodeStatus.refreshing,usageHarnessLabel(s.harness))
+        }
         else if((windows?.length()?:0)>0||(providerSources?.length()?:0)==0)DashboardCard(Modifier.testTag("accountQuotaCard")){
-            Row(Modifier.fillMaxWidth().heightIn(min=28.dp),verticalAlignment=Alignment.CenterVertically){
+            Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
                 val accountLabel=quota?.optString("accountLabel")?.takeIf{it.isNotBlank()&&it!="null"}
                 when{
-                    nativeIsAgy(s.harness)->NativeAgyQuotaAccountSwitch(vm,label=usageSwitchLabel(s.harness,accountLabel),modifier=Modifier.weight(1f).testTag("accountQuotaHeading"),fixedTarget=if(s.harness=="agy-desktop")"desktop" else "cli",onSwitched={vm.loadUsage(s.usageDays)})
-                    s.harness=="codex"->NativeQuotaAccountSwitch(vm,service="codex",label=usageSwitchLabel(s.harness,accountLabel),modifier=Modifier.weight(1f).testTag("accountQuotaHeading"),onSwitched={vm.loadUsage(s.usageDays)})
-                    else->Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
+                    nativeIsAgy(s.harness)->NativeAgyQuotaAccountSwitch(vm,label=usageSwitchLabel(s.harness,accountLabel),modifier=Modifier.weight(1f).heightIn(min=48.dp).testTag("accountQuotaHeading"),fixedTarget=if(s.harness=="agy-desktop")"desktop" else "cli",onSwitched={vm.loadUsage(s.usageDays)})
+                    s.harness=="codex"->NativeQuotaAccountSwitch(vm,service="codex",label=usageSwitchLabel(s.harness,accountLabel),modifier=Modifier.weight(1f).heightIn(min=48.dp).testTag("accountQuotaHeading"),onSwitched={vm.loadUsage(s.usageDays)})
+                    else->Row(Modifier.weight(1f).heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
                         NativeHarnessIcon(s.harness,Modifier.padding(end=6.dp).size(16.dp),usageMuted)
                         Text("${usageHarnessLabel(s.harness)} 账号额度",Modifier.testTag("accountQuotaHeading"),fontSize=15.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
                     }
                 }
                 Box(Modifier.padding(start=8.dp).size(24.dp),contentAlignment=Alignment.Center){
-                    if(s.usageLoading)CircularProgressIndicator(Modifier.size(16.dp).testTag("quotaRefreshing").semantics{contentDescription="正在更新额度"},strokeWidth=2.dp)
+                    if(s.usageLoading||quotaStatus.refreshing)CircularProgressIndicator(Modifier.size(16.dp).testTag("quotaRefreshing").semantics{contentDescription="正在更新额度"},strokeWidth=2.dp)
                 }
-                TextButton(onClick=onOpenAllQuotas,contentPadding=PaddingValues(horizontal=8.dp),modifier=Modifier.testTag("openAllQuotas")){Text("全部额度",fontSize=12.sp)}
+                TextButton(onClick=onOpenAllQuotas,contentPadding=PaddingValues(horizontal=8.dp),modifier=Modifier.heightIn(min=48.dp).testTag("openAllQuotas")){Text("全部额度",fontSize=12.sp)}
                 quota?.optString("plan")?.takeIf{it.isNotBlank()&&it!="null"}?.let{
                     Text(quotaPlanLabel(it),Modifier.clip(Radius.Inset).background(MaterialTheme.colors.primary.copy(alpha=0.08f)).padding(horizontal=9.dp,vertical=4.dp),fontSize=11.sp,fontWeight=FontWeight.SemiBold,color=MaterialTheme.colors.primary)
                 }
             }
             if(nativeIsAgy(s.harness)){
                 quota?.optString("usageLabel")?.takeIf{it.isNotBlank()&&it!="null"}?.let{Text(it,fontSize=11.sp,color=usageMuted)}
-                val at=quota?.optString("updatedAt")?.let{runCatching{java.time.Instant.parse(it).toEpochMilli()}.getOrNull()}
-                if(at!=null)Text(SimpleDateFormat("M月d日 HH:mm",Locale.getDefault()).format(Date(at))+" 采集"+(if(quota?.optBoolean("stale")==true)" · 上次记录" else ""),fontSize=11.sp,color=usageMuted)
+                quotaStatus.sampledAtMillis?.let{at->
+                    val suffix=when{
+                        quotaStatus.refreshing->" · 刷新中"
+                        quotaStatus.stale->" · 上次记录"
+                        else->""
+                    }
+                    Text(formatQuotaLocalTime(at)+" 采集"+suffix,fontSize=11.sp,color=usageMuted)
+                }
             }
             if(windows==null&&data==null&&s.usageLoading)Text("正在读取账号额度…",color=usageMuted,fontSize=13.sp)
             if(nativeIsAgy(s.harness)){
@@ -231,7 +356,7 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
                     var expanded by remember(group.key){mutableStateOf(false)}
                     val hasDetails=group.description.isNotBlank()
                     Row(
-                        Modifier.fillMaxWidth().let{m->if(hasDetails)m.clip(Radius.Inset).clickable{expanded=!expanded}.padding(vertical=2.dp) else m},
+                        Modifier.fillMaxWidth().let{m->if(hasDetails)m.clip(Radius.Inset).clickable{expanded=!expanded}.heightIn(min=48.dp).padding(vertical=6.dp) else m},
                         verticalAlignment=Alignment.CenterVertically,
                         horizontalArrangement=Arrangement.spacedBy(6.dp)
                     ){
@@ -271,12 +396,10 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
                 }
                 QuotaWindowGrid(cells)
             }
-            val hasWindows=if(nativeIsAgy(s.harness))agyGroups.isNotEmpty() else (windows?.length()?:0)>0
-            if(!hasWindows&&!(data==null&&s.usageLoading)&&!(nativeIsAgy(s.harness)&&quota?.optBoolean("stale")==true))Text("暂无账号额度",color=usageMuted,fontSize=12.sp)
-            if(quota?.optBoolean("stale")==true){
-                val reason=if(nativeIsAgy(s.harness))quota.optString("reason").takeIf{it.isNotBlank()&&it!="null"} else null
-                Text(reason?:if(hasWindows)"实时额度不可用，显示上次记录" else "额度暂不可用",color=usageMuted,fontSize=12.sp)
-            }
+            val hasWindows=accountHasWindows
+            if(!hasWindows&&!quotaStatus.refreshing&&!(data==null&&s.usageLoading)&&!(nativeIsAgy(s.harness)&&quota?.optBoolean("stale")==true))Text("暂无账号额度",color=usageMuted,fontSize=12.sp)
+            if(!hasWindows&&quotaStatus.refreshing&&!(nativeIsAgy(s.harness)&&quotaStatus.sampledAtMillis!=null))Text(quotaRefreshingText(quotaStatus.sampledAtMillis),color=usageMuted,fontSize=12.sp)
+            quotaStatus.notice?.let{Text(it,color=usageMuted,fontSize=12.sp)}
         }
         if((providerSources?.length()?:0)>0&&(windows?.length()?:0)==0&&s.harness!="zcode"){
             // Pi and other supplier-backed harnesses have no own account window;
@@ -290,14 +413,15 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
         (0 until (providerSources?.length()?:0)).forEach{index->
             providerSources?.optJSONObject(index)?.let{source->
                 key(source.optString("source")){
-                    NativeZcodeUsageQuota(source,source.optBoolean("refreshing"),source.optString("label").ifBlank{source.optString("source")})
+                    val sourceRefreshing=quotaSourceRefreshing(source,s.usageLoading)
+                    NativeZcodeUsageQuota(quotaForDisplay(source,sourceRefreshing),s.usageLoading||sourceRefreshing,source.optString("label").ifBlank{source.optString("source")})
                 }
             }
         }
-        providerQuotas?.optString("error")?.takeIf{it.isNotBlank()}?.let{Text(it,fontSize=12.sp,color=usageMuted)}
+        if(!anyProviderRefreshing)providerQuotas?.optString("error")?.takeIf{it.isNotBlank()}?.let{Text(it,fontSize=12.sp,color=usageMuted)}
         if(data!=null){
             if(hasQuotaTrend)DashboardCard{
-                val series=if(samples.value.isNotEmpty()){
+                val series=if(inlinePoints.isNotEmpty()){
                     if(nativeIsAgy(s.harness))agyGroups.flatMap{group->
                         group.items.mapNotNull{item->
                             val id=agyJsonText(item.raw,"seriesId").takeIf{it.isNotBlank()}?:return@mapNotNull null
@@ -305,7 +429,7 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
                             QuotaSeries(id,label)
                         }
                     } else listOf(QuotaSeries("300","5h 额度"),QuotaSeries("10080","7d 额度"))
-                }else fallbackHistory?.series.orEmpty()
+                }else fallbackRead?.payload?.series.orEmpty()
                 QuotaTrendChart(effectivePoints,start,now,s.usageDataDays,series)
                 data.optString("quotaTrendError").takeIf{it.isNotBlank()}?.let{Text(it,fontSize=11.sp,color=usageMuted)}
             }
@@ -313,7 +437,7 @@ internal fun <T> groupAgyWindows(items:List<AgyWindowInput<T>>):List<AgyWindowGr
         }
         if(s.usageError.isNotBlank())Text(s.usageError,color=MaterialTheme.colors.error,fontSize=13.sp)
         if(!s.connected)Text("连接电脑后查看用量",color=usageMuted,fontSize=13.sp)
-        TextButton(onClick={vm.loadUsage(refreshQuota=true)},enabled=s.connected&&!s.usageLoading,modifier=Modifier.fillMaxWidth()){
+        TextButton(onClick={vm.loadUsage(refreshQuota=true)},enabled=s.connected&&!s.usageLoading,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){
             Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_lucide_rotate_cw),null,Modifier.size(15.dp))
             Text("刷新用量",Modifier.padding(start=6.dp),fontSize=13.sp)
         }
@@ -339,12 +463,12 @@ private data class QuotaGridCellData(val title:String,val resetText:String,val r
 
 @Composable private fun QuotaWindowBalanceCell(title:String,resetText:String,remaining:Double?,modifier:Modifier=Modifier){
     Column(
-        modifier.clip(Radius.Inset).background(MaterialTheme.colors.onSurface.copy(alpha=0.035f)).padding(horizontal=10.dp,vertical=8.dp),
+        modifier.clip(Radius.Inset).background(MaterialTheme.colors.onSurface.copy(alpha=0.035f)).padding(horizontal=10.dp,vertical=10.dp),
         verticalArrangement=Arrangement.spacedBy(5.dp)
     ){
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
             Text(title,Modifier.weight(1f),fontSize=12.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
-            Text(remaining?.let{"${it.toInt()}%"}?:"—",fontSize=16.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-0.3).sp,maxLines=1)
+            Text(remaining?.let{"${it.toInt()}%"}?:"—",fontSize=16.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-0.3).sp,color=if(remaining!=null&&remaining<10)MaterialTheme.colors.error else MaterialTheme.colors.onSurface,maxLines=1)
         }
         if(remaining!=null){
             LinearProgressIndicator((remaining/100).toFloat(),Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
@@ -378,20 +502,23 @@ private fun quotaPointAt(series:List<QuotaPoint>,at:Long):QuotaPoint?{
 
 internal data class QuotaHistorySampleRow(val at:Long,val sourceId:String,val accountId:String,val key:String,val label:String,val remainingPercent:Double,val resetsAt:String,val status:String)
 internal data class QuotaHistoryPayload(val points:List<QuotaPoint>,val series:List<QuotaSeries>,val rows:List<QuotaHistorySampleRow>,val note:String)
-internal fun parseQuotaHistoryPayload(data:JSONObject):QuotaHistoryPayload{
+internal fun parseQuotaHistoryPayload(data:JSONObject,agyAccountId:String?=null,range:LongRange?=null):QuotaHistoryPayload{
     val seriesNames=LinkedHashMap<String,String>()
     val points=mutableListOf<QuotaPoint>()
     val rows=mutableListOf<QuotaHistorySampleRow>()
     val rawPoints=data.optJSONArray("points")
     for(index in 0 until (rawPoints?.length()?:0)){
         val point=rawPoints?.optJSONObject(index)?:continue
-        val at=runCatching{java.time.Instant.parse(point.optString("at")).toEpochMilli()}.getOrNull()?:continue
+        val at=parseQuotaInstantMillis(point.optString("at"))?:continue
+        if(range!=null&&at !in range)continue
         val sourceId=point.optString("sourceId")
         val accountId=point.optString("accountId").takeUnless{it=="null"}.orEmpty()
+        if(agyAccountId!=null&&(sourceId!="agy"||accountId!=agyAccountId))continue
         val status=point.optString("status").ifBlank{"fresh"}
         val windows=point.optJSONArray("windows")?:continue
         for(w in 0 until windows.length()){
             val item=windows.optJSONObject(w)?:continue
+            if(agyAccountId!=null&&!isAgyGeminiPool(agyJsonText(item,"poolId")))continue
             val remaining=item.optDouble("remainingPercent",Double.NaN).takeIf{it.isFinite()&&it in 0.0..100.0}?:continue
             val rawKey=item.optString("key").takeUnless{it=="null"}.orEmpty().ifBlank{item.optString("label").ifBlank{"quota"}}
             val label=item.optString("label").takeUnless{it=="null"}.orEmpty().ifBlank{rawKey}
@@ -420,12 +547,12 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
         payload.points.filter{it.seriesId in ids}
     }
     if(payload.series.size>1){
-        StatisticsPicker("筛选指标",if(payload.series.any{it.id==selectedSeries})selectedSeries else "all",listOf("all" to "全部指标 (${payload.series.size})")+payload.series.map{it.id to it.name},onSelectSeries)
+        ConsoleFilterPicker("筛选指标",if(payload.series.any{it.id==selectedSeries})selectedSeries else "all",listOf("all" to "全部指标 (${payload.series.size})")+payload.series.map{it.id to it.name},onSelectSeries)
     }
     if(visibleSeries.isNotEmpty()&&visiblePoints.isNotEmpty()){
         QuotaTrendChart(visiblePoints,start,end,days,visibleSeries)
     }else{
-        Text("所选时间段内暂无采集记录，可先刷新当前账号额度触发首次采样。",fontSize=12.sp,color=usageMuted)
+        Text("该时段暂无采集记录",fontSize=12.sp,color=usageMuted)
     }
     if(payload.note.isNotBlank())Text(payload.note,fontSize=11.sp,color=usageMuted)
     val visibleRows=remember(payload.rows,visibleSeries){
@@ -442,7 +569,7 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
                         Text(row.label,fontSize=12.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
                         Text(timeFmt.format(Date(row.at))+(if(row.status=="stale")" · 上次记录" else ""),fontSize=10.sp,color=usageMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
                     }
-                    Text("${row.remainingPercent.toInt()}%",fontSize=14.sp,fontWeight=FontWeight.SemiBold,color=if(row.remainingPercent<10)MaterialTheme.colors.error else MaterialTheme.colors.onSurface)
+                    Text("${row.remainingPercent.toInt()}%",fontSize=14.sp,fontWeight=FontWeight.SemiBold,color=if(row.remainingPercent<10)MaterialTheme.colors.error else MaterialTheme.colors.onSurface,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
             }
         }
@@ -462,7 +589,10 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
     val legendIndices=remember(series,legendExpanded){
         if(series.size<=6||legendExpanded)series.indices.toList() else series.indices.take(6)
     }
-    DashboardHeading("配额剩余趋势")
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+        ModernIcon(R.drawable.ic_lucide_gauge,null,Modifier.size(16.dp),MaterialTheme.colors.primary)
+        Text("配额剩余趋势",Modifier.padding(start=6.dp),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
+    }
     legendIndices.chunked(2).forEach{indices->
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){
         indices.forEach{index->
@@ -529,7 +659,7 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
                 series.forEachIndexed{index,definition->
                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
                         Box(Modifier.size(6.dp).clip(CircleShape).background(colors[index]))
-                        Text(definition.name,fontSize=12.sp,color=usageMuted,modifier=Modifier.weight(1f))
+                        Text(definition.name,fontSize=12.sp,color=usageMuted,modifier=Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
                         Text(selection?.getOrNull(index)?.let{"${it.remaining.toInt()}%"}?:"—",fontSize=12.sp,fontWeight=FontWeight.Medium)
                     }
                 }
@@ -539,11 +669,11 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
     }
     val tickFormat=SimpleDateFormat(if(days==1)"HH:mm" else "M/d",Locale.getDefault())
     Row(Modifier.fillMaxWidth().padding(start=36.dp),horizontalArrangement=Arrangement.SpaceBetween){
-        (0..3).forEach{tick->Text(tickFormat.format(Date(start+(end-start)*tick/3)),fontSize=10.sp,color=usageMuted)}
+        (0..3).forEach{tick->Text(tickFormat.format(Date(start+(end-start)*tick/3)),fontSize=10.sp,color=usageMuted,maxLines=1,overflow=TextOverflow.Ellipsis)}
     }
     if(series.size>6){
-        TextButton(onClick={legendExpanded=!legendExpanded},contentPadding=PaddingValues(0.dp)){
-            Text(if(legendExpanded)"收起多余图例" else "展开全部 ${series.size} 项图例",fontSize=11.sp)
+        TextButton(onClick={legendExpanded=!legendExpanded},modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){
+            Text(if(legendExpanded)"收起图例" else "显示全部 ${series.size} 项图例",fontSize=11.sp)
         }
     }
     if(points.isEmpty())Text("暂无历史记录",fontSize=11.sp,color=usageMuted)

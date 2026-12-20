@@ -153,7 +153,13 @@ async function serve(configPath){
       const entry=approvals.get(message.id);
       if(!entry||entry.context.upstream?.readyState!==WebSocket.OPEN){peer.send(JSON.stringify({type:'resolution',id:message.id,ok:false}));return;}
       entry.context.upstream.send(JSON.stringify({id:entry.id,result:message.result}),error=>{
-        if(!error)finish(entry.key);
+        if(!error&&approvals.get(entry.key)===entry){
+          finish(entry.key);
+          // A gateway reply can finish before the native resolved event.
+          if(entry.method==='mcpServer/elicitation/request'&&entry.desktop.readyState===WebSocket.OPEN){
+            entry.desktop.send(JSON.stringify({method:'serverRequest/resolved',params:{threadId:entry.params.threadId,requestId:entry.id}}));
+          }
+        }
         if(peer.readyState===WebSocket.OPEN)peer.send(JSON.stringify({type:'resolution',id:message.id,ok:!error}));
       });
     });
@@ -197,7 +203,7 @@ async function serve(configPath){
         if(message.id!==undefined&&!message.method)state.requests.delete(String(message.id));
         if(message.id!==undefined&&approvalMethods.has(message.method)){
           const key=`desktop:${process.pid}:${state.id}:${String(message.id)}`;
-          const entry={key,id:message.id,method:message.method,params:message.params||{},context:state};approvals.set(key,entry);
+          const entry={key,id:message.id,method:message.method,params:message.params||{},context:state,desktop:peer};approvals.set(key,entry);
           broadcast({type:'request',request:{id:key,method:entry.method,params:entry.params}});
         }else if(message.method==='serverRequest/resolved'){
           for(const entry of approvals.values())if(entry.context===state&&entry.id===message.params?.requestId)finish(entry.key);

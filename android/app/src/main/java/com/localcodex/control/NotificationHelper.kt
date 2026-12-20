@@ -82,10 +82,17 @@ object NotificationHelper {
     internal fun canNotify(context:Context):Boolean {
         if(appForeground)return false
         if(!NotificationManagerCompat.from(context).areNotificationsEnabled())return false
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return false
-        return true
+        return notificationsAllowed(context)
     }
+
+    /**
+     * POST_NOTIFICATIONS is a runtime permission from Android 13. Since the app
+     * targets 35 the system no longer prompts on its own, so the reminder toggle
+     * must ask while the user is looking at the reason for it.
+     */
+    internal fun notificationsAllowed(context:Context):Boolean =
+        android.os.Build.VERSION.SDK_INT < 33 ||
+            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     private fun post(context: Context, channel: String, tag: String, id: Int, title: String, body: String, category: String, threadId: String) {
         if(!canNotify(context))return
@@ -101,10 +108,11 @@ object NotificationHelper {
             .addExtras(android.os.Bundle().apply{if(channel==CHANNEL_TASK)putString("taskThreadId",threadId)})
             .setContentIntent(contentIntent(context, threadId))
             .build()
-        if (android.os.Build.VERSION.SDK_INT < 33 ||
-            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            runCatching { manager.notify(tag, id, notification) }
-        }
+        // Written inline (not via notificationsAllowed) so lint can verify the
+        // POST_NOTIFICATIONS gate at the notify() call site.
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        runCatching { manager.notify(tag, id, notification) }
     }
 
     internal fun contentIntent(context: Context, threadId: String = ""): PendingIntent {

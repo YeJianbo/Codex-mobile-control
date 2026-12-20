@@ -62,12 +62,13 @@ export const readyRetryDefaults={budgetMs:35000,gapMs:1500};
 const errorText=(error:unknown)=>error instanceof Error?error.message:String((error as any)?.message??error??'');
 const errorCode=(error:unknown)=>(error as {code?:number})?.code;
 const runtimeNotReady=(error:unknown)=>/Session runtime is not ready|runtimeNotReady/i.test(errorText(error));
+const unloadedSession=(error:unknown)=>errorCode(error)===-32004&&/^Session is not active(?::|$)/i.test(errorText(error));
 const methodMissing=(error:unknown)=>errorCode(error)===-32601||/method not found|未找到方法|不支持的方法/i.test(errorText(error));
 async function readyCommand<T>(op:()=>Promise<T>,timing:{budgetMs?:number;gapMs?:number}={},recover?:()=>Promise<unknown>):Promise<T>{
   const deadline=Date.now()+(timing.budgetMs??readyRetryDefaults.budgetMs);
   for(;;){
     try{return await op();}catch(error){
-      if(!runtimeNotReady(error)||Date.now()>=deadline)throw error;
+      if((!runtimeNotReady(error)&&!(recover&&unloadedSession(error)))||Date.now()>=deadline)throw error;
       if(recover)await recover();
       await delay(timing.gapMs??readyRetryDefaults.gapMs);
     }
@@ -95,7 +96,7 @@ async function sendWhenReady(send:()=>Promise<any>,recover:()=>Promise<void>){
     },readyRetryDefaults,recover);
   }catch(error){
     if(error instanceof SubmissionFailure)throw error;
-    if(runtimeNotReady(error))throw new SubmissionFailure('not_started','ZCode 会话尚未就绪，消息未发送，请重试。',{cause:error});
+    if(runtimeNotReady(error)||unloadedSession(error))throw new SubmissionFailure('not_started','ZCode 会话尚未就绪，消息未发送，请重试。',{cause:error});
     if(typeof errorCode(error)==='number')throw error;
     throw new SubmissionFailure('uncertain','ZCode 消息投递结果待确认，请检查会话后再重试。',{cause:error});
   }
@@ -222,15 +223,15 @@ export class ZcodeDesktopSteer {
   async sendQueuedNow(id:string,requestId:string,handlers?:{ask?:(params:any)=>Promise<Record<string,string>|null>;approve?:(params:any)=>Promise<boolean>}){
     const session=await this.session(id);
     if(!session)throw Error('找不到 ZCode 原生会话');
-    const state=()=>readZcodeMobileQueueInputs(session.sessionId,[requestId]).get(requestId);
-    const current=state();
+    const state=async()=>(await readZcodeMobileQueueInputs(session.sessionId,[requestId])).get(requestId);
+    const current=await state();
     if(current==='promoted')return {delivery:'sent' as const};
     if(current!=='admitted')throw Error('这条消息已不在 ZCode 待发队列中');
     const accepted=await this.runtime(session.thread.projectPath!,request=>
       promoteQueuedZcodeGuide(request,session.sessionId,`queue_${requestId}`,`send_now_${requestId}`),
       session.sessionId,(method,params)=>this.interaction(method,params,handlers));
     if(accepted)void this.holdTurn(id,handlers);
-    if(state()==='promoted')return {delivery:'sent' as const};
+    if(await state()==='promoted')return {delivery:'sent' as const};
     if(!accepted)throw Error('ZCode 尚未确认立即发送，请刷新会话查看原消息');
     return {delivery:'requested' as const};
   }
@@ -319,8 +320,18 @@ export class ZcodeDesktopSteer {
     const send=(request:RuntimeRequest,requestedDelivery:'guide'|'queue'|'startNow',id=commandId)=>request('v4/command',{commandId:id,clientId:'codex-mobile-control',sessionId:session.sessionId,type:'sendText',issuedAt:Date.now(),payload:{text:prompt,requestedDelivery,inputOrigin:'mobile',...('selection' in selection?{modelSelection:selection.selection}:{}),...(resolvedImages.length?{attachments:resolvedImages.map(image=>({ref:image.absolutePath,mime:image.mime,fileName:image.name,bytes:image.size}))}:{})}});
     const delivered=await this.runtime(session.thread.projectPath!,async request=>{
       const wake=this.wakeOnce(request,session);
-      const readTurn=async()=>this.live(await this.readySnapshot(request,session,wake),session);
+      let current:any;
+      const readTurn=async()=>{
+        current=await this.readySnapshot(request,session,wake);
+        return this.live(current,session);
+      };
       let before=await readTurn();
+      if(!before){
+        // Idle-only: persist the composer pick before starting the send, so a
+        // setModel cannot cancel a prompt that has already begun. Reuse the
+        // snapshot that established idleness instead of reading it twice.
+        try{await applyZcodeSelectionIdle(request,session.sessionId,current?.settings?.model?.current,model,effort);}catch{/* per-message selection already applied */}
+      }
       const result=await sendWhenReady(()=>send(request,before?'guide':'startNow'),async()=>{
         await wake();
         before=await readTurn();
@@ -341,9 +352,8 @@ export class ZcodeDesktopSteer {
         if(delivery!=='queue')await this.resumeNativeQueue(request,session.sessionId);
         return delivery;
       }
-      // Idle session: make the pick the session's own selection too, so later
-      // turns keep using it. Safe only here — a live turn would be cancelled.
-      try{await applyZcodeSelectionIdle(request,session.sessionId,(await this.snapshot(request,session))?.settings?.model?.current,model,effort);}catch{/* per-message selection already applied */}
+      // Idle session: keep the per-message selection from being overwritten by
+      // a later native default; no session mutation after the send starts.
       await this.pinGuideFollowup(request,session.sessionId);
       // An idle session must not sit on a queued item with no driver: promote
       // it natively (sendQueuedNow), or hand it back to the caller's child path.
@@ -410,7 +420,7 @@ export class ZcodeDesktopSteer {
     console.warn('ZCode 交互未接入，已拒绝:',method);
     return {action:'cancel'};
   }
-  async steer(id:string,text:string,images:ImageAttachment[]=[],files:FileAttachment[]=[],requestId?:string,model?:string,effort?:string){
+  async steer(id:string,text:string,images:ImageAttachment[]=[],files:FileAttachment[]=[],requestId?:string,model?:string,effort?:string,options?:{noPreempt?:boolean}){
     const session=await this.session(id);
     if(!session)throw Error('找不到 ZCode 会话，消息仍保留在队列中');
     const [resolvedFiles,resolvedImages]=await Promise.all([resolveFiles(files),resolveImageFiles(images)]);
@@ -441,6 +451,9 @@ export class ZcodeDesktopSteer {
           if(!before)throw new ZcodeTurnEnded();
         });
       let delivery=await zcodeGuideDelivery(request,session.sessionId,commandId,result,before.runtime?.eventSeq);
+      // Peer guidance must never preempt the target's own turn: stop at the
+      // native queue instead of waiting for a drain that may never come.
+      if(delivery==='queue'&&options?.noPreempt)return 'queue';
       // ZCode parked the guide in its native queue. Its auto-drain injects
       // parked items into the live turn within moments — a true merge. Give it
       // that moment before the preempting promotion: the tap means "并入回复".

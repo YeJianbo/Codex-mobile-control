@@ -10,11 +10,15 @@ function files(root,depth=0){
   if(depth>8||!fs.existsSync(root))return [];
   return fs.readdirSync(root,{withFileTypes:true}).flatMap(entry=>entry.isDirectory()?files(path.join(root,entry.name),depth+1):entry.isFile()&&entry.name.endsWith('.jsonl')?[path.join(root,entry.name)]:[]);
 }
-export async function readPiUsage(home,environment=process.env){
+export async function readPiUsage(home,environment=process.env,{sinceMs=null}={}){
   const agentDir=environment.PI_CODING_AGENT_DIR||path.join(home,'.pi','agent');
   let configured;try{configured=JSON.parse(fs.readFileSync(path.join(agentDir,'settings.json'),'utf8')).sessionDir;}catch{}
   const root=typeof configured==='string'&&configured.trim()?path.resolve(agentDir,configured):path.join(agentDir,'sessions'),rows=[];let skippedFiles=0;
   for(const file of files(root)){
+    // Active-window filter before any content is read: files untouched since
+    // the window start are sealed history (kept in the retained snapshot),
+    // so their bytes are never parsed again. Directory walk + stat remain.
+    if(sinceMs!=null){try{if(fs.statSync(file).mtimeMs<sinceMs)continue;}catch{continue;}}
     let sessionId=file,thinkingLevel,selectedModel,selectedProvider,selectedApi;
     try{
       const input=fs.createReadStream(file,{encoding:'utf8'}),lines=readline.createInterface({input,crlfDelay:Infinity});
@@ -53,8 +57,7 @@ export async function readPiUsage(home,environment=process.env){
   return {rows,coverage:{available:fs.existsSync(root),periodBasis:'native_events',skippedFiles}};
 }
 
-export function readResearchAgentUsage(dataDir){
-  if(!dataDir)return {rows:[],coverage:{available:false,periodBasis:'native_requests',databases:0,errors:0}};
+export function readResearchAgentUsage(dataDir,{sinceMs=null}={}){
   const dbs=[path.join(dataDir,'agent','agent.sqlite')],disciplines=path.join(dataDir,'disciplines');
   if(fs.existsSync(disciplines))for(const entry of fs.readdirSync(disciplines,{withFileTypes:true}))if(entry.isDirectory())dbs.push(path.join(disciplines,entry.name,'agent','agent.sqlite'));
   const rows=new Map();let databases=0,errors=0;
@@ -64,6 +67,7 @@ export function readResearchAgentUsage(dataDir){
     try{
       db=new DatabaseSync(file,{readOnly:true});db.exec('PRAGMA busy_timeout=250');
       for(const event of db.prepare("SELECT seq,session_id,payload,created FROM agent_events WHERE kind='usage' AND json_extract(payload,'$.scope')='request' AND json_extract(payload,'$.source') LIKE 'api.%' AND COALESCE(json_extract(payload,'$.cumulative'),0)=0").iterate()){
+        if(sinceMs!=null){const at=Date.parse(event.created);if(Number.isFinite(at)&&at<sinceMs)continue;}
         let value;try{value=JSON.parse(event.payload);}catch{continue;}
         if(value.invalid||!Number.isFinite(Date.parse(event.created)))continue;
         const input=value.totalInputTokens,output=value.outputTokens;

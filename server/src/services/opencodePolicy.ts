@@ -43,8 +43,9 @@ function permissionParams(value:any){
   const files:string[]=[];
   if(tool==='edit'||tool==='write'){
     for(const key of ['filePath','path'])if(typeof args[key]==='string'&&args[key])files.push(args[key]);
-  }else if(tool==='apply_patch'&&typeof args.patchText==='string'){
-    for(const match of args.patchText.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm))files.push(match[1].trim());
+  }else if(tool==='apply_patch'||tool==='patch'){
+    const patch=typeof args.patchText==='string'?args.patchText:typeof args.patch==='string'?args.patch:'';
+    for(const match of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm))files.push(match[1].trim());
   }
   const kind=editTools.includes(tool)?'edit':tool==='bash'||tool==='shell'?'execute':tool==='read'?'read':['glob','grep'].includes(tool)?'search':['webfetch','websearch'].includes(tool)?'fetch':'other';
   return {sessionId:value.sessionID,toolCall:{toolCallId:value.callID,title:tool,kind,rawInput:args,

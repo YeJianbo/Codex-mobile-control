@@ -5,11 +5,22 @@
   "description": "Codex Control desktop console shell",
   "main": "main.js",
   "scripts": {
+    "prestart": "npm run build:dsh",
     "start": "electron .",
+    "build:dsh": "node dsh-app/build-transport.mjs",
+    "build:plugins": "node dsh-app/build-cmc-plugins.mjs",
+    "prepare:dsh": "node dsh-app/prepare-assets.mjs",
     "package": "node package.mjs"
+  },
+  "dependencies": {
+    "dompurify": "^3.5.1",
+    "marked": "^18.4.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@electron/packager": "20.3.1",
-    "electron": "44.7.0"
+    "electron": "44.7.0",
+    "esbuild": "^0.28.2"
   }
 }

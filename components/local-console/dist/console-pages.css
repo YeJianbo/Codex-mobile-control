@@ -4,12 +4,60 @@
    规格与供应商面板一致：14px 圆角、1px 浅边框、15px 小节标题、
    34px 控件、表格行 12px 上下留白、12px 辅助文字。 */
 
+/* 色彩体系。
+   此前整个控制台只有 --green(#285c46) 一个彩色，其余 50 处色值是散落
+   硬编码的 15 种灰，同一个「浅边框」在不同页面是 #eef2ee / #e4ebe5 / #dfe7e2。
+   界面因此缺少层次：卡片、页面底、表头、选中态几乎同一个灰度。
+   这里建立两条可用的阶梯：
+     绿色 9 档，从页面底的极浅到文字的重墨，用于强调、选中、进度、徽章；
+     中性 7 档，负责页面背景到正文的明度过渡。
+   新规则一律引用变量，不再写字面色值。 */
+:root,
 main{
-  --pg-line:#e4ebe5;
-  --pg-soft:#f6f9f6;
-  --pg-ink:#1f2b24;
-  --pg-muted:#68736c;
+  /* 绿：品牌主色是 --green-600，和原有 #285c46 同一个点 */
+  --green-50:#f2f7f3;
+  --green-100:#e4efe7;
+  --green-200:#c9dfd1;
+  --green-300:#a3c8b2;
+  --green-400:#6fa78a;
+  --green-500:#478a68;
+  --green-600:#285c46;
+  --green-700:#1f4837;
+  --green-900:#122a20;
+
+  /* 中性：偏绿的灰，和品牌色同色相，避免脏 */
+  --gray-25:#fafbfa;
+  --gray-50:#f5f8f6;
+  --gray-100:#eef2ef;
+  --gray-200:#e2e9e4;
+  --gray-300:#cfd8d2;
+  --gray-400:#a8b3ac;
+  --gray-600:#6b7568;
+  --gray-800:#39423b;
+  --gray-900:#1f2b24;
+
+  /* 语义色。数量克制，只给状态用 */
+  --warn-50:#fdf6ec;
+  --warn-600:#8a6330;
+  --danger-50:#fbeeec;
+  --danger-600:#9c4038;
+  --info-50:#eef3f9;
+  --info-600:#3a6086;
+
+  /* 旧变量名保留指向，老规则不用逐条改 */
+  --pg-line:var(--gray-200);
+  --pg-soft:var(--gray-50);
+  --pg-ink:var(--gray-900);
+  --pg-muted:var(--gray-600);
   --pg-radius:14px;
+
+  /* 字号刻度。此前散着 11.5/12/12.5/13/13.5/14/14.5/15/20 九档，
+     其中 .5 的几档是随手写的，同一层级的文字在不同页面差半像素。 */
+  --pg-text-xs:12px;
+  --pg-text-sm:13px;
+  --pg-text-md:14px;
+  --pg-text-lg:15px;
+  --pg-text-xl:20px;
 }
 
 /* ================= 子代理 ================= */
@@ -51,6 +99,9 @@ main > section:has(> .wf-create){min-width:0}
 main > section:has(> .wf-header) .wf-create{display:grid;gap:14px;max-width:none;padding:18px 20px;border:1px solid var(--pg-line);border-radius:var(--pg-radius);background:#fff}
 main > section:has(> .wf-header) .wf-create h2{margin:0;font-size:15px;font-weight:600}
 main > section:has(> .wf-header) .wf-create-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
+/* 每个字段自带 margin:16px 0，与网格的 row-gap 叠加成 44px，
+   而字段本身只有 62px，表单看起来到处是空隙。间距交给 grid 的 gap。 */
+main > section:has(> .wf-header) .wf-field{margin:0;min-width:0}
 main > section:has(> .wf-header) .wf-field.wf-wide{grid-column:1/-1}
 main > section:has(> .wf-header) input,
 main > section:has(> .wf-header) select,
@@ -79,13 +130,13 @@ main > section:has(> .wf-header) .wf-model-row{gap:12px;margin-bottom:10px}
 [data-sessions-page] .panel{padding:0;border-radius:var(--pg-radius);overflow:hidden}
 [data-sessions-page] .session-table{min-width:0}
 [data-sessions-page] .session-table th{white-space:nowrap}
-[data-sessions-page] .session-table th{padding:10px 14px;border-top:0;background:var(--pg-soft);font-size:12px;color:#6b7568}
+[data-sessions-page] .session-table th{padding:10px 14px;border-top:0;background:var(--pg-soft);font-size:12px;color:var(--gray-600)}
 [data-sessions-page] .session-table td{padding:12px 14px;font-size:13.5px;vertical-align:middle}
 [data-sessions-page] .session-title{font-size:14.5px;font-weight:600;color:var(--pg-ink)}
-[data-sessions-page] .session-path{display:block;margin-top:3px;max-width:62ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#8a938c}
-[data-sessions-page] .session-table tbody tr:hover{background:#f8faf7}
+[data-sessions-page] .session-path{display:block;margin-top:3px;max-width:62ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:var(--gray-400)}
+[data-sessions-page] .session-table tbody tr:hover{background:var(--gray-50)}
 [data-sessions-page] .session-table [data-cell=actions] button{min-height:28px;padding:0 10px;font-size:12.5px}
-[data-sessions-page] .session-select-caption{font-size:12px;color:#6b7568}
+[data-sessions-page] .session-select-caption{font-size:12px;color:var(--gray-600)}
 
 /* ================= 接入 / 渠道 ================= */
 [data-access-panel] .panel{padding:16px 18px;border-radius:var(--pg-radius)}
@@ -94,7 +145,7 @@ main > section:has(> .wf-header) .wf-model-row{gap:12px;margin-bottom:10px}
 [data-access-panel] .panel-head h3{font-size:15px;font-weight:600}
 [data-access-panel] .panel-head small{display:block;margin-top:3px;font-size:12.5px;color:var(--pg-muted);overflow-wrap:anywhere}
 [data-access-panel] .access-gateway .panel-head{margin-bottom:0}
-[data-access-panel] .access-service-actions{margin-top:12px;padding:12px 0 0;border-top:1px solid #eef2ee;gap:14px;font-size:13px}
+[data-access-panel] .access-service-actions{margin-top:12px;padding:12px 0 0;border-top:1px solid var(--gray-100);gap:14px;font-size:13px}
 [data-access-panel] .access-service-actions>label{gap:10px;font-size:13px}
 [data-access-panel] .access-service-actions>a{margin-left:auto;font-size:13px;color:var(--green);text-decoration:none}
 [data-access-panel] .access-pair{padding:0;text-align:center}
@@ -111,17 +162,71 @@ main > section:has(> .wf-header) .wf-model-row{gap:12px;margin-bottom:10px}
 [data-access-panel] .access-account-picker label{display:flex;flex:1 1 auto;flex-direction:column;gap:4px;margin:0;font-size:12px;color:var(--pg-muted);min-width:0}
 [data-access-panel] .access-account-picker select{min-height:34px;font-size:13.5px}
 [data-access-panel] .access-account-picker button{min-height:34px;padding:0 12px;font-size:13px;white-space:nowrap}
-[data-access-panel] .access-channel form{display:flex;flex-direction:column;gap:10px;margin:0;padding:12px 0 0;border-top:1px solid #eef2ee}
+[data-access-panel] .access-channel form{display:flex;flex-direction:column;gap:10px;margin:0;padding:12px 0 0;border-top:1px solid var(--gray-100)}
 [data-access-panel] .access-channel form>label{display:flex;flex-direction:column;gap:4px;margin:0;font-size:12px;color:var(--pg-muted)}
 [data-access-panel] .access-channel form :is(input,select,textarea){min-height:34px;font-size:13.5px}
 [data-access-panel] .access-channel form>button[type=submit]{align-self:flex-start;min-height:34px;padding:0 14px;font-size:13.5px}
-[data-access-panel] .access-channel-controls{display:flex;flex-wrap:wrap;gap:8px;padding-top:12px;border-top:1px solid #eef2ee}
+[data-access-panel] .access-channel-controls{display:flex;flex-wrap:wrap;gap:8px;padding-top:12px;border-top:1px solid var(--gray-100)}
 [data-access-panel] .access-channel-controls button{min-height:32px;padding:0 11px;font-size:13px}
 [data-access-panel] .access-feedback{margin:0;font-size:12.5px;line-height:1.55;color:var(--pg-muted)}
 [data-access-panel] .access-feedback.error:not(:empty){padding:8px 10px;border:1px solid #e7c9c4;border-radius:9px;background:#fbf1ef;color:#9c3b2c}
 [data-access-panel] .access-import{font-size:13px}
 [data-access-panel] .access-import summary{cursor:pointer;color:var(--pg-muted)}
 
+/* ================= 模型与供应商：顶部标签条与摘要卡 ================= */
+/* 9 个 chip 在 1280 宽下放不下。原来靠单行横向滚动 + 右侧渐隐，
+   但 chip 放大到和其他两处切换条一致后，渐隐会压在最后一个 chip 上，
+   看起来像被切掉。改成允许换行：多出来的 chip 落到第二行，
+   不遮挡、也不需要再滚动去找。 */
+main .harness-rail{position:relative;padding-right:0}
+body #app main .harness-rail{
+  flex-wrap:wrap!important;
+  height:auto!important;
+  overflow:visible!important;
+  gap:6px!important;
+}
+body #app main .harness-rail .harness-chip{
+  flex:0 0 auto!important;
+  width:auto!important;
+  min-width:max-content!important;
+}
+main .harness-rail::after{content:none!important}
+/* 三处切换条（统计页 chips、供应商页 rail、账号页标签）统一同一组尺寸：
+   32px 高、左右 12px、9px 圆角、13px 字、7px 图标间距、16px 图标。 */
+main .harness-rail .harness-chip{height:32px;min-height:32px;padding:0 12px!important;border-radius:9px!important;font-size:13px!important;gap:7px!important}
+main .harness-rail .harness-chip svg{width:16px;height:16px!important}
+
+/* 三张摘要卡：等高、头部与正文节奏一致，内容少也不空荡。 */
+main .harness-workspace-pane .ht-tile{padding:14px 16px;gap:8px;border-radius:var(--pg-radius)}
+main .harness-workspace-pane .ht-tile header{gap:8px}
+main .harness-workspace-pane .ht-tile header h3{margin:0;font-size:13px;font-weight:600;color:var(--gray-900)}
+main .harness-workspace-pane .ht-tile .ht-who{margin:2px 0 0;font-size:13px;color:var(--gray-800)}
+main .harness-workspace-pane .ht-kv{gap:6px;margin:2px 0 0}
+main .harness-workspace-pane .ht-kv div{display:grid;grid-template-columns:48px minmax(0,1fr);gap:8px;align-items:baseline}
+main .harness-workspace-pane .ht-kv dt{margin:0;font-size:12px;color:var(--pg-muted)}
+main .harness-workspace-pane .ht-kv dd{margin:0;min-width:0;font-size:12.5px;color:var(--gray-800);overflow-wrap:anywhere}
+main .harness-workspace-pane .ht-tile .ht-foot{margin-top:auto;font-size:11.5px;color:var(--gray-400)}
+main .harness-workspace-pane .ht-bar-track{height:5px;margin-top:2px}
+/* 额度卡里的进度行：名称与百分比两端对齐，条形贴满整行。 */
+main .harness-workspace-pane .ht-bar-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:baseline;font-size:11.5px;color:#5d675e}
+main .harness-workspace-pane .ht-bar{margin-top:4px}
+
+/* 混合供应商：一行摘要过长时截断，编辑按钮保持右对齐。 */
+main .harness-workspace-pane .claude-profile-manager .panel-head{padding:0;margin:0 0 8px;border:0}
+main .harness-workspace-pane .claude-profile-manager .panel-head h3{margin:0;font-size:13px;font-weight:600}
+main .harness-workspace-pane .claude-profile-manager .panel-head>div{display:flex;gap:8px;align-items:center}
+main .harness-workspace-pane .claude-profile-manager .panel-head button{height:30px;min-height:30px;padding:0 11px;font-size:12px;border-radius:8px}
+
+/* 供应商区块的标题行与搜索行。 */
+main .harness-codex-providers .harness-provider-heading{display:flex;align-items:center;gap:10px;margin:0 0 10px}
+main .harness-codex-providers .harness-provider-heading h3{margin:0;font-size:14px;font-weight:600}
+main .harness-codex-providers .harness-provider-heading>div{display:flex;align-items:center;gap:8px;margin-left:auto}
+main .harness-codex-providers .harness-provider-heading a{font-size:12.5px;color:var(--pg-muted);text-decoration:none}
+main .harness-codex-providers .harness-provider-heading button{height:32px;min-height:32px;padding:0 13px;font-size:13px;border-radius:8px}
+main .harness-codex-providers .pv-toolbar{margin:0 0 12px}
+main .harness-codex-providers .pv-toolbar input[type=search]{height:34px;min-height:34px;font-size:13px;border-radius:9px}
+main .harness-codex-providers .pv-toolbar select{height:34px;min-height:34px;font-size:13px;border-radius:9px}
+main .harness-codex-providers .pv-count{font-size:12px;color:var(--pg-muted)}
 /* ================= 模型目录 ================= */
 main .model-panel{padding:0;border-radius:var(--pg-radius);overflow:hidden}
 .model-panel .model-toolbar{padding:12px 16px;gap:10px;border-bottom:1px solid var(--pg-line);background:#fff}
@@ -129,10 +234,10 @@ main .model-panel{padding:0;border-radius:var(--pg-radius);overflow:hidden}
 .model-panel .model-toolbar .segments button{min-height:30px;padding:0 12px;font-size:13px}
 .model-panel .model-toolbar input[type=search]{min-height:34px;font-size:13.5px}
 .model-panel .model-catalog-status{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:0;padding:8px 16px;background:var(--pg-soft);border-bottom:1px solid var(--pg-line);font-size:12.5px;color:var(--pg-muted)}
-.model-panel .model-catalog-status .model-count{font-size:12.5px;font-weight:600;color:#3d4a41}
-.model-panel .model-table th{padding:10px 16px;border-top:0;background:transparent;font-size:12px;color:#6b7568}
-.model-panel .model-table td{padding:11px 16px;border-bottom:1px solid #eef2ee;font-size:13.5px}
-.model-panel .model-table tbody tr:hover{background:#f8faf7}
+.model-panel .model-catalog-status .model-count{font-size:12.5px;font-weight:600;color:var(--gray-800)}
+.model-panel .model-table th{padding:10px 16px;border-top:0;background:transparent;font-size:12px;color:var(--gray-600)}
+.model-panel .model-table td{padding:11px 16px;border-bottom:1px solid var(--gray-100);font-size:13.5px}
+.model-panel .model-table tbody tr:hover{background:var(--gray-50)}
 .model-panel .model-table tbody tr:last-child td{border-bottom:0}
 .model-panel .model-name b{font-size:14px;font-weight:600}
 .model-panel .model-id-line{margin-top:3px}
@@ -151,26 +256,41 @@ main section.panel:has(> .extension-row)>.panel-head{border-bottom:1px solid var
 main section.panel:has(> .skill-list)>.panel-head{border-bottom:1px solid var(--pg-line)!important}
 main section.panel:has(> .extension-row)>.panel-head h3,
 main section.panel:has(> .skill-list)>.panel-head h3{margin:0;font-size:15px;font-weight:600}
-main section.panel:has(> .extension-row) .extension-row{padding:12px 18px;gap:14px;border-top:1px solid #eef2ee}
+main section.panel:has(> .extension-row) .extension-row{padding:12px 18px;gap:14px;border-top:1px solid var(--gray-100)}
 main section.panel:has(> .extension-row) .extension-row:first-of-type{border-top:0}
 main section.panel:has(> .extension-row) .extension-row b{font-size:14px;font-weight:600}
 main section.panel:has(> .extension-row) .extension-row small{margin-top:2px;font-size:12px;color:var(--pg-muted)}
-main section.panel:has(> .extension-row) .extension-row button{min-height:28px;padding:0 10px;border:1px solid #cfe0d2;border-radius:999px;background:#eef6ee;color:#2c6a4d;font-size:12px;white-space:nowrap}
+main section.panel:has(> .extension-row) .extension-row button{min-height:28px;padding:0 10px;border:1px solid #cfe0d2;border-radius:999px;background:var(--green-50);color:#2c6a4d;font-size:12px;white-space:nowrap}
 main section.panel:has(> .skill-list) .skill-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:14px 18px}
 main section.panel:has(> .skill-list) .skill-list article{gap:12px;padding:12px 14px;border:1px solid var(--pg-line);border-radius:12px;background:#fff;min-width:0}
 main section.panel:has(> .skill-list) .skill-list b{font-size:13.5px;font-weight:600}
 main section.panel:has(> .skill-list) .skill-list p{margin-top:5px;min-height:0;font-size:12.5px;line-height:1.55;color:var(--pg-muted)}
-main section.panel:has(> .skill-list) .skill-mark{width:30px;height:30px;border-radius:9px;background:#eef4ea;color:#4f6b46;font-size:12px;font-weight:600}
+main section.panel:has(> .skill-list) .skill-mark{width:30px;height:30px;border-radius:9px;background:var(--green-50);color:#4f6b46;font-size:12px;font-weight:600}
 
 /* ================= 维护 ================= */
 main section.panel:has(> .maintenance-row){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:14px;border-radius:var(--pg-radius)}
 main section.panel:has(> .maintenance-row)>.panel-head{grid-column:1/-1;margin:0;padding:0 2px 4px;border:0}
 main section.panel:has(> .maintenance-row)>.panel-head h3{margin:0;font-size:15px;font-weight:600}
-main .maintenance-row{display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;gap:10px;padding:14px;border:1px solid var(--pg-line);border-radius:12px;background:#fff;margin:0}
+/* 维护工具卡：原来 flex column + space-between 把按钮顶到卡片底部，
+   描述只有一行时右侧和下方都是空白；5 张卡在 2 列网格里还落下孤零零一张。
+   改成「文字在左、按钮在右」的单行布局，卡片高度跟随内容，最后一张占满整行。 */
+main .maintenance-row{
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto;
+  align-items:center;
+  gap:12px 16px;
+  padding:14px 16px;
+  border:1px solid var(--pg-line);
+  border-radius:12px;
+  background:#fff;
+  margin:0;
+}
 main .maintenance-row>div{min-width:0}
 main .maintenance-row b{font-size:13.5px;font-weight:600}
 main .maintenance-row p{margin:4px 0 0;font-size:12.5px;line-height:1.55;color:var(--pg-muted);max-width:60ch}
-main .maintenance-row button{align-self:flex-end;min-height:30px;padding:0 11px;font-size:12.5px}
+main .maintenance-row button{align-self:center;justify-self:end;min-height:30px;padding:0 11px;font-size:12.5px;white-space:nowrap}
+/* 维护卡数量为奇数时，最后一张跨两列，避免右半边空着 */
+main section.panel:has(> .maintenance-row)>.maintenance-row:last-child:nth-child(even){grid-column:1/-1}
 main .route-note{padding:16px 18px;border-radius:var(--pg-radius);font-size:13px}
 main .route-note h3{margin:0 0 6px;font-size:14px;font-weight:600}
 main .route-note p{margin:0 0 4px;font-size:12.5px;line-height:1.55;color:var(--pg-muted)}
@@ -188,8 +308,8 @@ main .harness-health-card dl{grid-template-columns:86px minmax(0,1fr);gap:8px;ma
 main .hs-panel>.hs-details{padding:0}
 main .hs-summary{font-size:14px;font-weight:600}
 main .hs-sub{font-size:12.5px;color:var(--pg-muted)}
-main .hs-list{gap:0;border-top:1px solid #eef2ee}
-main .hs-row{padding:10px 0;font-size:13px;border-top:1px solid #eef2ee}
+main .hs-list{gap:0;border-top:1px solid var(--gray-100)}
+main .hs-row{padding:10px 0;font-size:13px;border-top:1px solid var(--gray-100)}
 main .hs-row:first-child{border-top:0}
 
 /* ================= 助理 ================= */
@@ -237,4 +357,746 @@ main .hs-row:first-child{border-top:0}
   [data-access-panel] .access-grid{grid-template-columns:1fr;gap:12px}
   .workflow-studio .wf-create{padding:16px}
   main .harness-health-grid{grid-template-columns:1fr}
+}
+
+/* ================= 模型目录：窄屏卡片布局 ================= */
+/* 1100px 以下 management.css 把表格改成卡片：`tbody` 是网格，`tr` 只有两列
+   （`minmax(0,1fr) auto`），而一行有 identity / source / context / default /
+   actions 五个单元格。自动放列会把它们摊成四五行，实测行高 250px 上下，
+   一个模型占掉大半屏。这里改用显式的 grid-template-areas 定死三行：
+   模型名一行，来源与上下文一行，操作一行。 */
+@media (max-width:1100px){
+  .model-panel .model-table tbody tr{
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:
+      "identity identity"
+      "source   context"
+      "actions  actions";
+    align-items:center;
+    gap:6px 12px;
+    padding:12px 14px;
+  }
+  /* 表格态的 td 自带 `padding:11px 16px`；进了卡片布局每格还留着这份内边距，
+     三行叠加会把卡片撑到 250px。卡片自身已有 padding，单元格清零。 */
+  .model-panel .model-table tbody tr>td{padding:0;border-bottom:0;white-space:normal}
+  .model-panel .model-table [data-cell=identity]{grid-area:identity}
+  .model-panel .model-table [data-cell=source]{grid-area:source;justify-self:start;flex-flow:row wrap;gap:6px}
+  .model-panel .model-table [data-cell=context]{grid-area:context;justify-self:end;text-align:right}
+  /* default 列多数模型是空的（只有当前默认才有内容），不给它单独一行；
+     需要时并进 actions 那一行左侧。 */
+  .model-panel .model-table [data-cell=default]{display:none}
+  .model-panel .model-table [data-cell=actions]{grid-area:actions;justify-self:stretch;border-top:0;padding:0}
+}
+
+/* 来源列 19% 宽（1280 下 186px）装不下「官方 HTTPS 直连 + 已停用」两个徽章，
+   徽章被挤成竖排、行高翻倍。放宽到 22%，并让徽章自身不折行。 */
+.model-panel .model-table th:nth-child(2){width:23%}
+.model-panel .model-table [data-cell=source]{align-items:center;gap:6px}
+.model-panel .model-table [data-cell=source]>*{white-space:nowrap}
+
+/* ================= 运行状态：错误摘要 ================= */
+/* `.operation-error>summary` 是 flex，错误文案（flex:1）折成两行时，
+   右侧「详情」按 align-items:center 停在两行的中间，看起来像粘在
+   第一行末尾。改成顶部对齐，让「详情」与第一行文字齐平。 */
+main .harness-health .operation-error>summary,
+main .operation-error>summary{
+  align-items:flex-start;
+}
+main .operation-error>summary>span{
+  line-height:1.55;
+}
+main .operation-error>summary>small{
+  padding-top:2px;
+}
+
+/* 技能图标的 8 组底色。原来每个技能都是一个灰绿的 "S"，96 张卡片
+   看不出区别；现在按技能名取一个稳定的色相，同一技能颜色固定。
+   底色比卡片背景略深、字色用同色系的深色调，缩到 30px 仍能分辨。 */
+main section.panel:has(> .skill-list) .skill-mark[data-hue="0"]{background:#dcecd6;color:#3d5c30}
+main section.panel:has(> .skill-list) .skill-mark[data-hue="1"]{background:#d8e6f4;color:#2f5473}
+main section.panel:has(> .skill-list) .skill-mark[data-hue="2"]{background:#eeddf2;color:#643672}
+main section.panel:has(> .skill-list) .skill-mark[data-hue="3"]{background:#fbe2d3;color:#87461f}
+main section.panel:has(> .skill-list) .skill-mark[data-hue="4"]{background:#dde5e9;color:#374c56}
+main section.panel:has(> .skill-list) .skill-mark[data-hue="5"]{background:#e8efcc;color:#54622a}
+main section.panel:has(> .skill-list) .skill-mark[data-hue="6"]{background:#f8dbe3;color:#84364a}
+main section.panel:has(> .skill-list) .skill-mark[data-hue="7"]{background:#d5ebe7;color:#265652}
+
+/* ================= 三处切换条：图标颜色统一 ================= */
+/* 三处原本各写一套颜色：
+     供应商页 rail  fill rgb(31,42,36)  opacity 1
+     统计页 chips  fill rgb(111,116,106) opacity 1
+     账号页 tabs   fill rgb(74,77,67)   opacity .85
+   path 数据相同，但浅灰 + 0.85 透明会显得笔画细一档，看起来像另一套图标。
+   这里统一成「图标跟随文字颜色、满不透明」，文字颜色也收到同一组值。 */
+main .harness-rail .harness-chip,
+main .stats-harness-chips .harness-chip,
+main .acct-tabs [role="tab"]{
+  color:#4a4d43!important;
+}
+main .harness-rail .harness-chip[aria-selected="true"],
+main .stats-harness-chips .harness-chip[aria-selected="true"],
+main .acct-tabs [role="tab"][aria-selected="true"]{
+  color:#1f2a24!important;
+}
+main .harness-rail .harness-chip svg,
+main .stats-harness-chips .harness-chip svg,
+main .acct-tabs [role="tab"] svg{
+  /* svg 自己的 color 也要跟着 chip，否则 fill:currentColor 会取到
+     console-management-ui.css 里给 svg 设的浅灰。 */
+  color:inherit!important;
+  fill:currentColor!important;
+  /* 关键：console-management-ui.css 给 `.harness-chip svg` 设了
+     `stroke:var(--ink)` 和 1.7px 描边宽度。这些图标是单条填充 path，
+     描边等于在填充外面再勾一圈，笔画明显变粗变黑——和账号页的
+     纯填充图标看起来就是两套。这里显式关掉描边。 */
+  stroke:none!important;
+  stroke-width:0!important;
+  opacity:1!important;
+  width:16px!important;
+  height:16px!important;
+}
+
+/* 账号页的旧标题工具栏。
+   accounts-tiles.js 进入账号页时会给旧 .heading 里的 .actions 标上
+   hidden + data-acct-hidden，但现行 .heading 多了一层 .page-head-row，
+   accounts-tiles.css 里 `.heading > .actions[data-acct-hidden]` 因此匹配不到；
+   同时 `.heading .actions{display:flex}` 的优先级又高于 [hidden] 的 UA 样式，
+   结果旧「刷新账号 / 刷新 Codex 额度」仍占据视觉和 Tab 序列，与 .acct-shell
+   的「刷新全部额度」重复。这里按账号页根标记命中真正的嵌套位置，只隐藏已
+   标记的旧控件；离开账号页时标记被清除，规则自然失效。 */
+html[data-acct-tab="accounts"] .heading .actions[data-acct-hidden],
+html[data-acct-tab="accounts"] [data-acct-hidden]{
+  display:none!important;
+}
+
+/* 会话页工具栏：segments 高 40、label 高 34、search 高 38，靠 flex 默认的
+   align-items:stretch 各自居中，顶部出现 0/1/3px 的错位。统一成居中对齐，
+   并把这几个控件收到同一高度。 */
+[data-sessions-page] .toolbar{align-items:center}
+[data-sessions-page] .toolbar>.segments,
+[data-sessions-page] .toolbar>.segments button{height:34px;min-height:34px}
+[data-sessions-page] .toolbar>label,
+[data-sessions-page] .toolbar>input,
+[data-sessions-page] .toolbar>button{height:34px;min-height:34px}
+
+/* ================= 数字等宽对齐 ================= */
+/* 会话页的「日志大小」、模型目录的「上下文」、统计里的 token 数
+   都是右对齐的数字列，但用的是比例数字：1 比 8 窄，同一列上下参差。
+   tabular-nums 让每个数字占同样宽度，列才对得齐。 */
+[data-sessions-page] .session-table td,
+[data-sessions-page] .session-table .mono,
+.model-panel .model-table td,
+main .request-records-page td,
+main .hs-row dd,
+main .harness-health-card dd{
+  font-variant-numeric:tabular-nums;
+}
+
+/* ================= 全局细节：中英混排与数字 ================= */
+/* 页面标题里同时有中文和英文（模型与供应商、运行与版本），
+   默认的行高会让中文显得拥挤；balance 让长标题的换行更均匀。 */
+main h1, main .panel-head h2, main .panel-head h3{
+  text-wrap:balance;
+}
+/* 供应商卡片、模型行里的模型 ID 是等宽字体，和中文混排时基线容易差半像素，
+   统一给它们一个稍大的行高。 */
+.pv-model-label, .model-id, .pv-secret, code{
+  line-height:1.45;
+}
+/* 表格里的数字列（大小、时长、费用、token 数）用等宽数字，
+   上下行才能对齐。这条覆盖管理区的所有表格，不只会话页。 */
+main table td.right,
+main table td.mono,
+main .request-records-list td{
+  font-variant-numeric:tabular-nums;
+}
+
+/* 「Codex」状态卡只有标题和三项键值，卡片被拉到和「当前额度」等高后，
+   底部空出将近一半。让键值区在剩余空间里垂直居中，卡片不显得头重脚轻。
+   只作用于 ht-status，不会影响内容本来就满的 ht-quota。 */
+main .harness-workspace-pane .ht-tile.ht-status{
+  justify-content:flex-start;
+}
+main .harness-workspace-pane .ht-tile.ht-status .ht-kv{
+  flex:1 1 auto;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+  margin:0;
+}
+
+/* ================= 层次：页面底 / 面板 / 表头 / 行 ================= */
+/* 之前页面底、面板、表头、表格行的背景几乎是同一个灰度，卡片边界全靠
+   1px 边框撑着，整页看起来是平的。这里拉开四级明度：
+     页面底 gray-50 → 面板白 → 表头 gray-50 → 行悬浮 green-50
+   同时统一边框到 gray-200，不再有 #eef2ee / #e4ebe5 / #dfe7e2 三种混用。 */
+body{
+  background:var(--gray-50);
+}
+main .panel,
+main .pv-card,
+main .hs-card{
+  border-color:var(--gray-200);
+  background:#fff;
+}
+/* 表头用浅灰底和浅描边，与数据行分开 */
+main .panel .model-table thead th,
+main table thead th{
+  border-bottom:1px solid var(--gray-200);
+  background:var(--gray-50);
+  color:var(--gray-600);
+  font-weight:500;
+}
+/* 行悬浮用品牌绿的最浅一档，比灰底更有指向性 */
+main table tbody tr:hover{
+  background:var(--green-50);
+}
+/* 选中的标签页：绿字 + 浅绿底，比只有字色变化更容易定位 */
+main .harness-rail .harness-chip[aria-selected="true"],
+main .stats-harness-chips .harness-chip[aria-selected="true"],
+main .acct-tabs [role="tab"][aria-selected="true"]{
+  background:var(--green-50)!important;
+  border-color:var(--green-200)!important;
+  color:var(--green-700)!important;
+}
+
+/* ================= 侧栏：品牌锚点 ================= */
+/* 侧栏此前是纯白，和主区之间只有一条 1px 边框，整页看起来像一块。
+   给它一层极浅的绿底（green-50），与主区 gray-50 拉开色相，
+   同时把选中项收成同一个绿系，导航的层级才读得出来。 */
+.sidebar{
+  background:var(--green-50);
+  border-right:1px solid var(--green-100);
+}
+.nav-caption{
+  color:var(--green-700);
+  opacity:.55;
+}
+.sidebar-nav>a{
+  color:var(--gray-800);
+  border-radius:9px;
+}
+.sidebar-nav>a:hover{
+  background:var(--green-100);
+  color:var(--green-700);
+}
+.sidebar-nav>a.current,
+.sidebar a.current{
+  background:var(--green-100);
+  color:var(--green-700);
+  font-weight:600;
+  box-shadow:inset 3px 0 var(--green-600);
+}
+.brand{
+  color:var(--green-900);
+}
+/* 页头跟随侧栏的绿系，避免顶部一条纯白割裂 */
+.workspace>header{
+  border-bottom:1px solid var(--green-100);
+  background:rgba(255,255,255,.86);
+  backdrop-filter:blur(8px);
+}
+
+/* ================= 图表配色统一到品牌绿 ================= */
+/* 热力图原本用青绿系（#c9e8e8 → #22969e），和页面里的品牌绿 #285c46
+   是两个色相，并排放着像两套设计。换成品牌绿的四档明度。
+   趋势图的柱子同理。 */
+/* 热力图格子与图例共用 usage-heat-0..4 五个类，图例是 <i> 不在 .usage-heatmap 里，
+   所以不能限定容器，否则右下角的「少 ▢▢▢▢ 多」还是旧的青绿。 */
+/* 四档之间要拉开明度，同时保持鲜亮：浅档用 100/300，深档直接跳 500/700，
+   中间那档最常出现，用饱和度最高的 emerald 500 当视觉重心。 */
+.usage-heat-0{background:var(--gray-100)!important}
+.usage-heat-1{background:var(--green-100)!important}
+.usage-heat-2{background:var(--green-300)!important}
+.usage-heat-3{background:#10b981!important}
+.usage-heat-4{background:#047857!important}
+
+/* ================= 14 天活跃卡片 ================= */
+/* 这组卡片原本是紫灰底 #f4f2fa + 紫字 #7f728f，和全站品牌绿毫无关系，
+   是整页最突兀的一处。换成绿系，并按 heat-0..4 分档着色：
+   没记录的日子接近白，越忙越深，一眼能看出哪几天在跑。 */
+.activity-cell{
+  background:var(--gray-50);
+  color:var(--gray-800);
+  border:1px solid var(--gray-200);
+}
+.activity-cell span,
+.activity-cell small{
+  color:var(--gray-600);
+}
+.activity-cell b{
+  color:var(--gray-900);
+  font-variant-numeric:tabular-nums;
+}
+.activity-cell.heat-1{background:var(--green-50);border-color:var(--green-100)}
+.activity-cell.heat-2{background:var(--green-100);border-color:var(--green-200)}
+.activity-cell.heat-3{background:var(--green-200);border-color:var(--green-300)}
+.activity-cell.heat-4{background:var(--green-300);border-color:var(--green-400)}
+.activity-cell.heat-3 span,.activity-cell.heat-3 small,
+.activity-cell.heat-4 span,.activity-cell.heat-4 small{
+  color:var(--green-700);
+}
+
+/* 另有一套 heat-1..4（不带 activity-cell 前缀）也是紫色梯度
+   #f0eafa → #a58bdc，用在别的热力块上。同样换成品牌绿。 */
+.heat-1{background:var(--green-50)!important;color:var(--gray-800)}
+.heat-2{background:var(--green-100)!important;color:var(--gray-800)}
+.heat-3{background:var(--green-200)!important;color:var(--green-700)}
+.heat-4{background:var(--green-400)!important;color:#fff!important}
+/* 图表里的网格线与提示框边框统一到中性灰 */
+.quota-tooltip rect{stroke:var(--gray-200)}
+.quota-panel .chart-grid{stroke:var(--gray-200)}
+.quota-panel .chart-label{fill:var(--gray-600)}
+.quota-tooltip text{fill:var(--gray-600)}
+
+/* ================= 状态色统一 ================= */
+/* is-ok / is-danger / is-warn 原本是三个孤立的值（#2f7a4d / #a33a33 / #855300），
+   和色阶没有关系，同一种「成功」在徽章、进度条、文字上可能是三种绿。
+   这里把它们指到语义变量上，并补上底色版本（徽章需要浅底 + 深字）。 */
+.is-ok{color:var(--green-600)!important}
+.is-danger{color:var(--danger-600)!important}
+.is-warn{color:var(--warn-600)!important}
+.is-info{color:var(--info-600)!important}
+.is-muted{color:var(--gray-600)!important}
+.is-on{
+  border-color:var(--green-200)!important;
+  background:var(--green-100)!important;
+  color:var(--green-700)!important;
+}
+/* 徽章类：浅底 + 深字 + 同色系边框 */
+.tag.is-ok,
+.ht-chip.is-ok,
+.pv-state.is-on{
+  border-color:var(--green-200);
+  background:var(--green-50);
+  color:var(--green-700);
+}
+.tag.is-danger,
+.ht-chip.is-danger{
+  border-color:#f0d3cf;
+  background:var(--danger-50);
+  color:var(--danger-600);
+}
+.tag.is-warn,
+.ht-chip.is-warn{
+  border-color:#f0e0c8;
+  background:var(--warn-50);
+  color:var(--warn-600);
+}
+
+/* ================= 多序列图表配色 ================= */
+/* qc-0..9 是图例色块，每个模型一位。用同一组明亮色相，
+   按色轮间隔排开，保证相邻两档在 8px 方块上也能分开。 */
+main .qc-0{background:#10b981!important}
+main .qc-1{background:#3b82f6!important}
+main .qc-2{background:#a855f7!important}
+main .qc-3{background:#f59e0b!important}
+main .qc-4{background:#f43f5e!important}
+main .qc-5{background:#14b8a6!important}
+main .qc-6{background:#8b5cf6!important}
+main .qc-7{background:#ec4899!important}
+main .qc-8{background:#0ea5e9!important}
+main .qc-9{background:#94a3b8!important}
+
+/* 「模型用量占比」环图与趋势线共用 .usage-color-0..5。
+   分类色板读的是「第几块是谁」，靠色相区分而不是明度。
+   之前那组都压在同一档 600 深度上，整体偏沉；换成明亮高饱和的现代
+   数据色：绿 / 青蓝 / 紫 / 琥珀 / 珊瑚 / 石板灰，
+   六个色相在色轮上均匀铺开，小扇区相邻也不会糊。
+   饱和度压到 400 档：这一屏已经有热力图、趋势线和四张彩色指标卡，
+   环图再用 500 档的纯色会互相抢，读起来刺眼。 */
+main .usage-color-0{color:#34d399;stroke:#34d399}
+main .usage-color-1{color:#60a5fa;stroke:#60a5fa}
+main .usage-color-2{color:#c084fc;stroke:#c084fc}
+main .usage-color-3{color:#fbbf24;stroke:#fbbf24}
+main .usage-color-4{color:#fb7185;stroke:#fb7185}
+main .usage-color-5{color:#a8b3c0;stroke:#a8b3c0}
+
+/* 环图内部的总量文字还是蓝灰 #304454 / #82919f；图例里的小字「精确值」
+   同色，一并指到中性变量。 */
+main .usage-share text{fill:var(--gray-900)}
+main .usage-share .usage-unit,
+main .usage-share-list small{fill:var(--gray-600);color:var(--gray-600)}
+main .usage-share-list .chart-selected{background:var(--green-50)}
+main .usage-share path[data-share]{stroke-linecap:butt;cursor:pointer;shape-rendering:geometricPrecision}
+main .usage-share path.chart-selected{stroke-width:28;filter:drop-shadow(0 2px 3px rgba(18,42,32,.18))}
+
+/* 缓存命中率的小环：命中率是越高越好的单值指标，不是分类。
+   用亮绿到青的渐变，比单色更有一点温度。 */
+main .token-cache .cache-track{stroke:var(--green-100)}
+main .token-cache .cache-value{stroke:url(#cache-grad)}
+main .token-cache .cache-value{stroke:#10b981}
+
+/* 四张 Token 指标卡是同一总量的四个分类（非缓存输入 / 缓存输入 /
+   输出 / 推理输出），不是环形图里那组并列的模型系列。上一版给它们
+   涂了蓝绿黄紫四种颜色，读者会以为要和曲线、环图里的颜色对应起来。
+   改成同一绿色系由浅到深，只表达「从输入到输出」的分层，不建立
+   跨图表的颜色对应。 */
+main .token-cards > article{position:relative;border-top:0!important;padding-top:18px!important}
+main .token-cards > article::before{
+  content:"";position:absolute;inset:0 0 auto 0;height:3px;
+  border-radius:3px 3px 0 0;background:var(--tab-accent,var(--gray-300));
+}
+main .token-cards > article:nth-child(1){--tab-accent:#6ee7b7;background:linear-gradient(180deg,rgba(52,211,153,.04),transparent 62%)!important}
+main .token-cards > article:nth-child(2){--tab-accent:#34d399;background:linear-gradient(180deg,rgba(52,211,153,.06),transparent 62%)!important}
+main .token-cards > article:nth-child(3){--tab-accent:#10b981;background:linear-gradient(180deg,rgba(16,185,129,.05),transparent 62%)!important}
+main .token-cards > article:nth-child(4){--tab-accent:#047857;background:linear-gradient(180deg,rgba(16,185,129,.07),transparent 62%)!important}
+
+/* 可点卡片在悬停时轻微抬起并带一层同色光晕。只作用于确实可交互的卡片，
+   静态面板不跟着动，否则整页都在抖。 */
+main .acct-card,
+main .pv-card,
+main .ht-tile,
+main .token-cards > article,
+main .provider-tile{
+  transition:transform .16s ease, box-shadow .16s ease, border-color .16s ease, background-color .16s ease;
+}
+main .acct-card:hover,
+main .pv-card:hover,
+main .ht-tile:hover,
+main .token-cards > article:hover,
+main .provider-tile:hover{
+  transform:translateY(-1px);
+  border-color:var(--green-300);
+  box-shadow:0 6px 18px -8px rgba(16,185,129,.35), 0 2px 6px -2px rgba(31,72,55,.12);
+}
+
+/* 主按钮用一点渐变，比纯色更有温度；不加动画，避免干扰点击。 */
+main button.primary,
+main .acct-btn.is-primary,
+main .model-btn.is-primary{
+  background-image:linear-gradient(135deg,var(--green-500),var(--green-700));
+  border-color:transparent;
+}
+main button.primary:hover,
+main .acct-btn.is-primary:hover,
+main .model-btn.is-primary:hover{
+  background-image:linear-gradient(135deg,var(--green-400),var(--green-600));
+  box-shadow:0 4px 14px -6px rgba(16,185,129,.55);
+}
+
+@media (prefers-reduced-motion: reduce){
+  main button,
+  main a,
+  main input,
+  main select,
+  main .panel,
+  main .pv-card,
+  main .harness-chip,
+  main .acct-tabs [role="tab"],
+  main .acct-card,
+  main .ht-tile,
+  main .token-cards > article,
+  main .provider-tile{
+    transition:none;
+  }
+  main .acct-card:hover,
+  main .pv-card:hover,
+  main .ht-tile:hover,
+  main .token-cards > article:hover,
+  main .provider-tile:hover{
+    transform:none;
+  }
+}
+
+
+/* 速度列表：一行一个模型，供应商与档位收成小标签。
+   原来同一模型按「档位·强度·回复类型」拆成多行，读起来像不同的模型。 */
+main .speed-model summary{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+main .speed-model summary > b{display:inline-flex;align-items:center;gap:8px;min-width:0}
+main .speed-provider{
+  display:inline-flex;align-items:center;height:20px;padding:0 7px;
+  border-radius:6px;background:var(--gray-100);color:var(--gray-600);
+  font-size:11px;font-weight:500;white-space:nowrap;
+}
+main .speed-tags{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+main .speed-tags .speed-tier{
+  display:inline-flex;align-items:center;height:20px;padding:0 6px;
+  border-radius:6px;background:var(--green-50);color:var(--green-700);
+  font-size:11px;font-weight:500;white-space:nowrap;
+}
+
+
+/* 表格右侧那条白边是 scrollbar-gutter:stable 预留的滚动条槽位。
+   表格没有横向溢出时槽位照样占着，最后一列就和卡片边框之间空出 12px。
+   改成 auto：只有真的溢出才留槽位。 */
+main .table-wrap,
+main .qc-table-wrap{
+  scrollbar-gutter:auto!important;
+}
+
+
+/* ================= 模型速度排名 ================= */
+/* 上方条形图 + 下方表格。条形不写内联 style（CSP 禁），改用 100 档
+   宽度阶梯；平均速度用实色条、P50 用细条叠在下面，两者差距大说明
+   速度波动大（长回复和短回复混在一起）。 */
+main .speed-rank{display:flex;flex-direction:column;gap:2px;margin:2px 0 10px}
+main .speed-rank-row{
+  display:grid;
+  grid-template-columns:minmax(140px,220px) minmax(0,1fr) 96px 62px;
+  align-items:center;gap:12px;padding:7px 10px;border-radius:9px;
+}
+main .speed-rank-row:hover{background:var(--gray-50)}
+main .speed-rank-label{display:flex;align-items:center;gap:8px;min-width:0}
+main .speed-rank-label b{
+  font-size:13px;font-weight:550;color:var(--gray-800);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+main .speed-rank-bars{position:relative;display:flex;flex-direction:column;gap:3px;min-width:0}
+main .speed-rank-bars i{display:block;height:7px;border-radius:4px;min-width:2px}
+main .speed-rank-bars i.is-avg{background:linear-gradient(90deg,#34d399,#10b981)}
+main .speed-rank-bars i.is-p50{height:3px;background:var(--green-200)}
+main .speed-rank-row > strong{
+  font-size:13px;font-weight:600;color:var(--green-700);
+  font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap;
+}
+main .speed-rank-row > small{
+  font-size:11.5px;color:var(--gray-600);
+  font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap;
+}
+main .speed-rank-legend{
+  display:flex;gap:16px;padding:0 10px;margin:-2px 0 12px;
+  font-size:11.5px;color:var(--gray-600);
+}
+main .speed-rank-legend span{display:inline-flex;align-items:center;gap:6px}
+main .speed-rank-legend i{display:block;width:16px;height:6px;border-radius:3px}
+main .speed-rank-legend i.is-avg{background:linear-gradient(90deg,#34d399,#10b981)}
+main .speed-rank-legend i.is-p50{height:3px;background:var(--green-200)}
+
+/* 模型图标：品牌 svg 统一 16px，无图标的用首字母方块 */
+main .speed-icon{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:18px;height:18px;flex:none;color:var(--gray-600);
+}
+main .speed-icon svg{width:16px;height:16px;fill:currentColor;stroke:none}
+main .speed-icon.is-letter{
+  width:18px;height:18px;border-radius:5px;
+  font-size:11px;font-weight:600;letter-spacing:0;
+  line-height:1;
+  padding-bottom:2px;
+  box-sizing:border-box;
+}
+main .speed-icon{vertical-align:middle;position:relative;top:-2px}
+main .speed-rank-label .speed-icon{top:-1px}
+main .speed-model-cell{white-space:nowrap}
+main .speed-model-cell .speed-icon{vertical-align:-4px;margin-right:7px;display:inline-flex}
+
+.speed-icon.is-letter[data-hue="0"]{background:hsl(172 62% 93%);color:hsl(172 52% 36%)}
+.speed-icon.is-letter[data-hue="1"]{background:hsl(212 62% 93%);color:hsl(212 52% 36%)}
+.speed-icon.is-letter[data-hue="2"]{background:hsl(262 62% 93%);color:hsl(262 52% 36%)}
+.speed-icon.is-letter[data-hue="3"]{background:hsl(32 62% 93%);color:hsl(32 52% 36%)}
+.speed-icon.is-letter[data-hue="4"]{background:hsl(347 62% 93%);color:hsl(347 52% 36%)}
+.speed-icon.is-letter[data-hue="5"]{background:hsl(195 62% 93%);color:hsl(195 52% 36%)}
+.speed-icon.is-letter[data-hue="6"]{background:hsl(142 62% 93%);color:hsl(142 52% 36%)}
+.speed-icon.is-letter[data-hue="7"]{background:hsl(275 62% 93%);color:hsl(275 52% 36%)}
+.speed-rank-bars i[data-w="0"]{width:0%}
+.speed-rank-bars i[data-w="1"]{width:1%}
+.speed-rank-bars i[data-w="2"]{width:2%}
+.speed-rank-bars i[data-w="3"]{width:3%}
+.speed-rank-bars i[data-w="4"]{width:4%}
+.speed-rank-bars i[data-w="5"]{width:5%}
+.speed-rank-bars i[data-w="6"]{width:6%}
+.speed-rank-bars i[data-w="7"]{width:7%}
+.speed-rank-bars i[data-w="8"]{width:8%}
+.speed-rank-bars i[data-w="9"]{width:9%}
+.speed-rank-bars i[data-w="10"]{width:10%}
+.speed-rank-bars i[data-w="11"]{width:11%}
+.speed-rank-bars i[data-w="12"]{width:12%}
+.speed-rank-bars i[data-w="13"]{width:13%}
+.speed-rank-bars i[data-w="14"]{width:14%}
+.speed-rank-bars i[data-w="15"]{width:15%}
+.speed-rank-bars i[data-w="16"]{width:16%}
+.speed-rank-bars i[data-w="17"]{width:17%}
+.speed-rank-bars i[data-w="18"]{width:18%}
+.speed-rank-bars i[data-w="19"]{width:19%}
+.speed-rank-bars i[data-w="20"]{width:20%}
+.speed-rank-bars i[data-w="21"]{width:21%}
+.speed-rank-bars i[data-w="22"]{width:22%}
+.speed-rank-bars i[data-w="23"]{width:23%}
+.speed-rank-bars i[data-w="24"]{width:24%}
+.speed-rank-bars i[data-w="25"]{width:25%}
+.speed-rank-bars i[data-w="26"]{width:26%}
+.speed-rank-bars i[data-w="27"]{width:27%}
+.speed-rank-bars i[data-w="28"]{width:28%}
+.speed-rank-bars i[data-w="29"]{width:29%}
+.speed-rank-bars i[data-w="30"]{width:30%}
+.speed-rank-bars i[data-w="31"]{width:31%}
+.speed-rank-bars i[data-w="32"]{width:32%}
+.speed-rank-bars i[data-w="33"]{width:33%}
+.speed-rank-bars i[data-w="34"]{width:34%}
+.speed-rank-bars i[data-w="35"]{width:35%}
+.speed-rank-bars i[data-w="36"]{width:36%}
+.speed-rank-bars i[data-w="37"]{width:37%}
+.speed-rank-bars i[data-w="38"]{width:38%}
+.speed-rank-bars i[data-w="39"]{width:39%}
+.speed-rank-bars i[data-w="40"]{width:40%}
+.speed-rank-bars i[data-w="41"]{width:41%}
+.speed-rank-bars i[data-w="42"]{width:42%}
+.speed-rank-bars i[data-w="43"]{width:43%}
+.speed-rank-bars i[data-w="44"]{width:44%}
+.speed-rank-bars i[data-w="45"]{width:45%}
+.speed-rank-bars i[data-w="46"]{width:46%}
+.speed-rank-bars i[data-w="47"]{width:47%}
+.speed-rank-bars i[data-w="48"]{width:48%}
+.speed-rank-bars i[data-w="49"]{width:49%}
+.speed-rank-bars i[data-w="50"]{width:50%}
+.speed-rank-bars i[data-w="51"]{width:51%}
+.speed-rank-bars i[data-w="52"]{width:52%}
+.speed-rank-bars i[data-w="53"]{width:53%}
+.speed-rank-bars i[data-w="54"]{width:54%}
+.speed-rank-bars i[data-w="55"]{width:55%}
+.speed-rank-bars i[data-w="56"]{width:56%}
+.speed-rank-bars i[data-w="57"]{width:57%}
+.speed-rank-bars i[data-w="58"]{width:58%}
+.speed-rank-bars i[data-w="59"]{width:59%}
+.speed-rank-bars i[data-w="60"]{width:60%}
+.speed-rank-bars i[data-w="61"]{width:61%}
+.speed-rank-bars i[data-w="62"]{width:62%}
+.speed-rank-bars i[data-w="63"]{width:63%}
+.speed-rank-bars i[data-w="64"]{width:64%}
+.speed-rank-bars i[data-w="65"]{width:65%}
+.speed-rank-bars i[data-w="66"]{width:66%}
+.speed-rank-bars i[data-w="67"]{width:67%}
+.speed-rank-bars i[data-w="68"]{width:68%}
+.speed-rank-bars i[data-w="69"]{width:69%}
+.speed-rank-bars i[data-w="70"]{width:70%}
+.speed-rank-bars i[data-w="71"]{width:71%}
+.speed-rank-bars i[data-w="72"]{width:72%}
+.speed-rank-bars i[data-w="73"]{width:73%}
+.speed-rank-bars i[data-w="74"]{width:74%}
+.speed-rank-bars i[data-w="75"]{width:75%}
+.speed-rank-bars i[data-w="76"]{width:76%}
+.speed-rank-bars i[data-w="77"]{width:77%}
+.speed-rank-bars i[data-w="78"]{width:78%}
+.speed-rank-bars i[data-w="79"]{width:79%}
+.speed-rank-bars i[data-w="80"]{width:80%}
+.speed-rank-bars i[data-w="81"]{width:81%}
+.speed-rank-bars i[data-w="82"]{width:82%}
+.speed-rank-bars i[data-w="83"]{width:83%}
+.speed-rank-bars i[data-w="84"]{width:84%}
+.speed-rank-bars i[data-w="85"]{width:85%}
+.speed-rank-bars i[data-w="86"]{width:86%}
+.speed-rank-bars i[data-w="87"]{width:87%}
+.speed-rank-bars i[data-w="88"]{width:88%}
+.speed-rank-bars i[data-w="89"]{width:89%}
+.speed-rank-bars i[data-w="90"]{width:90%}
+.speed-rank-bars i[data-w="91"]{width:91%}
+.speed-rank-bars i[data-w="92"]{width:92%}
+.speed-rank-bars i[data-w="93"]{width:93%}
+.speed-rank-bars i[data-w="94"]{width:94%}
+.speed-rank-bars i[data-w="95"]{width:95%}
+.speed-rank-bars i[data-w="96"]{width:96%}
+.speed-rank-bars i[data-w="97"]{width:97%}
+.speed-rank-bars i[data-w="98"]{width:98%}
+.speed-rank-bars i[data-w="99"]{width:99%}
+.speed-rank-bars i[data-w="100"]{width:100%}
+
+
+/* 热力图左侧星期列：7 个标签必须和 7 行格子逐行对齐。
+   原来只有 4 个标签且用 space-around 分布，和 20px 的行距对不上。
+   改成 grid，每行等高，与 .usage-heatmap 的行同步。 */
+main .usage-weekdays{
+  display:grid!important;
+  grid-template-rows:repeat(7,24px)!important;
+  align-content:start!important;
+  height:auto!important;
+  row-gap:0;
+  padding-top:22px;
+  font-size:10.5px;
+  color:var(--gray-400);
+}
+main .usage-weekdays span{
+  display:flex!important;
+  align-items:center;
+  justify-content:flex-end;
+  height:24px;
+  line-height:1;
+}
+/* 月份标签和星期列需要同样的顶部偏移，否则月份会压在第一行格子上 */
+main .usage-calendar .usage-months{margin-bottom:6px}
+
+
+/* 14 天活跃卡片：去掉每张重复的「记录分钟」后，日期在上、数字在下。
+   数字放大并等宽，纵向扫一眼就能比较哪天高。 */
+main .activity-calendar{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px}
+main .activity-cell{
+  display:flex;flex-direction:column;gap:2px;
+  padding:12px 14px;border-radius:10px;
+  border:1px solid var(--pg-line);background:#fff;
+}
+main .activity-cell > span{
+  font-size:11.5px;color:var(--gray-600);
+  font-variant-numeric:tabular-nums;
+}
+main .activity-cell > b{
+  font-size:22px;font-weight:600;line-height:1.15;
+  color:var(--gray-900);font-variant-numeric:tabular-nums;
+}
+main .activity-cell.heat-0 > b{color:var(--gray-400)}
+
+
+/* .analytics-summary 的数字用 vendor 老配色 #8e7ace（紫），
+   和统计页其他图表（绿系）以及品牌色都不搭。改成深绿 + 等宽数字，
+   和环图、条形图保持同一套。 */
+main .analytics-summary b{
+  color:var(--green-700)!important;
+  font-variant-numeric:tabular-nums;
+}
+main .analytics-summary span{color:var(--gray-600)}
+
+
+/* 统计页柱状图的序列色（vendor 默认 #a18afa 紫 / #72d4f7 青 / #91c99c 淡绿 /
+   #c6cbd2 灰）饱和度和色相都不统一，和环图、速度条形图不在一套。
+   换成和环图同一组 400 档：绿、蓝、紫、琥珀，灰留给「其他」。 */
+main .analytics-series-0{fill:#34d399}
+main .analytics-series-1{fill:#60a5fa}
+main .analytics-series-2{fill:#c084fc}
+main .analytics-series-3{fill:#d4d9df}
+main .analytics-key-0{color:#34d399}
+main .analytics-key-1{color:#60a5fa}
+main .analytics-key-2{color:#c084fc}
+main .analytics-key-3{color:#a8b3c0}
+
+/* 14 天卡片的数字在 heat-3 上仍是 gray-900，和深绿底对比不足；
+   heat-4（深绿底）文字必须转白。日期文字同步提一档。 */
+main .activity-cell.heat-3 > b{color:var(--green-800)}
+main .activity-cell.heat-4 > b{color:#fff}
+main .activity-cell.heat-4 > span{color:rgba(255,255,255,.82)}
+main .activity-cell.heat-4{border-color:var(--green-400)}
+
+/* Token 页左侧「每小时 Token 趋势」和右侧「模型用量占比」原本被 grid 拉伸
+   到同一高度：环图卡的图例更高，折线卡底部就空出 146px 死白。
+   两卡按各自内容高度排，空白消失；窄屏单列时不受影响。 */
+main .analytics-panel .usage-visuals{align-items:start}
+
+/* 助理页没有任务时，右侧「执行过程」面板是一整块白板，占一半宽度却什么都不说。
+   :has() 让它在详情为空时整块隐藏，左侧任务列表自动通栏。 */
+main .personal-assistant .assistant-columns:not(:has(#assistant-detail:not(:empty))){grid-template-columns:minmax(0,1fr)}
+main .personal-assistant .assistant-columns:not(:has(#assistant-detail:not(:empty)))>section:last-child{display:none}
+
+@media(min-width:761px) and (max-height:800px){
+  #app .sidebar{padding-block:16px}
+  #app .sidebar>.nav-caption{margin-block:16px 8px}
+  #app .sidebar>.sidebar-bottom{margin-top:10px;padding-top:10px}
+  #app .sidebar-nav{gap:2px}
+  #app .sidebar-nav>a{min-height:clamp(34px,5.35vh,42px);padding-block:6px}
+}
+main .home-status .hs-cell>small,
+main .workbench-harness-row>div>span{white-space:normal;overflow-wrap:anywhere;line-height:1.4}
+main .home-status .hs-cell>small{margin-top:auto}
+main .workbench-harness-row>div>strong{flex-shrink:0}
+[data-subagent-management] .sa-toolbar{flex-wrap:wrap;gap:8px}
+[data-subagent-management] .sa-toolbar input{flex:1 1 240px}
+[data-subagent-management] .sa-toolbar select{min-height:36px;border:1px solid var(--border);border-radius:9px;background:white;color:inherit;font:inherit;padding-inline:10px}
+[data-subagent-management] .sa-toolbar [hidden]{display:none}
+[data-subagent-management] .sa-task>div:first-child{min-width:0;overflow-wrap:anywhere}
+[data-subagent-management] .sa-task h2+p{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;color:var(--pg-muted)}
+[data-subagent-management] .sa-task-actions{flex-shrink:0}
+[data-subagent-management] .sa-task .sa-note{margin-block:4px;overflow-wrap:anywhere}
+[data-subagent-management] .sa-task:focus-within,
+[data-subagent-management] .sa-role:focus-within{border-color:var(--green-600)}
+@media(max-width:620px){
+  [data-subagent-management] .sa-toolbar input{flex-basis:100%;max-width:none}
+  [data-subagent-management] .sa-task{flex-direction:column;align-items:stretch}
 }

@@ -16,18 +16,39 @@ android {
     namespace = "com.localcodex.control"
     compileSdk = 35
 
+    // Release signing is opt-in through the environment. A complete set signs
+    // the APK; a partial set fails configuration instead of silently producing
+    // an artefact with a different identity.
+    val releaseSigningEnv = listOf("CMC_ANDROID_KEYSTORE", "CMC_ANDROID_KEYSTORE_PASSWORD", "CMC_ANDROID_KEY_ALIAS", "CMC_ANDROID_KEY_PASSWORD")
+    val releaseSigningValues = releaseSigningEnv.associateWith { providers.environmentVariable(it).orNull?.takeIf(String::isNotBlank) }
+    val releaseSigningConfigured = releaseSigningValues.values.all { it != null }
+    if (!releaseSigningConfigured && releaseSigningValues.values.any { it != null }) {
+        val missing = releaseSigningValues.filterValues { it == null }.keys.joinToString(", ")
+        throw GradleException("Android release signing is partially configured; set all of ${releaseSigningEnv.joinToString(", ")} (missing: $missing).")
+    }
+
     defaultConfig {
         applicationId = "com.localcodex.control"
         minSdk = 26
-        targetSdk = 31
-        versionCode = 601
-        versionName = "0.6.629"
+        targetSdk = 35
+        versionCode = 646
+        versionName = "0.6.674"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     lint {
-        // This APK is distributed directly; the Play publishing target policy is not applicable.
-        disable.add("ExpiredTargetSdkVersion")
+        // targetSdk 35 is current, so the Play-only expiry check no longer applies.
+    }
+
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            create("release") {
+                storeFile = file(releaseSigningValues.getValue("CMC_ANDROID_KEYSTORE"))
+                storePassword = releaseSigningValues.getValue("CMC_ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = releaseSigningValues.getValue("CMC_ANDROID_KEY_ALIAS")
+                keyPassword = releaseSigningValues.getValue("CMC_ANDROID_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -43,8 +64,10 @@ android {
             isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
-            // Preserve update compatibility with the locally distributed APKs.
-            signingConfig = signingConfigs.getByName("debug")
+            // Without a configured keystore the release APK stays unsigned for
+            // local inspection. Falling back to the debug key would ship a new
+            // identity under the release name.
+            if (releaseSigningConfigured) signingConfig = signingConfigs.getByName("release")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

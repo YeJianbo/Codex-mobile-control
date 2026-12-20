@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import Fastify from "fastify";
@@ -339,6 +340,209 @@ test("root-level HTML allows static assets while still blocking .env and source 
       403,
     );
   } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("preview responses carry sandbox CSP and nosniff, and drop wildcard CORS", async () => {
+  const fixture = await createPreviewFixture();
+  try {
+    const htmlGrant = await fixture.app.inject({
+      method: "POST",
+      url: "/api/preview/file",
+      payload: { projectId: fixture.projectId, path: "dist/index.html" },
+    });
+    assert.equal(htmlGrant.statusCode, 200);
+    const htmlUrl = htmlGrant.json().url;
+    const htmlRes = await fixture.app.inject({ method: "GET", url: htmlUrl });
+    assert.equal(htmlRes.statusCode, 200);
+    // A directly opened preview URL is an active document: it must sandbox
+    // itself even when it is not embedded by the console iframe.
+    const csp = htmlRes.headers["content-security-policy"] ?? "";
+    assert.match(csp, /\bsandbox\b/);
+    assert.match(csp, /allow-scripts/);
+    assert.doesNotMatch(csp, /allow-same-origin/);
+    assert.doesNotMatch(csp, /allow-top-navigation/);
+    assert.doesNotMatch(csp, /allow-popups/);
+    assert.equal(htmlRes.headers["x-content-type-options"], "nosniff");
+    assert.equal(htmlRes.headers["referrer-policy"], "no-referrer");
+    assert.equal(htmlRes.headers["access-control-allow-origin"], undefined);
+
+    // A downloaded document keeps its bytes and does not claim to render.
+    const downloadRes = await fixture.app.inject({ method: "GET", url: `${htmlUrl}?download=1` });
+    assert.equal(downloadRes.statusCode, 200);
+    assert.match(downloadRes.headers["content-disposition"] ?? "", /attachment/);
+    assert.equal(downloadRes.headers["x-content-type-options"], "nosniff");
+
+    // Static dependencies are not active documents, so they stay usable as
+    // images/styles/scripts without a sandbox they could not satisfy anyway.
+    const cssRes = await fixture.app.inject({
+      method: "GET",
+      url: `/preview/file/${htmlUrl.split("/")[3]}/dist/styles/app.css`,
+    });
+    assert.equal(cssRes.statusCode, 200);
+    assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
+    assert.equal(cssRes.headers["content-security-policy"], undefined);
+
+    const imgRes = await fixture.app.inject({
+      method: "GET",
+      url: `/preview/file/${htmlUrl.split("/")[3]}/dist/assets/logo.png`,
+    });
+    assert.equal(imgRes.statusCode, 200);
+    assert.equal(imgRes.body, "PNG_DATA");
+    // Existing byte-range media/download behaviour is unchanged by the headers.
+    const rangeRes = await fixture.app.inject({
+      method: "GET",
+      url: `/preview/file/${htmlUrl.split("/")[3]}/dist/assets/logo.png`,
+      headers: { range: "bytes=0-2" },
+    });
+    assert.equal(rangeRes.statusCode, 206);
+    assert.equal(rangeRes.body, "PNG");
+    assert.equal(rangeRes.headers["content-range"], "bytes 0-2/8");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("standalone SVG preview is sandboxed and its grant does not widen to the entry file", async () => {
+  const fixture = await createPreviewFixture();
+  try {
+    await fs.writeFile(
+      path.join(fixture.projectDir, "docs", "art.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>window.__ran = true</script><rect width="10" height="10"/></svg>',
+    );
+    const issueRes = await fixture.app.inject({
+      method: "POST",
+      url: "/api/preview/file",
+      payload: { projectId: fixture.projectId, path: "docs/art.svg" },
+    });
+    assert.equal(issueRes.statusCode, 200);
+    const { url } = issueRes.json();
+    const grantId = url.split("/")[3];
+    const svgRes = await fixture.app.inject({ method: "GET", url });
+    assert.equal(svgRes.statusCode, 200);
+    assert.match(svgRes.headers["content-security-policy"] ?? "", /\bsandbox\b/);
+    assert.doesNotMatch(svgRes.headers["content-security-policy"] ?? "", /allow-same-origin/);
+    // SVG is a single-file grant: sibling documents in the same directory stay
+    // outside its scope.
+    assert.equal(
+      (await fixture.app.inject({ method: "GET", url: `/preview/file/${grantId}/docs/notes.txt` })).statusCode,
+      403,
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("site preview keeps local upstream HTML/SSE/images working while responses stay sandboxed", async () => {
+  const fixture = await createPreviewFixture();
+  let upstream;
+  try {
+    upstream = http.createServer((request, response) => {
+      if (request.url === "/sse") {
+        response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+        response.write("data: one\n\n");
+        response.end("data: two\n\n");
+        return;
+      }
+      if (request.url === "/pixel.png") {
+        response.writeHead(200, { "Content-Type": "image/png" });
+        response.end("PIXEL");
+        return;
+      }
+      if (request.url === "/echo" && request.method === "POST") {
+        let body = "";
+        request.on("data", chunk => { body += chunk; });
+        request.on("end", () => {
+          response.writeHead(200, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ body }));
+        });
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      response.end('<!doctype html><html><head></head><body><img src="/pixel.png"><script type="module" src="/app.js"></script></body></html>');
+    });
+    await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${upstream.address().port}`;
+
+    const created = await fixture.app.inject({
+      method: "POST",
+      url: "/api/preview",
+      payload: { url: `${origin}/` },
+    });
+    assert.equal(created.statusCode, 200);
+    const siteUrl = created.json().url;
+    // The site preview URL starts at the requested page, not at a grant root.
+    assert.match(siteUrl, /^\/preview\/site\/[^/]+\/$/);
+
+    const page = await fixture.app.inject({ method: "GET", url: siteUrl });
+    assert.equal(page.statusCode, 200);
+    assert.match(page.headers["content-security-policy"] ?? "", /\bsandbox\b/);
+    assert.equal(page.headers["access-control-allow-origin"], undefined);
+    assert.equal(page.headers["x-content-type-options"], "nosniff");
+    // Relative references are still rewritten to stay inside the preview prefix.
+    assert.match(page.body, /\/preview\/site\/[^/]+\/pixel\.png/);
+
+    // The proxied POST keeps working; the preview must not have become read-only.
+    const echoed = await fixture.app.inject({
+      method: "POST",
+      url: siteUrl.replace(/\/$/, "/echo"),
+      headers: { "content-type": "application/json" },
+      payload: { hello: "world" },
+    });
+    assert.equal(echoed.statusCode, 200);
+    assert.equal(JSON.parse(echoed.body).body, '{"hello":"world"}');
+
+    const image = await fixture.app.inject({
+      method: "GET",
+      url: siteUrl.replace(/\/$/, "/pixel.png"),
+    });
+    assert.equal(image.statusCode, 200);
+    assert.equal(image.body, "PIXEL");
+    assert.equal(image.headers["content-security-policy"], undefined);
+
+    const sse = await fixture.app.inject({
+      method: "GET",
+      url: siteUrl.replace(/\/$/, "/sse"),
+    });
+    assert.equal(sse.statusCode, 200);
+    assert.equal(sse.body, "data: one\n\ndata: two\n\n");
+    assert.equal(sse.headers["content-security-policy"], undefined);
+  } finally {
+    if (upstream) await new Promise(resolve => upstream.close(resolve));
+    await fixture.cleanup();
+  }
+});
+
+test("site preview rejects non-loopback upstreams and cross-origin redirects", async () => {
+  const fixture = await createPreviewFixture();
+  let upstream;
+  try {
+    upstream = http.createServer((_request, response) => {
+      response.writeHead(302, { Location: "http://example.com/" });
+      response.end();
+    });
+    await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+    const port = upstream.address().port;
+
+    const outside = await fixture.app.inject({
+      method: "POST",
+      url: "/api/preview",
+      payload: { url: "http://192.168.1.10:5173/" },
+    });
+    assert.notEqual(outside.statusCode, 200);
+
+    const created = await fixture.app.inject({
+      method: "POST",
+      url: "/api/preview",
+      payload: { url: `http://127.0.0.1:${port}/` },
+    });
+    assert.equal(created.statusCode, 200);
+    const siteUrl = created.json().url;
+    const redirected = await fixture.app.inject({ method: "GET", url: siteUrl });
+    assert.notEqual(redirected.statusCode, 200);
+  } finally {
+    if (upstream) await new Promise(resolve => upstream.close(resolve));
     await fixture.cleanup();
   }
 });

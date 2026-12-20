@@ -1,0 +1,325 @@
+{
+  "upstream": "https://github.com/zai-org/ZCode",
+  "commit": "82a618d43999f50b22115cfba5d602ec2c6b9e8b",
+  "license": "Apache-2.0",
+  "files": [
+    {
+      "path": "app-shell/WorkflowRunFillFrames.tsx",
+      "upstreamPath": "packages/ui/src/app-shell/WorkflowRunFillFrames.tsx",
+      "sha256": "03a3ff49ba11f7e99aa021ceac6741c41b45a71233cf7473dbba941a93cdc98d",
+      "bytes": 6548
+    },
+    {
+      "path": "app-shell/WorkflowRunHoleParts.tsx",
+      "upstreamPath": "packages/ui/src/app-shell/WorkflowRunHoleParts.tsx",
+      "sha256": "69baab4c5fa1f82b1533a932e740a94e880e50741b503ac1cd3ee5c652bc2767",
+      "bytes": 5368
+    },
+    {
+      "path": "app-shell/WorkflowRunPhaseList.tsx",
+      "upstreamPath": "packages/ui/src/app-shell/WorkflowRunPhaseList.tsx",
+      "sha256": "f15eb7855cc6a614ecec7fa17d48609356bab79fcda4556a977ee7cd2233d7d4",
+      "bytes": 19775
+    },
+    {
+      "path": "app-shell/WorkflowRunPhasePills.tsx",
+      "upstreamPath": "packages/ui/src/app-shell/WorkflowRunPhasePills.tsx",
+      "sha256": "3d5d907f4db6855d5af9c541d4749482da59b92d796339001b8f166c1bed244a",
+      "bytes": 6448
+    },
+    {
+      "path": "app-shell/WorkflowRunQuestionRow.tsx",
+      "upstreamPath": "packages/ui/src/app-shell/WorkflowRunQuestionRow.tsx",
+      "sha256": "5abd3d11c607edd3e96690af0d893d1741eff92c7ec1e6ff47b592ae4aae014e",
+      "bytes": 3321
+    },
+    {
+      "path": "app-shell/WorkflowRunSpineParts.tsx",
+      "upstreamPath": "packages/ui/src/app-shell/WorkflowRunSpineParts.tsx",
+      "sha256": "891ba1a8c18e72c0b86d0b948e9fa58df5e5419e5ffba3219570c4e13956b2b8",
+      "bytes": 13620
+    },
+    {
+      "path": "app-shell/workflowRunPanel.ts",
+      "upstreamPath": "packages/ui/src/app-shell/workflowRunPanel.ts",
+      "sha256": "ee76aca15616c846e536c1cbeb25736444afa1646cc0c2b30b53c04248177b23",
+      "bytes": 22428
+    },
+    {
+      "path": "app-shell/workflowRunQuestions.ts",
+      "upstreamPath": "packages/ui/src/app-shell/workflowRunQuestions.ts",
+      "sha256": "4b4cc5a4e0615d1abd65047dd6229009534a8a00471dcdac330b902c2b22ea59",
+      "bytes": 2795
+    },
+    {
+      "path": "app-shell/workflowRunSpine.ts",
+      "upstreamPath": "packages/ui/src/app-shell/workflowRunSpine.ts",
+      "sha256": "b95dcb97a153fc7dac945adb247b8561e50092f20da1f1a485953e68070ee8cb",
+      "bytes": 7521
+    },
+    {
+      "path": "app-shell/workflowRunThrottle.ts",
+      "upstreamPath": "packages/ui/src/app-shell/workflowRunThrottle.ts",
+      "sha256": "f0364e854ed48eef6a87c78dcd286d5253d86da85dd0a72a78d81726a3e45565",
+      "bytes": 9531
+    },
+    {
+      "path": "chat-input-toolbar/thoughtLevelLabels.ts",
+      "upstreamPath": "packages/ui/src/chat-input-toolbar/thoughtLevelLabels.ts",
+      "sha256": "693ea0a5a6ca57389a753cfc066410c26815b7ccafe1aaa40a955bf9409d0b1c",
+      "bytes": 1677
+    },
+    {
+      "path": "components/lib/utils.ts",
+      "upstreamPath": "packages/ui/src/components/lib/utils.ts",
+      "sha256": "b083c2359de5f521e00ead8c39b8c8b68934d0e052b1c83384660614198b810d",
+      "bytes": 604
+    },
+    {
+      "path": "components/workflow-graph/instance-phases.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/instance-phases.ts",
+      "sha256": "b85490e0259dc453edfde9ecee27a0fc8df9e86ffa8656e8b026a4fab4fe30f4",
+      "bytes": 3381
+    },
+    {
+      "path": "components/workflow-graph/lane-name.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/lane-name.ts",
+      "sha256": "aa820c4fc8cddba905f75af8d8d41c43fe771013b36ef186cf0e1aa935b9cf91",
+      "bytes": 6207
+    },
+    {
+      "path": "components/workflow-graph/name-pattern.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/name-pattern.ts",
+      "sha256": "905a4e15940bc14eaad7bf103a43c75e37033eb4f1f7e8e668d68afa62403a14",
+      "bytes": 1640
+    },
+    {
+      "path": "components/workflow-graph/participant-model.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/participant-model.ts",
+      "sha256": "c636c52d6383b5d03934b2eb5f781a8ae313b51bda0bd2d3a188e2ae15be0938",
+      "bytes": 16497
+    },
+    {
+      "path": "components/workflow-graph/phase-model.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/phase-model.ts",
+      "sha256": "74361d3a9d7f491c72264d9443150331941d798a07627586dc1a0c8104897672",
+      "bytes": 1854
+    },
+    {
+      "path": "components/workflow-graph/phase-name.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/phase-name.ts",
+      "sha256": "c3568ad3a1d7c2a7aa4f11b24a6bd3eddb33bbe48457218a89b20bc1a5c2cf4e",
+      "bytes": 2814
+    },
+    {
+      "path": "components/workflow-graph/run-status-presentation.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/run-status-presentation.ts",
+      "sha256": "d831877dbaec88fe7250f95fdde97e8ea354693c6bc1b573b7108477e307946b",
+      "bytes": 3913
+    },
+    {
+      "path": "components/workflow-graph/run-status.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/run-status.ts",
+      "sha256": "ff151e56c52e02202c1b5a24d6531a2af173aa1f749db4ef5301eba65c32d330",
+      "bytes": 8333
+    },
+    {
+      "path": "components/workflow-graph/types.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-graph/types.ts",
+      "sha256": "863fca1c28f469509fcf346b27dc16702ed7c1ff4b31de3a1cca5f944a268aad",
+      "bytes": 5051
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowAgentFace.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowAgentFace.tsx",
+      "sha256": "bc32b229636b941186029899a83ab5dbfa7488eca59deb9effa97916a6a3d7c0",
+      "bytes": 7653
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowAgentPill.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowAgentPill.tsx",
+      "sha256": "eb3e1339a6222d92e819c2acbb3f8488f4d3ac33b6585a1ce4e008701ee45ea2",
+      "bytes": 8281
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowHoleParts.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowHoleParts.tsx",
+      "sha256": "6b26e2a9815bb53d681353c577dc51669d56ae51acd8812760c86624129f6714",
+      "bytes": 3867
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowMarchLight.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowMarchLight.tsx",
+      "sha256": "1461d599fd47d4ea890a0f0008ec9035d7fa6699c3c7bbbb3c798b01b3e0077d",
+      "bytes": 1917
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowMoreRow.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowMoreRow.tsx",
+      "sha256": "c91917433f68fd0da9924da409d10598d82db5ed5220c43589d37c23e23cf6b4",
+      "bytes": 5838
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowRoll.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowRoll.tsx",
+      "sha256": "af4370d8cea48a17ebd9edf391f61027247d743e70e4ee6c07cf5bbe0af46125",
+      "bytes": 4466
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowRosterParts.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowRosterParts.tsx",
+      "sha256": "1ea267ca7531b0444ebb6e64b050a0a81887481cad7d6faa40d72270c1257963",
+      "bytes": 3883
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowStationMeta.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowStationMeta.tsx",
+      "sha256": "73c9369cb680c66f2333f75ea6f929df6876094a598eed83c2d199fa6f907c73",
+      "bytes": 1433
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowStreamChevrons.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowStreamChevrons.tsx",
+      "sha256": "698b62503e475d5070687cf22d669835c18cd54c146bb8a8d1ac44c4593e8c72",
+      "bytes": 3784
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowTimeline.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowTimeline.tsx",
+      "sha256": "c17cc7cf089e32922827142a4e675486f4e120e4ebcfcb6ec57e0eb0f1551807",
+      "bytes": 21003
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowTimelineArcs.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowTimelineArcs.tsx",
+      "sha256": "6b43774997c638ee316eec28a4a387ad929d3bb909624fde62fb3bbddce0f146",
+      "bytes": 6834
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowTimelineFills.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowTimelineFills.tsx",
+      "sha256": "6ca1252ca4299af6077b9badf02699698c270c7e86aed2afe1c76c4119b449d3",
+      "bytes": 12275
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowTimelineLedge.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowTimelineLedge.tsx",
+      "sha256": "a5f57f502ff6e2455b0afa165f1da20541c3c44b47c17c7edb135fe675a2118a",
+      "bytes": 10432
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowTimelineStation.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowTimelineStation.tsx",
+      "sha256": "b44cf9aa77855f4e0a57ddd3efbc2ba38d31de5de6e7bf80a5c91b9d32b6114b",
+      "bytes": 10917
+    },
+    {
+      "path": "components/workflow-timeline/WorkflowTimelineTracks.tsx",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/WorkflowTimelineTracks.tsx",
+      "sha256": "c3ef089cdfc9ae7408d88eb60fd1e9cb28789f71c689953ae2475a92fde00b14",
+      "bytes": 11460
+    },
+    {
+      "path": "components/workflow-timeline/roster-model.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/roster-model.ts",
+      "sha256": "4a6825c022e4fba86f9da23bd3431725e8d82fc9325c585ed8fdc1fa409d14e4",
+      "bytes": 8591
+    },
+    {
+      "path": "components/workflow-timeline/stage-lamps.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/stage-lamps.ts",
+      "sha256": "fb773773cf2f2271c0e008c4764aa07578b4ca1fd86a754023137bf5c7e19ed2",
+      "bytes": 6559
+    },
+    {
+      "path": "components/workflow-timeline/station-observation.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/station-observation.ts",
+      "sha256": "704cbdf0bdc97b27a2daaa785d60bf1782ba9b1150e8716d7b831aa57d0df6fc",
+      "bytes": 5552
+    },
+    {
+      "path": "components/workflow-timeline/subagent-model-label.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/subagent-model-label.ts",
+      "sha256": "14740713e3880506b6c328d0a41135d31f5222c2ea0f7bd62f6cf99d5da46799",
+      "bytes": 6263
+    },
+    {
+      "path": "components/workflow-timeline/timeline-bands.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/timeline-bands.ts",
+      "sha256": "d347716e1d35b82aec34230d90bc97493920cce665d08d22a2ec1535364323fe",
+      "bytes": 15169
+    },
+    {
+      "path": "components/workflow-timeline/timeline-cache.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/timeline-cache.ts",
+      "sha256": "6aee99ea65966b5e1a09c914b4f8c780e127bc9562c7e1eb81e2f61627b5dc17",
+      "bytes": 2108
+    },
+    {
+      "path": "components/workflow-timeline/timeline-frames.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/timeline-frames.ts",
+      "sha256": "0ebb444dc9ea5cc7b3ab030c2bda53b2b27a3ead706804a24c8221b5ae97fd06",
+      "bytes": 8415
+    },
+    {
+      "path": "components/workflow-timeline/timeline-geometry.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/timeline-geometry.ts",
+      "sha256": "2306035f5c3c8f594c5bd386e4d4df023ac1a13f6b598a3e4b619d58424ab331",
+      "bytes": 10116
+    },
+    {
+      "path": "components/workflow-timeline/timeline-holes.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/timeline-holes.ts",
+      "sha256": "55f174ed51dcdcc0fbf8ae076d8a6ffa512226edb1f0bc26493e0bdf5d96ded1",
+      "bytes": 15500
+    },
+    {
+      "path": "components/workflow-timeline/timeline-ledge.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/timeline-ledge.ts",
+      "sha256": "7097dd6656c821b8775f03653c0eaaa2b2af571af388de86f95d237acab3169d",
+      "bytes": 8974
+    },
+    {
+      "path": "components/workflow-timeline/timeline-model.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/timeline-model.ts",
+      "sha256": "5c06e1ae6e471a65ecb8e285b12cb75d04d1b5630b9a3b87de9493c5139db7b1",
+      "bytes": 20984
+    },
+    {
+      "path": "components/workflow-timeline/timeline-pill-activity.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/timeline-pill-activity.ts",
+      "sha256": "8382b6145fc9358c8a6143d94afdfe9188791c62d401b67d4b1471b273a98d54",
+      "bytes": 1680
+    },
+    {
+      "path": "components/workflow-timeline/use-fill-growth.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/use-fill-growth.ts",
+      "sha256": "1d1dcd57a01ce7723dc08b49a8fdf12f3de858e8013d4259ecff123cd722561c",
+      "bytes": 3531
+    },
+    {
+      "path": "components/workflow-timeline/use-timeline-viewport.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/use-timeline-viewport.ts",
+      "sha256": "ae988ec2729c2f783ea39e3d69431f0db026650e92b5742ffa9dd261d0fcf543",
+      "bytes": 4080
+    },
+    {
+      "path": "components/workflow-timeline/use-typewriter.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/use-typewriter.ts",
+      "sha256": "315176c8333aca3239cfdd2776251fcc8b078816cd8140cba9386a2d980fc71c",
+      "bytes": 5696
+    },
+    {
+      "path": "components/workflow-timeline/workflow-face-motion.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/workflow-face-motion.ts",
+      "sha256": "d6dc73ba401578e61e195240de052f6ffc9b9bd082d2aabca21050634bd43d37",
+      "bytes": 6181
+    },
+    {
+      "path": "components/workflow-timeline/workflowRunSettings.ts",
+      "upstreamPath": "packages/ui/src/components/workflow-timeline/workflowRunSettings.ts",
+      "sha256": "414941ddfef51f3e33a4c9c599042cbfc2a440f0344f7c8ade7c0e90562aeba9",
+      "bytes": 11121
+    }
+  ]
+}

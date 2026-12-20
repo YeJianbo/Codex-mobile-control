@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {createHash,randomUUID} from 'node:crypto';
-import {DatabaseSync} from 'node:sqlite';
+import {createHash} from 'node:crypto';
 import {isMainThread} from 'node:worker_threads';
-import {historyWorkerCall,metadataWorkerCall} from './historyWorkers.js';
+// historyWorkers/stateStore are imported lazily at their main-thread call
+// sites below: this module is also loaded by the one-shot metadata worker,
+// whose cold import must not pay for the gateway store and pool chains
+// (measured 84ms of an 87ms import) that the pure metadata read never uses.
 import {zcodeHome} from './zcodeAccount.js';
 import {appHome} from './paths.js';
 import type {GatewayEvent,ThreadRecord} from '../types.js';
@@ -15,6 +17,9 @@ import {zcodeWorkflowProgressEvent} from './zcodeWorkflowProgress.js';
 import {planEntriesText} from './agentProtocol.js';
 import {stripSessionInstructionPrefix} from './agentInstructions.js';
 import type {CodexGoal} from './codexGoals.js';
+import {rustRead,rustZcodeImageUpload,type ZcodeImageUploadItem} from './rustRead.js';
+import {rustCount} from './rustTransport.js';
+import {NativeSessionAliases,sessionAliasProvider} from './nativeSessionAliases.js';
 
 export function zcodeGoal(target:any):CodexGoal|undefined{
   if(!target||typeof target.objective!=='string'||target.status==='complete')return;
@@ -25,27 +30,124 @@ export function zcodeGoal(target:any):CodexGoal|undefined{
 
 type NativeRow=Record<string,any>;
 export type ZcodeNativeSession={sessionId:string;revision:string;thread:ThreadRecord;model?:string;effort?:string;completedAt:number;tokens?:Record<string,number|null>};
-type NativeMetadataSnapshot={revision:string;sessions?:ZcodeNativeSession[]};
+type NativeMetadataSnapshot={revision:string;sessions?:ZcodeNativeSession[];base?:string;upsert?:ZcodeNativeSession[];removed?:string[];order?:string[]};
+/** One worker-side transcript read. `unchanged` is set only when the caller's
+ * non-empty fingerprint still describes the native rows, so an unchanged poll
+ * never ships a decoded transcript back to the gateway. Every other outcome —
+ * a vanished store, a deleted session row, a moved fingerprint — carries
+ * `events`, because "no events came back" must not be read as confirmation. */
+export type ZcodeNativeEventsSnapshot={fingerprint:string;events?:GatewayEvent[];unchanged?:boolean};
 /** A page read from the native transcript. Without it the whole session (51MB
  * of parts on a long research thread) is decoded for a ten-turn hydration. */
-export type ZcodeReadWindow={turns?:number;count?:number};
+export type ZcodeReadWindow={turns?:number;count?:number;recentSearch?:boolean};
 const nativeFile=()=>path.join(process.env.ZCODE_STORAGE_DIR||path.join(zcodeHome(),'cli'),'db','db.sqlite');
+function throwMetadataError(result:unknown){
+  if(result&&typeof result==='object'&&!Array.isArray(result)&&'error' in result){
+    const error=(result as {error?:unknown}).error;
+    if(error!==undefined)throw Error(typeof error==='string'?error:'ZCode 原生元数据读取失败');
+  }
+}
+async function nativeMetadataContext():Promise<Record<string,unknown>>{
+  const file=nativeFile();
+  const cacheFile=path.join(appHome(),'native-metadata','zcode-'+createHash('sha256').update(file).digest('hex').slice(0,16)+'.json');
+  try{return {file,cacheFile,createdAt:(await fs.promises.stat(file)).birthtimeMs};}
+  catch{return {file};}
+}
+async function readNativeMetadataResult(mode:'snapshot'|'delta'|'index',knownRevision?:string,nowMs?:number):Promise<unknown>{
+  const input:Record<string,unknown>={action:'metadata',mode,...(await nativeMetadataContext())};
+  if(knownRevision!==undefined)input.knownRevision=knownRevision;
+  if(mode!=='index')input.nowMs=nowMs??Date.now();
+  const result=await rustRead<unknown>('zcode',input);
+  if(result===undefined||result===null)throw Error('ZCode 原生元数据读取失败');
+  return result;
+}
+async function readNativeMetadata(mode:'snapshot'|'delta',knownRevision?:string,nowMs?:number):Promise<NativeMetadataSnapshot>{
+  const result=await readNativeMetadataResult(mode,knownRevision,nowMs);
+  if(typeof result!=='object'||Array.isArray(result))throw Error('ZCode 原生元数据读取失败');
+  throwMetadataError(result);
+  const snapshot=result as NativeMetadataSnapshot;
+  if(typeof snapshot.revision!=='string')throw Error('ZCode 原生元数据读取失败');
+  return snapshot;
+}
+// Identical concurrent targeted finds share one flight; distinct threads
+// in the same wave are merged by findByThreadId through list() instead.
+const nativeSessionFindFlights=new Map<string,Promise<ZcodeNativeSession|undefined>>();
+async function readNativeSession(threadId:string,sessionId:string|undefined,aliasSessionIds:string[],candidates?:string[]):Promise<ZcodeNativeSession|undefined>{
+  const flightKey=JSON.stringify([nativeFile(),threadId,sessionId??null,aliasSessionIds,candidates??null]);
+  const existing=nativeSessionFindFlights.get(flightKey);
+  if(existing)return existing;
+  const flight=readNativeSessionOnce(threadId,sessionId,aliasSessionIds,candidates)
+    .finally(()=>{if(nativeSessionFindFlights.get(flightKey)===flight)nativeSessionFindFlights.delete(flightKey);});
+  nativeSessionFindFlights.set(flightKey,flight);
+  return flight;
+}
+async function readNativeSessionOnce(threadId:string,sessionId:string|undefined,aliasSessionIds:string[],candidates?:string[]):Promise<ZcodeNativeSession|undefined>{
+  const input:Record<string,unknown>={action:'metadata',mode:'find',file:nativeFile(),threadId,nowMs:Date.now()};
+  if(sessionId!==undefined)input.sessionId=sessionId;
+  if(aliasSessionIds.length)input.aliasSessionIds=aliasSessionIds;
+  if(candidates!==undefined)input.candidates=candidates;
+  const result=await rustRead<unknown>('zcode',input);
+  if(result===undefined||result===null)throw Error('ZCode 原生元数据读取失败');
+  if(typeof result!=='object'||Array.isArray(result))throw Error('ZCode 原生元数据读取失败');
+  throwMetadataError(result);
+  if(!('session' in result))throw Error('ZCode 原生元数据读取失败');
+  const session=(result as {session?:unknown}).session;
+  if(session===null||session===undefined)return;
+  if(typeof session!=='object'||Array.isArray(session))throw Error('ZCode 原生元数据读取失败');
+  const thread=(session as {thread?:unknown}).thread;
+  if(!thread||typeof thread!=='object'||Array.isArray(thread))throw Error('ZCode 原生元数据读取失败');
+  return session as ZcodeNativeSession;
+}
+/** A stat-only fingerprint of the native store. In WAL mode every commit moves
+ * the -wal timestamp, so an identical key means identical rows; a replaced or
+ * freshly created database changes it too. `''` means "no native database",
+ * undefined means "cannot tell" — only a known key may skip a worker read. */
+let changeKeyFlight:Promise<string|undefined>|undefined;
+export function zcodeNativeChangeKey():Promise<string|undefined>{
+  if(changeKeyFlight)return changeKeyFlight;
+  const flight=probeZcodeNativeChangeKey();
+  changeKeyFlight=flight;
+  const clear=()=>{if(changeKeyFlight===flight)changeKeyFlight=undefined;};
+  flight.then(clear,clear);
+  return flight;
+}
+async function probeZcodeNativeChangeKey():Promise<string|undefined>{
+  const file=nativeFile();
+  let main;
+  try{main=await fs.promises.stat(file);}catch(error){
+    const code=(error as NodeJS.ErrnoException).code;
+    return code==='ENOENT'||code==='ENOTDIR'?'':undefined;
+  }
+  let wal;
+  try{wal=await fs.promises.stat(file+'-wal');}catch(error){
+    const code=(error as NodeJS.ErrnoException).code;
+    if(code!=='ENOENT'&&code!=='ENOTDIR')return undefined;
+  }
+  const mainStamp=`${main.size}:${main.mtimeMs}:${main.birthtimeMs}`;
+  const walStamp=wal?`${wal.size}:${wal.mtimeMs}:${wal.birthtimeMs}`:'-';
+  return `${file}|${mainStamp}|${walStamp}`;
+}
+const sameAliases=(left:Map<string,string>,right:Map<string,string>)=>left.size===right.size&&[...right].every(([id,alias])=>left.get(id)===alias);
+async function nativeStoreMissing(file:string):Promise<boolean>{
+  try{await fs.promises.stat(file);return false;}
+  catch(error){
+    const code=(error as NodeJS.ErrnoException).code;
+    return code==='ENOENT'||code==='ENOTDIR';
+  }
+}
 
-export function readZcodeMobileQueueInputs(sessionId:string,requestIds:string[]):Map<string,string>{
+export async function readZcodeMobileQueueInputs(sessionId:string,requestIds:string[]):Promise<Map<string,string>>{
   const result=new Map<string,string>();
   if(!requestIds.length)return result;
-  let db:DatabaseSync|undefined;
+  const file=nativeFile();
   try{
-    db=new DatabaseSync(nativeFile(),{readOnly:true});
-    const rows=db.prepare(`SELECT id,status FROM session_input
-      WHERE session_id=? AND delivery='queue'
-        AND id IN (SELECT 'queue_' || value FROM json_each(?))
-        AND json_extract(payload,'$.intent.inputOrigin')='mobile'
-        AND json_extract(payload,'$.intent.clientId')='codex-mobile-control'
-        AND json_extract(payload,'$.intent.sourceCommandId')=substr(id,7)`).all(sessionId,JSON.stringify(requestIds)) as {id:string;status:string}[];
-    for(const {id,status} of rows)result.set(id.slice(6),status);
+    const rows=await rustRead<unknown>('zcode',{action:'queue_inputs',file,sessionId,requestIds});
+    if(!Array.isArray(rows))return result;
+    for(const row of rows){
+      if(!Array.isArray(row)||row.length<2||typeof row[0]!=='string')continue;
+      result.set(row[0].slice(6),row[1] as string);
+    }
   }catch{/* Older or offline native stores may not have this ledger. */}
-  finally{db?.close();}
   return result;
 }
 const runningWindowMs=120000;
@@ -53,12 +155,6 @@ const json=(value:string)=>JSON.parse(value);
 const visible=(value:any)=>value.semantics?.uiVisibility!=='hidden'&&value.visibility!=='model-only'&&value.metadata?.visibility!=='model-only'&&!value.synthetic;
 const modelKey=(value:any)=>value?.providerId&&value?.modelId?`zcode::${encodeURIComponent(value.providerId)}/${encodeURIComponent(value.modelId)}`:undefined;
 const iso=(value:number)=>new Date(value).toISOString();
-/** Workflow child session ids are `sess_dwf-<runId>-actor_<actor>_<node>`; extract the runId. */
-const nativeWorkflowRunId=(sessionId:string)=>{
-  if(!sessionId.startsWith('sess_dwf-'))return undefined;
-  const runId=sessionId.slice('sess_dwf-'.length).split('-actor_')[0];
-  return runId.startsWith('dwfrun-')?runId:undefined;
-};
 const discardedAttempt=(message:any)=>typeof message.finish==='string'&&message.finish.endsWith('_discarded');
 // A failed turn is written with finish=null but time.completed set and an error
 // object attached. Requiring finish dropped those rows entirely, so the chat
@@ -81,44 +177,147 @@ const nativeImageId=(seed:string,ext:string)=>{
   const hex=createHash('sha256').update(seed).digest('hex').slice(0,32);
   return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20,32)}.${ext}`;
 };
-function nativeImageBytes(value:any,sessionId:string):Buffer|undefined{
-  const sourcePath=typeof value.source?.path==='string'?value.source.path:typeof value.metadata?.originalUrl==='string'?value.metadata.originalUrl:undefined;
-  if(sourcePath){
-    try{return fs.readFileSync(sourcePath);}catch{}
+const fileUrlPath=(url:string)=>decodeURIComponent(new URL(url).pathname).replace(/^\/([A-Za-z]:)/,'$1');
+type ZcodeImageCandidate={id:string;request:ZcodeImageUploadItem};
+async function zcodeAttachments(parts:any[],sessionId:string){
+  const slots:(number|undefined)[]=new Array(parts.length);
+  const candidates:ZcodeImageCandidate[]=[];
+  for(let index=0;index<parts.length;index++){
+    const part=parts[index];
+    if(!part||part.type!=='file'||typeof part.mime!=='string')continue;
+    const format=/^image\/(png|jpe?g|gif|webp)$/i.exec(part.mime)?.[1]?.toLowerCase();
+    if(!format)continue;
+    const ext=format==='jpeg'?'jpg':format;
+    const id=nativeImageId(String(part.url||part.source?.path||part.metadata?.originalUrl||''),ext);
+    const rawSourcePath=typeof part.source?.path==='string'?part.source.path:typeof part.metadata?.originalUrl==='string'?part.metadata.originalUrl:undefined;
+    const sourcePath=rawSourcePath&&!/^data:/i.test(rawSourcePath)?rawSourcePath:undefined;
+    const url=typeof part.url==='string'?part.url:'';
+    let filePath:string|undefined,artifactName:string|undefined;
+    if(url.startsWith('file:')){try{filePath=fileUrlPath(url);}catch{}}
+    else if(url.startsWith('zcode-artifact://')){const name=url.slice(url.lastIndexOf('/')+1);if(name)artifactName=name;}
+    slots[index]=candidates.length;
+    candidates.push({id,request:{id,...(sourcePath?{sourcePath}:{}),...(artifactName?{artifactName}:{}),...(filePath!==undefined?{filePath}:{})}});
   }
-  const uri=typeof value.url==='string'?value.url:'';
-  const artifactName=uri.startsWith('zcode-artifact://')?uri.slice(uri.lastIndexOf('/')+1):undefined;
-  if(artifactName){
+  let saved:boolean[]=[];
+  if(candidates.length){
     try{
-      const dir=path.join(zcodeHome(),'cli','artifacts',sessionId);
-      const file=fs.readdirSync(dir).find(name=>name.endsWith(artifactName+'.txt'));
-      if(file){
-        const raw=fs.readFileSync(path.join(dir,file),'utf8');
-        const match=/^data:[^;,]+;base64,([\s\S]*)$/.exec(raw.trim());
-        if(match)return Buffer.from(match[1],'base64');
+      const reply=await rustZcodeImageUpload({action:'zcode_images',file:path.join(appHome(),'state.sqlite'),zcodeHome:zcodeHome(),sessionId,items:candidates.map(candidate=>candidate.request)});
+      if(reply&&reply.status==='ok'){
+        const items=reply.result.items;
+        if(Array.isArray(items))saved=items.map(value=>value===true);
       }
     }catch{}
-    return undefined;
   }
-  if(uri.startsWith('file:'))try{return fs.readFileSync(decodeURIComponent(new URL(uri).pathname).replace(/^\/([A-Za-z]:)/,'$1'));}catch{}
-  return undefined;
+  const images=new Map<string,{id:string;name:string}>(),attachments:{name:string;path:string}[]=[];
+  for(let index=0;index<parts.length;index++){
+    const part=parts[index];
+    try{
+      if(!part||part.type!=='file')continue;
+      const slot=slots[index];
+      if(slot!==undefined&&saved[slot]===true){
+        const image={id:candidates[slot].id,name:String(part.filename||part.name||'图片').slice(0,120)};
+        images.set(image.id,image);
+        continue;
+      }
+      if(!part.url?.startsWith('file:'))continue;
+      attachments.push({name:part.filename||'附件',path:fileUrlPath(part.url)});
+    }catch{/* Skip a malformed attachment without dropping the whole transcript. */}
+  }
+  return {...(attachments.length?{attachments}:{}),...(images.size?{images:[...images.values()]}:{})};
 }
-function nativeImageAttachment(value:any,sessionId:string):{id:string;name:string}|undefined{
-  if(value?.type!=='file'||typeof value.mime!=='string')return undefined;
-  const format=/^image\/(png|jpe?g|gif|webp)$/i.exec(value.mime)?.[1]?.toLowerCase();
-  if(!format)return undefined;
-  const ext=format==='jpeg'?'jpg':format;
-  const id=nativeImageId(String(value.url||value.source?.path||value.metadata?.originalUrl||''),ext);
-  const target=path.join(appHome(),'uploads',id);
-  try{
-    if(!fs.existsSync(target)){
-      const bytes=nativeImageBytes(value,sessionId);
-      if(!bytes?.length)return undefined;
-      fs.mkdirSync(path.dirname(target),{recursive:true});
-      fs.writeFileSync(target,bytes);
+type DeferredFilePart={mime?:string;url?:string;sourcePath?:string;originalUrl?:string;filename?:string;name?:string};
+type DeferredUserMessage={eventId:string;turnEventId?:string;parts:DeferredFilePart[]};
+type DeferredWorkflowEvent={slot:number;eventId:string;runId:string;runLabel?:string;type:string;payloadText:string;seq:unknown;timestamp:unknown;turnId:unknown};
+function deferredText(object:Record<string,unknown>,key:string):string|undefined{
+  const value=object[key];
+  if(value===undefined)return undefined;
+  if(typeof value!=='string')throw Error('ZCode 原生历史补充数据无效');
+  return value;
+}
+function parseDeferredUsers(value:unknown):DeferredUserMessage[]{
+  if(value===undefined)return [];
+  if(!Array.isArray(value))throw Error('ZCode 原生历史补充数据无效');
+  return value.map(item=>{
+    if(!item||typeof item!=='object'||Array.isArray(item))throw Error('ZCode 原生历史补充数据无效');
+    const record=item as Record<string,unknown>;
+    const eventId=deferredText(record,'eventId');
+    if(!eventId||!Array.isArray(record.parts))throw Error('ZCode 原生历史补充数据无效');
+    const parts=record.parts.map(part=>{
+      if(!part||typeof part!=='object'||Array.isArray(part))throw Error('ZCode 原生历史补充数据无效');
+      const entry=part as Record<string,unknown>;
+      return {
+        mime:deferredText(entry,'mime'),url:deferredText(entry,'url'),sourcePath:deferredText(entry,'sourcePath'),
+        originalUrl:deferredText(entry,'originalUrl'),filename:deferredText(entry,'filename'),name:deferredText(entry,'name'),
+      };
+    });
+    const turnEventId=deferredText(record,'turnEventId');
+    return {eventId,parts,...(turnEventId!==undefined?{turnEventId}:{})};
+  });
+}
+function parseDeferredWorkflows(value:unknown):DeferredWorkflowEvent[]{
+  if(value===undefined)return [];
+  if(!Array.isArray(value))throw Error('ZCode 原生历史补充数据无效');
+  return value.map(item=>{
+    if(!item||typeof item!=='object'||Array.isArray(item))throw Error('ZCode 原生历史补充数据无效');
+    const record=item as Record<string,unknown>;
+    const slot=record.slot,eventId=deferredText(record,'eventId'),runId=deferredText(record,'runId'),type=deferredText(record,'type'),payloadText=deferredText(record,'payloadText');
+    if(typeof slot!=='number'||!Number.isInteger(slot)||slot<0||eventId===undefined||runId===undefined||type===undefined||payloadText===undefined)throw Error('ZCode 原生历史补充数据无效');
+    for(const key of ['seq','timestamp','turnId'])if(!Object.prototype.hasOwnProperty.call(record,key))throw Error('ZCode 原生历史补充数据无效');
+    const runLabel=deferredText(record,'runLabel');
+    return {slot,eventId,runId,type,payloadText,seq:record.seq,timestamp:record.timestamp,turnId:record.turnId,...(runLabel!==undefined?{runLabel}:{})};
+  });
+}
+async function applyZcodeDeferredEvents(events:GatewayEvent[],deferred:unknown,deferredWorkflow:unknown,threadId:string,session:NativeRow):Promise<GatewayEvent[]>{
+  const users=parseDeferredUsers(deferred),workflows=parseDeferredWorkflows(deferredWorkflow);
+  if(!users.length&&!workflows.length)return events;
+  // Rust slots count original events. Preserve equal-slot order and merge in one pass.
+  const files=new Map(users.map(user=>[user.eventId,user]));
+  const output:GatewayEvent[]=[];
+  const starts=new Set<string>();
+  let w=0;
+  for(let index=0;index<=events.length;index++){
+    while(w<workflows.length&&workflows[w].slot===index){
+      const item=workflows[w++];
+      let payload:any;
+      try{payload=JSON.parse(item.payloadText);}catch{continue;}
+      if(!payload||typeof payload!=='object')continue;
+      output.push(zcodeWorkflowProgressEvent(threadId,{
+        runId:item.runId,...(item.runLabel!==undefined?{runLabel:item.runLabel}:{}),
+        kind:typeof payload.type==='string'?payload.type:item.type,payload,
+        seq:item.seq as number,timestamp:item.timestamp as number,turnId:item.turnId as string,eventId:item.eventId,
+      }));
     }
-    return {id,name:String(value.filename||value.name||'图片').slice(0,120)};
-  }catch{return undefined;}
+    if(index===events.length)break;
+    const event=events[index];
+    const user=event.eventId&&files.get(event.eventId);
+    if(!user||event.type!=='user.message'){output.push(event);continue;}
+    files.delete(user.eventId);
+    const media=await zcodeAttachments(user.parts.map(part=>({
+      type:'file',...part,source:{path:part.sourcePath},metadata:{originalUrl:part.originalUrl},
+    })),session.id);
+    if(!event.text&&!media.images&&!media.attachments){
+      if(user.turnEventId)starts.add(user.turnEventId);
+      continue;
+    }
+    output.push({...event,...media});
+  }
+  if(files.size||w!==workflows.length)throw Error('ZCode 原生历史补充数据与事件不匹配');
+  if(starts.size){
+    // Missing image-only prompts do not start a turn. Re-anchor a later prompt in that turn.
+    const pending=new Map<unknown,GatewayEvent>(),visible:GatewayEvent[]=[];
+    for(const event of output){
+      if(event.type==='turn.started'&&event.eventId&&starts.has(event.eventId)){
+        pending.set(event.turnId,event);continue;
+      }
+      if(event.type==='user.message'){
+        const start=pending.get(event.turnId);
+        if(start){visible.push({...start,createdAt:event.createdAt});pending.delete(event.turnId);}
+      }
+      visible.push(event);
+    }
+    return visible;
+  }
+  return output;
 }
 
 /** History extras: the session's todo rows and its dynamic workflow runs. */
@@ -128,7 +327,7 @@ export type ZcodeNativeHistoryExtras={
 };
 
 /** Convert a native snapshot; IDs stay stable while ZCode updates a streaming part. */
-export function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow[],parts:NativeRow[],extras:ZcodeNativeHistoryExtras={}):GatewayEvent[]{
+async function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow[],parts:NativeRow[],extras:ZcodeNativeHistoryExtras={}):Promise<GatewayEvent[]>{
   const result:GatewayEvent[]=[],byMessage=new Map<string,NativeRow[]>();
   for(const part of parts){const group=byMessage.get(part.message_id)||[];group.push(part);byMessage.set(part.message_id,group);}
   const turns=new Set<string>();let currentTurn='',lastAt=session.time_created,lastPlanText='';
@@ -148,7 +347,62 @@ export function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow
     if(providerId&&modelId)lastRunModel={providerId,modelId};
   };
   const event=(type:string,key:string,at:number,extra:Record<string,unknown>={})=>{
-    result.push({type,threadId,turnId:currentTurn,eventId:`zcode-history:${session.id}:${key}`,createdAt:iso(at),...extra} as GatewayEvent);
+    const created={type,threadId,turnId:currentTurn,eventId:`zcode-history:${session.id}:${key}`,createdAt:iso(at),...extra} as GatewayEvent;
+    result.push(created);
+    return created;
+  };
+  const compactionStatus=(status:unknown):{status:'running'|'ok'|'cancelled'|'error';title:string}=>{
+    if(status==='completed')return {status:'ok',title:'上下文已压缩'};
+    if(status==='skipped')return {status:'ok',title:'无需压缩上下文'};
+    if(status==='failed'||status==='error')return {status:'error',title:'上下文压缩失败'};
+    if(status==='interrupted'||status==='cancelled'||status==='canceled'||status==='aborted')return {status:'cancelled',title:'上下文压缩中断'};
+    return {status:'running',title:'正在压缩上下文'};
+  };
+  type CompactionRecord={event:GatewayEvent;operationId?:string;summaryMessageId?:string;boundaryId?:string;sourceCommandId?:string};
+  const compactionRecords:CompactionRecord[]=[];
+  const textValue=(value:unknown)=>typeof value==='string'&&value?value:undefined;
+  const recordCompaction=(target:GatewayEvent,value:any,fallbackId:string)=>{
+    const operationId=textValue(value?.operationId);
+    const summaryMessageId=textValue(value?.summaryMessageId);
+    const boundaryId=textValue(value?.boundaryId)??textValue(value?.compactBoundary?.boundaryId);
+    const sourceCommandId=textValue(value?.sourceCommandId);
+    compactionRecords.push({event:target,operationId,summaryMessageId,boundaryId,sourceCommandId});
+    if(target.type==='context.compaction'&&!target.itemId)target.itemId=fallbackId;
+  };
+  const finishCompactionIdentities=()=>{
+    if(!compactionRecords.length)return;
+    const parent=compactionRecords.map((_,index)=>index);
+    const find=(index:number):number=>parent[index]===index?index:(parent[index]=find(parent[index]));
+    const union=(left:number,right:number)=>{const a=find(left),b=find(right);if(a!==b)parent[b]=a;};
+    const owners=new Map<string,number>();
+    const link=(token:string|undefined,index:number)=>{
+      if(!token)return;
+      const prior=owners.get(token);
+      if(prior===undefined)owners.set(token,index);else union(prior,index);
+    };
+    compactionRecords.forEach((record,index)=>{
+      if(record.operationId)link(`operation:${record.operationId}`,index);
+      if(record.summaryMessageId)link(`summary:${record.summaryMessageId}`,index);
+      if(record.boundaryId)link(`boundary:${record.boundaryId}`,index);
+      if(record.sourceCommandId)link(`source:${record.sourceCommandId}`,index);
+    });
+    const groups=new Map<number,number[]>();
+    compactionRecords.forEach((_,index)=>{
+      const root=find(index),group=groups.get(root)??[];group.push(index);groups.set(root,group);
+    });
+    for(const group of groups.values()){
+      const sourceCommandId=group.map(index=>compactionRecords[index].sourceCommandId).find(Boolean);
+      const operationId=group.map(index=>compactionRecords[index].operationId).find(Boolean);
+      const boundaryId=group.map(index=>compactionRecords[index].boundaryId).find(Boolean);
+      const canonical=sourceCommandId
+        ?(sourceCommandId.startsWith('manual-compact:')?sourceCommandId:`manual-compact:${sourceCommandId}`)
+        :operationId??boundaryId;
+      if(!canonical)continue;
+      for(const index of group){
+        const target=compactionRecords[index].event;
+        if(target.type==='context.compaction')target.itemId=canonical;
+      }
+    }
   };
   const emitPlan=(todos:unknown,key:string,at:number)=>{
     const text=planEntriesText(todos);
@@ -157,12 +411,23 @@ export function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow
     event('plan.updated',key,at,{title:'任务计划',text});
   };
   const flushEnd=()=>{if(pendingEnd)event('turn.completed',pendingEnd.key,pendingEnd.at,{status:pendingEnd.status,...(pendingEnd.text?{text:pendingEnd.text}:{})});pendingEnd=undefined;};
+  const emitCompaction=(partId:string,at:number,value:any,state:unknown)=>{
+    const fallbackId=`${partId}:compact`;
+    const target=event('context.compaction',fallbackId,at,{itemId:fallbackId,...compactionStatus(state)});
+    recordCompaction(target,value,fallbackId);
+  };
   for(const row of messages){
     const message=json(row.data);
-    if(message.semantics?.kind==='compact_summary'){
-      event('context.compaction',row.id+':compact',row.time_updated,{status:'ok'});continue;
-    }
     const content:Array<NativeRow&{value:any}>=(byMessage.get(row.id)||[]).map(part=>({...part,value:json(part.data)}));
+    if(message.semantics?.kind==='compact_summary'){
+      const summaryPart=content.find(part=>part.value.type==='compaction')?.value;
+      const summaryText=content.filter(part=>part.value.type==='text'&&typeof part.value.text==='string').map(part=>part.value.text).join('\n')
+        ||(typeof message.summary?.body==='string'?message.summary.body:'');
+      const target=event('context.compaction',row.id+':compact',row.time_updated,{
+        itemId:row.id+':compact',status:'ok',title:'上下文已压缩',...(summaryText?{text:summaryText}:{}),
+      });
+      recordCompaction(target,{...(summaryPart||{}),summaryMessageId:row.id},row.id+':compact');continue;
+    }
     // Native-generated separator rows (model switches, goal verification,
     // compaction attempts). Map their real fields instead of dropping them;
     // they never mark a turn boundary.
@@ -189,8 +454,16 @@ export function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow
             detail:typeof value.verification?.reason==='string'?value.verification.reason.slice(0,2000):''});
           event('tool.completed',part.id+':goal:end',part.time_updated,{itemId:part.id+':goal',status:passed===false?'error':'ok'});
         }else if(value.timelineType==='context_compaction'){
-          event('context.compaction',part.id+':compact',at,{status:value.status==='completed'?'ok':'cancelled',
-            title:value.status==='completed'?'上下文已压缩':value.status==='interrupted'?'上下文压缩中断':'正在压缩上下文'});
+          emitCompaction(part.id,at,value,value.status);
+        }
+      }
+      // Older or partially recovered stores may only have the mirroring
+      // compaction part, without its timeline separator. Emit it once using
+      // the same identity when the timeline part is absent.
+      if(!content.some(part=>part.value.type==='timeline'&&part.value.timelineType==='context_compaction')){
+        for(const part of content)if(part.value.type==='compaction'){
+          const value=part.value;
+          emitCompaction(part.id,part.time_created,value,value.timelineStatus??(value.compactBoundary?'completed':value.status));
         }
       }
       lastAt=Math.max(lastAt,row.time_updated);
@@ -204,17 +477,9 @@ export function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow
     if(nextTurn!==currentTurn){flushEnd();currentTurn=nextTurn;}
     if(message.role==='user'){
       const text=stripSessionInstructionPrefix(content.filter(part=>part.value.type==='text'&&!part.value.synthetic&&!part.value.ignored).map(part=>part.value.text||'').join('\n'));
-      const images=new Map<string,{id:string;name:string}>(),attachments:{name:string;path:string}[]=[];
-      for(const part of content){
-        if(part.value.type!=='file')continue;
-        const image=nativeImageAttachment(part.value,session.id);
-        if(image){images.set(image.id,image);continue;}
-        if(!part.value.url?.startsWith('file:'))continue;
-        attachments.push({name:part.value.filename||'附件',path:decodeURIComponent(new URL(part.value.url).pathname).replace(/^\/([A-Za-z]:)/,'$1')});
-      }
-      if(!text&&!attachments.length&&!images.size)continue;
+      const media=await zcodeAttachments(content.map(part=>part.value),session.id);
+      if(!text&&!media.attachments&&!media.images)continue;
       if(!turns.has(currentTurn)){turns.add(currentTurn);event('turn.started',currentTurn+':start',at);}
-      const imageList=[...images.values()];
       // A mid-turn injection is part of the running reply, not a new prompt:
       // ZCode anchors it to the current turn and marks the metadata with the
       // steer delivery. The steer flag keeps the phone from splitting the
@@ -223,7 +488,7 @@ export function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow
       const meta=message.metadata||{};
       const sourceCommandId=typeof meta?.inputIntent?.sourceCommandId==='string'?meta.inputIntent.sourceCommandId:undefined;
       const steered=meta?.turnSteerDelivery==='guide'||meta?.inputPresentation==='user_steer';
-      event('user.message',row.id,at,{itemId:row.id,text,...(attachments.length?{attachments}:{}),...(imageList.length?{images:imageList}:{}),
+      event('user.message',row.id,at,{itemId:row.id,text,...media,
         ...(sourceCommandId?{requestId:sourceCommandId}:{}),...(steered?{steer:true}:{})});
     }else if(message.role==='assistant'){
       if(discardedAttempt(message))continue;
@@ -268,6 +533,7 @@ export function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow
     lastAt=Math.max(lastAt,row.time_updated);
   }
   flushEnd();
+  finishCompactionIdentities();
   // The todo table holds the session's latest plan state (TodoWrite writes
   // here); emit it when it differs from the last replayed snapshot.
   const todoRows=(extras.todos||[]).filter(row=>row&&typeof row.content==='string');
@@ -315,230 +581,159 @@ export function zcodeEvents(threadId:string,session:NativeRow,messages:NativeRow
 }
 
 export class ZcodeNativeSessions {
-  private db?:DatabaseSync;
-  private modelSelections?:{stamp:number;bySession:Map<string,{at:number;sel:any}>};
-  private file='';
-  private version=-1;
-  private rows:NativeRow[]=[];
-  private cacheFile='';
-  private sourceCreatedAt=0;
-  private aliases:()=>Map<string,string>=()=>new Map();
-  private aliasedThreads=new Set<string>();
-  private decoded?:{rows:NativeRow[];revision:string;sessions:ZcodeNativeSession[];expiresAt:number};
-  private received?:{revision:string;aliases:Map<string,string>;raw:ZcodeNativeSession[];mapped:ZcodeNativeSession[]};
-  setAliases(aliases:()=>Map<string,string>){
-    this.aliases=()=>{const current=aliases();this.aliasedThreads=new Set(current.values());return current;};
-    this.aliases();
+  private readonly aliasState=new NativeSessionAliases();
+  // Concurrent list() calls merge into one flight (below).
+  private listFlight?:Promise<ZcodeNativeSession[]>;
+  private received?:{revision:string;aliases:Map<string,string>;raw:ZcodeNativeSession[];mapped:ZcodeNativeSession[];key?:string};
+  // One microtask wave of cache-miss lookups: distinct threadIds joining
+  // before the checkpoint share a single list() snapshot (indexed below);
+  // a lone lookup proceeds with the targeted directed read.
+  private lookupWave?:{ids:Set<string>;index:Promise<Map<string,ZcodeNativeSession>|undefined>};
+  private aliases():Map<string,string>{return this.aliasState.current();}
+  setAliases(build:()=>Map<string,string>){this.aliasState.setAliases(build);}
+  /** Also drops the list flight so a new provider cannot be answered by an
+   * older list snapshot registered under the previous provider. */
+  setAliasesAsync(build:()=>Promise<Map<string,string>>){
+    this.aliasState.setAliasesAsync(build);
+    this.listFlight=undefined;
   }
+  /** Internal DB close() deliberately does not call this. */
+  invalidateAliasRefresh(owner:()=>Promise<Map<string,string>>){return this.aliasState.invalidateRefresh(owner);}
+  private refreshAliases():Promise<void>{return this.aliasState.refresh();}
   // Membership follows the list snapshot; rebuilding the registry per stored
   // thread turns a filtered sidebar read into quadratic database work.
-  isAliasedThread(id:string){return this.aliasedThreads.has(id);}
-  close(){this.db?.close();this.db=undefined;this.version=-1;this.rows=[];this.decoded=undefined;this.received=undefined;}
-  private database(){
-    const file=nativeFile();
-    if(this.file!==file){this.close();this.file=file;}
-    if(!this.db&&fs.existsSync(file)){
-      this.db=new DatabaseSync(file,{readOnly:true});this.db.exec('PRAGMA busy_timeout=100');
-      this.sourceCreatedAt=fs.statSync(file).birthtimeMs;
-      this.cacheFile=path.join(appHome(),'native-metadata','zcode-'+createHash('sha256').update(file).digest('hex').slice(0,16)+'.json');
-      // Session revisions remain authoritative. Retain their decoded metadata
-      // across worker/gateway restarts so cold startup only reads changed rows.
-      try{
-        const saved=JSON.parse(fs.readFileSync(this.cacheFile,'utf8'));
-        if(saved.version===2&&saved.file===file&&saved.createdAt===this.sourceCreatedAt&&Array.isArray(saved.rows)&&saved.rows.every((row:any)=>
-          row&&typeof row.id==='string'&&typeof row.time_created==='number'&&typeof row.time_updated==='number'&&typeof row.last_message==='string'&&typeof row.user_message==='string'))this.rows=saved.rows;
-      }catch{/* Missing or incomplete derived metadata is rebuilt from native rows. */}
-    }
-    return this.db;
-  }
-  indexRows():NativeRow[]{
-    const db=this.database();if(!db)return this.rows;
-    const version=(db.prepare('PRAGMA data_version').get() as any).data_version;
-    if(version!==this.version){
-      const previous=new Map(this.rows.map(row=>[row.id,row]));
-      // Native message/part writes also touch session.time_updated. A
-      // database-wide data_version change can instead be an
-      // account/setting write; it must not decode every conversation again.
-      db.exec('BEGIN');
-      try{
-      const targetColumns=new Set((db.prepare('PRAGMA table_info(session_target)').all() as any[]).map(row=>row.name));
-      const goalFields=['target_id','objective','token_budget','tokens_used','time_used_seconds','time_created','time_updated'].filter(key=>targetColumns.has(key)).map(key=>`,t.${key} goal_${key}`).join('');
-      const summaries=db.prepare(`SELECT s.id,s.parent_id,s.directory,s.title,s.task_type,s.time_created,s.time_updated,s.last_outcome,
-        t.status target_status,t.active_run_last_seen_at ${goalFields} FROM session s LEFT JOIN session_target t ON t.session_id=s.id
-        WHERE ((s.parent_id IS NULL AND s.task_type IN ('interactive','fork')) OR (s.parent_id IS NOT NULL AND s.task_type IN ('subagent_child','workflow_child'))) AND s.time_deleted IS NULL AND s.time_archived IS NULL`).all() as NativeRow[];
-      const changedIds=summaries.filter(row=>{
-        const old=previous.get(row.id);
-        return !old||Object.keys(row).some(key=>row[key]!==old[key]);
-      }).map(row=>row.id);
-      if(!changedIds.length&&summaries.length===previous.size){this.version=version;return this.rows;}
-      // Transfer only sidebar metadata. Session summaries and full message bodies
-      // can contain megabytes of tool/diagnostic data unrelated to the list.
-      const refreshed=changedIds.length?db.prepare(`WITH selected AS MATERIALIZED (
-        SELECT s.id,s.parent_id,s.directory,s.title,s.task_type,s.time_created,s.time_updated,s.last_outcome,
-          t.status target_status,t.active_run_last_seen_at,
-          (SELECT id FROM message WHERE session_id=s.id AND coalesce(json_extract(data,'$.synthetic'),0)=0 AND coalesce(json_extract(data,'$.semantics.uiVisibility'),'visible')<>'hidden' ORDER BY sequence DESC,time_created DESC,id DESC LIMIT 1) last_id,
-          (SELECT id FROM message WHERE session_id=s.id AND json_extract(data,'$.role')='user' AND coalesce(json_extract(data,'$.synthetic'),0)=0 AND coalesce(json_extract(data,'$.semantics.uiVisibility'),'visible')<>'hidden' ORDER BY sequence DESC,time_created DESC,id DESC LIMIT 1) user_id,
-          (SELECT MAX(time_created) FROM message WHERE session_id=s.id AND (json_extract(data,'$.semantics.source')='interrupt_marker' OR json_extract(data,'$.error') IS NOT NULL)) settle_at
-        FROM session s LEFT JOIN session_target t ON t.session_id=s.id
-        WHERE s.id IN (SELECT value FROM json_each(?))
-      ) SELECT s.*,MAX(l.time_updated,u.time_updated) message_updated,
-        (SELECT MAX(time_updated) FROM part WHERE message_id=s.last_id) part_updated,
-        json_object('role',json_extract(l.data,'$.role'),'time',json_extract(l.data,'$.time'),'finish',json_extract(l.data,'$.finish'),
-          'error',json_extract(l.data,'$.error') IS NOT NULL,'providerId',json_extract(l.data,'$.providerId'),'modelId',json_extract(l.data,'$.modelId'),
-          'modelSelection',json_extract(l.data,'$.modelSelection')) last_message,
-        json_object('modelSelection',json_extract(u.data,'$.modelSelection'),'agent',json_extract(u.data,'$.agent'),'at',u.time_updated) user_message
-      FROM selected s JOIN message l ON l.id=s.last_id JOIN message u ON u.id=s.user_id ORDER BY s.time_updated DESC`).all(JSON.stringify(changedIds)) as NativeRow[]:[];
-      // The session's real model comes from runtime/model_selection entries:
-      // one row per session, updated in place on every switch or reaffirmed
-      // turn. A correlated subquery over timeline parts here cost seconds per
-      // scan on large conversations (json_extract over every part with no
-      // index) and stalled statistics, thread lists and the queue drain.
-      const hasEntryTable=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_entry'").get();
-      const entryStamp=hasEntryTable?db.prepare("SELECT coalesce(MAX(time_updated),0) at FROM session_entry WHERE type='runtime/model_selection'").get() as {at:number}:{at:0};
-      if(!this.modelSelections||this.modelSelections.stamp!==entryStamp.at){
-        const entries=hasEntryTable?db.prepare("SELECT session_id,time_updated,json_extract(data,'$.modelSelection') sel FROM session_entry WHERE type='runtime/model_selection'").all() as {session_id:string;time_updated:number;sel:string}[]:[];
-        const bySession=new Map(entries.filter(row=>row.sel).flatMap(row=>{
-          try{return [[row.session_id,{at:row.time_updated,sel:JSON.parse(row.sel)}]];}catch{return [];}
-        }));
-        this.modelSelections={stamp:entryStamp.at,bySession};
-      }
-      const usage=db.prepare(`SELECT SUM(input_tokens) input,SUM(output_tokens) output,SUM(cache_read_input_tokens) cached,
-        SUM(reasoning_tokens) reasoning,SUM(input_tokens+output_tokens) total FROM model_usage WHERE session_id=? HAVING COUNT(*)>0`);
-      for(const row of refreshed){
-        const entry=this.modelSelections.bySession.get(row.id);
-        // json_object in the old query returned a string; keep that shape for
-        // the downstream json() decode and the v2 metadata cache.
-        if(entry)row.model_change=JSON.stringify({selection:entry.sel,at:entry.at});
-        const old=previous.get(row.id);
-        // A native streaming write affects one conversation, not the whole usage
-        // table. Re-read its cumulative snapshot so updates replace old counters.
-        const changed=!old||['time_updated','message_updated','part_updated','last_message','user_message','model_change','last_outcome','target_status','active_run_last_seen_at','settle_at'].some(key=>old[key]!==row[key]);
-        row.native_tokens=changed?usage.get(row.id):old.native_tokens;
-      }
-      const updated=new Map(refreshed.map(row=>[row.id,row]));
-      const changed=new Set(changedIds);
-      this.rows=summaries.flatMap(row=>{
-        const value=changed.has(row.id)?updated.get(row.id):previous.get(row.id);
-        return value?[{...value,...Object.fromEntries(Object.entries(row).filter(([key])=>key.startsWith('goal_')))}]:[];
-      }).sort((a,b)=>b.time_updated-a.time_updated);
-      this.version=version;
-      if(changedIds.length||previous.size!==this.rows.length){
-        fs.mkdirSync(path.dirname(this.cacheFile),{recursive:true});
-        const pending=this.cacheFile+'.'+randomUUID()+'.pending';
-        fs.writeFileSync(pending,JSON.stringify({version:2,file:this.file,createdAt:this.sourceCreatedAt,rows:this.rows}));
-        fs.renameSync(pending,this.cacheFile);
-      }
-      }finally{db.exec('ROLLBACK');}
-    }
-    return this.rows;
-  }
+  isAliasedThread(id:string){return this.aliasState.hasThread(id);}
+  close(){this.received=undefined;this.listFlight=undefined;}
+
   async list():Promise<ZcodeNativeSession[]>{
+    if(this.listFlight)return this.listFlight;
+    const flight=this.listOnce();
+    this.listFlight=flight;
+    try{return await flight;}finally{if(this.listFlight===flight)this.listFlight=undefined;}
+  }
+  private async listOnce():Promise<ZcodeNativeSession[]>{
+    await this.refreshAliases();
     if(isMainThread){
+      // The watcher ticks every second. Two file stats tell it what the metadata
+      // worker would (the -wal moves on every commit), so an idle native store
+      // costs no worker round trip. A `running` session keeps the worker path:
+      // its revision also expires on a timer, which no stat can see.
+      const key=await zcodeNativeChangeKey();
       const previous=this.received;
-      const snapshot=await metadataWorkerCall<NativeMetadataSnapshot>('readZcodeNativeMetadata',[previous?.revision]);
-      const sessions=snapshot.sessions??previous!.raw;
+      if(previous&&key!==undefined&&key===previous.key&&!previous.mapped.some(session=>session.thread.status==='running')&&sameAliases(previous.aliases,this.aliases()))return previous.mapped;
+      const {metadataWorkerCall}=await import('./historyWorkers.js');
+      let snapshot=await metadataWorkerCall<NativeMetadataSnapshot>('readZcodeNativeMetadata',[previous?.revision,'delta']);
+      const patch=snapshot.sessions===undefined&&(snapshot.upsert!==undefined||snapshot.removed!==undefined||snapshot.order!==undefined);
+      if(patch&&(!previous||snapshot.base!==previous.revision))snapshot=await metadataWorkerCall<NativeMetadataSnapshot>('readZcodeNativeMetadata',[undefined,'snapshot']);
+      let sessions:ZcodeNativeSession[];let applied=false;
+      if(snapshot.sessions!==undefined)sessions=snapshot.sessions;
+      else if(patch&&previous&&snapshot.base===previous.revision){
+        const byId=new Map(previous.raw.map(session=>[session.sessionId,session]));
+        for(const id of snapshot.removed??[])byId.delete(id);
+        for(const session of snapshot.upsert??[])byId.set(session.sessionId,session);
+        const order=snapshot.order??[...byId.keys()];
+        sessions=order.map(id=>byId.get(id)).filter((session):session is ZcodeNativeSession=>session!==undefined);
+        applied=true;
+      }else sessions=previous?.raw??[];
       const cached=this.received;
       const aliases=this.aliases();
-      if(cached?.revision===snapshot.revision&&cached.aliases.size===aliases.size&&[...aliases].every(([id,alias])=>cached.aliases.get(id)===alias))return cached.mapped;
-      const mapped=sessions.map(session=>{
-        const id=aliases.get(session.sessionId)||session.thread.id;
-        const subagent=session.thread.subagent;
-        const parent=subagent?.parentThreadId;
-        const parentThreadId=parent?aliases.get(parent.slice('zcode-'.length))||parent:undefined;
-        return {...session,thread:{...session.thread,id,...(subagent?{subagent:{...subagent,parentThreadId}}:{})}};
-      });
-      this.received={revision:snapshot.revision,aliases,raw:sessions,mapped};
+      if(cached?.revision===snapshot.revision&&sameAliases(cached.aliases,aliases)){cached.key=key;return cached.mapped;}
+      let mapped:ZcodeNativeSession[];
+      if(applied&&previous&&cached&&sameAliases(cached.aliases,aliases)){
+        const oldRaw=new Map(previous.raw.map(session=>[session.sessionId,session]));
+        const oldMapped=new Map(cached.mapped.map(session=>[session.sessionId,session]));
+        mapped=sessions.map(session=>{
+          const prior=oldMapped.get(session.sessionId);
+          if(prior&&oldRaw.get(session.sessionId)===session)return prior;
+          return this.mapSession(session,aliases);
+        });
+      }else mapped=sessions.map(session=>this.mapSession(session,aliases));
+      this.received={revision:snapshot.revision,aliases,raw:sessions,mapped,key};
       return mapped;
     }
-    return this.metadataSnapshot().sessions!;
+    return (await this.metadataSnapshot()).sessions!;
   }
-  metadataSnapshot(knownRevision?:string):NativeMetadataSnapshot{
-    const rows=this.indexRows(),now=Date.now();
-    if(!this.decoded||this.decoded.rows!==rows||now>=this.decoded.expiresAt){
-      const aliases=this.aliases();
-      let expiresAt=Infinity;
-      const sessions=rows.map(row=>{
-        const session=this.sessionFromRow(row,aliases,now);
-        if(session.thread.status==='running'){
-          const lastUpdate=Math.max(row.time_updated,row.part_updated||0,row.message_updated||0);
-          for(const at of [lastUpdate,row.active_run_last_seen_at||0])if(at+runningWindowMs>now)expiresAt=Math.min(expiresAt,at+runningWindowMs);
-        }
-        return session;
-      });
-      this.decoded={rows,revision:randomUUID(),sessions,expiresAt};
-    }
-    const {revision,sessions}=this.decoded;
-    return knownRevision===revision?{revision}:{revision,sessions};
+  private mapSession(session:ZcodeNativeSession,aliases:Map<string,string>):ZcodeNativeSession{
+    const id=aliases.get(session.sessionId)||session.thread.id;
+    const subagent=session.thread.subagent;
+    const parent=subagent?.parentThreadId;
+    const parentThreadId=parent?aliases.get(parent.slice('zcode-'.length))||parent:undefined;
+    return {...session,thread:{...session.thread,id,...(subagent?{subagent:{...subagent,parentThreadId}}:{})}};
   }
-  /** One session without crossing the metadata worker boundary. */
-  find(threadId:string,sessionId?:string):ZcodeNativeSession|undefined{
-    const rows=this.indexRows();
+  async metadataSnapshot(knownRevision?:string):Promise<NativeMetadataSnapshot>{
+    const snapshot=await readNativeMetadata('snapshot',knownRevision,Date.now());
+    return snapshot.sessions!==undefined?{revision:snapshot.revision,sessions:snapshot.sessions}:{revision:snapshot.revision};
+  }
+  /** One visible session without opening SQLite on the gateway event loop. */
+  async find(threadId:string,sessionId?:string):Promise<ZcodeNativeSession|undefined>{
+    await this.refreshAliases();
     const aliases=this.aliases();
-    const target=threadId.startsWith('zcode-')?threadId.slice('zcode-'.length):threadId;
-    const row=rows.find(item=>sessionId&&item.id===sessionId)||rows.find(item=>item.id===target)||rows.find(item=>aliases.get(item.id)===threadId);
-    return row?this.sessionFromRow(row,aliases):undefined;
+    const aliasSessionIds:string[]=[];
+    for(const [id,alias] of aliases)if(alias===threadId)aliasSessionIds.push(id);
+    const session=await readNativeSession(threadId,sessionId,aliasSessionIds);
+    return session?this.mapSession(session,aliases):undefined;
   }
-  private sessionFromRow(row:NativeRow,aliases:Map<string,string>,now=Date.now()):ZcodeNativeSession{
-    {
-      const last=row.last_message?json(row.last_message):{},user=row.user_message?json(row.user_message):{},updated=Math.max(row.time_updated,row.part_updated||0,row.message_updated||0);
-      // last_outcome can still describe the previous turn during a new stream.
-      const streaming=last.role==='assistant'&&!last.time?.completed&&now-updated<runningWindowMs;
-      // A multi-turn run ends most turns with finish='tool-calls', so the newest
-      // assistant row is completed while tools are still executing and the next
-      // turn has not been written yet. Reading only "is the last row still
-      // streaming" made that gap look like a finished task: the phone showed
-      // 已结束 and the gateway published turn.completed for a run that was very
-      // much alive. A tool result that never came back means the run is between
-      // turns, not done.
-      const awaitingTool=last.role==='assistant'&&last.finish==='tool-calls'&&now-updated<runningWindowMs;
-      // Stopping a run writes last_outcome='interrupted' (or 'error'), but the
-      // heuristic flags below still describe the turn that was cut off: the last
-      // assistant row never got time.completed, or target_status stays 'active'
-      // until ZCode clears it. Letting them win kept a stopped session showing
-      // 运行中 for the whole two-minute window, so a settled outcome must take
-      // precedence over them.
-      //
-      // last_outcome only changes when a turn ends, so it keeps describing the
-      // previous turn while the next one runs. Treating it as authoritative on
-      // its own marked every session resumed after a stop as 已停止 for the whole
-      // run. ZCode records the stop itself (a hidden interrupt_marker row, or the
-      // errored message), so a settled outcome only holds until a newer visible
-      // message exists; without that record — a run killed with its runtime — an
-      // open assistant row still means the turn is being written now.
-      const settleAt=Number(row.settle_at)||0;
-      const resumed=settleAt>0&&(last.time?.created||0)>settleAt;
-      const openRow=last.role==='assistant'&&!last.time?.completed&&!last.finish;
-      const settled=(row.last_outcome==='interrupted'||row.last_outcome==='error')&&!resumed&&(settleAt>0||!openRow);
-      // A completed assistant row is ground truth that the turn is over. ZCode
-      // can leave target_status='active' with a fresh active_run_last_seen_at
-      // for the goal scheduler, which pinned finished sessions at 运行中 for
-      // hours (the phone timer kept counting and every send was refused with
-      // writer-occupied). Only a between-turns gap (finish='tool-calls') or a
-      // resumed run keeps the live heuristics in charge.
-      const turnOver=last.role==='assistant'&&!!last.time?.completed&&!resumed&&last.finish!=='tool-calls';
-      const active=!settled&&!turnOver&&(streaming||awaitingTool||row.target_status==='active'&&now-(row.active_run_last_seen_at||0)<runningWindowMs);
-      const status:ThreadRecord['status']=active?'running':row.last_outcome==='error'?'error':row.last_outcome==='interrupted'?'interrupted':row.last_outcome==='completed'||terminalMessage(last)?'completed':'idle';
-      // A desktop-side model switch records a model_change timeline event; the
-      // newest of it and the last input's selection is the session's real model.
-      // Reporting only the last input made a desktop picker switch invisible, so
-      // every later mobile submission silently switched the session back.
-      const modelChange=row.model_change?json(row.model_change):undefined;
-      const changedAt=Number(modelChange?.at)||0;
-      const inputAt=Number(user.at)||0;
-      const switched=changedAt>inputAt?modelKey(modelChange?.selection)||modelKey(modelChange?.fallback):undefined;
-      const switchedEffort=changedAt>inputAt?modelChange?.selection?.options?.reasoningLevel:undefined;
-      return {sessionId:row.id,revision:`${updated}:${row.last_outcome}:${status}:${row.title}:${row.goal_time_updated??''}:${row.target_status??''}:${modelChange?.at||0}`,tokens:row.native_tokens,
-        model:switched||modelKey(last.role==='user'?last.modelSelection:last)||modelKey(user.modelSelection),
-        effort:switchedEffort||user.modelSelection?.options?.reasoningLevel,
-        completedAt:status==='completed'?last.time?.completed||0:0,
-        thread:{id:aliases.get(row.id)||'zcode-'+row.id,projectPath:row.directory,title:row.title||'新会话',status,createdAt:iso(row.time_created),updatedAt:iso(updated),
-          goal:zcodeGoal({objective:row.goal_objective,status:row.target_status,target_id:row.goal_target_id,token_budget:row.goal_token_budget,tokens_used:row.goal_tokens_used,time_used_seconds:row.goal_time_used_seconds,time_created:row.goal_time_created,time_updated:row.goal_time_updated}),
-          ...(row.task_type==='subagent_child'||row.task_type==='workflow_child'?{subagent:{
-            parentThreadId:aliases.get(row.parent_id)||'zcode-'+row.parent_id,
-            role:user.agent||(row.task_type==='workflow_child'?'zcode-workflow':'subagent'),
-            // Workflow child session ids are `sess_dwf-<runId>-actor_<a>_<n>`.
-            ...(row.task_type==='workflow_child'?{runId:nativeWorkflowRunId(row.id)}:{})} as ThreadRecord['subagent']}:{})}};
+  /** Exact mapped thread.id lookup in list order, preserving the hot hit. */
+  async findByThreadId(threadId:string):Promise<ZcodeNativeSession|undefined>{
+    await this.refreshAliases();
+    const key=await zcodeNativeChangeKey();
+    const aliases=this.aliases();
+    const cached=this.received;
+    if(cached&&key!==undefined&&key===cached.key&&!cached.mapped.some(session=>session.thread.status==='running')&&sameAliases(cached.aliases,aliases))
+      return cached.mapped.find(session=>session.thread.id===threadId);
+    if(isMainThread){
+      if(!this.lookupWave){
+        const ids=new Set<string>();
+        const index=Promise.resolve().then(async()=>{
+          this.lookupWave=undefined;
+          if(ids.size===1)return;
+          const sessions=await this.list();
+          await this.refreshAliases();
+          if(!sameAliases(aliases,this.aliases()))return;
+          const rows=new Map<string,ZcodeNativeSession>();
+          for(const session of sessions)if(!rows.has(session.thread.id))rows.set(session.thread.id,session);
+          return rows;
+        });
+        this.lookupWave={ids,index};
+      }
+      this.lookupWave.ids.add(threadId);
+      const rows=await this.lookupWave.index;
+      // Missing ids are definitive in the same snapshot, including archived threads.
+      if(rows)return rows.get(threadId);
     }
+    const candidatesFor=(map:Map<string,string>)=>{
+      const ids:string[]=[];
+      const seen=new Set<string>();
+      for(const [id,alias] of map)if(alias===threadId&&!seen.has(id)){seen.add(id);ids.push(id);}
+      if(threadId.startsWith('zcode-')){
+        const target=threadId.slice('zcode-'.length);
+        const mapped=map.get(target);
+        if((!mapped||mapped===threadId)&&!seen.has(target)){seen.add(target);ids.push(target);}
+      }
+      return ids;
+    };
+    const sameCandidates=(left:readonly string[],right:readonly string[])=>{
+      if(left.length!==right.length)return false;
+      const ids=new Set(left);
+      return right.every(id=>ids.has(id));
+    };
+    let candidates=candidatesFor(aliases);
+    for(let attempt=0;attempt<2;attempt++){
+      if(!candidates.length)return undefined;
+      const session=await readNativeSession(threadId,undefined,[],candidates);
+      await this.refreshAliases();
+      const current=this.aliases();
+      const next=candidatesFor(current);
+      if(!sameCandidates(candidates,next)){
+        if(attempt===1)return undefined;
+        candidates=next;
+        continue;
+      }
+      if(!session)return undefined;
+      const mapped=this.mapSession(session,current);
+      return mapped.thread.id===threadId?mapped:undefined;
+    }
+    return undefined;
   }
   /**
    * Full native transcript reads sit on the chat screen's poll path: a research
@@ -550,104 +745,113 @@ export class ZcodeNativeSessions {
    * with) short-circuits an unchanged poll to the cached decode.
    */
   private readCache=new Map<string,{fingerprint:string;events:GatewayEvent[];at:number}>();
+  /** Full decoded transcript from the still-valid TTL cache, without a reader
+   * call. Callers must resolve thread membership and the event themselves. */
+  cachedFullEvents(sessionId:string):GatewayEvent[]|undefined{
+    const cached=this.readCache.get(sessionId);
+    return cached&&Date.now()-cached.at<readCache.ttlMs?cached.events:undefined;
+  }
   /**
    * Expand a few operation cards without decoding the whole transcript. Each
-   * requested id names a native part; only the turn that part belongs to is
-   * decoded, so the first tap on a huge session no longer costs 1.2s. Anything
-   * this cannot prove (workflow/todo-only ids, unusual anchors) falls back to
-   * the cached full read.
+   * requested id names a native part; the Rust reader resolves it to its
+   * owning turn inside one read snapshot and converts only those turns, so
+   * the first tap on a huge session no longer costs 1.2s and no synchronous
+   * SQLite read stays on this path. Anything that cannot be proven
+   * (workflow ids, unusual anchors, a declined snapshot) falls back to the
+   * cached full read.
    */
   async readEventsByIds(threadId:string,sessionId:string,status:string,eventIds:string[]):Promise<(GatewayEvent|null)[]>{
-    const none=()=>eventIds.map(()=>null);
+    return (await this.readEventsByIdsResult(threadId,sessionId,status,eventIds)).events;
+  }
+  async readEventsByIdsResult(threadId:string,sessionId:string,status:string,eventIds:string[]):Promise<ZcodeEventsByIdsResult>{
+    const none=()=>({events:eventIds.map(()=>null),absent:[]});
     if(!threadId.startsWith('zcode-')||!sessionId||!eventIds.length)return none();
     const prefix=`zcode-history:${sessionId}:`,keys=new Map<string,string>();
     for(const eventId of eventIds)if(eventId.startsWith(prefix))keys.set(eventId,eventId.slice(prefix.length));
     if(!keys.size)return none();
-    const resolved=new Map<string,GatewayEvent>();
-    const db=this.database();
-    if(db)try{
-      db.exec('PRAGMA busy_timeout=250');
-      const session=db.prepare('SELECT id,time_created,time_updated FROM session WHERE id=? AND time_deleted IS NULL').get(sessionId) as NativeRow|undefined;
-      if(!session)return none();
-      const hasTable=(name:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
-      const todos=hasTable('todo')?db.prepare('SELECT content,status,priority,position,time_updated FROM todo WHERE session_id=? ORDER BY position').all(sessionId) as NativeRow[]:[];
-      const partIds=new Set<string>();
-      let wantsTodo=false;
-      for(const key of keys.values()){
-        if(key===`${sessionId}:todo`){wantsTodo=true;continue;}
-        if(key.startsWith('dwf:'))continue;
-        const partId=key.replace(/:(?:goal:end|model-run|start|output|end|plan|goal|model|compact)$/,'');
-        if(partId)partIds.add(partId);
-      }
-      const messageIds=new Set<string>();
-      if(partIds.size){
-        const selected=[...partIds];
-        for(let index=0;index<selected.length;index+=400){
-          const chunk=selected.slice(index,index+400);
-          const rows=db.prepare(`SELECT message_id FROM part WHERE session_id=? AND id IN (${chunk.map(()=>'?').join(',')})`).all(sessionId,...chunk) as NativeRow[];
-          for(const row of rows)if(row.message_id!=null)messageIds.add(String(row.message_id));
-        }
-      }
-      const ranges:Array<{start:number;end:number}>=[];
-      for(const messageId of messageIds){
-        const row=db.prepare('SELECT sequence FROM message WHERE session_id=? AND id=?').get(sessionId,messageId) as {sequence:number}|undefined;
-        if(!row)continue;
-        const start=zcodeTurnStartSequence(db,sessionId,Number(row.sequence));if(start===undefined)continue;
-        ranges.push({start,end:zcodeTurnEndSequence(db,sessionId,Number(row.sequence))??Number.MAX_SAFE_INTEGER});
-      }
-      ranges.sort((a,b)=>a.start-b.start);
-      const merged:Array<{start:number;end:number}>=[];
-      for(const range of ranges){
-        const last=merged.at(-1);
-        if(last&&range.start<=last.end)last.end=Math.max(last.end,range.end);
-        else merged.push({...range});
-      }
-      const decode=async(start:number,end:number)=>{
-        const bounded=end!==Number.MAX_SAFE_INTEGER;
-        const messages=db.prepare(`SELECT * FROM message WHERE session_id=? AND sequence>=?${bounded?' AND sequence<?':''} ORDER BY sequence,time_created,id`).all(...(bounded?[sessionId,start,end]:[sessionId,start])) as NativeRow[];
-        const parts=db.prepare(`SELECT * FROM part WHERE session_id=? AND message_id IN (SELECT id FROM message WHERE session_id=? AND sequence>=?${bounded?' AND sequence<?':''}) ORDER BY message_id,sequence,time_created,id`).all(...(bounded?[sessionId,sessionId,start,end]:[sessionId,sessionId,start])) as NativeRow[];
-        for(const event of zcodeEvents(threadId,{...session,status},messages,parts,{todos}))if(event.eventId)resolved.set(event.eventId,event);
-      };
-      for(const range of merged)await decode(range.start,range.end);
-      if(wantsTodo&&!merged.length)for(const event of zcodeEvents(threadId,{...session,status},[],[],{todos}))if(event.eventId)resolved.set(event.eventId,event);
+    const resolved=new Map<string,GatewayEvent>(),absent=new Set<string>();
+    try{
+      const targeted=await readZcodeTargetedEvents(threadId,sessionId,status,eventIds);
+      if(targeted.sessionMissing)return none();
+      for(const event of targeted.events)if(event.eventId&&keys.has(event.eventId))resolved.set(event.eventId,event);
+      for(const id of targeted.absent??[])absent.add(id);
     }catch{/* Targeted decode is an optimization; the full read below is exact. */}
-    if(eventIds.some(id=>!resolved.has(id))){
+    // Only this session's valid keys may trigger the full-read fallback:
+    // ids from another session (or without the prefix) resolve to null
+    // below and must not widen a mixed request into a full transcript.
+    const missing=[...keys.keys()].filter(id=>!resolved.has(id)&&!absent.has(id));
+    if(missing.length){
       const full=await this.read(threadId).catch(()=>null);
       for(const event of full?.events||[])if(event.eventId&&keys.has(event.eventId))resolved.set(event.eventId,event);
     }
-    return eventIds.map(id=>resolved.get(id)??null);
+    return {events:eventIds.map(id=>resolved.get(id)??null),absent:[...absent].filter(id=>!resolved.has(id))};
+  }
+  /**
+   * Recent-search projection (last 200 turns, user/delta events only, last
+   * 200 kept) through the ordinary read path: same TTL/fingerprint/worker
+   * handling as any window read, under its own cache key. The Rust reader
+   * filters when it converts; a declined snapshot or an older reader is
+   * filtered after conversion inside readZcodeNativeEvents, so there is
+   * only ever one decode of the snapshot.
+   */
+  async recentSearchEvents(threadId:string):Promise<GatewayEvent[]>{
+    const full=await this.read(threadId,{count:200,recentSearch:true});
+    return full?.events||[];
   }
   async read(id:string,window?:ZcodeReadWindow):Promise<(ZcodeNativeSession&{events:GatewayEvent[]})|null>{
     if(!id.startsWith('zcode-'))return null;
     const session=(await this.list()).find(session=>session.thread.id===id);if(!session)return null;
-    const fingerprint=eventsFingerprint(session.sessionId,session.thread.status,this.db);
     // A page read and a full read are different projections of the same rows;
     // keying the cache by session alone let the shorter one answer the longer.
-    const key=window?`${session.sessionId}|${window.turns!==undefined?'t'+window.turns:'c'+window.count}`:session.sessionId;
+    const key=window?`${session.sessionId}|${window.recentSearch?'r':''}${window.turns!==undefined?'t'+window.turns:'c'+window.count}`:session.sessionId;
     const cached=this.readCache.get(key);
-    // An empty fingerprint (the database is locked, the file vanished) must not
-    // skip the cache: the ttl branch still bounds staleness, and without it a
-    // locked database meant re-decoding the full transcript on every poll.
-    if(cached&&(fingerprint!==''&&cached.fingerprint===fingerprint||Date.now()-cached.at<readCache.ttlMs))return {...session,events:cached.events};
-    const events=isMainThread?await historyWorkerCall<GatewayEvent[]>('readZcodeNativeEvents',[session.sessionId,id,session.thread.status,window]):await readZcodeNativeEvents(session.sessionId,id,session.thread.status,window);
+    if(cached&&Date.now()-cached.at<readCache.ttlMs)return {...session,events:cached.events};
+    // The fingerprint is an aggregate over every table the decode reads — four
+    // synchronous queries, measured at 67ms on a 1.6GB native store, paid on the
+    // gateway's event loop for every poll of an open transcript (and a retry
+    // there slept 150ms on BUSY). It now runs on the history worker's lane, in
+    // front of the decode it describes, and answers "unchanged" without
+    // shipping the events back.
+    const read=async(known:string|undefined)=>{
+      if(!isMainThread)return readZcodeNativeEvents(session.sessionId,id,session.thread.status,window,known);
+      const {historyWorkerCall}=await import('./historyWorkers.js');
+      return historyWorkerCall<ZcodeNativeEventsSnapshot>('readZcodeNativeEvents',[session.sessionId,id,session.thread.status,window,known]);
+    };
+    let snapshot=await read(cached?.fingerprint);
+    // Only a non-empty matching fingerprint confirms the cached decode. A
+    // vanished store or a deleted session row also comes back without events,
+    // and neither may serve the old transcript.
+    if(snapshot.unchanged){
+      // Re-confirmed, not re-decoded: take the confirmation time so the next
+      // poll inside the ttl answers without paying the aggregate again. The
+      // entry is looked up again because a concurrent read may have replaced
+      // it while this one was in flight — the newer decode always wins.
+      const current=this.readCache.get(key);
+      if(current){
+        if(current===cached)current.at=Date.now();
+        return {...session,events:current.events};
+      }
+      if(cached)return {...session,events:cached.events};
+    }
+    if(!snapshot.events)snapshot=await read(undefined);
+    const events=snapshot.events??[];
     if(events.length){
-      this.readCache.set(key,{fingerprint,events,at:Date.now()});
+      this.readCache.set(key,{fingerprint:snapshot.fingerprint,events,at:Date.now()});
       while(this.readCache.size>24){const oldest=this.readCache.keys().next().value;if(oldest===undefined||oldest===key)break;this.readCache.delete(oldest);}
+    }else{
+      // The session (or its whole store) is gone: the cached transcript must
+      // not outlive the rows it was decoded from.
+      this.readCache.delete(key);
     }
     return {...session,events};
   }
   /** The newest native error text for a session; one indexed lookup, no transcript decode. */
-  failureReason(sessionId:string):string{
-    const file=nativeFile();if(!fs.existsSync(file))return '';
-    let db:DatabaseSync|undefined;
+  async failureReason(sessionId:string):Promise<string>{
+    const file=nativeFile();
     try{
-      db=new DatabaseSync(file,{readOnly:true});db.exec('PRAGMA busy_timeout=100');
-      const rows=db.prepare(`SELECT data FROM message WHERE session_id=? AND json_valid(data)
-        AND json_extract(data,'$.error') IS NOT NULL ORDER BY time_updated DESC, sequence DESC LIMIT 5`).all(sessionId) as NativeRow[];
-      for(const row of rows){const text=messageErrorText(json(row.data));if(text)return text;}
+      const reason=await rustRead<unknown>('zcode',{action:'failure_reason',file,sessionId});
+      return typeof reason==='string'?reason:'';
     }catch{return '';}
-    finally{db?.close();}
-    return '';
   }
 }
 
@@ -657,120 +861,168 @@ export class ZcodeNativeSessions {
  * — and it keeps actively-writing sessions from re-decoding megabytes per poll,
  * which stalled the shared history lane and hung the phone's session refresh. */
 export const readCache={ttlMs:2500};
-/** Cheap aggregate over every table readZcodeNativeEvents touches. An unchanged
- * session keeps this stable; any appended/rewritten row or status flip changes
- * it. Empty string means "cannot tell" and always re-reads. */
-function eventsFingerprint(sessionId:string,status:string,shared?:DatabaseSync):string{
-  const file=nativeFile();if(!fs.existsSync(file))return '';
-  let opened:DatabaseSync|undefined;
-  let db:DatabaseSync|undefined=shared;
-  try{
-    if(!db){db=opened=new DatabaseSync(file,{readOnly:true});db.exec('PRAGMA busy_timeout=250');}
-    const stat=fs.statSync(file);
-    const aggregate=(sql:string,table:string):string=>{
-      for(let attempt=0;;attempt++){
-        try{
-          if(table&&!db!.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))return '-';
-          const row=db!.prepare(sql).get(sessionId) as {c?:number;m?:number};
-          return `${row?.c??0}:${row?.m??0}`;
-        }catch(error){
-          // The desktop writes continuously; a busy database is a moment, not
-          // a state. One bounded retry, then give up (the ttl still debounces).
-          if(attempt>0||String((error as Error)?.message||'').toUpperCase().includes('BUSY')===false)throw error;
-          const until=Date.now()+150;while(Date.now()<until){}
-        }
-      }
-    };
-    return [`${file}:${stat.size}:${stat.mtimeMs}`,status,
-      aggregate('SELECT COUNT(*) c,IFNULL(MAX(time_updated),0) m FROM message WHERE session_id=?','message'),
-      aggregate('SELECT COUNT(*) c,IFNULL(MAX(time_updated),0) m FROM part WHERE session_id=?','part'),
-      aggregate('SELECT COUNT(*) c,IFNULL(MAX(time_updated),0) m FROM todo WHERE session_id=?','todo'),
-      aggregate('SELECT COUNT(*) c,IFNULL(MAX(time_created),0) m FROM dwf_event','dwf_event'),
-    ].join('|');
-  }catch{return '';}
-  finally{opened?.close();}
-}
-
-/** The seq of the user row a page starts at. Snapping to a user message keeps
- * zcodeEvents' turn ids, turn.started events and answer/commentary split intact
- * — starting at an arbitrary assistant row made every earlier row its own turn. */
-function zcodeTurnStartSequence(db:DatabaseSync,sessionId:string,sequence:number):number|undefined{
-  const rows=db.prepare(`SELECT sequence,data FROM message WHERE session_id=? AND sequence<=? AND json_extract(data,'$.role')='user' ORDER BY sequence DESC LIMIT 512`)
-    .all(sessionId,sequence) as {sequence:number;data:string}[];
-  for(const row of rows){
-    let message:any;try{message=JSON.parse(row.data);}catch{continue;}
-    if(visible(message)&&!isZcodeRecoveryInput(message))return row.sequence;
-  }
-  return undefined;
-}
-function zcodeTurnEndSequence(db:DatabaseSync,sessionId:string,sequence:number):number|undefined{
-  const rows=db.prepare(`SELECT sequence,data FROM message WHERE session_id=? AND sequence>? AND json_extract(data,'$.role')='user' ORDER BY sequence ASC LIMIT 512`)
-    .all(sessionId,sequence) as {sequence:number;data:string}[];
-  for(const row of rows){
-    let message:any;try{message=JSON.parse(row.data);}catch{continue;}
-    if(visible(message)&&!isZcodeRecoveryInput(message))return row.sequence;
-  }
-  return undefined;
-}
-function zcodeWindowBoundary(db:DatabaseSync,sessionId:string,window:ZcodeReadWindow):number|undefined{  // ZCode writes hidden system/todo reminders and auto-recovery prompts as
-  // role=user rows; they are never turn boundaries (zcodeEvents skips them).
-  // Counting them would start the page after the real prompt, so the window
-  // would contain no user.message and the first turn lost its turn.started.
-  let before:number|undefined;
-  if(window.count!==undefined){
-    const tail=db.prepare('SELECT sequence FROM message WHERE session_id=? ORDER BY sequence DESC LIMIT 1 OFFSET ?').get(sessionId,Math.max(0,window.count)) as {sequence:number}|undefined;
-    if(!tail)return undefined;
-    before=tail.sequence;
-  }
-  const rows=db.prepare(`SELECT sequence,data FROM message WHERE session_id=?${before===undefined?'':' AND sequence<=?'} AND json_extract(data,'$.role')='user' ORDER BY sequence DESC LIMIT 2048`)
-    .all(...(before===undefined?[sessionId]:[sessionId,before])) as {sequence:number;data:string}[];
-  let skipped=0;
-  for(const row of rows){
-    let message:any;try{message=JSON.parse(row.data);}catch{continue;}
-    if(!visible(message)||isZcodeRecoveryInput(message))continue;
-    // turns: include the (turns+1)-th visible prompt so the caller still has
-    // an extra turn for hasMore. count: start at the turn containing the row.
-    if(window.turns===undefined||skipped++>=Math.max(0,window.turns))return row.sequence;
-  }
-  return undefined;
-}
-
 // Large transcripts are decoded on the existing history workers, never the gateway event loop.
-export async function readZcodeNativeEvents(sessionId:string,id:string,status:string,window?:ZcodeReadWindow):Promise<GatewayEvent[]>{  const file=nativeFile();if(!fs.existsSync(file))return [];
-  const db=new DatabaseSync(file,{readOnly:true});
+// `knownFingerprint` turns the call into a cheap confirmation: the worker returns
+// `unchanged` (and no events) only when a non-empty fingerprint still matches.
+// A missing store or session row returns empty events, never that confirmation.
+export async function readZcodeNativeEvents(sessionId:string,id:string,status:string,window?:ZcodeReadWindow,knownFingerprint?:string):Promise<ZcodeNativeEventsSnapshot>{
+  const file=nativeFile();
+  // Converted events and JS-only file/workflow data share the chunk stream.
+  // Unrepresentable snapshots stream raw rows from that same transaction.
+  let messages:NativeRow[]=[],parts:NativeRow[]=[],todos:NativeRow[]=[],converted:GatewayEvent[]=[];
+  const deferred:unknown[]=[],deferredWorkflow:unknown[]=[];
+  let workflow=[] as NonNullable<ZcodeNativeHistoryExtras['workflow']>;
+  let chunkError:string|undefined;
+  const onChunk=(chunk:unknown)=>{
+    if(chunkError)return;
+    if(!Array.isArray(chunk)){chunkError='ZCode 原生历史分块格式无效';return;}
+    for(const entry of chunk){
+      if(!Array.isArray(entry)||entry.length!==2||typeof entry[0]!=='string'){chunkError='ZCode 原生历史分块条目无效';return;}
+      const [kind,payload]=entry;
+      if(kind==='e'){
+        if(!payload||typeof payload!=='object'||Array.isArray(payload)){chunkError='ZCode 原生事件分块无效';return;}
+        converted.push(payload as GatewayEvent);
+        continue;
+      }
+      if(kind==='deferred'){deferred.push(payload);continue;}
+      if(kind==='deferredWorkflow'){deferredWorkflow.push(payload);continue;}
+      if(kind==='wr'){
+        if(!payload||typeof payload!=='object'||Array.isArray(payload)){chunkError='ZCode 工作流运行记录无效';return;}
+        const row=payload as NativeRow;
+        workflow.push({runId:String(row.id),name:typeof row.name==='string'?row.name:undefined,status:typeof row.status==='string'?row.status:undefined,events:[]});
+        continue;
+      }
+      if(kind==='we'){
+        if(!Array.isArray(payload)||payload.length!==2){chunkError='ZCode 工作流事件条目无效';return;}
+        const [index,row]=payload;
+        const target=typeof index==='number'?workflow[index]:undefined;
+        if(!target||!row||typeof row!=='object'||Array.isArray(row)){chunkError='ZCode 工作流事件记录无效';return;}
+        const value=row as NativeRow;
+        target.events.push({id:value.id,sequence:value.sequence,type:String(value.type),payloadJson:String(value.payload_json),timeCreated:value.time_created});
+        continue;
+      }
+      if(kind!=='m'&&kind!=='p'&&kind!=='t'){chunkError='ZCode 原生历史分块类型无效';return;}
+      if(!payload||typeof payload!=='object'||Array.isArray(payload)){chunkError='ZCode 原生历史记录无效';return;}
+      if(kind==='m')messages.push(payload as NativeRow);
+      else if(kind==='p')parts.push(payload as NativeRow);
+      else todos.push(payload as NativeRow);
+    }
+  };
+  type NativeEventsResult={fingerprint?:unknown;session?:unknown;unchanged?:unknown;error?:unknown;converted?:unknown};
+  const request=async():Promise<NativeEventsResult|null>=>{
+    messages=[];parts=[];todos=[];converted=[];workflow=[];chunkError=undefined;
+    let response:unknown;
+    try{
+      response=await rustRead<unknown>('zcode',{
+        action:'native_events',file,sessionId,status,threadId:id,
+        ...(window!==undefined?{window}:{}),
+        ...(window?.recentSearch?{recentSearch:true}:{}),
+        ...(knownFingerprint!==undefined?{knownFingerprint}:{}),
+      },onChunk);
+    }catch(error){
+      if(chunkError)throw Error(chunkError);
+      if(await nativeStoreMissing(file))return null;
+      throw error;
+    }
+    if(chunkError)throw Error(chunkError);
+    if(!response||typeof response!=='object'||Array.isArray(response)){
+      if(await nativeStoreMissing(file))return null;
+      throw Error('ZCode 原生历史读取失败');
+    }
+    const result=response as NativeEventsResult;
+    if(result.error!==undefined){
+      if(await nativeStoreMissing(file))return null;
+      throw Error(typeof result.error==='string'?result.error:'ZCode 原生历史读取失败');
+    }
+    return result;
+  };
+  const fingerprintOf=(result:NativeEventsResult)=>typeof result.fingerprint==='string'?result.fingerprint:'';
+  const result=await request();
+  if(result===null)return {fingerprint:'',events:[]};
+  if(result.unchanged===true)return {fingerprint:fingerprintOf(result),unchanged:true};
+  if(result.session===null||result.session===undefined)return {fingerprint:fingerprintOf(result),events:[]};
+  if(typeof result.session!=='object'||Array.isArray(result.session))throw Error('ZCode 原生历史会话数据无效');
+  if(result.converted===true){
+    let events=converted;
+    if(deferred.length||deferredWorkflow.length){
+      events=await applyZcodeDeferredEvents(events,deferred,deferredWorkflow,id,result.session as NativeRow);
+    }
+    if(window?.recentSearch)events=events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200);
+    return {fingerprint:fingerprintOf(result),events};
+  }
+  rustCount('zcode','fallback');
+  let events=await zcodeEvents(id,{...(result.session as NativeRow),status},messages,parts,{todos,workflow});
+  if(window?.recentSearch)events=events.filter(event=>event.type==='user.message'||event.type==='message.delta').slice(-200);
+  return {fingerprint:fingerprintOf(result),events};
+}
+
+type ZcodeTargetedSnapshot={events:GatewayEvent[];sessionMissing?:boolean;absent?:string[]};
+export type ZcodeEventsByIdsResult={events:(GatewayEvent|null)[];absent:string[]};
+/** One targeted by-id read through the Rust reader. The reader resolves the
+ * requested parts to their owning turns inside its single read transaction
+ * and streams back only matching converted events, so a small expansion
+ * request never widens into a full transcript here. A declined snapshot
+ * resolves nothing, and the caller keeps its cached full-read fallback.
+ * `sessionMissing` preserves the old targeted path's early exit when the
+ * native session row is gone. */
+async function readZcodeTargetedEvents(threadId:string,sessionId:string,status:string,eventIds:string[]):Promise<ZcodeTargetedSnapshot>{
+  const file=nativeFile();
+  const wanted=new Set(eventIds),events:GatewayEvent[]=[];
+  let chunkError:string|undefined;
+  const onChunk=(chunk:unknown)=>{
+    if(chunkError)return;
+    if(!Array.isArray(chunk)){chunkError='ZCode 原生历史分块格式无效';return;}
+    for(const entry of chunk){
+      if(!Array.isArray(entry)||entry.length!==2||typeof entry[0]!=='string'){chunkError='ZCode 原生历史分块条目无效';return;}
+      const [kind,payload]=entry;
+      if(kind==='e'){
+        if(!payload||typeof payload!=='object'||Array.isArray(payload)){chunkError='ZCode 原生事件分块无效';return;}
+        // Keep only requested ids even if a reader streams a wider
+        // conversion: what is retained stays bounded by the request either way.
+        const eventId=(payload as GatewayEvent).eventId;
+        if(typeof eventId==='string'&&wanted.has(eventId))events.push(payload as GatewayEvent);
+        continue;
+      }
+      chunkError='ZCode 原生历史分块类型无效';return;
+    }
+  };
+  let response:unknown;
   try{
-    db.exec('PRAGMA busy_timeout=100; BEGIN');
-    // The revert/summary blobs on the session row can be hundreds of KB and
-    // zcodeEvents only reads the id and timestamps; SELECT * parsed them per poll.
-    const session=db.prepare('SELECT id,time_created,time_updated FROM session WHERE id=? AND time_deleted IS NULL').get(sessionId) as NativeRow|undefined;
-    if(!session)return [];
-    const hasTable=(name:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
-    // Older ZCode installs may not have the todo/dynamic-workflow tables yet.
-    const todos=hasTable('todo')?db.prepare('SELECT content,status,priority,position,time_updated FROM todo WHERE session_id=? ORDER BY position').all(sessionId) as NativeRow[]:[];
-    const runs=hasTable('dwf_run')?db.prepare('SELECT id,name,status FROM dwf_run WHERE parent_session_id=? ORDER BY time_created,id').all(sessionId) as NativeRow[]:[];
-    const workflow=hasTable('dwf_event')?runs.map(run=>({runId:String(run.id),name:typeof run.name==='string'?run.name:undefined,status:typeof run.status==='string'?run.status:undefined,
-      events:(db.prepare('SELECT id,sequence,type,payload_json,time_created FROM dwf_event WHERE run_id=? ORDER BY time_created,id').all(run.id) as NativeRow[])
-        .map(row=>({id:row.id,sequence:row.sequence,type:String(row.type),payloadJson:String(row.payload_json),timeCreated:row.time_created}))})):[];
-    const boundary=window?zcodeWindowBoundary(db,sessionId,window):undefined;
-    const messages=boundary===undefined
-      ?db.prepare('SELECT * FROM message WHERE session_id=? ORDER BY sequence,time_created,id').all(sessionId) as NativeRow[]
-      :db.prepare('SELECT * FROM message WHERE session_id=? AND sequence>=? ORDER BY sequence,time_created,id').all(sessionId,boundary) as NativeRow[];
-    const parts=boundary===undefined
-      ?db.prepare('SELECT * FROM part WHERE session_id=? ORDER BY message_id,sequence,time_created,id').all(sessionId) as NativeRow[]
-      :db.prepare('SELECT * FROM part WHERE session_id=? AND message_id IN (SELECT id FROM message WHERE session_id=? AND sequence>=?) ORDER BY message_id,sequence,time_created,id').all(sessionId,sessionId,boundary) as NativeRow[];
-    return zcodeEvents(id,{...session,status},messages,parts,{todos,workflow});
-  }finally{if(db.isTransaction)db.exec('ROLLBACK');db.close();}
+    response=await rustRead<unknown>('zcode',{action:'native_events',file,sessionId,status,threadId,eventIds},onChunk);
+  }catch(error){
+    if(chunkError)throw Error(chunkError);
+    if(await nativeStoreMissing(file))return {events:[]};
+    throw error;
+  }
+  if(chunkError)throw Error(chunkError);
+  if(!response||typeof response!=='object'||Array.isArray(response)){
+    if(await nativeStoreMissing(file))return {events:[]};
+    throw Error('ZCode 原生历史读取失败');
+  }
+  const result=response as {session?:unknown;converted?:unknown;error?:unknown;absent?:unknown};
+  if(result.error!==undefined){
+    if(await nativeStoreMissing(file))return {events:[]};
+    throw Error(typeof result.error==='string'?result.error:'ZCode 原生历史读取失败');
+  }
+  if(result.session===null)return {events:[],sessionMissing:true};
+  if(typeof result.session!=='object'||Array.isArray(result.session))throw Error('ZCode 原生历史会话数据无效');
+  const absent=Array.isArray(result.absent)?result.absent.filter((id):id is string=>typeof id==='string'):undefined;
+  if(result.converted===true)return absent?{events,absent}:{events};
+  return {events:[]};
 }
 
 export const zcodeNativeSessions=new ZcodeNativeSessions();
-export async function readZcodeEventsByIds(threadId:string,sessionId:string,status:string,eventIds:string[]){return zcodeNativeSessions.readEventsByIds(threadId,sessionId,status,eventIds);}
-export async function readZcodeNativeIndex(){return zcodeNativeSessions.indexRows();}
-export function readZcodeNativeMetadata(knownRevision?:string){return zcodeNativeSessions.metadataSnapshot(knownRevision);}
+export async function readZcodeEventsByIds(threadId:string,sessionId:string,status:string,eventIds:string[],detail?:boolean){
+  return detail
+    ?zcodeNativeSessions.readEventsByIdsResult(threadId,sessionId,status,eventIds)
+    :zcodeNativeSessions.readEventsByIds(threadId,sessionId,status,eventIds);
+}
+export async function readZcodeNativeMetadata(knownRevision?:string,mode:'snapshot'|'delta'='snapshot'){return readNativeMetadata(mode,knownRevision,Date.now());}
 
 export async function watchZcodeSessions(store:StateStore,hub:EventHub,owned:(id:string)=>boolean){
-  zcodeNativeSessions.setAliases(()=>new Map(store.threads.filter(thread=>thread.id.startsWith('zcode-')).flatMap(thread=>{
-    const session=store.readAgentMeta(thread.id)?.session;return typeof session==='string'?[[session,thread.id]]:[];
-  })));
+  const {lookupStoreThread}=await import('./stateStore.js');
+  const aliasProvider=sessionAliasProvider(store,'zcode-');
+  zcodeNativeSessions.setAliasesAsync(aliasProvider);
   let previous=new Map<string,ZcodeNativeSession>(),lastSnapshot:ZcodeNativeSession[]|undefined,running=false,closed=false;
   // Completion timestamps already reported for a thread. The DB heuristic can
   // read a live turn's quiet stretch as idle, which breaks the status flip
@@ -779,51 +1031,147 @@ export async function watchZcodeSessions(store:StateStore,hub:EventHub,owned:(id
   // marker, so completion is published whenever it advances past what the
   // gateway has recorded, regardless of what the status heuristic said.
   const reportedCompletion=new Map<string,number>();
+  // Remember unresolved recovery across ticks even if upsertThread already
+  // mirrored the new status and the completion transaction then failed.
+  const recovering=new Set<string>();
+  // Native ids whose meta-change notification is still owed after an
+  // uncertain batch outcome (a lost ack may hide a commit). Populated only
+  // when a batch attempt fails ambiguously; a later tick republishes from
+  // here even though the durable compare then reports no change. Normal
+  // ticks notify strictly from the changed ids Rust returned.
+  const metaNotifyPending=new Set<string>();
   const synchronize=async()=>{
     if(running||closed)return;running=true;
     try{
       const snapshot=await zcodeNativeSessions.list();
-      if(snapshot===lastSnapshot)return;
+      if(closed||snapshot===lastSnapshot)return;
       const current=new Map(snapshot.map(session=>[session.sessionId,session]));
+      // Resolve persisted completion times for recovery in one native read.
+      const recoveryIds:string[]=[];
       for(const [nativeId,session] of current){
+        const old=previous.get(nativeId),id=session.thread.id;
+        if(owned(id)||store.isThreadHidden(id)||old?.revision===session.revision)continue;
+        if(old?.thread.status==='running'||session.thread.status!=='completed'||!(session.completedAt>0))continue;
+        if(reportedCompletion.has(id))continue;
+        if(!old){
+          const saved=lookupStoreThread(store,id);
+          if(saved?.status==='completed'&&Date.parse(saved.updatedAt)>=session.completedAt)continue;
+        }
+        recoveryIds.push(id);
+      }
+      const storedCompletions=recoveryIds.length
+        ?(await store.threadReadStates(recoveryIds)).completions
+        :new Map<string,{completedAt:number;unreadSeen:boolean}>();
+      if(closed)return;
+      // Batch-sync session/model/effort for every changed candidate in one
+      // ordered Rust transaction. Eligibility (closed/owned/hidden) is
+      // judged inside StateStore after the ordered-save wait; absent
+      // model/effort preserve durable values, and only actually-changed
+      // ids come back.
+      const metaCandidates:{id:string;session:string;model?:string;effort?:string}[]=[];
+      for(const [nativeId,session] of current){
+        const old=previous.get(nativeId),id=session.thread.id;
+        if(owned(id)||store.isThreadHidden(id)||old?.revision===session.revision)continue;
+        metaCandidates.push({id,session:nativeId,...(session.model?{model:session.model}:{}),...(session.effort?{effort:session.effort}:{})});
+      }
+      const metaChangedIds=new Set<string>();
+      if(metaCandidates.length){
+        try{
+          for(const id of await store.mergeAgentSessionMetaBatch(metaCandidates,candidateId=>!closed&&!owned(candidateId)&&!store.isThreadHidden(candidateId)))metaChangedIds.add(id);
+        }catch(error){
+          for(const candidate of metaCandidates)metaNotifyPending.add(candidate.session);
+          throw error;
+        }
+      }
+      if(closed)return;
+      const reports:(()=>Promise<void>)[]=[];
+      let slice=performance.now();
+      for(const [nativeId,session] of current){
+        // SQLite commits and an already-resolved await don't yield to sockets.
+        if(performance.now()-slice>=10){
+          await new Promise<void>(resolve=>setImmediate(resolve));
+          if(closed)return;
+          slice=performance.now();
+        }
         const old=previous.get(nativeId),id=session.thread.id;
         // Accounting survives gateway dismissal and native history cleanup.
         if(!old||old.thread.title!==session.thread.title||old.thread.subagent?.parentThreadId!==session.thread.subagent?.parentThreadId)
           store.sessionUsage?.observeThread(session.thread);
-        if(session.tokens&&(!old||old.thread.updatedAt!==session.thread.updatedAt||
-          ['input','cached','output','reasoning','total'].some(key=>old.tokens?.[key]!==session.tokens?.[key])))
-          store.sessionUsage?.record(id,session.tokens,session.thread.updatedAt);
-        if(old?.revision===session.revision||owned(id)||store.isThreadHidden(id))continue;
-        const meta=store.readAgentMeta(id)||{};
-        store.writeAgentMeta(id,{...meta,session:nativeId,model:session.model||meta.model,effort:session.effort||meta.effort});
-        await store.upsertThread(session.thread);
-        hub.publish({type:'thread.history.changed',threadId:id},false);
-        hub.publish({type:'usage.updated',threadId:id},false);
-        if(old?.thread.status==='running'&&['completed','interrupted','error'].includes(session.thread.status)){
-          // Live failures must carry the reason too; a bare status left the chat
-          // with nothing to display until the user reopened the thread.
-          const failure=session.thread.status==='error'?await zcodeNativeSessions.failureReason(nativeId):'';
-          hub.publish({type:'turn.completed',threadId:id,status:session.thread.status,createdAt:session.thread.updatedAt,...(failure?{text:String(failure).slice(0,2000)}:{})},false);
-          if(session.completedAt)reportedCompletion.set(id,session.completedAt);
-        }else if(session.thread.status==='completed'&&session.completedAt>0){
-          // First sighting only sets the baseline: a brand-new session must not
-          // mark every historical turn unread. A gateway that has already
-          // recorded an older completion for this thread publishes the newer one
-          // — the turn ended while the watcher was down or misreading.
-          const last=reportedCompletion.get(id)??store.threadCompletion(id);
-          if(last===0)reportedCompletion.set(id,session.completedAt);
-          else if(session.completedAt>last){
-            reportedCompletion.set(id,session.completedAt);
-            hub.publish({type:'turn.completed',threadId:id,status:'completed',createdAt:iso(session.completedAt)},false);
-          }
+        const usageChanged=session.tokens&&(!old||old.thread.updatedAt!==session.thread.updatedAt||
+          ['input','cached','output','reasoning','total'].some(key=>old.tokens?.[key]!==session.tokens?.[key]))
+          &&store.sessionUsage?.record(id,session.tokens,session.thread.updatedAt);
+        if(owned(id)||store.isThreadHidden(id))continue;
+        if(old?.revision===session.revision){
+          if(usageChanged)hub.publish({type:'usage.updated',threadId:id},false);
+          continue;
         }
+        const metaChanged=metaChangedIds.has(id)||metaNotifyPending.has(nativeId);
+        // A fresh watcher has no revision baseline. Compare the persisted
+        // projection before writing; restarting is not a new conversation turn.
+        const saved=lookupStoreThread(store,id),next=session.thread,child=next.subagent;
+        // upsertThread mutates saved in place. Capture the previous projection
+        // first: an older read receipt does not mean this turn just ended.
+        const alreadyMirrored=!old&&saved?.status==='completed'&&Date.parse(saved.updatedAt)>=session.completedAt;
+        const changed=!saved||saved.updatedAt<next.updatedAt||saved.status!==next.status||
+          saved.title!==next.title||saved.projectPath!==next.projectPath||
+          child&&(child.parentThreadId!==saved.subagent?.parentThreadId||child.role!==saved.subagent?.role);
+        if(changed)await store.upsertThread(next,next);
+        if(closed)return;
+        if(old||changed||metaChanged||next.status==='running'){
+          hub.publish({type:'thread.history.changed',threadId:id},false);
+          hub.publish({type:'usage.updated',threadId:id},false);
+        }else if(usageChanged)hub.publish({type:'usage.updated',threadId:id},false);
+        metaNotifyPending.delete(nativeId);
+        const live=old?.thread.status==='running'&&['completed','interrupted','error'].includes(next.status);
+        if(!live){
+          if(next.status!=='completed'||!(session.completedAt>0))continue;
+          const last=reportedCompletion.get(id)??storedCompletions.get(id)?.completedAt??0;
+          if(!old&&!recovering.has(nativeId)&&(alreadyMirrored||(!last&&!saved))){
+            reportedCompletion.set(id,Math.max(last,session.completedAt));
+            continue;
+          }
+          if(session.completedAt<=last){reportedCompletion.set(id,last);continue;}
+          recovering.add(nativeId);
+        }
+        const failure=next.status==='error'?await zcodeNativeSessions.failureReason(nativeId):'';
+        reports.push(async()=>{
+          const advanced=session.completedAt?await store.recordNativeCompletion(id,session.completedAt):false;
+          if(closed)return;
+          if(live||advanced){
+            hub.publish({type:'turn.completed',threadId:id,status:next.status,
+              createdAt:live?next.updatedAt:iso(session.completedAt),
+              ...(failure?{text:String(failure).slice(0,2000)}:{})},false);
+          }
+          if(session.completedAt)reportedCompletion.set(id,Math.max(reportedCompletion.get(id)??0,session.completedAt));
+          recovering.delete(nativeId);
+          // Retrying a failed sibling must not publish this transition again.
+          previous.set(nativeId,session);
+        });
       }
+      if(closed)return;
+      let failed:PromiseRejectedResult|undefined;
+      for(let i=0;i<reports.length;i+=256){
+        const outcomes=await Promise.allSettled(reports.slice(i,i+256).map(report=>report()));
+        if(closed)return;
+        failed??=outcomes.find((result):result is PromiseRejectedResult=>result.status==='rejected');
+      }
+      if(failed)throw failed.reason;
+      for(const id of recovering)if(!current.has(id))recovering.delete(id);
+      for(const nativeId of metaNotifyPending)if(!current.has(nativeId))metaNotifyPending.delete(nativeId);
       for(const [nativeId,session] of previous)if(!current.has(nativeId)&&!owned(session.thread.id))hub.publish({type:'thread.history.changed',threadId:session.thread.id},false);
       previous=current;
       lastSnapshot=snapshot;
     }catch(error){console.warn('ZCode session synchronization failed:',(error as Error).message);}
     finally{running=false;}
   };
+  // The tick stays at 1s because it is the fallback that catches a replaced
+  // database, a first appearance and a status that expires on a timer; the
+  // unchanged case short-circuits on a file stat inside list(), so an idle
+  // native store no longer wakes the metadata worker every second.
   await synchronize();const timer=setInterval(()=>void synchronize(),1000);timer.unref();
-  return async()=>{closed=true;clearInterval(timer);zcodeNativeSessions.close();};
+  return async()=>{
+    closed=true;
+    clearInterval(timer);
+    if(zcodeNativeSessions.invalidateAliasRefresh(aliasProvider))zcodeNativeSessions.close();
+  };
 }

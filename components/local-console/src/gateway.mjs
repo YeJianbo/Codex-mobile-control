@@ -6,6 +6,7 @@ import http from 'node:http';
 import net from 'node:net';
 import {fileURLToPath} from 'node:url';
 import {spawnBackgroundNode} from './background-node.mjs';
+import {openLogForAppend} from './log-rotation.mjs';
 import {json} from './store.mjs';
 
 export function portListening(port){
@@ -71,7 +72,7 @@ export class GatewayService {
     if(this.pending)return this.pending;
     this.pending=(async()=>{
       // Share the health check as well as startup across concurrent callers.
-      if((await this.status()).running)return {running:true,reused:true};
+      if((await this.status()).running)return {running:true,reused:true,pid:this.startedPid};
       return this.launch();
     })();
     try{const result=await this.pending;this.lastError=null;return result;}
@@ -84,17 +85,21 @@ export class GatewayService {
     if(await portListening(config.port))throw new Error('网关端口仍有服务监听，但健康检查未通过，暂不启动新实例');
     const entry=path.join(this.root,'dist/index.js');
     if(!fs.existsSync(entry))throw new Error('后台监听模块尚未构建');
-    fs.mkdirSync(this.logDir,{recursive:true});
+    try{fs.mkdirSync(this.logDir,{recursive:true});}catch{/* Log dir trouble must not block startup. */}
     const log=path.join(this.logDir,'gateway.log');
-    if(fs.existsSync(log)&&fs.statSync(log).size>5242880)fs.renameSync(log,log+'.previous');
-    const fd=fs.openSync(log,'a');
+    // A locked gateway.log plus locked archives degrade inside
+    // openLogForAppend (usual case appends to the original or a fallback
+    // file); if even that fails, start with discarded stdio instead of
+    // letting a log problem block the gateway restart.
+    let fd=null;
+    try{({fd}=openLogForAppend(log,5242880));}catch{fd=null;}
     try{
-      const child=spawnBackgroundNode([entry],{cwd:this.root,detached:true,windowsHide:true,stdio:['ignore',fd,fd],env:{...process.env,CODEX_HOME:this.codexHome,CODEX_MOBILE_CONTROL_HOME:path.dirname(this.configFile)}});
+      const child=spawnBackgroundNode([entry],{cwd:this.root,detached:true,windowsHide:true,stdio:['ignore',fd??'ignore',fd??'ignore'],env:{...process.env,CODEX_HOME:this.codexHome,CODEX_MOBILE_CONTROL_HOME:path.dirname(this.configFile)}});
       await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',()=>reject(new Error('无法启动后台监听模块')));});
       child.unref();
       this.startedPid=child.pid;
-    }finally{fs.closeSync(fd);}
-    for(let i=0;i<30;i++){await new Promise(r=>setTimeout(r,500));if((await this.status()).running)return {running:true,reused:false};}
+    }finally{if(fd!==null)fs.closeSync(fd);}
+    for(let i=0;i<30;i++){await new Promise(r=>setTimeout(r,500));if((await this.status()).running)return {running:true,reused:false,pid:this.startedPid};}
     throw new Error('后台监听启动超时，请检查 gateway.log');
   }
   async runtime(){

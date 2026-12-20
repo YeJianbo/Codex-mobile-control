@@ -30,10 +30,16 @@ class NativeManagementUiTest {
         }}
         val one=ui.onNodeWithTag("automation:one").fetchSemanticsNode().boundsInRoot
         val two=ui.onNodeWithTag("automation:two").fetchSemanticsNode().boundsInRoot
-        if(ui.activity.resources.configuration.screenWidthDp>=760)assertEquals(one.top,two.top,1f) else assertTrue(two.top>one.top)
+        assertTrue(two.top>=one.bottom-1f)
         screenshot("tasks-light")
         ui.runOnUiThread{dark.value=true};screenshot("tasks-dark")
         ui.runOnUiThread{dark.value=false}
+        ui.onNodeWithContentDescription("展开检查长时间运行的研究任务详情").performClick()
+        ui.onNodeWithText("核对任务进度和新结果，只有需要处理的变化才通知。保留原始记录。").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("执行会话").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("会话 t").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithContentDescription("收起检查长时间运行的研究任务详情").performClick()
+        ui.onNodeWithText("核对任务进度和新结果，只有需要处理的变化才通知。保留原始记录。").assertDoesNotExist()
         ui.onNodeWithTag("automation:one").performClick()
         ui.onNodeWithTag("automationEditor").assertIsDisplayed()
         screenshot("task-editor")

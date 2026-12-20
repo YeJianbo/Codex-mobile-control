@@ -1,6 +1,6 @@
 {
   "name": "cross-harness-subagents",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "派遣并管理其他本机 Harness 的子任务。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json"

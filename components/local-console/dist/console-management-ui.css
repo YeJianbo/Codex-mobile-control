@@ -9,7 +9,7 @@
 
 
 
-.harness-workspace-content{max-width:1040px;padding-top:16px;min-width:0}
+.harness-workspace-content{max-width:none;padding-top:16px;min-width:0}
 .harness-workspace-pane[hidden]{display:none!important}
 .harness-workspace-pane>.panel{margin:0 0 14px;min-width:0}
 .desktop-mixed-route .panel-head{gap:12px;align-items:center;flex-wrap:wrap}
@@ -2071,14 +2071,11 @@ main .analytics-panel .usage-share-body{
   align-items: flex-start !important;
 }
 main .analytics-panel .usage-share-body > svg{
-  width: 132px !important;
-  height: 132px !important;
+  width: 180px !important;
+  height: 180px !important;
+  shape-rendering: geometricPrecision;
 }
-main .analytics-panel .usage-share-list{
-  max-height: 190px !important;
-  overflow-y: auto !important;
-  scrollbar-width: thin;
-}
+
 
 /* Token 摘要区：hero 与四张指标卡压到紧凑高度 */
 main .analytics-panel .token-hero{
@@ -2415,7 +2412,7 @@ main nav.management-tabs,
 main > .heading > nav.management-tabs,
 main > nav.management-tabs,
 main .heading:has(nav.management-tabs) nav.management-tabs{
-  gap: 22px !important;
+  gap: 16px !important;
   border-bottom: 1px solid var(--border) !important;
   height: auto !important;
   min-height: 0 !important;
@@ -2815,3 +2812,76 @@ main:has(> nav.management-tabs) > *:not(.heading):not(nav.management-tabs){
   width:100%!important;
   min-width:0!important;
 }
+
+/* ============================================================
+   分类标签当前项：统一绿色下划线（最后兜底）
+   上面的尺寸规则用了
+   `main .heading:has(nav.management-tabs) nav.management-tabs a`
+   和 `main:has(> nav.management-tabs) > nav.management-tabs a`
+   这类 (0,4,x) 选择器，把 `main nav.management-tabs a[aria-current]`
+   的绿色 border-bottom-color 按特异性压成了透明。
+   结果：统计页（.heading 直接挂在 main 下）有绿线，请求记录页
+   （.heading 嵌在 section 里、走另一条选择器）没有。
+   这里用同级别 + [aria-current] 把颜色写回来，两条路径都覆盖。
+   ============================================================ */
+main .heading:has(nav.management-tabs) nav.management-tabs > a[aria-current],
+main:has(> nav.management-tabs) > nav.management-tabs > a[aria-current],
+main section.request-records-page > .heading > nav.management-tabs > a[aria-current]{
+  color:var(--green)!important;
+  font-weight:600!important;
+  border-bottom:2px solid var(--green)!important;
+}
+
+/* 分类标签的尺寸也必须统一。
+   `main .heading:has(nav.management-tabs) nav.management-tabs a`
+   （特异性 0,3,4）写在文件后段，把 `main nav.management-tabs a`
+   （0,1,3）的 `padding:4px 0 8px` 改成了 `padding:0 0 6px`。
+   于是统计页 / 模型页的标签高 34px，请求记录与接入页只有 32px，
+   切换页面时标签行高度会跳动。这里用不低于 0,3,4 的选择器写回。 */
+main .heading:has(nav.management-tabs) nav.management-tabs > a,
+main:has(> nav.management-tabs) > nav.management-tabs > a,
+main section.request-records-page > .heading > nav.management-tabs > a,
+main .heading:has(nav.management-tabs) .page-head-row > nav.management-tabs > a{
+  padding:4px 0 8px!important;
+  min-height:34px!important;
+  font-size:15px!important;
+  line-height:1.35!important;
+}
+
+/* 统计页的垂直节奏多叠了一份：main 是 flex 且 row-gap:10px，
+   子元素又各自带 16px / 14px 的外边距，实测间隔变成 38px 和 26px，
+   而请求记录页只有 margin 一层（16px / 12px）。页面之间切换时观感不一致。
+   这里把统计页也收敛成「只有一层 margin、统一 16/12/12」：
+   标题 → 厂商条 16px，厂商条 → 分类标签 12px，分类标签 → 内容 12px。
+   标题到厂商条的 16px 由 `main:has(> .heading) > .heading + *` 提供，
+   所以标题自己不再加下边距，否则会叠成 32px。 */
+main:has(> .heading):has(> nav.segments.analytics-tabs){
+  row-gap:0!important;
+  column-gap:18px!important;
+}
+main:has(> nav.segments.analytics-tabs) > .heading{
+  margin-bottom:0!important;
+}
+main .harness-chips-shell{
+  margin:0 0 12px!important;
+}
+main:has(> nav.segments.analytics-tabs) > nav.segments.analytics-tabs{
+  margin:0 0 12px!important;
+}
+main:has(> nav.segments.analytics-tabs) > section.panel{
+  margin-top:0!important;
+}
+
+/* 模型与供应商页的厂商条同理：rail 自带 16px 下边距，
+   工作区又带 16px 上边距，两层叠成 32px，比统计页同一位置的 12px 大一倍多。
+   标题到 rail 的 16px 已由标题的下边距提供，rail 不再加上边距。 */
+main:has(> .heading) > .heading + .harness-rail{
+  margin-top:0!important;
+}
+main > .harness-rail{
+  margin-bottom:16px!important;
+}
+main > .harness-rail + .harness-workspace{
+  margin-top:0!important;
+}
+

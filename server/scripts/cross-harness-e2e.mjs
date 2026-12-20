@@ -13,7 +13,7 @@
 //
 // What it verifies, all against real processes (real MCP stdio bridge, real
 // harness CLIs, real gateway):
-//   1. tool discovery (10 tools) and initialize handshake
+//   1. tool discovery (required task and peer tools) and initialize handshake
 //   2. cross_harness_models exposes installed dispatchable harness models
 //   3. two harnesses run a tiny task each to a real terminal state, serialized
 //      on the same directory so the second start also proves the write claim of
@@ -258,11 +258,11 @@ const main = async () => {
   const tools = await client.listTools();
   const names = tools.tools.map(tool => tool.name);
   log('tools discovered:', names.join(', '));
-  if (names.length !== 10) fail(`expected 10 MCP tools, found ${names.length}`);
-  for (const required of ['cross_harness_models', 'cross_harness_start', 'cross_harness_status', 'cross_harness_wait', 'cross_harness_followup', 'cross_harness_stop', 'cross_harness_archive', 'cross_harness_list'])
-    if (!names.includes(required)) fail(`missing MCP tool ${required}`);
+  const required = ['cross_harness_models', 'cross_harness_start', 'cross_harness_status', 'cross_harness_wait', 'cross_harness_followup', 'cross_harness_stop', 'cross_harness_archive', 'cross_harness_list', 'cross_harness_peers', 'cross_harness_peer_history', 'cross_harness_peer_send'];
+  const missing = required.filter(name => !names.includes(name));
+  if (missing.length) fail(`missing MCP tools: ${missing.join(', ')}`);
 
-  const models = payloadOf(await client.call('cross_harness_models', {}));
+  const models = payloadOf(await client.call('cross_harness_models', {full:true}));
   const dispatchable = models.models.filter(model => model.dispatch?.available !== false);
   log('dispatchable models:', dispatchable.slice(0, 8).map(m => `${m.harness}::${String(m.model).slice(0, 44)}`).join(' | '));
   for (const harness of expectDispatchable)

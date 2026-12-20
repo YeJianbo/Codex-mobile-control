@@ -7,6 +7,7 @@ function fixture(isDelegated,interactionThread){
   const factory=(event,running,created,scope)=>{
     const client={outdated:!scope,connected:false,runningIds:new Set(),event,running,created,
       async connect(){this.connected=true;},
+      async connectExisting(){this.connected=true;},
       async request(method,params){
         this.connected=true;calls.push({scope,method,params});
         const models=scope?[{model:'zcode::account/GLM-5.3'}]:[{model:'antigravity::gemini'},{model:'zcode::old/model'}];
@@ -15,14 +16,32 @@ function fixture(isDelegated,interactionThread){
         if(method==='backends'||method==='health')return backends;
         if(method==='pickerCatalog')return {models,backends,pending:[]};
         if(method==='usage')return state.usage;
+        if(method==='settings')return {canSteer:false};
       },
       async restartIfIdle(){},close(){this.connected=false;},
     };
     clients.set(scope,client);return client;
   };
-  const remote=new RemoteAgentSessions(event=>published.push(event),factory,isDelegated,interactionThread);
+  const remote=new RemoteAgentSessions(event=>published.push(event),factory,isDelegated,interactionThread,undefined,async agent=>({executable:agent,source:'path'}));
   return {remote,clients,calls,published,state};
 }
+
+test('a second upgrade drains the prior scoped owner without retrying a fresh turn',async()=>{
+  const {remote,clients,calls}=fixture();
+  try{
+    await remote.ready();
+    await remote.handle({type:'thread.start',model:'claude::sonnet'});
+    const old=clients.get('claude');
+    old.outdated=true;old.running(['claude-active']);
+    await remote.handle({type:'turn.start',threadId:'claude-next',model:'claude::sonnet'});
+    const fresh=calls.at(-1).scope;
+    assert.match(fresh,/^claude-rev-[a-f0-9]{16}$/);
+    assert.equal(calls.filter(c=>c.params[0]?.threadId==='claude-next').length,1);
+    await remote.handle({type:'turn.interrupt',threadId:'claude-active'});
+    assert.equal(calls.at(-1).scope,'claude');
+    assert.equal(old.connected,true);
+  }finally{await remote.close();}
+});
 
 test('an old host Pi snapshot is projected into prompt totals until the host upgrades',async()=>{
   const {remote,state}=fixture();state.usage={quota:{windows:[]},tokens:{input:44240,cached:540288,output:7098,total:51338,last:591626,contextWindow:512000,context:43413}};
@@ -49,7 +68,11 @@ test('a current host snapshot is passed through without counting cache twice',as
 test('old primary keeps its AGY task while current ZCode handles models, sends and approvals',async()=>{
   const {remote,clients,calls}=fixture(),primary=clients.get(''),current=clients.get('zcode');
   try{
-    await remote.ready();primary.running(['antigravity-running']);
+    await remote.ready();primary.running(['antigravity-running','pi-active']);
+    await remote.handle({type:'turn.interrupt',threadId:'pi-active'});
+    assert.equal(calls.at(-1).scope,'');
+    await remote.handle({type:'huddle.wake',threadId:'pi-completed'});
+    assert.equal(calls.at(-1).scope,'pi');
     const picker=await remote.pickerCatalog(true);
     assert.deepEqual(picker.models.map(row=>row.model),['antigravity::gemini','zcode::account/GLM-5.3']);
     assert.equal(picker.backends.find(row=>row.agent==='zcode').available,true);
@@ -128,4 +151,68 @@ test('explicit delegation lazily uses a current host and preserves the primary t
     assert.equal(remote.owns('antigravity-parent'),true);
     await remote.handle({type:'turn.interrupt',threadId:'antigravity-parent'});assert.equal(calls.at(-1).scope,'');
   }finally{await remote.close();}
+});
+
+test('Windows hosts share the read pool without sharing channel ids or reusable credentials',{skip:process.platform!=='win32',timeout:15000},async()=>{
+  const {execFile}=await import('node:child_process');
+  const {promisify}=await import('node:util');
+  const {hostTransportEnv}=await import('../src/services/rustTransport.ts');
+  const {rustRead}=await import('../src/services/rustRead.ts');
+  await rustRead('usage',{files:[]});
+  const code=`
+    import {rustDiagnostics} from '${new URL('../dist/services/rustTransport.js',import.meta.url).href}';
+    import {rustRead} from '${new URL('../dist/services/rustRead.js',import.meta.url).href}';
+    const keep=setInterval(()=>{},1000);
+    try{
+      const root=process.argv[1];
+      const rows=await rustRead('sidebar_family',{roots:[root],edges:[[root+'-child',root]],linked:[]});
+      const d=rustDiagnostics();
+      console.log(JSON.stringify({rows,shared:d.sharedReader,read:d.launches.read,secret:!!process.env.CMC_HOST_READER}));
+    }finally{clearInterval(keep)}
+  `;
+  const run=async(root,vars)=>{
+    const {stdout}=await promisify(execFile)(process.execPath,['--input-type=module','--eval',code,root],{env:{...process.env,...vars},timeout:7000,windowsHide:true});
+    return JSON.parse(stdout);
+  };
+  const [first,second]=await Promise.all([hostTransportEnv(false),hostTransportEnv(false)]);
+  const [a,b]=await Promise.all([run('a',first),run('b',second)]);
+  assert.deepEqual(a,{rows:['a','a-child'],shared:true,read:0,secret:false});
+  assert.deepEqual(b,{rows:['b','b-child'],shared:true,read:0,secret:false});
+  assert.deepEqual(await run('c',first),{rows:['c','c-child'],shared:false,read:1,secret:false});
+});
+
+test('guest writer drains submitted frames on channel close without an extra process',{skip:process.platform!=='win32',timeout:15000},async()=>{
+  const {execFile}=await import('node:child_process');
+  const {promisify}=await import('node:util');
+  const {DatabaseSync}=await import('node:sqlite');
+  const fs=await import('node:fs/promises'),path=await import('node:path'),os=await import('node:os');
+  const {hostTransportEnv}=await import('../src/services/rustTransport.ts');
+  const {rustSidebarWrite}=await import('../src/services/rustRead.ts');
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-guest-write-'));
+  const file=path.join(home,'state.sqlite'),db=new DatabaseSync(file);
+  try{
+    db.exec(`CREATE TABLE threads(id TEXT PRIMARY KEY, status TEXT, updated_at TEXT);
+      CREATE TABLE audit(id TEXT);
+      CREATE TRIGGER rec AFTER UPDATE ON threads BEGIN INSERT INTO audit VALUES(new.id); END;`);
+    const ins=db.prepare("INSERT INTO threads VALUES(?,'running','2020')");
+    for(let id=1;id<=20;id++)ins.run(String(id));
+    await rustSidebarWrite({file,action:'reconcileInterrupted',id:'absent',checkedAt:'2026'});
+    const env=await hostTransportEnv(true);
+    assert(env.CMC_HOST_WRITER);
+    const code=`
+      import {RustChannel,rustDiagnostics} from '${new URL('../dist/services/rustTransport.js',import.meta.url).href}';
+      import {once} from 'node:events';
+      const lane=new RustChannel({kind:'write',lane:'sidebarWrite',args:['--sidebar']});
+      for(let id=1;id<=20;id++)lane.send(JSON.stringify({id,input:{action:'reconcileInterrupted',file:process.argv[1],id:String(id),checkedAt:'2026'}}));
+      const done=once(lane,'stop');lane.close();
+      const [reason]=await done;
+      const d=rustDiagnostics();
+      console.log(JSON.stringify([reason,d.sharedWriter,d.launches.write,!!process.env.CMC_HOST_WRITER]));
+    `;
+    const {stdout}=await promisify(execFile)(process.execPath,['--input-type=module','--eval',code,file],{env:{...process.env,...env},windowsHide:true,timeout:8000});
+    assert.deepEqual(JSON.parse(stdout),['closed',true,0,false]);
+    assert.deepEqual(db.prepare('SELECT id FROM audit ORDER BY rowid').all().map(r=>Number(r.id)),Array.from({length:20},(_,i)=>i+1));
+  }finally{
+    db.close();await fs.rm(home,{recursive:true,force:true,maxRetries:4});
+  }
 });

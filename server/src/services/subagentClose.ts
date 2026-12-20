@@ -5,7 +5,7 @@ type CloseOperations={
   request:(method:string,params:unknown)=>Promise<unknown>;
   list:()=>Promise<ThreadRecord[]>;
   inspect:(id:string)=>Promise<Inspection>;
-  saveClosed:(threads:ThreadRecord[])=>void;
+  saveClosed:(threads:ThreadRecord[])=>void|Promise<void>;
 };
 
 export function subagentCanArchive(status:string,running:boolean):boolean {
@@ -56,6 +56,6 @@ export async function archiveOrCloseSubagent(root:ThreadRecord,operations:CloseO
   await inspect();
   for(const row of tree.values())await operations.request('thread/unsubscribe',{threadId:row.id});
   const checked=await inspect();
-  operations.saveClosed(checked);
+  await operations.saveClosed(checked);
   return {archived:false,closed:true,closureKind:'gatewayClosed',closedThreadIds:checked.map(row=>row.id)};
 }

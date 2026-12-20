@@ -41,7 +41,7 @@ test('analytics backfills oversized plain and compressed rollouts without duplic
     const run=async()=>{analytics.start();const deadline=Date.now()+15000;while(analytics.worker&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));assert(!analytics.worker,'index worker finished');assert(!analytics.progress.error,analytics.progress.error);};
     await run();
     assert.equal(analytics.db.prepare('SELECT sum(skipped) n FROM files').get().n,0);
-    assert.equal(analytics.db.prepare("SELECT sum(input+output) n FROM events WHERE kind='token'").get().n,240);
+    assert.equal(analytics.db.prepare("SELECT sum(input+output) n FROM token_usage WHERE kind='token'").get().n,240);
     // Model the old index's completed checkpoint with a skipped oversized row.
     for(const row of analytics.db.prepare('SELECT path,state FROM files').all()){
       const state=JSON.parse(row.state);delete state.lineVersion;state.skipped=1;
@@ -49,7 +49,7 @@ test('analytics backfills oversized plain and compressed rollouts without duplic
     }
     await run();
     assert.equal(analytics.db.prepare('SELECT sum(skipped) n FROM files').get().n,0);
-    assert.equal(analytics.db.prepare("SELECT sum(input+output) n FROM events WHERE kind='token'").get().n,240);
+    assert.equal(analytics.db.prepare("SELECT sum(input+output) n FROM token_usage WHERE kind='token'").get().n,240);
     assert.equal(analytics.db.prepare("SELECT count(*) n FROM events WHERE kind='activity'").get().n,2);
   }finally{analytics.close();fs.rmSync(dir,{recursive:true,force:true});}
 });

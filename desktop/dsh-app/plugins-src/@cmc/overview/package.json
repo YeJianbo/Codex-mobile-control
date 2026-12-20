@@ -1,0 +1,31 @@
+{
+  "name": "@cmc/overview",
+  "version": "0.2.0",
+  "description": "Console overview as a native DSH right-dock tab type (kind cmcOverview registered through sidebarRightTabs, body/title in the sidebar.right.pane.tab seats): connection and harness health list plus memory/account summary (local-console state), replacing the #overview management overlay and its floating panel",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "external": [
+        "@deepseek-ai/dsh-client-ui-sidebar/client",
+        "@deepseek-ai/dsh-client-ui-sidebar-right/client"
+      ]
+    }
+  },
+  "files": [
+    "lib/client.js",
+    "package.json"
+  ],
+  "license": "MIT"
+}

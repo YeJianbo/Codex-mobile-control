@@ -8,6 +8,10 @@ import {SessionManager} from '../src/services/sessionManager.ts';
 import {CommandReceipts} from '../src/services/commandReceipts.ts';
 
 const home=await fs.mkdtemp(path.join(os.tmpdir(),'cmc-goal-execution-'));
+// Isolate the model catalog: loadModelCatalog reads the real user's
+// config.toml catalog (where gpt-6-astra is visibility=hide) before ever
+// calling the mock model/list. An empty CODEX_HOME falls through to the mock.
+process.env.CODEX_HOME=home;
 let sequence=0;const managers=[];
 after(async()=>{for(const manager of managers){manager.closeCapacityRetries();manager.receipts.close();}await fs.rm(home,{recursive:true,force:true});});
 function fixture(){
@@ -29,7 +33,7 @@ function fixture(){
   if(method==='turn/start'){backend='active';return {turn:{id:'continued-turn'}};}
   return {};
  };
- const store={threads,approvals:[],recentEventsForThread:()=>events,async upsertThread(row){Object.assign(threads[0],Object.fromEntries(Object.entries(row).filter(([,value])=>value!==undefined)));return threads[0]}};
+ const store={threads,approvals:[],recentEventsForThread:()=>events,visibleThread:id=>threads.find(t=>t.id===id),isThreadHidden:()=>false,async upsertThread(row){Object.assign(threads[0],Object.fromEntries(Object.entries(row).filter(([,value])=>value!==undefined)));return threads[0]}};
  const manager=new SessionManager(codex,{publish:e=>events.push(e)},store,()=>new Map([['goal-thread',goal]]));
  managers.push(manager);manager.receipts=new CommandReceipts(path.join(home,`receipt-${++sequence}.json`));
  return {manager,codex,calls,events,threads,goal,continuations,setBackend:value=>backend=value};

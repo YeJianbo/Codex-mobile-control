@@ -57,9 +57,10 @@ class NativeHarnessSwitchTest {
             }
         }}
         server.start();val vm=NativeViewModel(app)
+        val address=server.url("/").toString().trimEnd('/')
         try{
             ui.setContent{NativeApp(vm)}
-            ui.runOnUiThread{vm.connect(server.url("/").toString().trimEnd('/'),"fixture")}
+            ui.runOnUiThread{vm.connect(address,"fixture")}
             ui.waitUntil(10000){vm.state.connected&&vm.state.models.size==2&&vm.state.threads.isNotEmpty()}
             slowCodexList.set(true)
             ui.runOnUiThread{vm.openThread(ThreadRecord("fixture-codex",title="原会话"))}
@@ -69,7 +70,7 @@ class NativeHarnessSwitchTest {
             ui.onNodeWithContentDescription("展开侧栏").performClick()
             ui.onNodeWithContentDescription("切换助手").performTouchInput{click()}
             Assert.assertTrue("切换时原消息仍在等待回执",vm.state.sending)
-            ui.onNodeWithText("Antigravity").performTouchInput{click()}
+            ui.onNodeWithText(nativeAgentName("antigravity")).performTouchInput{click()}
             Assert.assertEquals("等待旧回执且模型目录超时时仍应立即切换","antigravity",vm.state.harness)
             Assert.assertTrue("新助手不应继承旧会话或消息",vm.state.threadId.isBlank()&&vm.state.draft.isBlank())
             ui.waitUntil(10000){agyLists.get()>0}
@@ -86,7 +87,7 @@ class NativeHarnessSwitchTest {
                 ui.onNode(hasText("Codex") and hasAnyAncestor(hasTestTag("modernDropdown"))).performTouchInput{click()}
                 Assert.assertEquals("codex",vm.state.harness)
                 ui.onNodeWithContentDescription("切换助手").performTouchInput{click()}
-                ui.onNodeWithText("Antigravity").performTouchInput{click()}
+                ui.onNodeWithText(nativeAgentName("antigravity")).performTouchInput{click()}
                 Assert.assertEquals("antigravity",vm.state.harness)
             }
         }finally{releaseOldList.countDown();ui.runOnUiThread{vm.disconnect()};server.shutdown()}
@@ -131,6 +132,7 @@ class NativeHarnessSwitchTest {
             screenshot(app,"harness-302-menu.png")
             ui.onNodeWithText("Hermes").performClick()
             ui.waitUntil(10000){vm.state.harness=="hermes"}
+            ui.onNodeWithContentDescription("收起侧栏").performClick()
             ui.onNodeWithText("默认").performClick()
             ui.onNode(hasText("默认") and hasAnyAncestor(hasTestTag("modelControls"))).performClick()
             ui.onNodeWithText("6.1 Sol").assertIsDisplayed()
@@ -152,6 +154,7 @@ class NativeHarnessSwitchTest {
             ui.onNodeWithContentDescription("切换助手").performClick()
             ui.onNodeWithText("DeepSeek Harness").performClick()
             ui.waitUntil(10000){vm.state.harness=="deepseek"}
+            ui.onNodeWithContentDescription("收起侧栏").performClick()
             ui.onNodeWithText("默认").performClick()
             ui.onNode(hasText("默认") and hasAnyAncestor(hasTestTag("modelControls"))).performClick()
             ui.onNodeWithText("ecnu-max").assertIsDisplayed().performClick()

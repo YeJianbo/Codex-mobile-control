@@ -82,6 +82,7 @@ data class ChatEvent(
     val requestId: String = "",
     val replayed: Boolean = false,
     val subagent: Boolean = false,
+    val subagentReceipt:NativeSubagentReceipt?=null,
     val timeUsedSeconds:Long?=null,
     val detailsDeferred: Boolean = false,
     val activityGroupId: String = "",
@@ -135,8 +136,20 @@ data class ChatEvent(
     val exitCode:Int?=null,
     val durationMs:Long?=null,
     val phase:String="",
+    val huddleMessage:NativeHuddleConversationMessage?=null,
 )
 data class NativeMessageSource(val kind:String,val name:String,val threadId:String="",val avatar:String="",val automationId:String="",val resumed:Boolean=false)
+
+data class NativeRoundTokens(val roundId:String,val name:String,val input:Long,val cached:Long)
+data class NativeSubagentReceipt(
+    val taskId:String="",
+    val childId:String="",
+    val roundId:String="",
+    val roundOrdinal:Int?=null,
+    val tokens:List<NativeRoundTokens> = emptyList(),
+    val state:String="",
+    val version:String="",
+)
 
 data class NativeQuestionReply(val question:String,val answer:String)
 
@@ -150,8 +163,22 @@ data class NativeExtUi(val statuses: Map<String, String> = emptyMap(), val widge
 /** One branchable message of a Pi native session tree. */
 data class NativeBranchEntry(val id: String, val role: String, val text: String, val timestamp: String = "")
 data class NativeUploadedFile(val id:String,val name:String,val mime:String,val size:Long)
-data class NativeModel(val id: String, val name: String, val efforts: List<String>, val defaultEffort: String,val available:Boolean=true,val unavailableReason:String="",val providerId:String="",val providerName:String="",val shortName:String="",val harness:String=nativeAgent(id),val dispatchAvailable:Boolean=true,val dispatchReason:String="")
-data class NativeBackend(val agent:String,val available:Boolean,val reason:String="",val installed:Boolean=false,val supportsImages:Boolean?=null,val supportsPlanMode:Boolean?=null,val supportsGoal:Boolean=false,val supportsCompact:Boolean=false)
+data class NativeModel(val id: String, val name: String, val efforts: List<String>, val defaultEffort: String,val available:Boolean=true,val unavailableReason:String="",val providerId:String="",val providerName:String="",val shortName:String="",val harness:String=nativeAgent(id),val dispatchAvailable:Boolean=true,val dispatchReason:String="",val contextWindow:Long?=null)
+data class NativeBackend(val agent:String,val available:Boolean,val reason:String="",val installed:Boolean=false,val supportsImages:Boolean?=null,val supportsPlanMode:Boolean?=null,val supportsGoal:Boolean=false,val supportsCompact:Boolean=false,val canStart:Boolean=false)
+/** One live Huddle member from GET /api/console-management/huddle/state; every text field is server-provided and blank when absent. */
+data class NativeHuddleMember(val agentId:String="",val sessionId:String="",val taskId:String="",val name:String="",val charter:String="",val doing:String="",val doingSource:String="",val status:String="",val terminalState:String="",val activityLabel:String="",val currentTask:String="",val files:List<String> =emptyList(),val initiatorLabel:String="",val initiatorKind:String="",val externalMail:List<String> = emptyList()) {
+    val currentWork:String? get()=doing.takeIf {
+        it.isNotBlank() && terminalState.isBlank() &&
+            (status=="running" || status=="waiting_approval" || status=="waiting_lease") &&
+            (doingSource=="reported" || doingSource=="plan" || doingSource=="commentary")
+    }
+}
+/** One Huddle counterpart summary for a thread; createdAt is its latest message time. */
+data class NativeHuddleConversationPeer(val peerId:String,val name:String="",val preview:String="",val createdAt:String="",val count:Int=0,val threadId:String="",val threadTitle:String="")
+data class NativeHuddlePeerPage(val peers:List<NativeHuddleConversationPeer>,val nextCursor:String?=null)
+/** One Huddle message between the thread and a peer; timestamps are blanks when the server has none. */
+data class NativeHuddleConversationMessage(val id:String,val direction:String,val text:String,val createdAt:String="",val kind:String="",val state:String="",val replyTo:String="",val deliveryState:String="",val processedAt:String="",val repliedAt:String="",val readAt:String="",val injectedAt:String="")
+data class NativeHuddleMessagePage(val messages:List<NativeHuddleConversationMessage>,val nextCursor:String?=null)
 data class NativeGoal(val objective:String,val status:String,val tokensUsed:Long=0,val tokenBudget:Long?=null,val timeUsedSeconds:Long?=null,val id:String="")
 
 data class ThreadRecord(

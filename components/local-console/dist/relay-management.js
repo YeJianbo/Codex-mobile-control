@@ -30,7 +30,7 @@ function mountClaudeProfileTools(form){
       const value=await api(speed?'model-accounts/test':'model-accounts/models',body);
       if(current!==revision||!form.isConnected||form.hidden)return;
       if(speed){const rate=value.tokensPerSecond==null?'':` · ${value.tokensPerSecond} token/秒`;status.textContent=`首字 ${value.firstTextMs} ms · 总耗时 ${value.elapsedMs} ms${rate}`;}
-      else {list.replaceChildren(...value.models.map(id=>{const option=document.createElement('option');option.value=id;return option;}));status.textContent=`获取到 ${value.models.length} 个模型${value.truncated?'（仅显示前 500 个）':''}，可在模型框中选择`;}
+      else {list.replaceChildren(...value.models.map(id=>{const option=document.createElement('option');option.value=id;return option;}));status.textContent=`获取到 ${value.models.length} 个模型${value.truncated?'（仅显示前 500 个）':''}，可在模型框中选择`;} 
     }catch(error){if(current===revision&&form.isConnected&&!form.hidden)status.textContent=error.message;}
     finally{buttons.forEach(button=>button.disabled=false);}
   });
@@ -264,3 +264,5 @@ function mountHarnessWorkspace(){
   for(const section of switches)enhanceProfileList(section);
 }
 subscribeRouteMount(()=>{if(currentHashParts().route==='modelAccounts')mountHarnessWorkspace();});
+
+

@@ -81,6 +81,9 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -95,6 +98,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.selection.toggleable
@@ -283,7 +287,20 @@ private fun nativeCommandIcon(name:String)=when(name){
     }
     Column{
     if(showLabel)Text("思考强度 · ${modelEffortName(model,levels[index])}",modifier=Modifier.padding(start=if(compact)12.dp else 4.dp,top=if(compact)2.dp else 22.dp,bottom=if(compact)0.dp else 5.dp),fontSize=if(compact)12.sp else 13.sp,color=nativeEffortColor(levels[index],Muted,ultra))
-    Canvas(Modifier.fillMaxWidth().padding(horizontal=if(compact)10.dp else 4.dp,vertical=8.dp).height(if(compact)34.dp else 38.dp).testTag("effortSlider").semantics{stateDescription=modelEffortName(model,levels[index])}.onSizeChanged{width=it.width.toFloat()}
+    Canvas(Modifier.fillMaxWidth().padding(horizontal=if(compact)10.dp else 4.dp,vertical=8.dp).height(if(compact)34.dp else 38.dp).testTag("effortSlider").semantics{
+        contentDescription="思考强度"
+        stateDescription=modelEffortName(model,levels[index])
+        progressBarRangeInfo=ProgressBarRangeInfo(index.toFloat(),0f..levels.lastIndex.toFloat(),levels.size-2)
+        setProgress{target->
+            val next=target.roundToInt().coerceIn(levels.indices)
+            if(next==index)false else{
+                index=next
+                position=next.toFloat()
+                onChange(levels[next])
+                true
+            }
+        }
+    }.onSizeChanged{width=it.width.toFloat()}
         .pointerInput(levels){detectTapGestures(onPress={pressed=true;try{tryAwaitRelease()}finally{pressed=false}},onTap={move(it.x);position=index.toFloat();onChange(levels[index])})}
         .pointerInput(levels){detectHorizontalDragGestures(
             onDragStart={dragging=true;move(it.x)},
@@ -350,7 +367,7 @@ private fun nativeCommandIcon(name:String)=when(name){
                 Row(Modifier.fillMaxWidth().clip(Radius.MenuItem).background(if(item.id==model?.id)Wash else Color.Transparent).clickable{onModel(item.id)}.padding(horizontal=12.dp,vertical=11.dp),verticalAlignment=Alignment.CenterVertically){
                     NativeModelBrandMark(compact,18.dp,Ink,Modifier.padding(end=8.dp))
                     Column(Modifier.weight(1f)){
-                        Text(compact.text,fontSize=14.sp,color=Ink,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(compact.text,fontSize=14.sp,color=Ink,maxLines=2,overflow=TextOverflow.Ellipsis)
                         if(detail.isNotBlank())Text(detail,Modifier.padding(top=3.dp),fontSize=11.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                     }
                     if(item.id==model?.id)ModernIcon(R.drawable.ic_lucide_check,null,Modifier.size(16.dp),Accent)
@@ -373,7 +390,7 @@ private fun nativeCommandIcon(name:String)=when(name){
                         Row(Modifier.fillMaxWidth().clip(Radius.MenuItem).background(if(item.id==model?.id)Wash else Color.Transparent).clickable{onModel(item.id)}.padding(horizontal=12.dp,vertical=11.dp),verticalAlignment=Alignment.CenterVertically){
                             NativeModelBrandMark(compact,18.dp,Ink,Modifier.padding(end=8.dp))
                             Column(Modifier.weight(1f)){
-                                Text(compact.text,fontSize=14.sp,color=Ink,maxLines=1,overflow=TextOverflow.Ellipsis)
+                                Text(compact.text,fontSize=14.sp,color=Ink,maxLines=2,overflow=TextOverflow.Ellipsis)
                                 if(detail.isNotBlank())Text(detail,Modifier.padding(top=3.dp),fontSize=11.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                             }
                             if(item.id==model?.id)ModernIcon(R.drawable.ic_lucide_check,null,Modifier.size(16.dp),Accent)
@@ -645,13 +662,87 @@ private fun nativeBranchTime(timestamp:String):String=try{
     BackHandler(onBack=back)
     Box(Modifier.fillMaxSize().semantics{paneTitle=title}){content()}
 }
+@Composable private fun NativeAutomationTabsRow(tab:String,onTab:(String)->Unit){
+    Row(Modifier.fillMaxWidth().padding(horizontal=16.dp).horizontalScroll(rememberScrollState()).testTag("automationTabs"),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+        listOf("scheduled" to "定时任务","workflows" to "工作流","assistant" to "个人助理").forEach{(value,label)->
+            val isSelected=value==tab
+            Column(
+                Modifier.clip(Radius.Button).clickable{if(!isSelected)onTab(value)}
+                    .semantics(mergeDescendants=true){selected=isSelected;role=Role.Tab}
+                    .padding(horizontal=10.dp,vertical=8.dp),
+                horizontalAlignment=Alignment.CenterHorizontally,
+            ){
+                Text(label,fontSize=15.sp,fontWeight=if(isSelected)FontWeight.SemiBold else FontWeight.Normal,
+                    color=if(isSelected)Accent else Muted,maxLines=1)
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.width(28.dp).height(3.dp).clip(CircleShape).background(if(isSelected)Accent else Color.Transparent))
+            }
+        }
+    }
+}
+@Composable private fun NativeAutomationPage(
+    vm:NativeViewModel,onClose:()->Unit,tab:String,onTab:(String)->Unit,
+    focusWorkflowId:String="",focusRunId:String="",onOpenStudioWorkflow:((String)->Unit)?=null,
+    onOpenThread:((ThreadRecord)->Unit)?=null,
+){
+    val connected=vm.state.connected
+    val scheduledAvailable=connected&&"automations" in vm.state.capabilities
+    LaunchedEffect(tab,connected,scheduledAvailable){
+        if(tab=="scheduled"&&scheduledAvailable)vm.loadAutomations(open=false)
+    }
+    // 直接以子页内容渲染唯一一层 NativeManagementPage：列表态标题只有「自动化」、
+    // 右侧放子页 actions，pinnedContent 放页签行 + 子页自己的 pinned；编辑/新建与
+    // 运行详情用子页标题与返回。固定区走正常流独占实测高度，内容层不再领顶部留白。
+    val frame:NativeAutomationFrame={title,subtitle,back,actions,pinned,body->
+        val subpage=title=="新建任务"||title=="编辑任务"||title=="新建工作流"||title=="运行详情"
+        NativeManagementPage(
+            title=if(subpage)title else "自动化",
+            subtitle="",
+            onBack=back,
+            modifier=Modifier.testTag(when(title){"运行详情"->"workflowDetailPage";"新建任务","编辑任务"->"automationEditorPage";"新建工作流"->"workflowNewPage";else->"automationPage"}),
+            actions=actions,
+            stackedHeader=true,
+            pinnedContent={
+                NativeAutomationTabsRow(tab,onTab)
+                pinned()
+            },
+            content=body,
+        )
+    }
+    val tabHolder=rememberSaveableStateHolder()
+    // 按页签分开保存状态持有者：切到另一页签时本页签的草稿与编辑状态不丢。
+    tabHolder.SaveableStateProvider(tab){
+        if(tab=="assistant"){
+            NativeAssistantManagement(vm,onClose){NativeAutomationTabsRow(tab,onTab)}
+        }else if(tab=="workflows"){
+            NativeWorkflows(vm,onClose,focusWorkflowId,focusRunId,onOpenStudioWorkflow,onOpenThread=onOpenThread,frame=frame)
+        }else if(connected&&!scheduledAvailable){
+            NativeManagementPage("自动化","",onClose,modifier=Modifier.testTag("automationPage"),stackedHeader=true,pinnedContent={
+                NativeAutomationTabsRow(tab,onTab)
+            }){
+                Column(Modifier.padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                    WorkflowNotice("当前网关不支持定时任务",isError=true)
+                    Text("可切换到「工作流」页签继续使用",fontSize=13.sp,color=Muted)
+                }
+            }
+        }else{
+            NativeAutomations(vm,onClose,frame=frame)
+        }
+    }
+}
 @OptIn(ExperimentalMaterialApi::class)
 @Composable fun NativeApp(vm:NativeViewModel,pairPrompt:NativePairPromptModel?=null){
-    val s=vm.state
+    // NativeMessages observes the live timeline directly. A text delta alone
+    // should not recompose the drawer, toolbar, input and all their menus.
+    val s=remember(vm){derivedStateOf(structuralEqualityPolicy()){
+        val live=vm.state
+        if(live.events.isEmpty())live else live.copy(events=emptyList())
+    }}.value
+    val currentThread=remember(s.threads,s.threadId){s.threads.find{it.id==s.threadId}}
     val wideLayout=LocalConfiguration.current.screenWidthDp>=840
     var wideSidebarOpen by rememberSaveable{mutableStateOf(true)}
-    val readOnly=vm.isReadOnly()
-    val home=s.threadId.isEmpty() && s.events.isEmpty() && !s.sending && !s.loadingHistory
+    val readOnly=nativeReadOnlyThreadId(s.threadId)||currentThread?.readOnly==true
+    val home=s.threadId.isEmpty() && vm.state.events.isEmpty() && !s.sending && !s.loadingHistory
     val drawer=rememberNativeDrawerState()
     val sidebarIsVisible=if(wideLayout)wideSidebarOpen else drawer.isOpen
     DisposableEffect(sidebarIsVisible,s.connected,s.activeAddress){
@@ -662,7 +753,10 @@ private fun nativeBranchTime(timestamp:String):String=try{
     val scope=rememberCoroutineScope()
     val composerFocus=remember{FocusRequester()}
     var settings by remember{mutableStateOf(false)}
-    var pairing by remember{mutableStateOf(false)}
+    var pairing by rememberSaveable{mutableStateOf(false)}
+    var pairingRequest by rememberSaveable{mutableStateOf(0)}
+    var pairingSettingsInitially by rememberSaveable{mutableStateOf(false)}
+    var remoteDesktopBackToComputer by rememberSaveable{mutableStateOf(false)}
     var workPanel by remember{mutableStateOf("")}
     fun backInWorkspace():Boolean {
         if(workPanel!="文件")return false
@@ -719,7 +813,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
     var newProjectPath by remember{mutableStateOf("")}
     var newProjectName by remember{mutableStateOf("")}
     var parentMenu by remember{mutableStateOf(false)}
-    var connectionOpen by remember{mutableStateOf(false)}
+    var connectionOpen by rememberSaveable{mutableStateOf(false)}
     var connectionReady by remember(connectionOpen){mutableStateOf(false)}
     var sessionTab by remember{mutableStateOf("connection")}
     var instructionThread by remember{mutableStateOf("")}
@@ -728,6 +822,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
     var automationSheetThread by remember{mutableStateOf<String?>(null)}
     fun openAutomationSheet(threadId:String){automationSheetThread=threadId}
     var branchTreeThread by remember{mutableStateOf<String?>(null)}
+    var huddleConversationsThread by remember(s.threadId,s.connected,s.address,s.activeAddress){mutableStateOf<String?>(null)}
     var networkOpen by remember{mutableStateOf(false)}
     var selectedThread by remember{mutableStateOf<ThreadRecord?>(null)}
     var movingThread by remember{mutableStateOf<ThreadRecord?>(null)}
@@ -738,26 +833,85 @@ private fun nativeBranchTime(timestamp:String):String=try{
         "archive"->vm.archiveThread(thread)
     }}
     var managementPage by rememberSaveable{mutableStateOf("")}
+    // 跳转到工作流页时要落到的运行；空值表示正常进入工作流页。
+    var workflowStudioTarget by rememberSaveable{mutableStateOf("")}
+    var workflowStudioRunTarget by rememberSaveable{mutableStateOf("")}
+    var workflowViewerBack by rememberSaveable{mutableStateOf("")}
+    var workflowDotTarget by rememberSaveable{mutableStateOf("")}
+    var workflowDotProject by rememberSaveable{mutableStateOf("")}
+    var workflowDotBack by rememberSaveable{mutableStateOf("")}
+    // 统一「自动化」页的页签提升到这里：快捷入口与运行详情返回都能落到正确页签，
+    // 页内手动切页签不经过 openManagement，也不会被 automationsVisible 抢回。
+    var automationTab by rememberSaveable{mutableStateOf("scheduled")}
     var requestRecordsThreadId by rememberSaveable{mutableStateOf("")}
     var requestRecordsThreadTitle by rememberSaveable{mutableStateOf("")}
     var quotaUsageSource by rememberSaveable{mutableStateOf("all")}
     fun openManagement(page:String){
-        managementPage=page
+        // 「automations」/「workflows」都是统一「自动化」页的旧入口别名，只决定初始页签。
+        val target=when(page){
+            "automations"->{automationTab="scheduled";"automation"}
+            "workflows"->{automationTab="workflows";"automation"}
+            else->page
+        }
+        managementPage=target
         if(page=="quota")vm.loadUsage()
-        if(page=="automations")vm.loadAutomations() else if(s.automationsVisible)vm.closeAutomations()
+        if(target!="automation"&&s.automationsVisible)vm.closeAutomations()
         scope.launch{drawer.close()}
     }
-    LaunchedEffect(s.automationsVisible){if(s.automationsVisible)managementPage="automations"}
+    fun openWorkflowChat(thread:ThreadRecord){
+        openManagement("")
+        vm.openThread(thread)
+    }
+    fun openWorkflowViewer(workflowId:String,runId:String,back:String){
+        workflowStudioTarget=workflowId
+        workflowStudioRunTarget=runId
+        workflowViewerBack=back
+        openManagement(if(NATIVE_THREAD_ACTIVITY_CAPABILITY in s.capabilities)"workflow-view" else "workflows")
+    }
+    fun openComputerPage(settingsInitially:Boolean=false){
+        pairingSettingsInitially=settingsInitially;pairingRequest++;pairing=true;scope.launch{drawer.close()}
+    }
+    fun openComputerRemoteDesktop(){
+        pairing=false;connectionOpen=false;remoteDesktopBackToComputer=true;openManagement("remote-desktop")
+    }
+    val chatWorkflowKey=s.address+"|"+s.activeAddress+"|"+s.harness+"|"+s.threadId
+    var chatWorkflows by remember(chatWorkflowKey){mutableStateOf<List<NativeChatWorkflow>>(emptyList())}
+    val chatWorkflowAvailable=s.connected&&s.threadId.isNotBlank()&&NATIVE_THREAD_ACTIVITY_CAPABILITY in s.capabilities
+    LaunchedEffect(chatWorkflowKey,chatWorkflowAvailable,vm.uiForeground,vm.threadWorkflowRevision){
+        if(!chatWorkflowAvailable){chatWorkflows=emptyList();return@LaunchedEffect}
+        if(!vm.uiForeground)return@LaunchedEffect
+        while(vm.uiForeground){
+            vm.readThreadWorkflowActivity(s.threadId)?.let{chatWorkflows=it}
+            delay(if(chatWorkflows.any{nativeChatWorkflowActive(it.status)})NATIVE_THREAD_ACTIVITY_POLL_MS else NATIVE_THREAD_ACTIVITY_IDLE_POLL_MS)
+        }
+    }
+    LaunchedEffect(s.automationsVisible){
+        if(!s.automationsVisible)return@LaunchedEffect
+        when(managementPage){
+            // 已在统一页内：只把显式「管理」深链落到定时任务页签，不重设 managementPage。
+            "automation"->automationTab="scheduled"
+            // 工作流查看器与 Bot 页有自己的返回目标，不抢。
+            "workflow-view","dot","workflows"->Unit
+            else->{automationTab="scheduled";managementPage="automation"}
+        }
+    }
+    LaunchedEffect(managementPage){
+        if(managementPage=="automations"||managementPage=="workflows")openManagement(managementPage)
+    }
     var modelMenu by remember{mutableStateOf(false)}
     var showModelList by remember{mutableStateOf(false)}
     var commandPanel by remember(s.threadId){mutableStateOf("")}
     var commandGoal by remember(s.threadId){mutableStateOf("")}
+    var commandGoalOriginal by remember(s.threadId){mutableStateOf("")}
+    var goalOriginal by remember(s.threadId){mutableStateOf("")}
     var goalCommandSaving by remember(s.threadId,commandPanel){mutableStateOf(false)}
     var goalCommandError by remember(s.threadId,commandPanel){mutableStateOf("")}
     var goalEditor by remember(s.threadId){mutableStateOf<String?>(null)}
     var goalSaving by remember(s.threadId){mutableStateOf(false)}
     var goalError by remember(s.threadId){mutableStateOf("")}
-    var sendScrollRequest by remember(s.threadId){mutableIntStateOf(0)}
+    val workspaceProjects=remember(s.projects,s.sidebarProjects){(s.projects+s.sidebarProjects).distinctBy{it.id}}
+    val selectedWorkspace=workspaceProjects.find{it.id==s.projectId}
+
     fun executeCommand(name:String,consumeDraft:Boolean=false){
         if(consumeDraft)vm.draft("")
         when(name){
@@ -771,10 +925,10 @@ private fun nativeBranchTime(timestamp:String):String=try{
             "permissions"->{vm.loadRemoteApproval();settings=true}
             "new"->{
                 val currentPath=s.threads.find{it.id==s.threadId}?.projectPath.orEmpty()
-                val currentProject=s.projects.find{it.id==s.projectId}?:s.projects.find{currentPath.isNotBlank()&&nativePath(it.path)==nativePath(currentPath)}
+                val currentProject=selectedWorkspace?:workspaceProjects.find{currentPath.isNotBlank()&&nativePath(it.path)==nativePath(currentPath)}
                 vm.newThread(currentProject)
             }
-            "goal"->{commandGoal=s.threads.find{it.id==s.threadId}?.goal?.objective.orEmpty();commandPanel=name}
+            "goal"->{commandGoal=s.threads.find{it.id==s.threadId}?.goal?.objective.orEmpty();commandGoalOriginal=commandGoal;commandPanel=name}
             "pin"->{
                 if(s.threadId.isBlank())commandPanel=name
                 else {
@@ -788,9 +942,15 @@ private fun nativeBranchTime(timestamp:String):String=try{
     var projectToolsOpen by remember{mutableStateOf(false)}
     var harnessOpen by remember{mutableStateOf(false)}
     var dismissedApprovalKey by remember(s.address,s.certificateSha256,s.threadId){mutableStateOf("")}
-    val pendingApproval=remember(s.pendingApprovals,s.events,s.approvals,s.approvalResults,s.threadId,s.desktopAutoApprove){
+    var openedQuestion by remember(s.address,s.certificateSha256,s.threadId){mutableStateOf("")}
+    var ignoreRevision by remember{mutableIntStateOf(0)}
+    val pendingApproval=if(s.pendingApprovals.isEmpty())null else remember(vm,s.pendingApprovals,vm.state.events,s.approvals,s.approvalResults,s.threadId,s.desktopAutoApprove,openedQuestion,ignoreRevision){
         val pendingIds=s.pendingApprovals.filter{s.approvalResults[nativeApprovalKey(it.threadId,it.approvalId)].isNullOrEmpty()}.map{it.approvalId}.toSet()
-        (s.pendingApprovals+s.events).lastOrNull{it.type=="approval.requested"&&it.threadId==s.threadId&&it.approvalId.isNotBlank()&&it.approvalId !in s.approvals&&it.approvalId in pendingIds&&!(s.desktopAutoApprove&&it.approvalType!="question"&&nativeAutoApprovalConfirmation(it.detail))}
+        val pendingPredicate={it:ChatEvent->it.type=="approval.requested"&&it.threadId==s.threadId&&it.approvalId.isNotBlank()&&it.approvalId !in s.approvals&&it.approvalId in pendingIds&&!nativeParentQuestion(it)&&!(s.desktopAutoApprove&&it.approvalType!="question"&&nativeAutoApprovalConfirmation(it.detail))}
+        val candidates=vm.state.events.asReversed().asSequence()+s.pendingApprovals.asReversed().asSequence()
+        val eligible=candidates.filter(pendingPredicate)
+        val manual=if(openedQuestion.isEmpty())null else eligible.firstOrNull{it.approvalId==openedQuestion&&it.approvalType=="question"}
+        manual?:eligible.firstOrNull{it.approvalType!="question"||!vm.questionIgnored(it)}
     }
     val pendingApprovalKey=pendingApproval?.let{nativeApprovalKey(it.threadId,it.approvalId)}.orEmpty()
     val approvalSheetVisible=pendingApproval!=null&&pendingApprovalKey!=dismissedApprovalKey&&goalEditor==null&&!settings&&!pairing&&!harnessOpen&&managementPage.isEmpty()&&!networkOpen&&!s.automationsVisible&&workPanel.isEmpty()&&s.pdf==null&&s.markdown==null&&s.openedImage==null
@@ -806,9 +966,16 @@ private fun nativeBranchTime(timestamp:String):String=try{
     var pinnedOpen by remember{mutableStateOf(sidebarPrefs.getBoolean("pinned",true))}
     var goalsOpen by remember{mutableStateOf(sidebarPrefs.getBoolean("goals",true))}
     var unreadOpen by remember{mutableStateOf(sidebarPrefs.getBoolean("unread",true))}
+    // Unread status depends on these three lists, not draft or stream updates.
+    val unreadResult=remember(vm,s.threadId,s.threads,s.unreadThreads,s.projectThreads){
+        if(s.threadId.isBlank())0L else vm.unreadCompletion(s.threadId)
+    }
     val agentRows=remember(s.threads,s.projectThreads){(s.threads+s.projectThreads.values.flatMap{it.rows}).distinctBy{it.id}}
     val parentThread=remember(agentRows,s.threadId){conversationParent(agentRows,s.threadId)}
     val expandedProjects=remember{mutableStateMapOf<String,Boolean>()}
+    // Hoisted out of the drawer slot: hiding the wide sidebar disposes that
+    // slot, and a list state remembered inside it reset the scroll to the top.
+    val sidebarList=rememberLazyListState()
     val dark=appearance=="dark" || (appearance=="system"&&isSystemInDarkTheme())
     val activeTheme=remember(themeDefinition,dark){themeDefinition.resolve(dark)}
     val colors=remember(activeTheme){activeTheme.palette.material(dark)}
@@ -886,6 +1053,12 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 var cloudErrorOpen by remember{mutableStateOf(false)}
                 val searchFocus=remember{FocusRequester()}
                 val searchAvailable=sidebarIsVisible&&(wideLayout||drawer.targetValue==DrawerValue.Open)
+                fun closeSearch(){
+                    if(searchFocused)dismissDrawerIme()
+                    query=""
+                    searchOpen=false
+                }
+                BackHandler(searchOpen&&searchAvailable&&!imeVisible&&!sheetHost.visible&&managementPage.isEmpty()&&!questionSheetVisible){closeSearch()}
                 NativeSidebarReachability(enabled=sidebarIsVisible&&!imeVisible&&!searchOpen,modifier=Modifier.weight(1f)){
                 Row(Modifier.fillMaxWidth().padding(bottom=6.dp),verticalAlignment=Alignment.CenterVertically){
                     Box(Modifier.weight(1f)){
@@ -899,7 +1072,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                                             NativeHarnessIcon(key,Modifier.size(22.dp),if(available)Ink else Muted)
                                             Column(Modifier.weight(1f).padding(start=8.dp)){
                                                 Text(nativeAgentName(key),fontSize=16.sp,color=if(available)Ink else Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
-                                                if(!available)Text(nativeBackendStatusLabel(nativeBackendReason(key,s.models,s.backends)),fontSize=10.sp,color=Muted,maxLines=1)
+                                                if(!available)Text(if(key=="agy-desktop"&&nativeBackendCanStart(key,s.backends))"未启动" else nativeBackendStatusLabel(nativeBackendReason(key,s.models,s.backends)),fontSize=10.sp,color=Muted,maxLines=1)
                                             }
                                             if(selected)ModernIcon(R.drawable.ic_lucide_check,null,Modifier.size(14.dp),Muted)
                                         }
@@ -913,11 +1086,11 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     if(searchOpen){
                         Entry(query,{query=it},"搜索会话",modifier=Modifier.weight(1f).focusProperties{canFocus=searchAvailable}
                             .onFocusChanged{searchFocused=it.isFocused}.focusRequester(searchFocus).testTag("threadSearchInput"),surface=Wash)
-                        IconButton(onClick={if(searchFocused)dismissDrawerIme();query="";searchOpen=false}){ModernIcon(R.drawable.ic_lucide_x,"关闭搜索",Modifier.size(20.dp),Muted)}
+                        IconButton(onClick={closeSearch()}){ModernIcon(R.drawable.ic_lucide_x,"关闭搜索",Modifier.size(20.dp),Muted)}
                     }else{
                         Row(Modifier.weight(1f).heightIn(min=48.dp).clip(Radius.Composer).background(Ink.copy(alpha=.055f)).clickable{
                             val currentPath=s.threads.find{it.id==s.threadId}?.projectPath.orEmpty()
-                            val workspace=s.projects.find{it.id==s.projectId}?:s.projects.find{currentPath.isNotBlank()&&nativePath(it.path)==nativePath(currentPath)}
+                            val workspace=selectedWorkspace?:workspaceProjects.find{currentPath.isNotBlank()&&nativePath(it.path)==nativePath(currentPath)}
                             vm.newThread(workspace);scope.launch{drawer.close()}
                         }.padding(horizontal=12.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
                             ModernIcon(R.drawable.ic_lucide_square_pen,null,Modifier.size(18.dp))
@@ -926,6 +1099,14 @@ private fun nativeBranchTime(timestamp:String):String=try{
                         IconButton(onClick={searchOpen=true}){ModernIcon(R.drawable.ic_lucide_search,"搜索会话",Modifier.size(20.dp),Muted)}
                     }
                     if("thread-sidebar-filters" in s.capabilities)NativeSidebarFilterMenu(s.threadFilter,sidebarIsVisible,vm::setThreadFilter)
+                }
+                if(!searchOpen&&NATIVE_THREAD_ACTIVITY_CAPABILITY in s.capabilities){
+                    Row(Modifier.fillMaxWidth().heightIn(min=44.dp).clip(Radius.Field).clickable{
+                        workflowDotTarget="";workflowDotProject="";workflowDotBack="";openManagement("dot")
+                    }.padding(horizontal=12.dp),verticalAlignment=Alignment.CenterVertically){
+                        ModernIcon(R.drawable.ic_lucide_bot,null,Modifier.size(19.dp),Ink)
+                        Text("Bot",Modifier.padding(start=10.dp),fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
+                    }
                 }
                 LaunchedEffect(searchOpen,searchAvailable){
                     if(searchOpen&&searchAvailable){delay(100);searchFocus.requestFocus()}
@@ -938,11 +1119,38 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 val remoteSearch=s.remoteSearch.takeIf{it.query==searchQuery&&it.agent==s.harness}
                     ?:NativeThreadSearch(searchQuery,s.harness,loading=remoteEnabled&&s.connected&&sidebarIsVisible)
                 val remoteMatches=if(remoteEnabled)remoteSearch.matches else emptyList()
-                val harnessThreads=s.threads.filter{nativeThreadAgent(it)==s.harness}
+                // The persistent drawer shares a screen with the streaming chat.
+                // Drafts and message deltas must not walk the session list.
+                val harnessThreads=remember(s.threads,s.harness){s.threads.filter{nativeThreadAgent(it)==s.harness}}
                 val roots=remember(harnessThreads,query,s.threadFilter){sidebarThreadRoots(harnessThreads,query,s.threadFilter)}
+                val (pinnedRows,recentRows)=remember(roots){
+                    val (pinned,recent)=roots.partition{it.pinnedIndex>=0}
+                    pinned.sortedBy{it.pinnedIndex} to recent
+                }
                 val agentChildren=remember(agentRows){agentRows.filter{it.subagent?.parentThreadId?.isNotBlank()==true}.groupBy{it.subagent!!.parentThreadId}}
                 val activeGoals=remember(roots,agentChildren){roots.filter{threadFamilyRunning(it,agentChildren)}}
-                val runningPulse=rememberNativeRunningPulse(sidebarIsVisible&&(activeGoals.isNotEmpty()||agentRows.any{nativeThreadAgent(it)==s.harness&&it.status in setOf("running","starting")}))
+                val showLiveWork=sidebarIsVisible && (activeGoals.isNotEmpty() || remember(agentRows){agentRows.any(::subagentRunning)})
+                LaunchedEffect(showLiveWork,vm.uiForeground,s.connected,s.activeAddress){
+                    if(showLiveWork && vm.uiForeground && s.connected)vm.watchHuddleWork()
+                }
+                val pulseActive=sidebarIsVisible&&(activeGoals.isNotEmpty()||remember(agentRows,s.harness){
+                    agentRows.any{(it.status=="running"||it.status=="starting")&&nativeThreadAgent(it)==s.harness}
+                })
+                val runningPulse=rememberNativeRunningPulse(pulseActive)
+                // 项目列表的工作流状态：一次读全部项目，和列表本身并行。前台 + 项目区
+                // 可见 + 已连接 + 网关支持才维持同一个轻量整表轮询，一轮读完才排下一轮；
+                // 有空闲就慢一点，但不设次数上限，长时间在跑的任务不会被凭空抹掉。
+                val projectActivityAvailable=NATIVE_PROJECT_ACTIVITY_CAPABILITY in s.capabilities
+                LaunchedEffect(sidebarIsVisible,s.connected,s.activeAddress,projectsOpen,projectActivityAvailable,vm.uiForeground){
+                    if(!sidebarIsVisible||!vm.uiForeground)return@LaunchedEffect
+                    if(!projectsOpen||!s.connected||!projectActivityAvailable){vm.clearProjectActivity();return@LaunchedEffect}
+                    while(true){
+                        // 取消或切后台后不再发下一轮请求。
+                        if(!vm.uiForeground)break
+                        val active=vm.refreshProjectActivity()
+                        delay(if(active)NATIVE_PROJECT_ACTIVITY_POLL_MS else NATIVE_PROJECT_ACTIVITY_IDLE_POLL_MS)
+                    }
+                }
                 val unreadRows=remember(s.unreadThreads,query,vm.hiddenHarnesses){s.unreadThreads.filter{thread->
                     nativeThreadAgent(thread) !in vm.hiddenHarnesses&&(query.isBlank()||listOf(thread.title,thread.projectPath,subagentLabel(thread)).any{it.contains(query.trim(),true)})
                 }}
@@ -950,7 +1158,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     "projects"->s.sidebarProjects.isNotEmpty()||s.projects.isNotEmpty()
                     "goals"->s.threadFilter==NativeThreadFilter.ALL&&activeGoals.isNotEmpty()
                     "unread"->s.threadFilter==NativeThreadFilter.ALL&&(unreadRows.isNotEmpty()||s.moreUnreadThreads||s.unreadThreadsError.isNotBlank())
-                    "pinned"->s.threadFilter==NativeThreadFilter.ALL&&roots.any{it.pinnedIndex>=0}
+                    "pinned"->s.threadFilter==NativeThreadFilter.ALL&&pinnedRows.isNotEmpty()
                     else->true
                 }}
                 fun moveSidebarModule(module:String,direction:Int){
@@ -959,12 +1167,13 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     sidebarModuleOrder=sidebarModuleOrder.toMutableList().apply{removeAt(from);add(to,module)}.toList()
                     sidebarPrefs.edit().putString("moduleOrder",sidebarModuleOrder.joinToString(",")).apply()
                 }
-                val threadRow: @Composable LazyItemScope.(ThreadRecord)->Unit={t->Box(Modifier.animateItem(fadeInSpec=null,fadeOutSpec=null,placementSpec=tween(180,easing=ControlEase))){NativeSidebarThread(t,s.threadId,{scope.launch{drawer.close();vm.openThread(it)}},{selectedThread=it},{vm.pinThread(it,it.pinnedIndex<0)},pulse=runningPulse,manage=manageThread,running=threadFamilyRunning(t,agentChildren))}}
+                // No placement animation: list refreshes reorder by updatedAt,
+                // and animating every move made the selected row slide around.
+                val threadRow: @Composable LazyItemScope.(ThreadRecord)->Unit={t->NativeSidebarThread(t,s.threadId,{scope.launch{drawer.close();vm.openThread(it)}},{selectedThread=it},{vm.pinThread(it,it.pinnedIndex<0)},pulse=runningPulse,manage=manageThread,running=threadFamilyRunning(t,agentChildren),huddle=vm.huddleMemberFor(t.id))}
                 if(vm.threadToolError.isNotBlank())Row(Modifier.fillMaxWidth().padding(start=12.dp,end=4.dp),verticalAlignment=Alignment.CenterVertically){
                     Text(vm.threadToolError,Modifier.weight(1f),fontSize=12.sp,color=MaterialTheme.colors.error)
                     IconButton(onClick=vm::dismissThreadToolError,modifier=Modifier.size(40.dp)){ModernIcon(R.drawable.ic_lucide_x,"关闭提示",Modifier.size(16.dp),Muted)}
                 }
-                val sidebarList=rememberLazyListState()
                 LazyColumn(Modifier.weight(1f).nativeSidebarEdgeFade(sidebarList).testTag("sidebarList"),state=sidebarList,
                     contentPadding=PaddingValues(bottom=activeTheme.material.sidebarFadeDp.dp)){
                     if(s.cloudListError.isNotBlank())item(key="cloudListError"){
@@ -980,12 +1189,13 @@ private fun nativeBranchTime(timestamp:String):String=try{
                         val expanded=expandedProjects[p.id]?:sidebarPrefs.getBoolean("project:${p.id}",false)
                         item(key="project:${p.id}"){
                             val chevronAngle=animateFloatAsState(if(expanded)90f else 0f,chevronMotion(),label="projectChevron")
-                            Row(Modifier.fillMaxWidth().clip(Radius.Field),verticalAlignment=Alignment.CenterVertically){Row(Modifier.weight(1f).clickable{expandedProjects[p.id]=!expanded;sidebarPrefs.edit().putBoolean("project:${p.id}",!expanded).apply()}.padding(start=12.dp,top=10.dp,bottom=10.dp),verticalAlignment=Alignment.CenterVertically){ModernIcon(R.drawable.ic_lucide_folder,null,Modifier.size(18.dp),Muted);Text(p.name,Modifier.weight(1f).padding(start=11.dp),fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis);ModernIcon(R.drawable.ic_lucide_chevron_right,null,Modifier.size(18.dp).graphicsLayer{rotationZ=chevronAngle.value},Muted)};ChromeButton(R.drawable.ic_lucide_plus,"在项目中新建",{vm.startInProject(p);scope.launch{drawer.close()}})}
+                            val activity=nativeProjectActivityFor(s.projectActivity,p.path)
+                            Row(Modifier.fillMaxWidth().clip(Radius.Field),verticalAlignment=Alignment.CenterVertically){Row(Modifier.weight(1f).clickable{expandedProjects[p.id]=!expanded;sidebarPrefs.edit().putBoolean("project:${p.id}",!expanded).apply()}.padding(start=12.dp,top=10.dp,bottom=10.dp),verticalAlignment=Alignment.CenterVertically){ModernIcon(R.drawable.ic_lucide_folder,null,Modifier.size(18.dp),Muted);Column(Modifier.weight(1f).padding(start=11.dp)){Text(p.name,Modifier.fillMaxWidth(),fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis);if(activity!=null)NativeProjectActivityMark(activity){openWorkflowViewer(activity.workflowId,activity.runId,"")}};ModernIcon(R.drawable.ic_lucide_chevron_right,null,Modifier.size(18.dp).graphicsLayer{rotationZ=chevronAngle.value},Muted)};ChromeButton(R.drawable.ic_lucide_plus,"在项目中新建",{vm.startInProject(p);scope.launch{drawer.close()}})}
                             LaunchedEffect(expanded,s.harness,p.path,sidebarIsVisible,s.connected,s.threadFilter){if(expanded&&sidebarIsVisible&&s.connected){vm.loadProjectThreads(p)}}
                         }
                         if(expanded){
                             val projectPage=s.projectThreads[s.harness+":"+nativePath(p.path)]
-                            items(sidebarThreadRoots(projectPage?.rows?:emptyList(),filter=s.threadFilter),key={"projectThread:${p.id}:${it.id}"}){t->NativeSidebarThread(t,s.threadId,{scope.launch{drawer.close();vm.openThread(it)}},{selectedThread=it},{vm.pinThread(it,it.pinnedIndex<0)},pulse=runningPulse,manage=manageThread,running=threadFamilyRunning(t,agentChildren))}
+                            items(sidebarThreadRoots(projectPage?.rows?:emptyList(),filter=s.threadFilter),key={"projectThread:${p.id}:${it.id}"}){t->NativeSidebarThread(t,s.threadId,{scope.launch{drawer.close();vm.openThread(it)}},{selectedThread=it},{vm.pinThread(it,it.pinnedIndex<0)},pulse=runningPulse,manage=manageThread,running=threadFamilyRunning(t,agentChildren),huddle=vm.huddleMemberFor(t.id))}
                             if(projectPage?.loading==true)item(key="projectLoading:${p.id}"){Text("加载中…",Modifier.padding(12.dp),fontSize=13.sp,color=Muted)}
                             else if(projectPage?.hasMore==true)item(key="projectMore:${p.id}"){TextButton(onClick={vm.loadProjectThreads(p,true)}){Text("加载更多会话",fontSize=13.sp)}}
                             else if(projectPage?.loaded!=true)item(key="projectLoad:${p.id}"){TextButton(onClick={vm.loadProjectThreads(p)}){Text("加载会话",fontSize=13.sp)}}
@@ -1003,7 +1213,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                             items(unreadRows,key={"unread:"+it.id}){t->
                                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                                     NativeHarnessIcon(nativeThreadAgent(t),Modifier.padding(start=12.dp).size(18.dp),Muted)
-                                    Box(Modifier.weight(1f)){NativeSidebarThread(t,s.threadId,{scope.launch{drawer.close();vm.openThread(it)}},{selectedThread=it},{vm.pinThread(it,it.pinnedIndex<0)},pulse=runningPulse,manage=manageThread,running=threadFamilyRunning(t,agentChildren))}
+                                    Box(Modifier.weight(1f)){NativeSidebarThread(t,s.threadId,{scope.launch{drawer.close();vm.openThread(it)}},{selectedThread=it},{vm.pinThread(it,it.pinnedIndex<0)},pulse=runningPulse,manage=manageThread,running=threadFamilyRunning(t,agentChildren),huddle=vm.huddleMemberFor(t.id))}
                                 }
                             }
                             if(s.unreadThreadsError.isNotBlank())item(key="unreadError"){TextButton(onClick=vm::refreshUnreadThreads){Text("未读会话刷新失败，点击重试",fontSize=13.sp)}}
@@ -1012,7 +1222,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     }
                     "pinned"->{
                         item(key="pinnedHeading"){SidebarHeading("置顶会话",pinnedOpen,moveUp,moveDown){pinnedOpen=!pinnedOpen;sidebarPrefs.edit().putBoolean("pinned",pinnedOpen).apply()}}
-                        if(pinnedOpen||query.isNotBlank())items(roots.filter{it.pinnedIndex>=0}.sortedBy{it.pinnedIndex},key={"thread:"+it.id},itemContent=threadRow)
+                        if(pinnedOpen||query.isNotBlank())items(pinnedRows,key={"thread:"+it.id},itemContent=threadRow)
                     }
                     "recent"->{
                     if(s.threadFilter!=NativeThreadFilter.ALL){
@@ -1022,7 +1232,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                         if(s.moreThreads)item(key="moreThreads"){TextButton(onClick={vm.loadMoreThreads()},enabled=!s.loadingSidebar,modifier=Modifier.fillMaxWidth()){Text(if(s.loadingSidebar)"加载中…" else "加载更多会话",fontSize=13.sp)}}
                     }else{
                     item(key="recentHeading"){SidebarHeading("最近会话",recentOpen,moveUp,moveDown){recentOpen=!recentOpen;sidebarPrefs.edit().putBoolean("recent",recentOpen).apply();if(recentOpen)vm.refreshSidebar()}}
-                    if(recentOpen||query.isNotBlank())items(roots.filter{it.pinnedIndex<0},key={"thread:"+it.id},itemContent=threadRow)
+                    if(recentOpen||query.isNotBlank())items(recentRows,key={"thread:"+it.id},itemContent=threadRow)
                     if(recentOpen&&query.isBlank()&&s.moreThreads)item(key="moreThreads"){TextButton(onClick={vm.loadMoreThreads()},enabled=!s.loadingSidebar,modifier=Modifier.fillMaxWidth()){Text(if(s.loadingSidebar)"加载中…" else "加载更多会话",fontSize=13.sp)}}
                     }
                     }
@@ -1044,24 +1254,14 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 }
                 if(cloudErrorOpen&&s.cloudListError.isNotBlank())NativeAlertDialog(onDismissRequest={cloudErrorOpen=false},title={Text("云端任务")},text={Text(s.cloudListError)},confirmButton={TextButton(onClick={cloudErrorOpen=false}){Text("关闭")}})
                 Spacer(Modifier.height(if(compactLandscape)4.dp else 8.dp))
-                val shortcuts=listOfNotNull(
-                    NativeSidebarShortcut(R.drawable.ic_lucide_gauge,"账号额度"){quotaOpen=true},
-                    if("remote-desktop" in s.capabilities)NativeSidebarShortcut(R.drawable.ic_lucide_monitor,"远程桌面"){openManagement("remote-desktop")} else null,
-                    if(!s.connected||"automations" in s.capabilities)NativeSidebarShortcut(R.drawable.ic_lucide_clock_3,"定时任务"){openAutomationSheet("")} else null,
-                    NativeSidebarShortcut(R.drawable.ic_lucide_activity,"工作流"){openManagement("workflows")},
-                    NativeSidebarShortcut(R.drawable.ic_lucide_settings,"设置"){openManagement("home")}
-                )
-                // 快捷入口占满侧栏底部会把会话列表挤没：统一压成两行图标块，
-                // 每个入口仍保留文字，但不再各占一整行。
-                shortcuts.chunked(3).forEach{row->
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
-                        row.forEach{shortcut->NativeSidebarShortcutTile(shortcut.icon,shortcut.label,Modifier.weight(1f),shortcut.action)}
-                        repeat(3-row.size){Spacer(Modifier.weight(1f))}
-                    }
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                    NativeSidebarShortcutTile(R.drawable.ic_lucide_gauge,"账号额度",Modifier.weight(1f)){quotaOpen=true}
+                    NativeSidebarShortcutTile(R.drawable.ic_lucide_zap,"自动化",Modifier.weight(1f)){workflowStudioTarget="";workflowStudioRunTarget="";openManagement("automation")}
                 }
+                NativeSidebarAction(R.drawable.ic_lucide_settings,"设置"){openManagement("home")}
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                     Box(Modifier.weight(1f)){
-                        NativeSidebarAction(R.drawable.ic_lucide_monitor,if(s.connected)"已连接电脑" else "连接电脑",status=if(s.connected)AppColor.StatusOk else AppColor.StatusError){pairing=true}
+                        NativeSidebarAction(R.drawable.ic_lucide_monitor,if(s.connected)"已连接电脑" else "连接电脑",status=if(s.connected)AppColor.StatusOk else AppColor.StatusError){openComputerPage()}
                     }
                     NativeSidebarThemeToggle(appearance,dark,::changeAppearance)
                 }
@@ -1071,7 +1271,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
             val sideController=vm.sideChat.current
             val splitSide=wideLayout&&!wideSidebarOpen&&sideVisible
             Row(Modifier.fillMaxSize()){
-            Column(Modifier.weight(1f).fillMaxHeight().background(activeTheme.palette.chat).nativeGlassBackdrop()){
+            Column(Modifier.weight(1f).fillMaxHeight().then(if(effectiveGlass.floatingChrome)Modifier else Modifier.background(activeTheme.palette.chat))){
                 NativeConversationBody(effectiveGlass.floatingChrome,header={
                 val floating=LocalNativeFloatingChrome.current
                 Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min=56.dp).padding(horizontal=if(floating)12.dp else 8.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(if(floating)6.dp else 0.dp)){
@@ -1080,8 +1280,8 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     if(!floating)Spacer(Modifier.width(8.dp))
                     if(!home)NativeConversationTitleFrame(Modifier.weight(1f)){
                     Column(Modifier.heightIn(min=if(floating)48.dp else 0.dp).padding(horizontal=if(floating)14.dp else 0.dp,vertical=if(floating)5.dp else 0.dp),verticalArrangement=Arrangement.spacedBy(1.dp,Alignment.CenterVertically)){
-                        val thread=s.threads.find{it.id==s.threadId}
-                        val workspace=s.projects.find{it.id==s.projectId}?.name?:thread?.projectPath?.replace('\\','/')?.trimEnd('/')?.substringAfterLast('/').orEmpty()
+                        val thread=currentThread
+                        val workspace=selectedWorkspace?.name?:thread?.projectPath?.replace('\\','/')?.trimEnd('/')?.substringAfterLast('/').orEmpty()
                         if(!home)NativeToolbarText(nativeDisplayThreadTitle(thread?.title.orEmpty(),"新会话"),16.sp,20.sp,FontWeight.Medium,Ink,Modifier.testTag("conversationTitle"))
                         if(!home&&workspace.isNotBlank())NativeToolbarText(workspace,12.sp,16.sp,FontWeight.Normal,Muted,Modifier.testTag("conversationWorkspace"))
                     }}else Spacer(Modifier.weight(1f))
@@ -1089,11 +1289,12 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     val connectionColor=if(s.connected)AppColor.StatusOk else AppColor.StatusError
                     val tokens=s.usage?.optJSONObject("tokens")
                     val used=tokens?.takeUnless{it.isNull("context")}?.optLong("context")?:tokens?.takeUnless{it.isNull("last")}?.optLong("last")
-                    val capacity=tokens?.takeUnless{it.isNull("contextWindow")}?.optLong("contextWindow")
+                    val capacity=s.contextCapacity()
                     val contextReady=s.connected&&s.threadId.isNotBlank()&&used!=null&&capacity!=null&&capacity>0
                     val fraction=if(contextReady)(used!!.toFloat()/capacity!!).coerceIn(0f,1f) else 0f
                     val progress=animateFloatAsState(fraction,tween(240,easing=ControlEase),label="contextRing")
-                    ChromeControl({sessionTab=if(contextReady)"context" else "connection";connectionOpen=true},false,Modifier.testTag("connectionStatus").semantics{contentDescription="连接状态：$connectionLabel"+if(contextReady)"，上下文已用 ${(fraction*100).roundToInt()}%，查看会话状态" else "，查看连接信息"}){
+                    val openContext=s.connected&&s.threadId.isNotBlank()&&capacity!=null
+                    ChromeControl({sessionTab=if(openContext)"context" else "connection";connectionOpen=true},false,Modifier.testTag("connectionStatus").semantics{contentDescription="连接状态：$connectionLabel"+if(contextReady)"，上下文已用 ${(fraction*100).roundToInt()}%，查看会话状态" else if(openContext)"，查看会话状态" else "，查看连接信息"}){
                         Crossfade(contextReady,animationSpec=tween(150,easing=ControlEase),label="sessionStatusIcon"){showContext->
                             if(showContext){
                                 val ringProgress=if(MaterialTheme.colors.isLight)Color.Black else Color.White
@@ -1121,12 +1322,14 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     val finishedCount=if(lazyHistory)s.subagentHistoryByParent[s.threadId]?:0 else finishedAgents.size
                     val lazyHistoryEntry=lazyHistory&&s.threadId.isNotBlank()&&!nativeReadOnlyThreadId(s.threadId)
                     var conversationAgentsOpen by remember(s.threadId){mutableStateOf(false)}
+                    var conversationWorkflowsOpen by remember(chatWorkflowKey){mutableStateOf(false)}
                     Box{
                         ChromeControl({val now=android.os.SystemClock.uptimeMillis();if(more){more=false;moreDismissedAt=now}else if(now-moreDismissedAt>300)more=true},false){Crossfade(more,animationSpec=tween(150,easing=ControlEase),label="menuIcon"){open->ModernIcon(if(open)R.drawable.ic_lucide_x else R.drawable.ic_lucide_ellipsis,if(open)"关闭会话菜单" else "会话菜单",Modifier.size(21.dp))}}
                         ModernDropdown(more,{more=false;moreDismissedAt=android.os.SystemClock.uptimeMillis()},250.dp,placement=NativePopupPlacement.ADJACENT){
                             Column(Modifier.padding(6.dp)){
                                 if(lazyHistoryEntry)PopupMenuRow(R.drawable.ic_lucide_bot,if(finishedCount>0)"已结束子代理 · $finishedCount" else "已结束子代理"){more=false;vm.openSubagentHistory(s.threadId)}
                                 else if(finishedCount>0)PopupMenuRow(R.drawable.ic_lucide_bot,"子代理 · $finishedCount"){more=false;conversationAgentsOpen=true}
+                                if(chatWorkflows.isNotEmpty())PopupMenuRow(R.drawable.ic_lucide_activity,"本会话工作流"){more=false;conversationWorkflowsOpen=true}
                                 if(s.connected&&s.harness=="codex"&&s.threadId.isNotBlank()&&!readOnly){
                                     if("thread-side-chat" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_messages_square,"侧聊"){more=false;vm.sideChat.open(s.threadId,s.model,s.effort,s.permission)}
                                     if("thread-fork" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_git_branch,"创建会话分支"){more=false;vm.forkConversation()}
@@ -1136,6 +1339,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                                 }
                                 if(s.connected&&s.harness=="pi"&&s.threadId.isNotBlank()&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_git_branch,"会话分支树"){more=false;branchTreeThread=s.threadId}
                                 if(s.threadId.isNotBlank()&&"automations" in s.capabilities&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_clock_3,"本会话定时任务"){more=false;openAutomationSheet(s.threadId)}
+                                if(s.connected&&s.threadId.isNotBlank())PopupMenuRow(R.drawable.ic_lucide_circle_user_round,"Huddle 往来"){more=false;huddleConversationsThread=s.threadId}
                                 PopupMenuRow(R.drawable.ic_lucide_gauge,"上下文与连接"){more=false;sessionTab=if(s.threadId.isBlank())"connection" else "context";connectionOpen=true}
                                 // Request history is scoped to the open local thread; older
                                 // gateways do not get an entry that would read as global data.
@@ -1150,24 +1354,51 @@ private fun nativeBranchTime(timestamp:String):String=try{
                                 PopupMenuRow(R.drawable.ic_lucide_settings,"设置"){more=false;openManagement("home")}
                             }
                         }
+                        LaunchedEffect(conversationAgentsOpen,vm.uiForeground,s.connected){
+                            if(conversationAgentsOpen && vm.uiForeground && s.connected)vm.watchHuddleWork()
+                        }
                         ModernDropdown(conversationAgentsOpen,{conversationAgentsOpen=false},280.dp,placement=NativePopupPlacement.ADJACENT){
                             Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState()).padding(6.dp)){
                                 finishedAgents.forEach{child->
-                                    NativeSidebarAgent(child,agentRows.find{it.id==child.subagent?.parentThreadId},{conversationAgentsOpen=false;vm.openThread(child)},{conversationAgentsOpen=false;vm.closeSubagent(child)})
+                                    NativeSidebarAgent(child,agentRows.find{it.id==child.subagent?.parentThreadId},{conversationAgentsOpen=false;vm.openThread(child)},{conversationAgentsOpen=false;vm.closeSubagent(child)},huddle=vm.huddleMemberFor(child.id))
+                                }
+                            }
+                        }
+                        ModernDropdown(conversationWorkflowsOpen,{conversationWorkflowsOpen=false},286.dp,placement=NativePopupPlacement.ADJACENT){
+                            Column(Modifier.padding(6.dp).testTag("chatWorkflowMenu")){
+                                chatWorkflows.forEach{workflow->
+                                    NativeChatWorkflowRow(workflow){
+                                        conversationWorkflowsOpen=false
+                                        openWorkflowViewer(workflow.id,workflow.runId,"")
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 },messages={topInset,bottomInset->
-                    if(home){Box(Modifier.fillMaxSize().padding(top=topInset,bottom=bottomInset),contentAlignment=Alignment.Center){NativeWelcome(s.harness)}} else key(s.address,s.harness,s.threadId){NativeMessages(vm,sendScrollRequest,drawer.currentValue==DrawerValue.Closed&&drawer.targetValue==DrawerValue.Closed,bottomInset,topInset){dismissedApprovalKey=""}}
+                    if(home){Box(Modifier.fillMaxSize().nativeGlassBackdrop().padding(top=topInset,bottom=bottomInset),contentAlignment=Alignment.Center){if(!s.connected&&!s.connecting&&!vm.hasSavedPairing()){
+                        Button(onClick={openComputerPage()},modifier=Modifier.heightIn(min=48.dp).testTag("firstPairComputer"),shape=Radius.Button){
+                            ModernIcon(R.drawable.ic_lucide_monitor,null,Modifier.size(18.dp))
+                            Text("连接第一台电脑",Modifier.padding(start=8.dp))
+                        }
+                    }else NativeWelcome(s.harness)}} else key(s.harness,s.threadId){NativeMessages(vm,vm.sendScrollRequest,unreadResult,drawer.currentValue==DrawerValue.Closed&&drawer.targetValue==DrawerValue.Closed,bottomInset,topInset){id->openedQuestion=id;dismissedApprovalKey=""}}
                 }){
                 Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))){
+                val visibleWorkflows=chatWorkflows.filter{workflow->
+                    nativeChatWorkflowActive(workflow.status)&&
+                        !vm.timelineDisclosure(chatWorkflowKey,"workflow-dock",workflow.runId.ifBlank{workflow.id}).value
+                }
+                NativeChatWorkflowDock(
+                    visibleWorkflows,
+                    open={openWorkflowViewer(it.id,it.runId,"")},
+                    dismiss={vm.timelineDisclosure(chatWorkflowKey,"workflow-dock",it.runId.ifBlank{it.id}).value=true},
+                )
                 val commands=nativeCommandMatches(s.draft).filter{nativeCommandAvailable(it.name,s.harness,s.backends)}
                 Column(Modifier.weight(1f,fill=false).heightIn(max=if(imeVisible)96.dp else 260.dp).verticalScroll(rememberScrollState()).testTag("composerNotices")){
                 NativeQueuedDraftRecovery(s.queueDrafts){q->vm.restoreQueued(q);scope.launch{composerFocus.requestFocus()}}
                 if(vm.threadToolBusy)Text("正在创建分支…",Modifier.padding(horizontal=16.dp),fontSize=12.sp,color=Muted)
-                if(vm.threadToolError.isNotBlank())Row(Modifier.fillMaxWidth().padding(start=16.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically){
+                if(!sidebarIsVisible&&vm.threadToolError.isNotBlank())Row(Modifier.fillMaxWidth().padding(start=16.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically){
                     Text(vm.threadToolError,Modifier.weight(1f),fontSize=12.sp,color=MaterialTheme.colors.error)
                     IconButton(onClick=vm::dismissThreadToolError,modifier=Modifier.size(40.dp)){ModernIcon(R.drawable.ic_lucide_x,"关闭提示",Modifier.size(16.dp),Muted)}
                 }
@@ -1184,13 +1415,13 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     }
                 }
                 if(s.submissionNotice.isNotBlank())NativeSubmissionNotice(s.submissionNotice,vm::checkSubmission,vm::dismissSubmissionNotice,vm::clearFailedMessages)
-                val activeGoal=s.threads.find{it.id==s.threadId}?.goal?.takeUnless{it.status=="complete"}
+                val activeGoal=currentThread?.goal?.takeUnless{it.status=="complete"}
                 var retainedGoal by remember(s.threadId){mutableStateOf<NativeGoal?>(null)}
                 SideEffect{if(activeGoal!=null)retainedGoal=activeGoal}
                 AnimatedVisibility(activeGoal!=null,
                     enter=expandVertically(expandFrom=Alignment.Bottom,animationSpec=tween(180,easing=ControlEase))+fadeIn(tween(150)),
                     exit=shrinkVertically(shrinkTowards=Alignment.Bottom,animationSpec=tween(180,easing=ControlEase))+fadeOut(tween(150))){
-                    (activeGoal?:retainedGoal)?.let{NativeGoalDock(vm,s.threadId,it,onEdit={objective->goalEditor=objective;goalError=""})}
+                    (activeGoal?:retainedGoal)?.let{NativeGoalDock(vm,s.threadId,it,onEdit={objective->goalOriginal=objective;goalEditor=objective;goalError=""})}
                 }
                 val bannerDismissed=remember(s.connected){mutableStateOf(false)}
                 androidx.compose.animation.AnimatedVisibility(!s.connected&&!s.connecting&&s.threadId.isNotBlank()&&!bannerDismissed.value,
@@ -1217,7 +1448,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     Column(Modifier.weight(1f,fill=false).heightIn(max=if(imeVisible)180.dp else 250.dp).testTag("composerBody")){
                     // Reserve the editor before measuring scrollable attachment/status content.
                     Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState()).testTag("composerAttachments")){
-                    if(s.threadId.isBlank())NativeWorkspaceControl(s.projects.find{it.id==s.projectId},s.connected&&!s.sending,{projectMenu=true},Modifier.padding(horizontal=3.dp))
+                    if(s.threadId.isBlank())NativeWorkspaceControl(selectedWorkspace,s.connected&&!s.sending,{projectMenu=true},Modifier.padding(horizontal=3.dp))
                     if(s.stopping||s.stopError.isNotBlank())Text(if(s.stopping)"正在停止，等待电脑确认…" else s.stopError,Modifier.padding(horizontal=6.dp,vertical=4.dp),fontSize=12.sp,color=if(s.stopping)Muted else MaterialTheme.colors.error)
                     nativeModelSelectionError(s.harness,s.model,s.models).takeIf{it.isNotBlank()}?.let{Text(it,Modifier.padding(horizontal=6.dp,vertical=4.dp).testTag("modelSelectionUnavailable"),fontSize=12.sp,color=MaterialTheme.colors.error)}
                     if(s.uploading)NativeUploadStatus(s.uploadMessage,s.uploadProgress,vm::cancelUpload)
@@ -1228,13 +1459,14 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     if(s.images.isNotEmpty())NativeImageGallery(vm,s.images.map{"/api/uploads/images/${it.id}"}){endpoint->vm.removeImage(endpoint.substringAfterLast('/'))}
                     if(s.uploads.isNotEmpty())Row(Modifier.horizontalScroll(rememberScrollState())){s.uploads.forEach{file->Surface(shape=Radius.Card,color=MaterialTheme.colors.surface,modifier=Modifier.padding(4.dp).heightIn(min=44.dp).clickable(enabled=!s.fileBusy){vm.openUpload(file)}){Row(verticalAlignment=Alignment.CenterVertically){ModernIcon(if(file.mime.startsWith("video/"))R.drawable.ic_lucide_video else R.drawable.ic_lucide_file_text,null,Modifier.padding(start=9.dp).size(18.dp));Text(file.name,Modifier.widthIn(max=170.dp).padding(8.dp),maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=13.sp);IconButton(onClick={vm.removeUpload(file.id)},modifier=Modifier.size(48.dp)){ModernIcon(R.drawable.ic_lucide_x,"移除文件",Modifier.size(16.dp))}}}}}
                     val backendNotice=if(s.backends.isEmpty()&&s.modelsFallback)"" else nativeBackendReason(s.harness,s.models,s.backends)
-                    if(backendNotice.isNotBlank())NativeBackendNotice(backendNotice,Modifier.padding(horizontal=12.dp,vertical=4.dp).testTag("backend-availability-notice"))
+                    val shownBackendNotice=if(s.harness=="agy-desktop"&&nativeBackendCanStart(s.harness,s.backends)&&!nativeBackendAvailable(s.harness,s.models,s.backends))"Antigravity 未启动，发送时将自动启动" else backendNotice
+                    if(shownBackendNotice.isNotBlank())NativeBackendNotice(shownBackendNotice,Modifier.padding(horizontal=12.dp,vertical=4.dp).testTag("backend-availability-notice"))
                     }
                     // Pi extension state lives beside the composer, never in the timeline:
                     // statuses first, then widgets the extension placed above the input.
                     NativeExtStatePanel(s.extUi,below=false,modifier=Modifier.testTag("extStateAbove"))
                     NativeComposerTextField(
-                        s.draft,vm::draft,if(s.running)"继续输入以引导当前执行" else "描述任务…",
+                        s.draft,vm::draft,if(s.running)"输入下一条消息，发送后排队" else "描述任务…",
                         maxLines=if(imeVisible)4 else 6,
                         modifier=Modifier.fillMaxWidth().padding(start=12.dp,end=12.dp,top=10.dp,bottom=6.dp).testTag("composer").semantics{contentDescription="消息输入框"}.focusProperties{canFocus=!openingDrawer&&drawer.currentValue==DrawerValue.Closed&&drawer.targetValue==DrawerValue.Closed}.focusRequester(composerFocus).onFocusChanged{composerFocused=it.isFocused}.bringIntoViewRequester(composerIntoView).heightIn(min=26.dp,max=if(imeVisible)80.dp else 120.dp),
                     )
@@ -1252,14 +1484,14 @@ private fun nativeBranchTime(timestamp:String):String=try{
                             }
                         }
                         val hasInput=s.draft.isNotBlank()||s.images.isNotEmpty()||s.uploads.isNotEmpty()
-                        val model=s.models.find{it.id==s.model}
+                        val model=remember(s.models,s.model){s.models.find{it.id==s.model}}
                         Spacer(Modifier.weight(1f))
                         Box{
                             Row(Modifier.widthIn(max=184.dp).heightIn(min=48.dp).clip(Radius.Button).clickable{showModelList=false;modelMenu=true;vm.refreshBackends(force=true,serverRefresh=false);if(!s.fastBusy)vm.loadFast(force=true)}.padding(horizontal=10.dp),verticalAlignment=Alignment.CenterVertically){
                                 if(s.harness=="codex"&&(s.fastMode?:s.sessionFast)==true)ModernIcon(R.drawable.ic_lucide_zap,"Fast 已开启",Modifier.padding(end=4.dp).size(14.dp),Accent)
                                 val showEffort=s.effort.isNotBlank()&&model?.efforts?.contains(s.effort)==true
                                 val effortBadge=showEffort&&!isDshEcnuReasoningModel(model)
-                                val compactModel=model?.let(::nativeCompactModelLabel)
+                                val compactModel=remember(model){model?.let(::nativeCompactModelLabel)}
                                 val chipLine=20.dp
                                 Box(Modifier.height(chipLine),contentAlignment=Alignment.Center){compactModel?.let{label->NativeModelBrandMark(label,18.dp,Ink,Modifier.padding(end=4.dp))}}
                                 Box(Modifier.weight(1f,false).height(chipLine),contentAlignment=Alignment.CenterStart){
@@ -1276,7 +1508,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                                 NativeModelControls(
                                     // AGY picker shows only the session's own channel: an
                                     // existing thread never crosses desktop/CLI here.
-                                    models=s.models.map{model->if(model.id==s.model&&!model.available)model.copy(available=true,unavailableReason="") else model}.filter{it.available&&nativeModelBelongsToHarness(it,s.harness)&&nativeModelVisibleInPicker(it.id,s.model,vm::modelHidden)},model=model,effort=s.effort,
+                                    models=s.models.map{model->if(model.id==s.model&&!model.available)model.copy(available=true,unavailableReason="") else model}.filter{(it.available||s.harness=="agy-desktop"&&nativeBackendCanStart(s.harness,s.backends))&&nativeModelBelongsToHarness(it,s.harness,if(s.threadId.isBlank())"" else s.model)&&nativeModelVisibleInPicker(it.id,s.model,vm::modelHidden)},model=model,effort=s.effort,
                                     fast=s.fastMode?:s.sessionFast,showFast=s.harness=="codex",fastEnabled=s.connected&&!s.fastBusy,
                                     showModels=showModelList,onShowModels={showModelList=it},
                                     onModel={vm.chooseModel(it);showModelList=false},onEffort=vm::effort,onFast=vm::toggleFast,
@@ -1286,9 +1518,8 @@ private fun nativeBranchTime(timestamp:String):String=try{
                                 )
                             }
                         }
-                        val stop=(s.running||s.harness!="codex"&&nativeStuckRunning(s.events))&&!hasInput
-                        // sending into the queue, opening the row and converting it.
-                        // When the turn reports canSteer the draft can go straight in.
+                        val stop=!hasInput&&(s.running||s.harness!="codex"&&remember(vm){derivedStateOf{nativeStuckRunning(vm.state.events)}}.value)
+                        // A running turn always queues the draft; steering is an explicit queue action.
                         val delivery=nativeComposerDelivery(s.running)
                         val composerGate=nativeComposerGate(s.connected,s.sending,s.uploading,s.stopping,hasInput,stop){
                             nativeModelSelectionError(s.harness,s.model,s.models).isBlank()
@@ -1297,7 +1528,13 @@ private fun nativeBranchTime(timestamp:String):String=try{
                         RecordNativeComposerState(composerGate,vm.uiForeground)
                         val action=when {s.stopping->ComposerAction.Progress;stop->ComposerAction.Stop;s.sending||s.uploading->ComposerAction.Progress;else->ComposerAction.Send}
                         NativeComposerAction(action,if(s.stopping)"正在停止任务" else if(stop)"停止任务" else delivery.label,enabled,
-                            {if(stop)vm.stop() else{haptics.virtualKey();val command=nativeExactCommand(s.draft)?.takeIf{nativeCommandAvailable(it.name,s.harness,s.backends)};if(command!=null)executeCommand(command.name,true) else {val jumpToLatest=!s.running;vm.send();if(jumpToLatest)sendScrollRequest++}}},Modifier.padding(start=4.dp))
+                            {
+                                if(stop)vm.stop() else{
+                                    haptics.virtualKey()
+                                    val command=nativeExactCommand(s.draft)?.takeIf{nativeCommandAvailable(it.name,s.harness,s.backends)}
+                                    if(command!=null)executeCommand(command.name,true) else vm.send()
+                                }
+                            },Modifier.padding(start=4.dp))
                     }
                 }}
                 NativeSlashCommandPopup(commands){executeCommand(it,true)}
@@ -1321,8 +1558,8 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 "goal"->{
                     if(s.threadId.isBlank())Text(if(s.harness=="codex")"新会话可在输入框直接使用 /goal 目标内容 创建目标。" else "请先建立会话，再设置目标。",color=Muted)
                     else {
-                        NativeGoalEditContent(commandGoal,{if(!goalCommandSaving){commandGoal=it;goalCommandError=""}},goalCommandSaving,vm.goalWorkBusy(s.threadId),goalCommandError,"希望持续完成的目标","保存目标"){
-                            if(!goalCommandSaving){goalCommandSaving=true;goalCommandError="";vm.updateGoal(s.threadId,objective=commandGoal.trim(),onSaved={goalCommandSaving=false;commandPanel=""},onFailed={goalCommandSaving=false;goalCommandError=it})}
+                        NativeGoalEditContent(commandGoal,{if(!goalCommandSaving){commandGoal=it;goalCommandError=""}},goalCommandSaving,vm.goalWorkBusy(s.threadId),goalCommandError,"希望持续完成的目标","保存目标",original=commandGoalOriginal){
+                            if(!goalCommandSaving){goalCommandSaving=true;goalCommandError="";vm.updateGoal(s.threadId,objective=commandGoal.trim(),expectedObjective=commandGoalOriginal.takeIf{it.isNotBlank()},onSaved={goalCommandSaving=false;commandPanel=""},onFailed={goalCommandSaving=false;goalCommandError=it})}
                         }
                         if(s.threads.any{it.id==s.threadId&&it.goal!=null})TextButton(onClick={vm.updateGoal(s.threadId,status="complete");commandPanel=""},enabled=s.connected&&!goalCommandSaving&&!vm.goalWorkBusy(s.threadId)){Text("结束目标")}
                     }
@@ -1332,20 +1569,20 @@ private fun nativeBranchTime(timestamp:String):String=try{
         }
         NativeSettingsNavigation(managementPage){page->
             val back={openManagement("home")}
+            val automationInitialTab=when(page){"workflows"->"workflows";"automations"->"scheduled";else->automationTab}
             when(page){
                 "home"->NativeSettingsHome(s.connected,s.capabilities,{managementPage=""},::openManagement,
                     vm.appUpdates.state.release?.takeIf{it.code>vm.appUpdates.currentCode}?.version.orEmpty())
                 "accounts"->NativeAccountsRoute(vm,back)
-                "all-quotas"->NativeAllQuotas(vm,back){source->quotaUsageSource=source;openManagement("quota-usage")}
+                "all-quotas"->NativeAllQuotas(vm,back,{openManagement("quota-warmup")}){source->quotaUsageSource=source;openManagement("quota-usage")}
                 "quota-usage"->NativeStatisticsManagement(vm,{openManagement("all-quotas")},initialSource=quotaUsageSource)
                 "agents"->NativeAgentManagement(vm,back)
-                "assistant"->NativeAssistantManagement(vm,back)
                 "extensions"->NativeExtensionsManagement(vm,back)
-                "pi-providers"->NativePiProviderManagement(vm,back)
                 "diagnostics"->NativeDiagnosticsManagement(vm,back)
-                "sessions"->NativeSessionManagement(vm,back)
+                "sessions"->NativeSessionManagement(vm,back){openManagement("archives")}
+                "subagent-retention"->NativeSubagentRetentionPage(vm,back)
                 "channels"->NativeChannelManagement(vm,back)
-                "harnesses"->NativeHarnessManagement(vm,back)
+                "huddle"->NativeHuddleSettingsPage(vm,back)
                 "agent-instructions"->NativeAgentInstructions(vm,s.harness,""){openManagement("home")}
                 "session-instructions"->NativeAgentInstructions(vm,instructionAgent,instructionThread){managementPage=""}
                 "statistics"->NativeStatisticsManagement(vm,back)
@@ -1354,24 +1591,36 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     val active=LocalManagementPageActive.current
                     LaunchedEffect(s.connected,s.harness,active){if(s.connected&&active)vm.loadArchivedThreads()}
                     NativeArchivedThreads(vm.archivedThreads,vm.archivedThreadsLoading,vm.archivedThreadsError,s.connected,
-                        vm::loadArchivedThreads,vm::restoreArchivedThread,back)
+                        vm::loadArchivedThreads,vm::restoreArchivedThread,vm::archiveClosedThread,vm.archivedThreadsBusy,vm.archivedThreadsMessage){openManagement("sessions")}
                 }
                 "quota"->if("local-console-management" in s.capabilities)LocalConsoleRoute(vm,back){NativeUsage(vm){openManagement("all-quotas")}} else NativeManagementPage("用量与额度","",back){Column(Modifier.weight(1f).clipToBounds().nativeManagementScroll(rememberScrollState()).padding(16.dp)){NativeUsage(vm){openManagement("all-quotas")}}}
-                "automations"->NativeAutomations(vm,back)
-                "workflows"->NativeWorkflows(vm,back)
-                "quota-warmup"->NativeQuotaWarmupPage(vm,back)
+                "automation","automations","workflows"->NativeAutomationPage(vm,{openManagement("")},automationInitialTab,{automationTab=it},workflowStudioTarget,workflowStudioRunTarget,
+                    onOpenStudioWorkflow=if(NATIVE_THREAD_ACTIVITY_CAPABILITY in s.capabilities)({id:String->openWorkflowViewer(id,"","workflows")}) else null,
+                    onOpenThread=::openWorkflowChat)
+                "dot"->NativeDot(vm,workflowDotTarget,workflowDotProject,
+                    onBack={openManagement(workflowDotBack)},onOpenWorkflow={id->openWorkflowViewer(id,"","dot")},onOpenThread=::openWorkflowChat)
+                "workflow-view"->NativeWorkflowViewer(vm,workflowStudioTarget,workflowStudioRunTarget,
+                    onBack={
+                        if(workflowViewerBack=="workflows"){workflowStudioTarget="";workflowStudioRunTarget=""}
+                        openManagement(workflowViewerBack)
+                    },onDot={project->workflowDotTarget=workflowStudioTarget;workflowDotProject=project;workflowDotBack="workflow-view";openManagement("dot")},
+                    onRunStarted={runId->workflowStudioRunTarget=runId},onOpenThread=::openWorkflowChat)
+                "quota-warmup"->NativeQuotaWarmupPage(vm){openManagement("all-quotas")}
                 "console"->LocalConsoleRoute(vm,back)
-                "remote-desktop"->NativeRemoteDesktop(vm){managementPage=""}
+                "remote-desktop"->NativeRemoteDesktop(vm){
+                    managementPage=""
+                    if(remoteDesktopBackToComputer){remoteDesktopBackToComputer=false;openComputerPage()}
+                }
                 "app-update"->NativeAppUpdatePage(vm.appUpdates,back)
-                "harness-visibility"->NativeHarnessVisibilityPage(vm.hiddenHarnesses,vm::setHarnessVisible,back)
+                "harness-visibility"->NativeHarnessVisibilityPage(vm.hiddenHarnesses,vm::setHarnessVisible){openManagement("appearance")}
                 "appearance"->NativeAppearancePage(appearance,themeStore.state,
-                    onAppearance=::changeAppearance,onTheme=themeStore::select,
+                    onAppearance=::changeAppearance,onTheme=themeStore::select,onSidebar={openManagement("harness-visibility")},
                     onImport={themePicker.launch(arrayOf("application/json","text/plain","application/octet-stream"))},
                     onExport={themeToExport=themeDefinition;themeExporter.launch(themeDefinition.id.removePrefix("custom:")+".json")},
                     onRemove={scope.launch{themeStore.removeSelected()}},onBack=back)
                 "storage"->NativeManagementPage("存储与缓存","",back){
                     LaunchedEffect(vm,s.connected,s.address){vm.refreshStorage();vm.refreshUploadStorage()}
-                    Column(Modifier.weight(1f).nativeManagementScroll(rememberScrollState()).padding(16.dp)){
+                    NativeSettingsBody {
                         key(s.address,s.certificateSha256){NativeStorageContent(vm.storageState.copy(busy=vm.storageState.busy||s.fileBusy),vm::setCacheLimit,vm::clearStorage,
                             vm.uploadStorageState.copy(busy=vm.uploadStorageState.busy||s.uploading),{vm.refreshUploadStorage()},{vm.refreshUploadStorage(it)})}
                     }
@@ -1391,7 +1640,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 else if(closing.error.isNotBlank())TextButton(onClick={vm.closeSubagent(closing.thread)}){Text("重试")}},
             dismissButton={if(!closing.busy)TextButton(onClick=vm::dismissSubagentClose){Text("取消")}})
         NativeSubagentHistoryDialog(vm,agentRows)
-        if(projectMenu)NativeWorkspacePicker((s.sidebarProjects+s.projects).distinctBy{nativePath(it.path)},s.projects.find{it.id==s.projectId}?.path.orEmpty(),s.moreProjects,s.loadingSidebar,
+        if(projectMenu)NativeWorkspacePicker((s.sidebarProjects+s.projects).distinctBy{nativePath(it.path)},selectedWorkspace?.path.orEmpty(),s.moreProjects,s.loadingSidebar,
             {projectMenu=false},{project->projectMenu=false;vm.selectNewProject(project)},
             {projectMenu=false;existingProjectPath="";addProjectOpen=true},
             {projectMenu=false;newProjectPath="";createProjectOpen=true},vm::loadMoreProjects)
@@ -1448,21 +1697,30 @@ private fun nativeBranchTime(timestamp:String):String=try{
         if(quotaOpen)Sheet("账号额度",{quotaOpen=false},stableHeight=true,onEntered={vm.loadUsage()}){NativeUsage(vm){quotaOpen=false;openManagement("all-quotas")}}
         automationSheetThread?.let{threadId->key(threadId){NativeAutomationsSheet(vm,threadId){automationSheetThread=null}}}
         branchTreeThread?.let{threadId->key(threadId){NativeBranchTreeSheet(vm,threadId){branchTreeThread=null}}}
+        huddleConversationsThread?.let{threadId->key(threadId){NativeHuddleConversationsSheet(vm,threadId){huddleConversationsThread=null}}}
         if(connectionOpen)Sheet(if(s.threadId.isBlank())"连接状态" else "会话状态",{connectionOpen=false},stableHeight=true,onEntered={connectionReady=true}){
             if(s.threadId.isNotBlank()){
                 DashboardTabs(listOf("connection" to "连接","context" to "上下文"),sessionTab,{sessionTab=it},Modifier.testTag("sessionTabs"))
                 Spacer(Modifier.height(16.dp))
             }
             if(s.threadId.isNotBlank()&&sessionTab=="context"){
-                NativeAutoContinueSection(vm,s)
+                // AGY 桌面会话在面板打开期间轻量刷新上下文；不动账号额度与累计用量。
+                LaunchedEffect(connectionOpen,sessionTab,s.threadId,s.connected,s.harness,s.running,vm.uiForeground){
+                    if(!(connectionOpen&&sessionTab=="context"&&s.connected&&s.harness=="agy-desktop"&&s.threadId.isNotBlank()&&vm.uiForeground))return@LaunchedEffect
+                    while(true){vm.refreshAgySessionContext();delay(8000)}
+                }
+                NativeAutoContinueSection(vm,vm.state)
                 Spacer(Modifier.height(12.dp))
-                NativeSessionOverview(s,s.connected&&!s.running&&!vm.currentWorkBusy(),vm::compactContext)
+                NativeSessionOverview(vm.state,s.connected&&!s.running&&!vm.currentWorkBusy(),vm::compactContext)
                 Spacer(Modifier.height(12.dp))
             }
             if(s.threadId.isBlank()||sessionTab=="connection")NativeLiquidSurface(shape=Radius.Section,color=Wash,kind=NativeGlassKind.INSET,modifier=Modifier.fillMaxWidth().testTag("sessionConnectionSection")){
             Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+            if(s.threadId.isBlank())s.contextCapacity()?.let{Text("上下文上限  ${nativeContextCount(it)} Token",fontSize=14.sp,color=Ink)}
             Text("电脑连接",fontSize=15.sp,fontWeight=FontWeight.Medium)
             Text(if(s.connected)"网关在线 · ${if(s.activeAddress==s.publicUrl)"公网" else "内网"}" else if(s.connecting)"正在连接${if(s.activeAddress==s.publicUrl&&s.publicUrl.isNotBlank())"公网" else "内网"}网关" else "网关未连接",fontSize=14.sp,color=Ink)
+            if(s.connected&&"remote-desktop" in s.capabilities)Button(onClick={openComputerRemoteDesktop()},modifier=Modifier.fillMaxWidth().height(48.dp).testTag("sessionRemoteDesktop")){Text("远程桌面")}
+            TextButton(onClick={connectionOpen=false;openComputerPage(settingsInitially=true)}){Text("连接设置")}
             if(s.connected&&s.harness=="codex"){
                 Text(when{ s.codexStarting->"正在启动 Codex…";s.codexStatusLoading->"正在检查 Codex…";s.codexStatusError.isNotBlank()->s.codexStatusError;s.codexReady->"Codex 已连接";else->"Codex 未连接，待发消息已保留"},fontSize=14.sp,color=if(s.codexStatusError.isNotBlank())MaterialTheme.colors.error else Muted,modifier=Modifier.testTag("codexConnectionStatus"))
                 if(s.codexStatusError.isNotBlank())TextButton(onClick={vm.refreshCodex()},enabled=!s.codexStarting&&!s.codexStatusLoading){Text("重新检查")}
@@ -1475,9 +1733,19 @@ private fun nativeBranchTime(timestamp:String):String=try{
             }
             if(s.connected&&s.harness!="codex"){
                 val ready=nativeBackendAvailable(s.harness,s.models,s.backends)
-                Text(when{ s.backendStatusLoading->"正在检查 ${nativeAgentName(s.harness)}…";s.backendStatusError.isNotBlank()->s.backendStatusError;ready->"${nativeAgentName(s.harness)} 已就绪";else->"${nativeAgentName(s.harness)} 不可用"},fontSize=14.sp,color=if(s.backendStatusError.isNotBlank())MaterialTheme.colors.error else Muted,modifier=Modifier.testTag("harnessConnectionStatus"))
-                if(!ready)NativeBackendNotice(nativeBackendReason(s.harness,s.models,s.backends))
-                TextButton(onClick={vm.refreshBackends(force=true)},enabled=!s.backendStatusLoading){Text("重新检查 ${nativeAgentName(s.harness)}")}
+                val canStart=s.harness=="agy-desktop"&&!ready&&nativeBackendCanStart(s.harness,s.backends)
+                Text(when{
+                    s.agyDesktopStarting->"正在启动 Antigravity…"
+                    canStart->"Antigravity 未启动，发送时将自动启动"
+                    s.backendStatusLoading->"正在检查 ${nativeAgentName(s.harness)}…"
+                    s.backendStatusError.isNotBlank()->s.backendStatusError
+                    ready->"${nativeAgentName(s.harness)} 已就绪"
+                    else->"${nativeAgentName(s.harness)} 不可用"
+                },fontSize=14.sp,color=if(s.backendStatusError.isNotBlank()&&!canStart)MaterialTheme.colors.error else Muted,modifier=Modifier.testTag("harnessConnectionStatus"))
+                if(!ready&&!canStart&&!s.agyDesktopStarting)NativeBackendNotice(nativeBackendReason(s.harness,s.models,s.backends))
+                if(canStart&&!s.agyDesktopStarting)TextButton(onClick={vm.startAgyDesktop()},modifier=Modifier.testTag("agyDesktopStart")){Text("启动 Antigravity")}
+                if(s.agyDesktopStartError.isNotBlank())Text(s.agyDesktopStartError,color=MaterialTheme.colors.error,fontSize=12.sp)
+                if(!canStart&&!s.agyDesktopStarting)TextButton(onClick={vm.refreshBackends(force=true)},enabled=!s.backendStatusLoading){Text("重新检查 ${nativeAgentName(s.harness)}")}
             }
             if(s.error.isNotBlank())Text(s.error,fontSize=12.sp,color=MaterialTheme.colors.error)
             if("capacity-auto-retry" in s.capabilities){
@@ -1496,7 +1764,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 TextButton(onClick={connectionOpen=false;networkOpen=true;vm.loadNetwork("openai")},enabled=s.connected){Text("OpenAI 节点")}
                 TextButton(onClick={connectionOpen=false;networkOpen=true;vm.loadNetwork("google")},enabled=s.connected){Text("Google 节点")}
             }
-            PublicConnectionTest(vm,s.publicUrl,s.remotePassword,connect={connectionOpen=false;pairing=true})
+            PublicConnectionTest(vm,s.publicUrl,s.remotePassword,connect={connectionOpen=false;openComputerPage()})
             if(s.error.isNotBlank())TextButton(onClick={vm.error("")}){Text("清除提示")}
             }}
         }
@@ -1520,7 +1788,8 @@ private fun nativeBranchTime(timestamp:String):String=try{
         val taskNoticeOverlay:@Composable ()->Unit={NativeTaskNotice(s.taskNotice,vm::dismissTaskNotice,openTaskNotice)}
         if(s.markdown==null&&s.pdf==null&&s.openedImage==null)taskNoticeOverlay()
         s.editingMessage?.takeIf{it.threadId==s.threadId}?.let{event->Sheet("编辑消息",vm::cancelMessageEdit,inPlace=true){
-            Text("保存后替换最后一条消息并重新回复",color=Muted,fontSize=13.sp)
+            if(s.error.isNotBlank())Text(s.error,color=MaterialTheme.colors.error,fontSize=13.sp)
+            else Text("保存后替换最后一条消息并重新回复",color=Muted,fontSize=13.sp)
             Entry(s.messageEditText,vm::messageEditText,"消息内容",Modifier.fillMaxWidth().heightIn(max=240.dp).verticalScroll(rememberScrollState()).testTag("messageEditText"))
             if(s.messageEditImages.isNotEmpty())NativeImageGallery(vm,s.messageEditImages.map{"/api/uploads/images/${it.id}"}){endpoint->vm.removeImage(endpoint.substringAfterLast('/'))}
             (s.messageEditUploads.map{it.id to it.name}+s.messageEditAttachments.map{it.path to it.name}).forEach{(id,name)->
@@ -1542,7 +1811,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 Button(onClick=vm::saveMessageEdit,enabled=s.connected&&!s.sending&&!s.running&&!s.uploading&&(s.messageEditText.isNotBlank()||s.messageEditImages.isNotEmpty()||s.messageEditUploads.isNotEmpty()||s.messageEditAttachments.isNotEmpty()),modifier=Modifier.testTag("messageEditSave")){Text("保存并发送")}
             }
         }}
-        if(pairing) NativePairingSheet(vm){pairing=false}
+        if(pairing) key(pairingRequest){NativePairingSheet(vm,onRemoteDesktop={openComputerRemoteDesktop()},initialSettingsExpanded=pairingSettingsInitially){pairing=false}}
         if(settings)NativeModelSettings(vm){settings=false}
         pairPrompt?.pending?.let{link->NativePairLinkConfirm(vm,pairPrompt,link)}
         if(workPanel.isNotEmpty()){
@@ -1554,13 +1823,24 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 }
             }
         }
-        if(approvalSheetVisible&&pendingApproval!=null)Sheet(if(pendingApproval.approvalType=="question")"需要你的回答" else "需要你的确认",{dismissedApprovalKey=pendingApprovalKey},inPlace=questionSheetVisible){
+        if(approvalSheetVisible&&pendingApproval!=null)Sheet(if(questionSheetVisible)"需要你的回答" else "需要你的确认",
+            {openedQuestion="";dismissedApprovalKey=pendingApprovalKey},inPlace=questionSheetVisible,
+            titleContent=if(!questionSheetVisible)null else {{
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                    Text("需要你的回答",Modifier.weight(1f),fontSize=20.sp,fontWeight=FontWeight.SemiBold)
+                    TextButton(onClick={
+                        vm.ignoreQuestion(pendingApproval)
+                        openedQuestion=""
+                        ignoreRevision++
+                    }){Text("忽略",color=Muted)}
+                }
+            }}){
             if(pendingApproval.approvalType=="question")NativeQuestions(vm,pendingApproval)
             else {Text(pendingApproval.title,fontSize=16.sp,fontWeight=FontWeight.Medium);val detail=nativeApprovalDetail(pendingApproval.detail);if(detail.isNotBlank())Text(detail,Modifier.padding(vertical=10.dp),fontSize=14.sp);Row{TextButton(enabled=!vm.currentWorkBusy(),onClick={haptics.longPress();vm.approve(pendingApproval.approvalId,false)}){Text("拒绝")};ApprovalButton(enabled=!vm.currentWorkBusy(),onClick={haptics.longPress();vm.approve(pendingApproval.approvalId,true)}){Text("允许")}}}
         }
         goalEditor?.let{objective->Sheet("编辑目标",{goalEditor=null},inPlace=true,dismissEnabled=!goalSaving){
-            NativeGoalEditContent(objective,{if(!goalSaving){goalEditor=it;goalError=""}},goalSaving,vm.goalWorkBusy(s.threadId),goalError,"目标内容","保存"){
-                if(!goalSaving){goalSaving=true;goalError="";vm.updateGoal(s.threadId,objective=objective.trim(),onSaved={goalSaving=false;goalEditor=null},onFailed={goalSaving=false;goalError=it})}
+            NativeGoalEditContent(objective,{if(!goalSaving){goalEditor=it;goalError=""}},goalSaving,vm.goalWorkBusy(s.threadId),goalError,"目标内容","保存",original=goalOriginal){
+                if(!goalSaving){goalSaving=true;goalError="";vm.updateGoal(s.threadId,objective=objective.trim(),expectedObjective=goalOriginal,onSaved={goalSaving=false;goalEditor=null},onFailed={goalSaving=false;goalError=it})}
             }
         }}
         s.outputDirectory?.let{directory->NativeOutputDirectoryPreview(directory,s.fileBusy,s.fileMessage,s.fileError,
@@ -1643,7 +1923,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
         TextButton(onClick=onCancel,modifier=Modifier.testTag("cancelUpload")){Text("取消",fontSize=12.sp)}
     }
 }
-@Composable private fun NativeWelcome(harness:String){
+@Composable internal fun NativeWelcome(harness:String){
     Column(Modifier.fillMaxWidth().padding(horizontal=24.dp,vertical=24.dp),horizontalAlignment=Alignment.CenterHorizontally){
         NativeHarnessIcon(harness,Modifier.size(40.dp),AppColor.PlaceholderIcon)
         Spacer(Modifier.height(16.dp))
@@ -1713,11 +1993,11 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     }
                 }}}}
 }
-@Composable internal fun NativeGoalEditContent(objective:String,change:(String)->Unit,saving:Boolean,busy:Boolean,error:String,hint:String,saveLabel:String,modifier:Modifier=Modifier,save:()->Unit){
+@Composable internal fun NativeGoalEditContent(objective:String,change:(String)->Unit,saving:Boolean,busy:Boolean,error:String,hint:String,saveLabel:String,modifier:Modifier=Modifier,original:String?=null,save:()->Unit){
     Column(modifier.fillMaxWidth()){
         Entry(objective,change,hint,modifier=Modifier.fillMaxWidth().testTag("goalEditor"),enabled=!saving)
         if(error.isNotBlank())Text(error,Modifier.padding(top=10.dp).testTag("goalSaveError"),color=MaterialTheme.colors.error,fontSize=13.sp)
-        Button(onClick=save,enabled=objective.isNotBlank()&&!saving&&!busy,modifier=Modifier.fillMaxWidth().padding(top=12.dp).testTag("goalSave")){Text(if(saving)"保存中…" else saveLabel)}
+        Button(onClick=save,enabled=objective.isNotBlank()&&objective.trim()!=original?.trim()&&!saving&&!busy,modifier=Modifier.fillMaxWidth().padding(top=12.dp).testTag("goalSave")){Text(if(saving)"保存中…" else saveLabel)}
     }
 }
 @Composable internal fun NativeGoalDock(vm:NativeViewModel,threadId:String,goal:NativeGoal,onEdit:(String)->Unit={}){
@@ -1848,7 +2128,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     Row(Modifier.fillMaxWidth().clip(Radius.Field).clickable{vm.chooseModel(m.id);expanded=false;search=""}.padding(start=14.dp,end=4.dp,top=12.dp,bottom=12.dp),verticalAlignment=Alignment.CenterVertically){
                     NativeModelBrandMark(compact,19.dp,if(hidden)Muted.copy(alpha=.55f) else Ink,Modifier.padding(end=8.dp))
                     Column(Modifier.weight(1f)){
-                        Text(compact.text,fontSize=15.sp,color=if(hidden)Muted else Ink)
+                        Text(compact.text,fontSize=15.sp,color=if(hidden)Muted else Ink,maxLines=2,overflow=TextOverflow.Ellipsis)
                         if(detail.isNotBlank())Text(detail,Modifier.padding(top=3.dp),fontSize=11.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                     }
                     if(m.id==s.model)ModernIcon(R.drawable.ic_lucide_check,null,Modifier.size(19.dp))
@@ -1894,7 +2174,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
         }}
     }
 }
-@Composable private fun NativeThreadRow(t:ThreadRecord,selected:Boolean=false,open:()->Unit,rename:()->Unit,pin:()->Unit,modifier:Modifier=Modifier,pulse:State<Float>?=null,manage:(String)->Unit={},running:Boolean=t.status in setOf("running","starting")){
+@Composable private fun NativeThreadRow(t:ThreadRecord,selected:Boolean=false,open:()->Unit,rename:()->Unit,pin:()->Unit,modifier:Modifier=Modifier,pulse:State<Float>?=null,manage:(String)->Unit={},running:Boolean=t.status in setOf("running","starting"),huddle:NativeHuddleMember?=null){
     var menu by remember(t.id){mutableStateOf(false)}
     val haptics=rememberHaptics()
     val liquid=LocalNativeTheme.current.floating
@@ -1913,6 +2193,10 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 if(running)NativeRunningTitle(title,pulse,Modifier.fillMaxWidth(),fontWeight=if(selected)FontWeight.Medium else FontWeight.Normal)
                 else Text(title,fontSize=15.sp,fontWeight=if(selected)FontWeight.Medium else FontWeight.Normal,maxLines=1,overflow=TextOverflow.Ellipsis)
                 if(subMeta.isNotBlank())Text(subMeta,fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                if(huddle!=null&&t.subagent!=null)NativeHuddleMetaLines(huddle,title,includeStatus=true)
+                else if(running)huddle?.currentWork?.takeUnless{it==title}?.let{
+                    Text(it,fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                }
             }
             if(desktop)Text("桌面",Modifier.padding(start=8.dp).clip(Radius.Inset).background(Muted.copy(alpha=.08f)).padding(horizontal=5.dp,vertical=2.dp),fontSize=10.sp,lineHeight=12.sp,color=Muted,maxLines=1)
             if(!running&&t.unread)Box(Modifier.padding(start=10.dp).size(6.dp).testTag("threadUnread:${t.id}").semantics{contentDescription="完成未读"}.background(Accent,CircleShape))
@@ -2051,14 +2335,30 @@ internal fun nativeSubagentMetaLine(thread:ThreadRecord,extraParts:List<String> 
     return (extraParts+tech).map{it.trim()}.filter{it.isNotBlank()}.joinToString(" · ")
 }
 
-@Composable internal fun NativeSidebarAgent(thread:ThreadRecord,parent:ThreadRecord?,open:()->Unit,close:()->Unit){
+internal fun nativeHuddleStatusLabel(status:String):String=when(status){
+    "running"->"运行中";"idle"->"空闲";"waiting_approval"->"等待审批";"waiting_lease"->"等待租约";"error"->"错误";else->status
+}
+
+@Composable internal fun NativeHuddleMetaLines(huddle:NativeHuddleMember,primaryTitle:String,includeStatus:Boolean=false){
+    if(huddle.name.isNotBlank()&&huddle.name!=primaryTitle)Text(huddle.name,fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+    if(includeStatus&&huddle.status.isNotBlank())Text("状态：${nativeHuddleStatusLabel(huddle.status)}",fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+    huddle.currentWork?.let{Text(it,fontSize=12.sp,color=Muted,maxLines=2,overflow=TextOverflow.Ellipsis)}
+    huddle.externalMail.forEach{line->Text(line,fontSize=12.sp,color=Muted,maxLines=2,overflow=TextOverflow.Ellipsis)}
+    if(huddle.charter.isNotBlank())Text(huddle.charter,fontSize=12.sp,color=Muted,maxLines=2,overflow=TextOverflow.Ellipsis)
+    if(huddle.files.isNotEmpty())Text("涉及文件："+huddle.files.take(3).joinToString("、")+if(huddle.files.size>3)" 等${huddle.files.size}个" else "",fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+    if(huddle.initiatorLabel.isNotBlank())Text("发起：${huddle.initiatorLabel}",fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+}
+
+@Composable internal fun NativeSidebarAgent(thread:ThreadRecord,parent:ThreadRecord?,open:()->Unit,close:()->Unit,huddle:NativeHuddleMember?=null){
     Row(Modifier.fillMaxWidth().testTag("sidebarAgent:${thread.id}").clip(Radius.Field).clickable(onClick=open).padding(start=13.dp,top=5.dp,bottom=5.dp),verticalAlignment=Alignment.CenterVertically){
         ModernIcon(R.drawable.ic_lucide_bot,null,Modifier.size(18.dp),Muted)
         Column(Modifier.weight(1f).padding(horizontal=10.dp,vertical=5.dp)){
-            Text(nativeSubagentPrimaryTitle(thread),fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-            val status=if(subagentRunning(thread))"进行中" else when(thread.status){"error","failed"->"失败";"interrupted"->"已停止";"ok","completed"->"已完成";else->"空闲"}
+            val primaryTitle=nativeSubagentPrimaryTitle(thread)
+            Text(primaryTitle,fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+            val status=huddle?.status?.takeIf{it.isNotBlank()}?.let(::nativeHuddleStatusLabel)?:if(subagentRunning(thread))"进行中" else when(thread.status){"error","failed"->"失败";"interrupted"->"已停止";"ok","completed"->"已完成";else->"空闲"}
             val meta=nativeSubagentMetaLine(thread,listOfNotNull(status,parent?.let{if(it.subagent!=null)nativeSubagentPrimaryTitle(it) else it.title}.takeIf{!it.isNullOrBlank()}))
             Text(meta,fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
+            if(huddle!=null)NativeHuddleMetaLines(huddle,primaryTitle)
         }
         if(!thread.readOnly&&(nativeThreadAgent(thread) in setOf("codex","zcode")||thread.subagent?.role=="跨助手"))IconButton(onClick=close,modifier=Modifier.testTag("closeSidebarAgent:${thread.id}")){ModernIcon(R.drawable.ic_lucide_x,"关闭子代理",Modifier.size(16.dp),Muted)}
     }
@@ -2069,6 +2369,7 @@ internal fun nativeSubagentMetaLine(thread:ThreadRecord,extraParts:List<String> 
 @Composable internal fun NativeSubagentHistoryDialog(vm:NativeViewModel,agentRows:List<ThreadRecord>){
     val history=vm.subagentHistory
     if(!history.visible)return
+    LaunchedEffect(history.visible){vm.loadHuddleState()}
     val backdrop=LocalNativeOverlayBackdrop.current?:LocalNativeGlassBackdrop.current
     Dialog(onDismissRequest=vm::dismissSubagentHistory,properties=DialogProperties(usePlatformDefaultWidth=true)){
         NativeDialogSystemBars(Color.Transparent)
@@ -2085,7 +2386,7 @@ internal fun nativeSubagentMetaLine(thread:ThreadRecord,extraParts:List<String> 
                     }
                     Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState()).padding(vertical=6.dp)){
                         history.rows.forEach{child->
-                            NativeSidebarAgent(child,agentRows.find{it.id==child.subagent?.parentThreadId},{vm.dismissSubagentHistory();vm.openThread(child)},{vm.dismissSubagentHistory();vm.closeSubagent(child)})
+                            NativeSidebarAgent(child,agentRows.find{it.id==child.subagent?.parentThreadId},{vm.dismissSubagentHistory();vm.openThread(child)},{vm.dismissSubagentHistory();vm.closeSubagent(child)},huddle=vm.huddleMemberFor(child.id))
                         }
                         if(history.rows.isEmpty()&&!history.loading&&history.error.isBlank())Text("暂无已结束子代理",Modifier.padding(12.dp),fontSize=13.sp,color=Muted)
                         if(history.loading)Row(Modifier.fillMaxWidth().padding(12.dp),verticalAlignment=Alignment.CenterVertically){CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("正在加载…",Modifier.padding(start=10.dp),fontSize=13.sp,color=Muted)}
@@ -2098,12 +2399,12 @@ internal fun nativeSubagentMetaLine(thread:ThreadRecord,extraParts:List<String> 
     }
 }
 
-@Composable internal fun NativeSidebarThread(t:ThreadRecord,selectedId:String,open:(ThreadRecord)->Unit,rename:(ThreadRecord)->Unit,pin:(ThreadRecord)->Unit,goal:Boolean=false,pulse:State<Float>?=null,manage:(ThreadRecord,String)->Unit={_,_->},running:Boolean=t.status in setOf("running","starting")){
+@Composable internal fun NativeSidebarThread(t:ThreadRecord,selectedId:String,open:(ThreadRecord)->Unit,rename:(ThreadRecord)->Unit,pin:(ThreadRecord)->Unit,goal:Boolean=false,pulse:State<Float>?=null,manage:(ThreadRecord,String)->Unit={_,_->},running:Boolean=t.status in setOf("running","starting"),huddle:NativeHuddleMember?=null){
     if(goal){
         var menu by remember(t.id){mutableStateOf(false)}
         Box{NativeGoalRow(t,t.id==selectedId,pulse,onLongClick={menu=true}){open(t)};NativeThreadActionsMenu(t,menu,{menu=false},{rename(t)},{pin(t)},{manage(t,it)})}
     }
-    else NativeThreadRow(t,t.id==selectedId,{open(t)},{rename(t)},{pin(t)},pulse=pulse,manage={manage(t,it)},running=running)
+    else NativeThreadRow(t,t.id==selectedId,{open(t)},{rename(t)},{pin(t)},pulse=pulse,manage={manage(t,it)},running=running,huddle=huddle)
 }
 @Composable private fun NativeRemoteMatchRow(match:ThreadMatch,open:()->Unit){
     Row(Modifier.fillMaxWidth().clip(Radius.Field).clickable(onClick=open).padding(vertical=10.dp,horizontal=13.dp),verticalAlignment=Alignment.CenterVertically){
@@ -2125,6 +2426,14 @@ internal fun nativeSubagentMetaLine(thread:ThreadRecord,extraParts:List<String> 
             NativeRunningTitle(nativeDisplayThreadTitle(t.title),pulse,fontSize=14.sp,maxLines=2)
             if(t.projectPath.isNotBlank())Text(t.projectPath.replace('\\','/').trimEnd('/').substringAfterLast('/'),fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
         }
+    }
+}
+@Composable private fun NativeProjectActivityMark(activity:NativeProjectActivity,open:()->Unit){
+    // 「运行中」直接点进那条运行：项目行本身的展开点击保持不变。
+    val color=studioStatusColor(activity.state)
+    Row(Modifier.padding(top=3.dp).clip(Radius.Chip).background(color.copy(alpha=.10f)).clickable(onClick=open).testTag("projectWorkflowActivity").padding(horizontal=6.dp,vertical=3.dp),verticalAlignment=Alignment.CenterVertically){
+        Box(Modifier.size(6.dp).clip(CircleShape).background(color))
+        Text(nativeProjectActivityLabel(activity),Modifier.padding(start=5.dp),fontSize=11.sp,lineHeight=13.sp,fontWeight=FontWeight.Medium,color=color,maxLines=1,overflow=TextOverflow.Ellipsis)
     }
 }
 @Composable private fun SidebarHeading(title:String,expanded:Boolean,moveUp:(()->Unit)?=null,moveDown:(()->Unit)?=null,toggle:(()->Unit)?){
@@ -2201,397 +2510,6 @@ internal fun modelEffortName(model:NativeModel?,value:String):String=if(model?.h
 @Composable private fun rememberCaretColor():Color{val transition=rememberInfiniteTransition(label="caret");val alpha by transition.animateFloat(0.15f,1f,infiniteRepeatable(tween(600,easing=androidx.compose.animation.core.LinearEasing),RepeatMode.Reverse),label="caretAlpha");return Muted.copy(alpha=alpha)}
 private fun streamingText(text:String,caretColor:Color)=buildAnnotatedString{append(text);withStyle(SpanStyle(color=caretColor)){append(" ▍")}}
 
-private data class NativeVisibleRow(val block:NativeBlock,val header:Boolean=false,val activity:NativeActivityItem?=null){
-    val key:String get()=activity?.let{"${block.key}:activity:${it.key}"}?:block.key
-}
-
-private data class NativeMessageViewState(
-    val threadId:String,val events:List<ChatEvent>,val pendingApprovals:List<ChatEvent>,val approvals:Set<String>,
-    val approvalResults:Map<String,String>,val desktopAutoApprove:Boolean,
-    val running:Boolean,val hasMoreHistory:Boolean,val loadingOlderHistory:Boolean,val loadingHistory:Boolean,
-    val pendingMessage:ChatEvent?,val failedMessages:List<ChatEvent>,val historyWindow:Int,val readingKey:String,val sendingStage:String
-)
-@Composable private fun NativeMessages(vm:NativeViewModel,sendScrollRequest:Int,conversationVisible:Boolean,bottomInset:Dp=0.dp,topInset:Dp=0.dp,onQuestionOpen:()->Unit){
-    val liquid=LocalNativeGlassMode.current.floatingChrome
-    // The return button samples the opaque chat scene, excluding its own overlay.
-    val returnBackdrop=rememberNativeGlassBackdrop(LocalNativeGlassMode.current)
-    // Draft, queue and transport changes do not change the conversation rows.
-    val s by remember(vm){derivedStateOf{
-        val state=vm.state
-        NativeMessageViewState(state.threadId,state.events,state.pendingApprovals,state.approvals,state.approvalResults,state.desktopAutoApprove,state.running,
-            state.hasMoreHistory,state.loadingOlderHistory,state.loadingHistory,vm.pendingMessage(),vm.failedMessages(),vm.readingHistoryWindow,vm.readingPositionKey(state.threadId),state.sendingStage)
-    }}
-    val historyFeedback by remember(vm){derivedStateOf{vm.state.let{Triple(it.historyErrors,it.historySyncing&&it.historyErrors.isNotEmpty(),it.connected)}}}
-    val list=rememberLazyListState();val scope=rememberCoroutineScope()
-    val sceneBackdrop=LocalNativeScrollBackdrop.current
-    DisposableEffect(sceneBackdrop,returnBackdrop,list){
-        val scrollMotion={list.firstVisibleItemIndex+list.firstVisibleItemScrollOffset}
-        val targets=listOfNotNull(sceneBackdrop,returnBackdrop).distinct()
-        targets.forEach{it.scrollMotion=scrollMotion}
-        onDispose{targets.forEach{if(it.scrollMotion===scrollMotion)it.scrollMotion=null}}
-    }
-    val positionKey=s.readingKey
-    val savedPosition=remember(positionKey){vm.readingPositions.get(positionKey)}
-    var restorePending by remember(s.threadId){mutableStateOf(savedPosition!=null&&!savedPosition.followLatest)}
-    var presentation by remember(s.threadId){mutableStateOf(Triple(s.events,s.hasMoreHistory,s.loadingOlderHistory))}
-    val displayedEvents=presentation.first
-    val displayedHasMore=presentation.second
-    val displayedLoadingOlder=presentation.third
-    // Commit rows and paging chrome together; removing the header a frame earlier moves the viewport.
-    LaunchedEffect(s.events,s.hasMoreHistory,s.loadingOlderHistory,list.isScrollInProgress){
-        if(!list.isScrollInProgress)presentation=Triple(s.events,s.hasMoreHistory,s.loadingOlderHistory)
-    }
-    val endTolerance=with(LocalDensity.current){8.dp.roundToPx()}
-    val atLatest by remember(list,endTolerance){derivedStateOf{
-        val info=list.layoutInfo
-        val last=info.visibleItemsInfo.lastOrNull()
-        // Content beneath the floating dock is still inside the LazyColumn's
-        // viewport. It must clear the reserved padding before following resumes.
-        val readableEnd=info.viewportEndOffset-info.afterContentPadding
-        // The final 1dp activity spacer is not conversation content.
-        !list.canScrollForward || (last!=null&&last.index>=info.totalItemsCount-2&&last.offset+last.size-readableEnd<=endTolerance)
-    }}
-    var follow by remember(s.threadId){mutableStateOf(savedPosition?.followLatest?:true)}
-    var resumeAtBottom by remember(s.threadId){mutableStateOf(false)}
-    var returningToLatest by remember(s.threadId){mutableStateOf(false)}
-    val unreadResult by remember(vm){derivedStateOf{vm.unreadCompletion(vm.state.threadId)}}
-    val sidebarRefreshing by remember(vm){derivedStateOf{vm.state.loadingSidebar}}
-    val readableConversation=conversationVisible&&vm.uiForeground&&!s.loadingHistory&&!s.running&&displayedEvents===s.events&&list.layoutInfo.totalItemsCount>0
-    LaunchedEffect(s.threadId,unreadResult,readableConversation,sidebarRefreshing,s.events,vm.readableHistory){
-        if(unreadResult>0&&readableConversation){delay(250);vm.markResultRead(s.threadId)}
-    }
-    LaunchedEffect(sendScrollRequest){if(sendScrollRequest>0){follow=true;resumeAtBottom=true;list.scrollToItem((list.layoutInfo.totalItemsCount-1).coerceAtLeast(0))}}
-    val pendingMessage=s.pendingMessage
-    val failedMessages=s.failedMessages
-    val progressLabel=remember(s.events,s.threadId,s.running,s.loadingHistory,pendingMessage,s.sendingStage){
-        nativeChatProgressLabel(s.events,s.threadId,s.running,s.loadingHistory,pendingMessage!=null||s.sendingStage.isNotBlank(),s.sendingStage)
-    }
-    val runningTaskCount=vm.desktopRunningTaskCount()?:remember(s.events,s.threadId,s.running){
-        nativeAgyRunningTaskCount(s.events,s.threadId,s.running)
-    }
-    // The timeline is rebuilt for every streaming delta. Rows whose content did not
-    // move keep their previous instance, so items(visibleRows) keeps the same keys
-    // and skips recomposing rows that only look unchanged.
-    val blockStability=remember(s.threadId){NativeRowStability<NativeBlock>{it.key}}
-    val derivedBlocks=remember(displayedEvents,s.pendingApprovals,s.approvals,s.approvalResults,s.desktopAutoApprove,s.running,pendingMessage,failedMessages){
-        val existing=displayedEvents.map{it.approvalId}.filter{it.isNotBlank()}.toSet()
-        val visibleEvents=nativeApprovalTimelineEvents(displayedEvents,s.pendingApprovals.map{it.approvalId}.toSet(),s.approvals,s.approvalResults,s.desktopAutoApprove)
-        val timeline=nativeTimeline(visibleEvents+s.pendingApprovals.filter{it.approvalId !in existing&&it.approvalId !in s.approvals},s.threadId,running=s.running)
-        timeline.map{block->
-            vm.outgoingKey(block.event)?.let{block.copy(key=it)}?:block
-        }+failedMessages.map{NativeBlock(it.eventId,it)}+listOfNotNull(pendingMessage?.let{NativeBlock(it.eventId,it)})
-    }
-    val blocks=remember(blockStability,derivedBlocks){blockStability.stabilize(derivedBlocks)}
-    val rowStability=remember(s.threadId){NativeRowStability<NativeVisibleRow>{it.key}}
-    val visibleRows by remember(vm,s.threadId,blocks,rowStability){derivedStateOf{
-        rowStability.stabilize(buildList{
-            fun append(block:NativeBlock){
-                if(block.children.isNotEmpty()){
-                    add(NativeVisibleRow(block,header=true))
-                    if(vm.timelineTurnDisclosure(block.event.threadId,block.key,block.children.map{it.key}).value)block.children.forEach{append(it)}
-                }else if(block.activities.isNotEmpty()){
-                    add(NativeVisibleRow(block))
-                    if(vm.timelineDisclosure(block.event.threadId,"tools",block.key).value){
-                        val itemRunning=s.running&&!block.activities.any{it.type=="turn.completed"}&&block===blocks.lastOrNull{it.activities.isNotEmpty()||it.children.isNotEmpty()}
-                        nativeActivityItems(block.activities,itemRunning).forEach{add(NativeVisibleRow(block,activity=it))}
-                    }
-                }else{
-                    add(NativeVisibleRow(block))
-                }
-            }
-            blocks.forEach{append(it)}
-        })
-    }}
-    val blockKeys=remember(visibleRows){visibleRows.map{it.key}.toSet()}
-    val readingState=rememberUpdatedState(Triple(s.loadingHistory,restorePending,follow))
-    val readingWindow=rememberUpdatedState(s.historyWindow)
-    DisposableEffect(positionKey,list){onDispose{
-        val (loading,pending,following)=readingState.value
-        if(!loading&&!pending){
-            val row=list.layoutInfo.visibleItemsInfo.firstOrNull{it.key!="older"&&it.key!="activity"&&it.key!="historySkeleton"}
-            if(row!=null&&s.threadId.isNotBlank())vm.readingPositions.save(positionKey,NativeReadingPosition(row.key.toString(),row.index,-row.offset,following,readingWindow.value))
-        }
-    }}
-    LaunchedEffect(s.loadingHistory,displayedEvents,visibleRows){
-        if(restorePending&&!s.loadingHistory&&displayedEvents==s.events&&visibleRows.isNotEmpty()){
-            val saved=savedPosition!!
-            val header=if(displayedHasMore||displayedLoadingOlder)1 else 0
-            val found=visibleRows.indexOfFirst{it.key==saved.anchorKey}
-            val index=if(found>=0)found+header else saved.fallbackIndex.coerceIn(header,visibleRows.lastIndex+header)
-            list.requestScrollToItem(index,saved.scrollOffset)
-            restorePending=false
-        }
-    }
-
-    val olderAnchor=remember(s.threadId){arrayOfNulls<List<Pair<String,Int>>>(1)}
-    fun loadOlder(){
-        if(s.loadingOlderHistory||!s.hasMoreHistory)return
-        follow=false;resumeAtBottom=false
-        // Keep a message in view; the paging button itself may disappear.
-        olderAnchor[0]=list.layoutInfo.visibleItemsInfo.filter{it.key in blockKeys}.map{it.key.toString() to it.offset}.takeIf{it.isNotEmpty()}
-        vm.loadOlderHistory()
-        if(!vm.state.loadingOlderHistory)olderAnchor[0]=null
-    }
-    val updateOlderAnchor by rememberUpdatedState({
-        if(olderAnchor[0]!=null){
-            list.layoutInfo.visibleItemsInfo.filter{it.key in blockKeys}.map{it.key.toString() to it.offset}
-                .takeIf{it.isNotEmpty()}?.let{olderAnchor[0]=it}
-        }
-    })
-    val requestOlder by rememberUpdatedState({loadOlder()})
-    val canPage by rememberUpdatedState(s.hasMoreHistory&&!s.loadingOlderHistory&&!s.loadingHistory)
-    var readingOlder by remember(s.threadId){mutableStateOf(false)}
-    var olderPageArmed by remember(s.threadId){mutableStateOf(true)}
-    val scrollConnection=remember(s.threadId){object:NestedScrollConnection{
-        // Reading stays detached from streaming until the user explicitly returns to latest.
-        override fun onPreScroll(available:Offset,source:NestedScrollSource):Offset{
-            if(source==NestedScrollSource.Drag&&available.y!=0f){readingOlder=available.y>0;resumeAtBottom=available.y<0;follow=false}
-            return Offset.Zero
-        }
-        override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset{
-            updateOlderAnchor()
-            if(source==NestedScrollSource.Drag&&resumeAtBottom&&!returningToLatest&&!readingOlder&&consumed.y+available.y<0&&atLatest)follow=true
-            return Offset.Zero
-        }
-        override suspend fun onPostFling(consumed:androidx.compose.ui.unit.Velocity,available:androidx.compose.ui.unit.Velocity):androidx.compose.ui.unit.Velocity{
-            // The older header can enter the viewport on the final fling layout.
-            // Keep the gesture intent until that layout is committed, then expire it.
-            if(readingOlder){
-                withFrameNanos{}
-                if(list.layoutInfo.visibleItemsInfo.any{it.key=="older"}&&canPage&&olderPageArmed){
-                    olderPageArmed=false
-                    requestOlder()
-                }
-                readingOlder=false
-            }else if(resumeAtBottom&&!returningToLatest){
-                withFrameNanos{}
-                if(!list.canScrollForward&&atLatest)follow=true
-                resumeAtBottom=false
-            }
-            return androidx.compose.ui.unit.Velocity.Zero
-        }
-    }}
-    LaunchedEffect(s.threadId){
-        snapshotFlow{
-            val olderVisible=list.layoutInfo.visibleItemsInfo.any{it.key=="older"}
-            Triple(olderVisible,readingOlder,canPage)
-        }.collect{(olderVisible,reading,canLoad)->
-            // A new gesture may request the next page even if the header never left view.
-            if(!olderVisible||!canLoad)olderPageArmed=true
-            if(olderVisible&&reading&&canLoad&&olderPageArmed){
-                olderPageArmed=false
-                readingOlder=false
-                requestOlder()
-            }
-        }
-    }
-    SideEffect{
-        val anchors=olderAnchor[0]
-        if(anchors!=null&&!s.loadingOlderHistory&&!list.isScrollInProgress&&displayedEvents==s.events){
-            val anchor=anchors.firstOrNull{candidate->blockKeys.contains(candidate.first)}
-            val index=visibleRows.indexOfFirst{it.key==anchor?.first}
-            if(index>=0&&anchor!=null)list.requestScrollToItem(index+if(displayedHasMore||displayedLoadingOlder)1 else 0,-anchor.second)
-            olderAnchor[0]=null
-        }
-    }
-    LaunchedEffect(s.threadId,follow){
-        if(follow)snapshotFlow{
-            val layout=list.layoutInfo
-            Triple(list.isScrollInProgress,layout.totalItemsCount,layout.visibleItemsInfo.lastOrNull()?.let{it.index to (it.offset+it.size)})
-        }.collect{(scrolling,count,_)->
-            // AndroidView text/table measurement may grow after the events have been committed.
-            // A size change can be observed while LazyColumn is laying out. Request
-            // the next layout's position instead of forcing a nested measure here.
-            if(!scrolling&&count>1&&list.canScrollForward)list.requestScrollToItem(count-1)
-        }
-    }
-    val latestVisibleRows by rememberUpdatedState(visibleRows)
-    LaunchedEffect(s.threadId,vm.state.connected,vm.activityLoadEpoch){
-        if(!vm.state.connected||s.threadId.isBlank())return@LaunchedEffect
-        snapshotFlow{
-            val visibleKeys=list.layoutInfo.visibleItemsInfo.mapTo(HashSet()){it.key}
-            latestVisibleRows
-                .asSequence()
-                .filter{it.key in visibleKeys}
-                .mapNotNull{it.activity}
-                .filter{it.type=="reasoning.summary"&&it.deferred}
-                .flatMap{it.eventIds.asSequence()}
-                .filter{it.isNotBlank()}
-                .distinct()
-                .take(40)
-                .toList()
-        }.distinctUntilChanged().collect{ids->
-            if(ids.isNotEmpty())vm.loadActivityDetails(s.threadId,ids,retry=false)
-        }
-    }
-    val showReturnToLatest = !follow&&!atLatest&&!returningToLatest
-    // 流式排版高峰期“不在底部”可能只维持一两帧；FAB 延迟出现避免闪现，隐藏保持即时。
-    var returnToLatestVisible by remember{mutableStateOf(false)}
-    LaunchedEffect(showReturnToLatest){
-        if(showReturnToLatest){delay(400);returnToLatestVisible=!follow&&!atLatest&&!returningToLatest}
-        else returnToLatestVisible=false
-    }
-    val context=LocalContext.current
-    val ink=Ink.toArgb();val wash=Wash.toArgb();val surface=MaterialTheme.colors.surface.toArgb()
-    // Reuse the renderer and bounded Markdown cache across conversation switches.
-    val renderer=LocalChatMarkwon.current?:remember(context,ink,wash,surface,vm){nativeMarkwon(context,vm::openOutput,ink,wash,surface)}
-    val markdownCache=LocalChatMarkdownCache.current?:remember(renderer){NativeMarkdownRenderCache(renderer,background={nativeMarkwon(context,vm::openOutput,ink,wash,surface)})}
-    var selectionDocument by remember(s.threadId){mutableStateOf<Triple<String,String,Int>?>(null)}
-    selectionDocument?.let{(document,anchor,start)->NativeTextSelection(document,anchor,start){selectionDocument=null}}
-    CompositionLocalProvider(LocalChatMarkwon provides renderer,LocalChatMarkdownCache provides markdownCache,LocalNativeTextSelection provides null){
-    Column(Modifier.fillMaxSize()){
-    Box(Modifier.weight(1f).fillMaxWidth()){
-        // Blurring glyphs on a transparent layer leaves the original sharp text
-        // visible through its alpha. Include the chat backing in the same sample.
-        Box(Modifier.fillMaxSize().nativeGlassSource(returnBackdrop).then(if(liquid)
-            Modifier.background(LocalNativeTheme.current.palette.chat).nativeGlassBackdrop() else Modifier)){
-        LazyColumn(state=list,modifier=Modifier.testTag("messages").fillMaxSize().then(if(liquid)Modifier.nativeConversationEdgeFade(topInset,bottomInset) else Modifier).nestedScroll(scrollConnection),contentPadding=PaddingValues(start=18.dp,end=18.dp,top=4.dp+topInset,bottom=4.dp+bottomInset),verticalArrangement=Arrangement.spacedBy(8.dp)){
-            if(s.loadingHistory&&blocks.isEmpty())item(key="historySkeleton"){HistorySkeleton()}
-            if(!s.loadingHistory&&blocks.isEmpty())item(key="empty"){NativeWelcome(vm.state.harness)}
-            if(displayedHasMore||displayedLoadingOlder)item(key="older"){
-                Box(Modifier.fillMaxWidth().height(48.dp),contentAlignment=Alignment.Center){
-                    Crossfade(displayedLoadingOlder,animationSpec=tween(160,easing=ControlEase),label="olderHistoryLoading"){loading->
-                        if(loading)CircularProgressIndicator(Modifier.size(16.dp),strokeWidth=2.dp,color=Muted)
-                        else TextButton(onClick={loadOlder()},enabled=!vm.state.historySyncing,modifier=Modifier.fillMaxWidth().height(48.dp)){Text("查看更早记录",fontSize=13.sp,color=Muted)}
-                    }
-                }
-            }
-            items(visibleRows,key={it.key},contentType={if(it.header)"turnHeader" else if(it.activity!=null)"activityDetail" else if(it.block.activities.isNotEmpty())"tools" else it.block.event.type}){row->
-                if(row.header)NativeCompletedTurnRow(vm,row.block){follow=false;resumeAtBottom=false}
-                else if(row.activity!=null){
-                    NativeActivityDetail(vm,row.activity,row.block.event.threadId,row.block.key){follow=false;resumeAtBottom=false}
-                }
-                else {
-                    val selectReply:((String)->Unit)?=if(row.block.event.type=="message.delta"&&row.block.replyScope.isNotBlank())({anchor->
-                        val reply=nativeReplySelection(blocks,row.block.key)
-                        if(reply!=null){
-                        val within=reply.blockText.indexOf(anchor).coerceAtLeast(0)
-                        selectionDocument=Triple(reply.document,anchor,reply.blockStart+within)
-                        }
-                    })else null
-                    CompositionLocalProvider(LocalNativeTextSelection provides selectReply){
-                        NativeTimelineBlock(vm,row.block,onQuestionOpen,{follow=false;resumeAtBottom=false},inlineActivities=false)
-                    }
-                }
-            }
-            // 「等待回复」不再单独占一行：运行计时行已经说明状态。
-            if(runningTaskCount>0)item(key="processing"){
-                NativeChatProcessing("$runningTaskCount 个任务运行中",Modifier.testTag("desktopRunningTasks"))
-            }else if(progressLabel!=null)item(key="processing"){
-                NativeChatProcessing(progressLabel,Modifier.testTag("chatProcessing"))
-            }
-            // 运行计时与待办是消息流的最后一行：跟内容一起滚动，不固定在输入框上。
-            item(key="activity") {Spacer(Modifier.height(1.dp))}
-        }
-        }
-
-        if(historyFeedback.first.isNotEmpty())Box(Modifier.align(Alignment.TopCenter).padding(start=18.dp,end=18.dp,top=topInset+4.dp)){
-            CompositionLocalProvider(LocalNativeGlassBackdrop provides returnBackdrop){
-            NativeHistoryFeedback(historyFeedback.first,historyFeedback.second,historyFeedback.third,vm::retryHistory)
-            }
-        }
-        androidx.compose.animation.AnimatedVisibility(visible=returnToLatestVisible,modifier=Modifier.align(Alignment.BottomCenter).padding(start=8.dp,end=8.dp,top=8.dp,bottom=bottomInset+8.dp),enter=if(liquid)fadeIn(tween(140)) else fadeIn(tween(140))+scaleIn(initialScale=0.92f,animationSpec=tween(140)),exit=if(liquid)fadeOut(tween(100)) else fadeOut(tween(100))+scaleOut(targetScale=0.92f,animationSpec=tween(100))){
-            CompositionLocalProvider(LocalNativeGlassBackdrop provides (returnBackdrop?:LocalNativeGlassBackdrop.current)){
-            val fabHaptics=rememberHaptics()
-            SmallFloatingActionButton(onClick={
-                fabHaptics.virtualKey()
-                returningToLatest=true
-                scope.launch{
-                    try{
-                        list.animateScrollToItem((list.layoutInfo.totalItemsCount-1).coerceAtLeast(0))
-                        follow=true
-                    }catch(_:kotlinx.coroutines.CancellationException){
-                        // A direct swipe takes priority over the programmatic return.
-                    }finally{returningToLatest=false}
-                }
-            },modifier=Modifier){ModernIcon(R.drawable.ic_lucide_arrow_down,"回到最新",Modifier.size(22.dp))}
-            }
-        }
-    }
-}
-}
-}
-@Composable private fun NativeHistoryFeedback(errors:Map<String,String>,retrying:Boolean,connected:Boolean,onRetry:()->Unit){
-    if(errors.isEmpty())return
-    var details by remember{mutableStateOf(false)}
-    val labels=mapOf("history" to "会话记录","approvals" to "审批","queue" to "待发任务")
-    val parts=errors.keys.mapNotNull{labels[it]}.joinToString("、").ifBlank{"会话状态"}
-    val summary=if(retrying)"正在更新会话状态" else nativeErrorSummary(errors.values.joinToString("\n"))
-    NativeNoticeSurface(if(retrying)Accent else AppColor.StatusWarning,Modifier.fillMaxWidth().testTag("historyFeedback")){
-        Row(Modifier.fillMaxWidth().heightIn(min=52.dp).clickable{details=true}.padding(horizontal=12.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically){
-            ModernIcon(R.drawable.ic_lucide_circle_alert,null,Modifier.size(17.dp),if(retrying)Accent else AppColor.StatusWarning)
-            Column(Modifier.weight(1f).padding(start=9.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){
-                Text(summary,color=Ink,fontSize=13.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
-                Text(parts,color=Muted,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-            }
-            if(connected)TextButton(onClick=onRetry,enabled=!retrying,modifier=Modifier.testTag("retryHistory")){
-                Text(if(retrying)"更新中" else "重试",fontSize=12.sp)
-            }else ModernIcon(R.drawable.ic_lucide_chevron_right,"查看更新状态",Modifier.padding(start=8.dp).size(16.dp),Muted)
-        }
-    }
-    if(details)Sheet("同步状态",{details=false}){
-        Column(verticalArrangement=Arrangement.spacedBy(16.dp)){
-            errors.entries.groupBy{it.value}.forEach{(detail,entries)->key(entries.map{it.key}){
-                Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
-                    Text(entries.mapNotNull{labels[it.key]}.joinToString("、").ifBlank{"会话状态"},fontSize=13.sp,fontWeight=FontWeight.Medium)
-                    NativeErrorDetail(ChatEvent(type="error",threadId="",eventId="sync:"+entries.joinToString(":"){it.key},detail=detail))
-                }
-            }}
-            if(connected)TextButton(onClick=onRetry,enabled=!retrying){Text(if(retrying)"正在更新" else "重新更新")}
-        }
-    }
-}
-@Composable internal fun HistorySkeleton(){
-    val transition=rememberInfiniteTransition(label="historySkeleton")
-    val pulse by transition.animateFloat(initialValue=0.09f,targetValue=0.18f,animationSpec=infiniteRepeatable(tween(1100,easing=FastOutSlowInEasing),RepeatMode.Reverse),label="historySkeletonPulse")
-    Column(Modifier.testTag("historySkeleton").fillMaxWidth().padding(vertical=12.dp),verticalArrangement=Arrangement.spacedBy(24.dp)){
-        repeat(3){
-            Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-                listOf(0.70f,0.85f,0.60f).forEach{fraction->
-                    Box(Modifier.fillMaxWidth(fraction).height(12.dp).clip(RoundedCornerShape(6.dp)).background(Muted.copy(alpha=pulse)))
-                }
-            }
-        }
-    }
-}
-@Composable private fun SmallFloatingActionButton(onClick:()->Unit,modifier:Modifier,content:@Composable ()->Unit){
-    val floating=LocalNativeGlassMode.current.floatingChrome
-    NativeLiquidSurface(modifier.size(48.dp).clip(CircleShape).clickable(onClick=onClick),shape=CircleShape,
-        color=MaterialTheme.colors.surface,border=if(floating)null else BorderStroke(1.dp,Ink.copy(alpha=.12f)),
-        kind=NativeGlassKind.PANEL){
-        CompositionLocalProvider(LocalContentColor provides Ink){Box(contentAlignment=Alignment.Center){content()}}
-    }
-}
-@Composable private fun NativeCompletedTurnRow(vm:NativeViewModel,block:NativeBlock,onRead:()->Unit){
-    // A completed turn folds its plan into this same top-level block. Rendering
-    // only the header here dropped the card from the main chat: the card must
-    // sit above the process toggle and stay visible whether the group is
-    // collapsed or expanded, without a second copy inside the children.
-    Column(Modifier.fillMaxWidth()){
-        NativeChecklistSection(vm,block)
-        NativeCompletedTurnHeader(vm,block,onRead)
-    }
-}
-/**
- * The turn's card, wherever the turn's block currently renders. Expansion is
- * stored in the view model under the conversation and turn scope rather than in
- * the lazy row: finishing a turn renames the row key ("completed:…"), and the
- * same card moves from a message row into the completed-turn header row.
- */
-@Composable private fun NativeChecklistSection(vm:NativeViewModel,block:NativeBlock){
-    if(block.checklist.isEmpty())return
-    var expanded by vm.timelineDisclosure(block.event.threadId,"checklist",block.checklistTurn.ifBlank{block.key})
-    NativeChecklistCard(block.checklist,expanded,onToggle={expanded=!expanded})
-}
-@Composable private fun NativeCompletedTurnHeader(vm:NativeViewModel,block:NativeBlock,onRead:()->Unit){
-    // Completed turns collapse their process by default for every harness,
-    // ZCode included. Force-opening it dumped long-running tool runs into the
-    // transcript, which is exactly what the process header exists to avoid.
-    var expanded by vm.timelineTurnDisclosure(block.event.threadId,block.key,block.children.map{it.key})
-    val title=block.event.title.ifBlank{"处理过程"}
-    val modifier=Modifier.testTag("processToggle:${block.key}").semantics{contentDescription=if(expanded)"收起详情" else "展开详情"}
-    NativeProcessHeader(title,expanded,{onRead();expanded=!expanded},modifier)
-}
 @Composable private fun NativeOverlayClose(close:()->Unit,enabled:Boolean=true,label:String="关闭"){
     IconButton(onClick=close,enabled=enabled,modifier=Modifier.size(48.dp)){
         Box(Modifier.size(32.dp).clip(CircleShape).background(Ink.copy(alpha=.055f)),contentAlignment=Alignment.Center){
@@ -2607,7 +2525,13 @@ private data class NativeMessageViewState(
         Spacer(Modifier.height(12.dp));body()
     }}}}
 }
-@Composable internal fun NativeTimelineBlock(vm:NativeViewModel,block:NativeBlock,onQuestionOpen:()->Unit,onRead:()->Unit={},inlineActivities:Boolean=true){
+@Composable internal fun NativeTimelineBlock(vm:NativeViewModel,block:NativeBlock,onQuestionOpen:(String)->Unit,onRead:()->Unit={},inlineActivities:Boolean=true){
+    val single=nativeSingleProcessChild(block)
+    if(single!=null){
+        if(nativeIsReasoningGroup(single.activities))NativeReasoningOnlyBlock(vm,single,onRead)
+        else NativeToolGroup(vm,single,onRead,inlineActivities)
+        return
+    }
     // The turn's checklist rides above whatever block holds its first plan, so
     // the card stays at that point in the transcript while later snapshots
     // update it in place. The completed-turn row renders it through the same
@@ -2615,14 +2539,14 @@ private data class NativeMessageViewState(
     // children never draw a second copy.
     if(block.checklist.isNotEmpty()){
         Column(Modifier.fillMaxWidth()){
-            NativeChecklistSection(vm,block)
+            NativeChecklistSection(vm,block,onRead)
             NativeTimelineBlockBody(vm,block,onQuestionOpen,onRead,inlineActivities)
         }
         return
     }
     NativeTimelineBlockBody(vm,block,onQuestionOpen,onRead,inlineActivities)
 }
-@Composable private fun NativeTimelineBlockBody(vm:NativeViewModel,block:NativeBlock,onQuestionOpen:()->Unit,onRead:()->Unit={},inlineActivities:Boolean=true){
+@Composable private fun NativeTimelineBlockBody(vm:NativeViewModel,block:NativeBlock,onQuestionOpen:(String)->Unit,onRead:()->Unit={},inlineActivities:Boolean=true){
     if(block.event.type=="files.summary")NativeFileChangeCard(vm,block,onRead=onRead)
     else if(block.children.isNotEmpty()){
         var expanded by vm.timelineTurnDisclosure(block.event.threadId,block.key,block.children.map{it.key})
@@ -2630,19 +2554,25 @@ private data class NativeMessageViewState(
             NativeCompletedTurnHeader(vm,block,onRead)
             AnimatedVisibility(expanded,enter=disclosureEnter(),exit=disclosureExit()){Column(verticalArrangement=Arrangement.spacedBy(10.dp)){
                 block.children.forEach{key(it.key){NativeTimelineBlock(vm,it,onQuestionOpen,onRead)}}
-                nativeRunEndLabel(block.endedAt).takeIf{it.isNotBlank()}?.let{Text("结束于 $it",Modifier.padding(top=2.dp,bottom=4.dp),fontSize=12.sp,color=Muted)}
             }}
         }
-    }else if(block.activities.isNotEmpty())NativeToolGroup(vm,block,onRead,inlineActivities) else NativeMessage(vm,block,onQuestionOpen,onRead)
+    }else if(block.activities.isNotEmpty()){
+        if(nativeIsReasoningGroup(block.activities))NativeReasoningOnlyBlock(vm,block,onRead)
+        else NativeToolGroup(vm,block,onRead,inlineActivities)
+    } else NativeMessage(vm,block,onQuestionOpen,onRead)
 }
-@Composable private fun NativeMessage(vm:NativeViewModel,block:NativeBlock,onQuestionOpen:()->Unit,onRead:()->Unit={}){
+@Composable private fun NativeMessage(vm:NativeViewModel,block:NativeBlock,onQuestionOpen:(String)->Unit,onRead:()->Unit={}){
     val event=block.event
     val approvalResult by remember(vm,event.threadId,event.approvalId){derivedStateOf{vm.state.approvalResults[nativeApprovalKey(event.threadId,event.approvalId)].orEmpty()}}
     if(event.type=="user.message")NativeUserMessage(vm,event)
+    else if(event.type=="approval.requested"&&nativeParentQuestion(event)){
+        val question=org.json.JSONObject(event.detail).getJSONArray("questions").getJSONObject(0).getString("question").removePrefix("[ask_parent] ")
+        Text("请示父会话 · $question",Modifier.padding(horizontal=8.dp,vertical=9.dp),fontSize=13.sp,color=Muted,maxLines=3,overflow=TextOverflow.Ellipsis)
+    }
     else if(event.type=="approval.requested"&&event.approvalType=="question"){
         val question=runCatching{org.json.JSONObject(event.detail).getJSONArray("questions").getJSONObject(0).getString("question")}.getOrDefault("需要你的回答")
-        val pending=event.approvalId !in vm.state.approvals&&vm.state.pendingApprovals.any{it.approvalId==event.approvalId}
-        Row(Modifier.fillMaxWidth().clip(Radius.Card).clickable(enabled=pending,onClick=onQuestionOpen).padding(horizontal=8.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically){ModernIcon(R.drawable.ic_lucide_circle_question_mark,null,Modifier.size(17.dp),Muted);Text(if(pending)question else "已回答 · $question",Modifier.weight(1f).padding(start=9.dp),fontSize=13.sp,color=Muted,maxLines=2,overflow=TextOverflow.Ellipsis);if(pending)ModernIcon(R.drawable.ic_lucide_chevron_right,null,Modifier.size(17.dp),Muted)}
+        val pending by remember(vm,event.approvalId){derivedStateOf{event.approvalId !in vm.state.approvals&&vm.state.pendingApprovals.any{it.approvalId==event.approvalId}}}
+        Row(Modifier.fillMaxWidth().clip(Radius.Card).clickable(enabled=pending,onClick={onQuestionOpen(event.approvalId)}).padding(horizontal=8.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically){ModernIcon(R.drawable.ic_lucide_circle_question_mark,null,Modifier.size(17.dp),Muted);Text(if(pending)question else "已回答 · $question",Modifier.weight(1f).padding(start=9.dp),fontSize=13.sp,color=Muted,maxLines=2,overflow=TextOverflow.Ellipsis);if(pending)ModernIcon(R.drawable.ic_lucide_chevron_right,null,Modifier.size(17.dp),Muted)}
     }
     else if(event.type=="context.compaction"){
         var expanded by vm.timelineDisclosure(event.threadId,"compaction",block.key,false)
@@ -2698,63 +2628,18 @@ private data class NativeMessageViewState(
             Box(Modifier.weight(1f).height(1.dp).background(GlassEdge))
         }
     }
-    else if(event.type=="subagent.resumed"){
-        val knownThreads=remember(vm.state.threads,vm.state.projectThreads){
-            (vm.state.threads+vm.state.projectThreads.values.flatMap{it.rows}).associateBy{it.id}
-        }
-        val targets=remember(event.itemId,event.messageSource,event.detail,event.text){nativeSubagentReceiptTargets(event)}
-        Row(Modifier.fillMaxWidth().padding(vertical=10.dp).testTag("subagentResumed"),verticalAlignment=Alignment.CenterVertically){
-            Box(Modifier.weight(1f).height(1.dp).background(GlassEdge))
-            when(targets.size){
-                0->Text(event.text.ifBlank{"子代理已返回，继续处理"},Modifier.padding(horizontal=10.dp),fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
-                1->{
-                    val target=targets.first()
-                    val resolved=target.threadId.takeIf{it.isNotBlank()}?.let{knownThreads[it]}
-                    val name=target.name.ifBlank{resolved?.let(::nativeSubagentPrimaryTitle).orEmpty()}
-                    val label=if(name.isNotBlank())"$name 已返回，继续处理" else event.text.ifBlank{"子代理已返回，继续处理"}
-                    val canOpen=target.threadId.isNotBlank()
-                    Text(
-                        label,
-                        Modifier
-                            .padding(horizontal=6.dp)
-                            .then(if(canOpen)Modifier.clip(Radius.Field).clickable{vm.openThreadById(target.threadId)}.padding(horizontal=4.dp,vertical=2.dp) else Modifier.padding(horizontal=4.dp)),
-                        fontSize=12.sp,
-                        color=if(canOpen)Ink else Muted,
-                        maxLines=1,
-                        overflow=TextOverflow.Ellipsis
-                    )
-                }
-                else->{
-                    Column(Modifier.padding(horizontal=10.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(2.dp)){
-                        targets.forEachIndexed{idx,target->
-                            val resolved=target.threadId.takeIf{it.isNotBlank()}?.let{knownThreads[it]}
-                            val name=target.name.ifBlank{resolved?.let(::nativeSubagentPrimaryTitle).orEmpty()}.ifBlank{"子代理 ${idx+1}"}
-                            val canOpen=target.threadId.isNotBlank()
-                            Text(
-                                name,
-                                Modifier
-                                    .then(if(canOpen)Modifier.testTag("subagentResumedTarget:${target.threadId}").clip(Radius.Field).clickable{vm.openThreadById(target.threadId)}.padding(horizontal=6.dp,vertical=2.dp) else Modifier.padding(horizontal=6.dp,vertical=2.dp)),
-                                fontSize=12.sp,
-                                color=if(canOpen)Ink else Muted,
-                                maxLines=1,
-                                overflow=TextOverflow.Ellipsis
-                            )
-                        }
-                        Text("已返回，继续处理",fontSize=12.sp,color=Muted,maxLines=1)
-                    }
-                }
-            }
-            Box(Modifier.weight(1f).height(1.dp).background(GlassEdge))
-        }
-    }
+    else if(event.type=="huddle.message"||event.type=="subagent.resumed"||isNativeSubagentReceipt(event))NativeReceiptCard(event,vm,onRead)
     else if(event.type=="message.delta")Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
         val answer=remember(event.text){nativeAnswerContent(event.text)}
         NativeRichText(vm,answer.text,event)
-        if(block.copyable&&answer.text.isNotBlank())NativeMessageActions(answer.text,copyText=block.copyText,onRetry=if(block.retryPrompt!=null&&!vm.isReadOnly()){ {vm.retryAnswer(block)} }else null,endedAt=block.endedAt,referenceContent=if(answer.hasMemoryReferences){{NativeMemoryReferenceAction(answer.memoryReferences)}}else null)
-        else if(answer.hasMemoryReferences)NativeMemoryReferenceAction(answer.memoryReferences)
+        if(block.copyable&&answer.text.isNotBlank()){
+            val readOnly by remember(vm){derivedStateOf{vm.isReadOnly()}}
+            NativeMessageActions(answer.text,copyText=block.copyText,onRetry=if(block.retryPrompt!=null&&!readOnly){ {vm.retryAnswer(block)} }else null,endedAt=block.endedAt,referenceContent=if(answer.hasMemoryReferences){{NativeMemoryReferenceAction(answer.memoryReferences)}}else null)
+        }else{
+            if(answer.hasMemoryReferences)NativeMemoryReferenceAction(answer.memoryReferences)
+        }
     }
-    // 结束时间：回复尾部单独一行（基线行为）＋「…」菜单里也有一份。
-    else if(event.type=="run.ended")nativeRunEndLabel(block.endedAt).takeIf{it.isNotBlank()}?.let{Text("结束于 $it",Modifier.padding(top=4.dp,bottom=8.dp),fontSize=12.sp,color=Muted)}
+    else if(event.type=="run.ended")NativeEndTimeMenu(block.endedAt)
     else if(event.type=="turn.completed"&&(event.status=="error"||event.status=="failed")){
         // 服务端把失败原因放在 text 上；没有它时聊天看起来像回复莫名停住。
         var expanded by vm.timelineDisclosure(event.threadId,"event",event.eventId.ifBlank{"failed-turn:"+event.createdAt},true)
@@ -2792,6 +2677,7 @@ private data class NativeMessageViewState(
     var errorExpanded by remember(event.eventId){mutableStateOf(false)}
     var confirmSendNow by remember(event.eventId){mutableStateOf(false)}
     // 发送出去的长消息默认只展示前几行，展开/收起按条记忆（长按菜单不受影响）。
+    val longText=remember(event.text){event.text.length>600||event.text.count{it=='\n'}>10}
     var textExpanded by remember(event.eventId){mutableStateOf(false)}
     val clipboard=LocalClipboardManager.current
     val context=LocalContext.current
@@ -2803,7 +2689,10 @@ private data class NativeMessageViewState(
         event.status=="queue.failed"->"发送失败"
         else->""
     }
-    val canSendNow=event.status=="queued"&&event.canSendNow&&event.requestId.isNotBlank()&&event.threadId==vm.state.threadId&&!vm.isReadOnly()
+    val canEdit by remember(vm,event){derivedStateOf{vm.messageEditTurn(event).isNotBlank()}}
+    val canSendNow by remember(vm,event){derivedStateOf{
+        event.status=="queued"&&event.canSendNow&&event.requestId.isNotBlank()&&event.threadId==vm.state.threadId&&!vm.isReadOnly()
+    }}
     if(canSendNow&&confirmSendNow)NativeAlertDialog(
         onDismissRequest={confirmSendNow=false},
         title={Text("结束当前回复并发送？")},
@@ -2813,10 +2702,14 @@ private data class NativeMessageViewState(
     val imageEndpoints=buildList {
         event.images.forEach{add("/api/uploads/images/${it.id}")}
         event.attachments.forEachIndexed{index,file->
-            if(file.path.substringAfterLast('.').lowercase() in listOf("png","jpg","jpeg","gif","webp")){
+            val filename=file.path.substringAfterLast('/').substringAfterLast('\\')
+            // AGY Desktop mirrors the upload under the same ID in its media
+            // cache. Older conversation snapshots can still carry both entries.
+            val mirroredUpload=event.eventId.startsWith("agy-dt-")&&event.images.any{it.id.equals(filename,ignoreCase=true)}
+            if(!mirroredUpload&&filename.substringAfterLast('.').lowercase() in listOf("png","jpg","jpeg","gif","webp")){
                 add(file.url.takeIf{it.startsWith("/api/")||it.startsWith("/raw/")}
                     ?:runCatching{nativeFileEndpointForPath(vm.state,file.path)}.getOrNull()
-                    ?:if(event.eventId.startsWith("history:"))"/api/threads/${java.net.URLEncoder.encode(event.threadId,"UTF-8")}/history-image?eventId=${java.net.URLEncoder.encode(event.eventId,"UTF-8")}&index=$index" else "missing-image:${file.name}")
+                    ?:if(event.eventId.startsWith("history:"))"/api/threads/${android.net.Uri.encode(event.threadId)}/history-image?eventId=${android.net.Uri.encode(event.eventId)}&index=$index" else "missing-image:${file.name}")
             }
         }
     }
@@ -2825,14 +2718,18 @@ private data class NativeMessageViewState(
         event.messageSource?.let{source->NativeMessageSourceLabel(vm,source)}
         Box(Modifier.align(Alignment.End)){
         Column(horizontalAlignment=Alignment.End){
-        if(imageEndpoints.isNotEmpty())Box(Modifier.combinedClickable(onClick={},onLongClick={haptics.longPress();menu=true})){NativeImageGallery(vm,imageEndpoints)}
+        if(imageEndpoints.isNotEmpty())Box(Modifier.combinedClickable(
+            interactionSource=remember{MutableInteractionSource()},indication=null,
+            onClick={},onLongClick={haptics.longPress();menu=true}
+        )){NativeImageGallery(vm,imageEndpoints)}
         if(deliveryFlag.isNotBlank()){
             if(canSendNow)Row(verticalAlignment=Alignment.CenterVertically){
                 Text(deliveryFlag,Modifier.testTag("messageDeliveryFlag"),fontSize=11.sp,color=Muted)
-                val operation=vm.queuedOperationId()
+                val operation by remember(vm){derivedStateOf{vm.queuedOperationId()}}
+                val connected by remember(vm){derivedStateOf{vm.state.connected}}
                 TextButton(
                     onClick={if(vm.state.running)confirmSendNow=true else vm.sendQueuedZcodeNow(event)},
-                    enabled=vm.state.connected&&operation.isEmpty(),
+                    enabled=connected&&operation.isEmpty(),
                     contentPadding=PaddingValues(horizontal=8.dp),
                     modifier=Modifier.testTag("queuedSendNow")
                 ){Text(if(operation==event.requestId)"发送中" else "立即发送",fontSize=12.sp)}
@@ -2842,10 +2739,10 @@ private data class NativeMessageViewState(
             customActions=listOf(
                 CustomAccessibilityAction("复制消息"){clipboard.setText(AnnotatedString(event.text));true},
                 CustomAccessibilityAction("消息操作"){menu=true;true}
-            )+if(vm.messageEditTurn(event).isNotBlank())listOf(CustomAccessibilityAction("编辑消息"){vm.editMessage(event);true})else emptyList()
-        }.combinedClickable(onClick={},onLongClickLabel="消息操作",onLongClick={haptics.longPress();menu=true})) {
+            )+if(canEdit)listOf(CustomAccessibilityAction("编辑消息"){vm.editMessage(event);true})else emptyList()
+        }.combinedClickable(onClick={if(longText)textExpanded=true},onLongClickLabel="消息操作",onLongClick={haptics.longPress();menu=true})) {
                 event.uploads.forEach{file->
-                    Surface(shape=Radius.Card,color=MaterialTheme.colors.surface,modifier=Modifier.clickable{vm.openUpload(file)}){
+                    Surface(shape=Radius.Card,color=MaterialTheme.colors.surface,modifier=Modifier.clip(Radius.Card).clickable{vm.openUpload(file)}){
                         Row(Modifier.padding(8.dp),verticalAlignment=Alignment.CenterVertically){
                             ModernIcon(if(file.mime.startsWith("video/"))R.drawable.ic_lucide_video else R.drawable.ic_lucide_file_text,null,Modifier.size(18.dp))
                             Text(file.name,Modifier.widthIn(max=220.dp).padding(start=8.dp),maxLines=2,overflow=TextOverflow.Ellipsis,fontSize=13.sp)
@@ -2861,10 +2758,8 @@ private data class NativeMessageViewState(
                     Text(reply.answer,Modifier.padding(bottom=if(reply==event.questionReplies.last())0.dp else 12.dp),fontSize=16.sp,lineHeight=25.sp)
                 } else if(event.text.isNotBlank()){
                     // 长文本气泡折叠：超长默认 6 行省略，点文字或"展开全文"看全文。
-                    val longText=event.text.length>600||event.text.count{it=='\n'}>10
                     if(longText&&!textExpanded){
-                        Text(event.text,fontSize=16.sp,lineHeight=25.sp,maxLines=6,overflow=TextOverflow.Ellipsis,
-                            modifier=Modifier.combinedClickable(onClick={textExpanded=true},onLongClickLabel="消息操作",onLongClick={haptics.longPress();menu=true}))
+                        Text(event.text,fontSize=16.sp,lineHeight=25.sp,maxLines=6,overflow=TextOverflow.Ellipsis)
                         TextButton(onClick={textExpanded=true},contentPadding=PaddingValues(horizontal=4.dp),modifier=Modifier.heightIn(min=28.dp)){Text("展开全文",fontSize=12.sp,color=Muted)}
                     }else{
                         Text(event.text,fontSize=16.sp,lineHeight=25.sp)
@@ -2874,16 +2769,23 @@ private data class NativeMessageViewState(
         }
         }
         ModernDropdown(menu,{menu=false},192.dp,edgeMargin=20.dp,placement=NativePopupPlacement.ADJACENT){
+            if(event.status !in setOf("queued","queue.cancelled","queue.failed","send.failed")){
+                nativeMessageTime(event.createdAt).takeIf{it.isNotBlank()}?.let{
+                    Text("发送于 $it",Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp),fontSize=12.sp,lineHeight=18.sp,color=Muted)
+                    Divider(color=Ink.copy(alpha=0.08f))
+                }
+            }
             PopupMenuRow(R.drawable.ic_lucide_copy,"复制",compact=true){clipboard.setText(AnnotatedString(event.text));menu=false}
-            if(vm.messageEditTurn(event).isNotBlank())PopupMenuRow(R.drawable.ic_lucide_square_pen,"编辑",compact=true){vm.editMessage(event);menu=false}
+            if(canEdit)PopupMenuRow(R.drawable.ic_lucide_square_pen,"编辑",compact=true){vm.editMessage(event);menu=false}
             if(vm.state.harness=="codex"&&"thread-fork" in vm.state.capabilities&&event.turnId.isNotBlank()&&vm.state.events.any{it.type=="turn.completed"&&it.turnId==event.turnId})PopupMenuRow(R.drawable.ic_lucide_git_branch,"从此轮创建分支",compact=true){menu=false;vm.forkConversation(event.turnId)}
             PopupMenuRow(R.drawable.ic_lucide_square_pen,"再次使用",compact=true){vm.reuseMessage(event);menu=false}
             PopupMenuRow(R.drawable.ic_lucide_share_2,"分享",compact=true){menu=false;context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).apply{type="text/plain";putExtra(android.content.Intent.EXTRA_TEXT,event.text)},"分享消息"))}
         }
         }
         if(event.status=="send.failed")Row(Modifier.testTag("failedSend").padding(top=4.dp),verticalAlignment=Alignment.CenterVertically){
-            Text(event.detail,Modifier.weight(1f).clickable{errorExpanded=!errorExpanded},fontSize=12.sp,color=MaterialTheme.colors.error,maxLines=if(errorExpanded)Int.MAX_VALUE else 2,overflow=TextOverflow.Ellipsis)
-            TextButton(onClick={vm.retryFailedMessage(event.requestId)},enabled=vm.state.connected&&!vm.state.sending){Text("重试",fontSize=12.sp)}
+            Text(event.detail,Modifier.weight(1f).nativeChatTextClick{errorExpanded=!errorExpanded},fontSize=12.sp,color=MaterialTheme.colors.error,maxLines=if(errorExpanded)Int.MAX_VALUE else 2,overflow=TextOverflow.Ellipsis)
+            val canRetry by remember(vm){derivedStateOf{vm.state.connected&&!vm.state.sending}}
+            TextButton(onClick={vm.retryFailedMessage(event.requestId)},enabled=canRetry){Text("重试",fontSize=12.sp)}
             IconButton(onClick={vm.discardFailedMessage(event.requestId)},modifier=Modifier.size(48.dp)){ModernIcon(R.drawable.ic_lucide_x,"移除待发消息",Modifier.size(16.dp),Muted)}
         }
     }
@@ -2966,60 +2868,137 @@ private data class NativeMessageViewState(
     if(running)NativeRunningTitle(text,rememberNativeRunningPulse(true),modifier,fontSize=13.sp)
     else Text(text,modifier,fontSize=13.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
 }
+// 一段只有思考的活动就是转写里的一行：有正文就直接显示，不再套一层可折叠标题。
+// 组里一旦出现工具、审批或待回填的详情，仍走 NativeToolGroup 的既有折叠契约。
+/**
+ * 纯思考紧凑占位在回填前直接可见的摘要：服务端 activitySummary 是整组挑出的
+ * 可读句，次选占位标题（组首思考的首行）。通用计数文案与孤立片段不算可见
+ * 摘要；签名清空后没有可读文本时返回空——纯思考行宁可缺席，也不造文案。
+ * 混合组（activityCount>0）不属于纯思考行，同样返回空。
+ */
+internal fun nativeCompactReasoningPreview(events:List<ChatEvent>):String{
+    val placeholders=events.filter{it.activityGroupId.isNotBlank()}
+    if(placeholders.isEmpty()||placeholders.any{it.activityCount>0})return ""
+    for(event in placeholders){
+        val summary=nativeActivityLabel(event.activitySummary)
+        if(summary.isNotBlank()&&!nativeGenericActivitySummary.matches(summary)&&!isIsolatedAsciiWordFragment(summary))return summary
+    }
+    for(event in placeholders){
+        val title=nativeActivityLabel(event.title)
+        if(nativeReadableActivityTitle(title))return title
+    }
+    return ""
+}
+@Composable private fun rememberActivityRunning(vm:NativeViewModel,activities:List<ChatEvent>)=
+    remember(vm,activities){derivedStateOf{
+        val state=vm.state
+        !state.loadingHistory&&nativeActivityRunning(activities,state.events,state.running)
+    }}
+
+@Composable private fun NativeReasoningOnlyBlock(vm:NativeViewModel,block:NativeBlock,onRead:()->Unit){
+    val running by rememberActivityRunning(vm,block.activities)
+    // 压缩组把整段思考折叠成一条事件，正文要展开组才回填；此处没有可点的标题，
+    // 只能在这一行出现时就把组取回来。无组 ID 的普通思考直接带正文，不发请求。
+    val grouped=remember(block.activities){block.activities.filter{it.activityGroupId.isNotBlank()}}
+    val connected by remember(vm){derivedStateOf{vm.state.connected}}
+    if(grouped.isNotEmpty()&&connected){
+        LaunchedEffect(vm,grouped){vm.loadActivityGroups(grouped)}
+    }
+    // 仅签名、正文为空的思考不是可显示内容，连这一行也不生成。
+    val entries=remember(block.activities,running){nativeActivityItemsWithFallback(block.activities,running){vm.fallbackActivityGroup(it)}}
+        .filter{it.type=="reasoning.summary"&&(it.detail.isNotBlank()||it.deferred)}
+    if(entries.isEmpty()){
+        // 紧凑占位回填前先渲染服务端可见摘要的行（与回填后的思考行同结构、
+        // 同行高），正文到达后在原位替换，不再整行闪现。没有可读摘要时
+        // 维持缺席——仅签名思考不造占位文案。
+        val preview=remember(block.activities){nativeCompactReasoningPreview(block.activities)}
+        if(preview.isBlank())return
+        Column(Modifier.fillMaxWidth().padding(vertical=6.dp).testTag("activityReasoningBody")){
+            NativeReasoningBody(preview,onExpand=onRead)
+            NativeEndTimeMenu(block.endedAt)
+        }
+        return
+    }
+    Column(Modifier.fillMaxWidth()){
+        entries.forEach{entry->key(entry.key){NativeActivityDetail(vm,entry,block.event.threadId,block.key,inline=true,onRead=onRead)}}
+        NativeEndTimeMenu(block.endedAt)
+    }
+}
 @Composable private fun NativeToolGroup(vm:NativeViewModel,block:NativeBlock,onRead:()->Unit={},inlineDetails:Boolean=true){
     val threadAgent=remember(block.event.threadId){nativeThreadAgent(block.event.threadId)}
     val zcode=threadAgent=="zcode"
-    // Process rows stay collapsed by default for every harness, ZCode included.
-    // Force-opening ZCode groups dumped every tool call into the transcript and
-    // drowned the actual answer; tapping the header still expands on demand.
-    var expanded by vm.timelineDisclosure(block.event.threadId,"tools",block.key)
-    // ZCode defers each tool's input to a second request keyed by event ID; fetch
-    // those bodies so the expanded detail rows can show the human description.
-    // Only this group's IDs are requested, and the pending set in the view model
-    // makes repeat calls cheap. Collapsed groups skip the scan entirely: it walks
-    // every session event and can't be needed before the user opens the row.
-    val zcodeDeferredIds=remember(expanded,zcode,block.activities,vm.state.events){
-        if(!expanded||!zcode)emptyList() else {
+    var expanded by nativeActivityDisclosure(vm,block)
+    val connected by remember(vm){derivedStateOf{vm.state.connected}}
+    if(expanded&&connected){
+        LaunchedEffect(vm,block.event.threadId,block.activities,vm.activityLoadEpoch){
+            vm.loadActivityGroups(block.activities)
+            // ZCode 的工具输入按事件 ID 单独加载，只在发起组请求时查找本组成员。
+            if(!zcode)return@LaunchedEffect
             val groupIds=block.activities.mapNotNull{it.activityGroupId.takeIf(String::isNotBlank)}.toSet()
-            if(groupIds.isEmpty())emptyList() else vm.state.events.filter{event->
+            if(groupIds.isEmpty())return@LaunchedEffect
+            val ids=vm.state.events.asSequence().filter{event->
                 event.threadId==block.event.threadId&&event.detailsDeferred&&event.activityGroupId in groupIds
-            }.map{it.eventId}.distinct()
+            }.map{it.eventId}.distinct().toList()
+            if(ids.isNotEmpty())vm.loadActivityDetails(block.event.threadId,ids)
         }
     }
-    // Re-run once the bodies arrive: hydration clears detailsDeferred, so the
-    // remaining count is the progress signal to refresh.
-    // 折叠时不预取：组详情和单项详情都在展开后才拉取（11-14 的加载规则）。
-    LaunchedEffect(expanded,block.activities,vm.state.connected,vm.activityLoadEpoch){
-        if(!expanded||!vm.state.connected)return@LaunchedEffect
-        vm.loadActivityGroups(block.activities)
-        if(zcode&&zcodeDeferredIds.isNotEmpty())vm.loadActivityDetails(block.event.threadId,zcodeDeferredIds)
-    }
-    val failed=block.activities.any{it.status=="error"}
-    val running=!failed&&!vm.state.loadingHistory&&nativeActivityRunning(block.activities,vm.state.events,vm.state.running)
-    val entries=remember(block.activities,expanded,inlineDetails,running){if(expanded&&inlineDetails)nativeActivityItems(block.activities,running) else emptyList()}
+    val failed=remember(block.activities){block.activities.any{it.status=="error"}}
+    val running=!failed&&rememberActivityRunning(vm,block.activities).value
+    val entries=remember(block.activities,expanded,inlineDetails,running){if(expanded&&inlineDetails)nativeActivityItemsWithFallback(block.activities,running){vm.fallbackActivityGroup(it)} else emptyList()}
     // ZCode uses the same count-style process summary as every other harness.
     // Naming operations here duplicated the expanded detail rows and forced the
     // group open, which poured the whole run into the transcript.
     val summary=remember(block.activities,running){nativeActivitySummary(block.activities,running)}
     Column(Modifier.fillMaxWidth()){
-        NativeActivityHeader(summary,expanded,{expanded=!expanded;if(expanded)onRead()},Modifier.testTag("activityGroupHeader"),running,endNote=block.endedAt.takeIf{it.isNotBlank()}?.let{ended->nativeRunEndLabel(ended)}.orEmpty())
+        // Report the interaction before flipping: at timeline level the flip
+        // inserts/removes lazy rows, and the anchor must be captured from the
+        // pre-toggle layout. Collapsing also moves rows, so both directions
+        // stop tail following instead of only opening.
+        NativeActivityHeader(summary,expanded,{onRead();expanded=!expanded},Modifier.testTag("activityGroupHeader"),running,endedAt=block.endedAt)
         if(expanded)NativeActivityLoadFeedback(vm,block.activities)
         if(inlineDetails)AnimatedVisibility(expanded,enter=disclosureEnter(),exit=disclosureExit()){Surface(Modifier.fillMaxWidth().padding(top=2.dp,bottom=4.dp),shape=Radius.Field,color=Color.Transparent){Column(Modifier.padding(vertical=2.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){
-            entries.forEach{entry->key(entry.key){NativeActivityDetail(vm,entry,block.event.threadId,block.key,onRead)}}
+            entries.forEach{entry->key(entry.key){NativeActivityDetail(vm,entry,block.event.threadId,block.key,inline=entries.size==1,onRead=onRead)}}
         }}}
     }
 }
-@Composable private fun NativeActivityLoadFeedback(vm:NativeViewModel,events:List<ChatEvent>){    events.filter{it.activityGroupId.isNotBlank()}.forEach{event->
+@Composable private fun NativeActivityLoadFeedback(vm:NativeViewModel,events:List<ChatEvent>){    // 已有旧版真实成员顶住展开行时不再显示加载行：该行只在限定窗口内存在，
+    // 显示与消失都会推挤阅读位置；新版到达后原位替换即可。
+    events.filter{it.activityGroupId.isNotBlank()&&vm.fallbackActivityGroup(it)==null}.forEach{event->
         if(event.activityGroupId in vm.state.activityLoading)Text("正在加载操作…",Modifier.padding(8.dp),fontSize=12.sp,color=Muted)
         vm.state.activityErrors[event.activityGroupId]?.let{message->TextButton(onClick={vm.loadActivityGroups(listOf(event))}){Text("加载失败，点击重试：$message",fontSize=12.sp)}}
     }
 }
-@Composable private fun NativeActivityDetail(vm:NativeViewModel,entry:NativeActivityItem,threadId:String,groupKey:String,onRead:()->Unit){
+@Composable internal fun NativeActivityDetail(vm:NativeViewModel,entry:NativeActivityItem,threadId:String,groupKey:String,inline:Boolean=false,onRead:()->Unit){
+    if(entry.type=="reasoning.summary"){
+        val connected by remember(vm){derivedStateOf{vm.state.connected}}
+        if(entry.deferred&&connected){
+            LaunchedEffect(vm,threadId,entry.eventIds,vm.activityLoadEpoch){vm.loadActivityDetails(threadId,entry.eventIds)}
+        }
+        val body=remember(entry){entry.detail}
+        // The thought row owns the 6dp gutter its icon and chevron align to, so this
+        // wrapper must not add a second one: a reasoning step has to start on the
+        // same vertical line as the tool steps around it.
+        Column(Modifier.fillMaxWidth().padding(vertical=6.dp).testTag("activityReasoningBody")){
+            // A thought is a line of the transcript, not a card: icon plus its own
+            // text. Side chat reaches the same composable through
+            // NativeProcessContent, so both surfaces read identically.
+            if(body.isNotBlank())NativeReasoningBody(body,onExpand=onRead)
+            if(entry.deferred){
+                if(entry.eventIds.any{it in vm.state.activityLoading})Text("正在加载…",Modifier.padding(horizontal=6.dp),fontSize=12.sp,color=Muted)
+                entry.eventIds.firstNotNullOfOrNull{vm.state.activityErrors[it]}?.let{message->
+                    TextButton(onClick={vm.loadActivityDetails(threadId,entry.eventIds,retry=true)}){Text("加载失败，点击重试：$message",fontSize=12.sp)}
+                }
+            }
+        }
+        return
+    }
     var detailOpen by vm.timelineDisclosure(threadId,"detail",entry.key)
     var changeOpen by remember{mutableStateOf(false)}
+    val opened=inline||detailOpen||changeOpen
     val latestEntry by rememberUpdatedState(entry)
-    LaunchedEffect(detailOpen,changeOpen,threadId,vm.state.connected,vm.activityLoadEpoch){
-        if(vm.state.connected&&(detailOpen||changeOpen)){
+    val connected by remember(vm){derivedStateOf{vm.state.connected}}
+    if(opened&&connected){
+        LaunchedEffect(vm,threadId,vm.activityLoadEpoch){
             var first=true
             snapshotFlow{latestEntry.let{if(it.deferred)it.eventIds else emptyList()}}.collect{ids->
                 if(ids.isNotEmpty()){vm.loadActivityDetails(threadId,ids,retry=first);first=false}
@@ -3027,9 +3006,27 @@ private data class NativeMessageViewState(
         }
     }
     val arrowAngle=animateFloatAsState(if(detailOpen)90f else 0f,chevronMotion(),label="activity-detail-arrow")
-    var preparedDetail by remember(threadId,entry.key){mutableStateOf<NativePreparedActivityDetail?>(null)}
-    LaunchedEffect(entry,detailOpen,changeOpen){
-        if(detailOpen||changeOpen)preparedDetail=withContext(Dispatchers.Default){prepareNativeActivityDetail(entry)}
+    // Start from the view-model cache when this exact entry was prepared
+    // before (scrolling out of the lazy cache used to discard the local
+    // state and replay empty-to-full jumps). The keyed fingerprint keeps a
+    // hydrated replacement entry from reusing the placeholder body.
+    var preparedDetail by remember(threadId,entry.key){mutableStateOf(vm.cachedPreparedActivityDetail(threadId,entry))}
+    LaunchedEffect(entry,opened){
+        if(opened)preparedDetail=withContext(Dispatchers.Default){vm.preparedActivityDetail(threadId,entry)}
+    }
+    if(inline){
+        // Animate the first async arrival instead of popping from zero to the
+        // full body height in one frame inside the lazy item.
+        AnimatedVisibility(preparedDetail!=null,enter=disclosureEnter(),exit=disclosureExit()){
+            preparedDetail?.let{NativeProcessContent(it,threadId,vm)}
+        }
+        if(entry.deferred){
+            if(entry.eventIds.any{it in vm.state.activityLoading})Text("正在加载…",Modifier.padding(8.dp),fontSize=12.sp,color=Muted)
+            entry.eventIds.firstNotNullOfOrNull{vm.state.activityErrors[it]}?.let{message->
+                TextButton(onClick={vm.loadActivityDetails(threadId,entry.eventIds)}){Text("加载失败，点击重试：$message",fontSize=12.sp)}
+            }
+        }
+        return
     }
     // Classify output-dependent patches with the opened body, never in row composition.
     val activeDetail=preparedDetail
@@ -3049,8 +3046,19 @@ private data class NativeMessageViewState(
                     headline.removed?.takeIf{it>0}?.let{Text("-$it",fontSize=11.sp,fontFamily=FontFamily.Monospace,color=AppColor.StatusError)}
                 }
             }
-            val status=when(entry.status){"stopped","interrupted","cancelled"->"已停止";"queued","pending","preparing"->"准备中";else->""}
-            if(status.isNotBlank())Text(status,Modifier.padding(horizontal=6.dp),fontSize=12.sp,color=Muted)
+            val subagentReturn=entry.variant==NativeToolVariant.AGENT||entry.sourceEvents.any{it.itemId.startsWith("subagent-notification:")||nativeIsSubagentReceiptEvent(it)}
+            val status=when(entry.status){
+                "stopped","interrupted","cancelled"->"已停止"
+                "queued","pending","preparing"->"准备中"
+                "ok","completed","success"->if(subagentReturn)"已返回" else ""
+                "error","failed"->if(subagentReturn)"执行失败" else ""
+                else->""
+            }
+            if(status.isNotBlank())Text(status,Modifier.padding(horizontal=6.dp),fontSize=12.sp,color=when(entry.status){
+                "error","failed"->if(subagentReturn)AppColor.StatusError else Muted
+                "stopped","interrupted","cancelled"->Muted
+                else->if(subagentReturn)Accent else Muted
+            })
             if(entry.hasDetails||entry.files.isNotEmpty()||entry.deferred)ModernIcon(R.drawable.ic_lucide_chevron_right,null,Modifier.size(16.dp).graphicsLayer{rotationZ=if(isChange)0f else arrowAngle.value},Muted)
         }
         if((detailOpen||changeOpen)&&entry.deferred){
@@ -3068,28 +3076,56 @@ private data class NativeMessageViewState(
     val draftKey=vm.questionDraftKey(event.threadId,event.approvalId)
     val answers=vm.questionDraft(draftKey)
     val resolved by remember(vm,event.approvalId){derivedStateOf{event.approvalId in vm.state.approvals}}
-    val busy by remember(vm){derivedStateOf{vm.currentWorkBusy()}}
-    NativeQuestionForm(questions,answers,resolved,busy,{id,value->vm.editQuestionDraft(draftKey,id,value)},{vm.answerQuestions(event.approvalId,answers)})
+    val busy by remember(vm,draftKey){derivedStateOf{vm.questionSubmitting(draftKey)}}
+    NativeQuestionForm(questions,answers,resolved,busy,{id,value->vm.editQuestionDraft(draftKey,id,value)}){vm.answerQuestions(event.approvalId,it)}
 }
 
-@Composable internal fun NativeQuestionForm(questions:List<org.json.JSONObject>,answers:Map<String,String>,resolved:Boolean,busy:Boolean,onAnswer:(String,String)->Unit,onSubmit:()->Unit){
+@Composable internal fun NativeQuestionForm(
+    questions:List<org.json.JSONObject>,answers:Map<String,String>,resolved:Boolean,busy:Boolean,
+    onAnswer:(String,String)->Unit,onSubmit:(Map<String,String>)->Unit,
+){
+    val focus=androidx.compose.ui.platform.LocalFocusManager.current
+    val values=remember(questions,answers){
+        questions.associate{q->val id=q.getString("id");id to (answers[id]?:q.optString("initial"))}
+    }
     Column(Modifier.fillMaxWidth().clip(Radius.Button).background(Wash).padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
-        Text(if(resolved)"问题已处理" else "需要你的回答",fontWeight=FontWeight.Medium)
-        questions.forEach{q->val id=q.getString("id");Text(q.getString("question"),fontSize=16.sp)
-            if(!resolved){val options=q.optJSONArray("options");if(options!=null)for(i in 0 until options.length()){val option=options.getJSONObject(i);val label=option.getString("label");OutlinedButton(onClick={onAnswer(id,label)},modifier=Modifier.fillMaxWidth()){if(answers[id]==label)ModernIcon(R.drawable.ic_lucide_check,null,Modifier.size(18.dp));Column(Modifier.weight(1f)){Text(label);val description=option.optString("description");if(description.isNotBlank())Text(description,fontSize=12.sp,color=Muted)}}}
-                // A Pi extension editor asks for a multi-line answer and supplies
-                // its own starting text; a single-line field silently dropped both.
+        if(resolved)Text("问题已处理",fontWeight=FontWeight.Medium)
+        questions.forEach{q->
+            val id=q.getString("id")
+            val value=values.getValue(id)
+            Text(q.getString("question"),fontSize=16.sp)
+            if(!resolved){
+                val options=q.optJSONArray("options")
+                if(options!=null)for(i in 0 until options.length()){
+                    val option=options.getJSONObject(i)
+                    val label=option.getString("label")
+                    OutlinedButton(onClick={focus.clearFocus();onAnswer(id,label)},enabled=!busy,
+                        modifier=Modifier.fillMaxWidth().semantics{selected=value==label}){
+                        if(value==label)ModernIcon(R.drawable.ic_lucide_check,null,Modifier.size(18.dp))
+                        Column(Modifier.weight(1f)){
+                            Text(label)
+                            val description=option.optString("description")
+                            if(description.isNotBlank())Text(description,fontSize=12.sp,color=Muted)
+                        }
+                    }
+                }
                 val multiline=q.optBoolean("multiline")
+                val secret=q.optBoolean("isSecret")
                 val placeholder=q.optString("placeholder").ifBlank{"输入你的回答"}
-                if(answers[id]==null&&q.optString("initial").isNotBlank())onAnswer(id,q.optString("initial"))
-                BasicTextField(answers[id].orEmpty(),{onAnswer(id,it)},modifier=Modifier.testTag("questionAnswer:$id").semantics{contentDescription=q.getString("question")}.fillMaxWidth().heightIn(min=if(multiline)120.dp else 0.dp).background(MaterialTheme.colors.surface,Radius.Inset).padding(12.dp),textStyle=TextStyle(color=Ink,fontSize=16.sp),singleLine=!multiline,keyboardOptions=if(q.optBoolean("isSecret"))KeyboardOptions(keyboardType=androidx.compose.ui.text.input.KeyboardType.Password,autoCorrect=false) else if(multiline)KeyboardOptions.Default.copy(imeAction=androidx.compose.ui.text.input.ImeAction.Default) else KeyboardOptions.Default,visualTransformation=if(q.optBoolean("isSecret"))androidx.compose.ui.text.input.PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,decorationBox={inner->if(answers[id].isNullOrEmpty())Text(placeholder,color=Muted);inner()})
+                BasicTextField(value,{onAnswer(id,it)},enabled=!busy,
+                    modifier=Modifier.testTag("questionAnswer:$id").semantics{contentDescription=q.getString("question")}
+                        .fillMaxWidth().heightIn(min=if(multiline)120.dp else 48.dp).background(MaterialTheme.colors.surface,Radius.Inset).padding(12.dp),
+                    textStyle=TextStyle(color=Ink,fontSize=16.sp),singleLine=!multiline,
+                    keyboardOptions=if(secret)KeyboardOptions(keyboardType=androidx.compose.ui.text.input.KeyboardType.Password,autoCorrect=false) else KeyboardOptions.Default,
+                    visualTransformation=if(secret)androidx.compose.ui.text.input.PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+                    decorationBox={inner->if(value.isEmpty())Text(placeholder,color=Muted);inner()})
             }
         }
-        if(!resolved)Button(onClick=onSubmit,enabled=!busy&&questions.isNotEmpty()&&questions.all{!answers[it.getString("id")].isNullOrBlank()}){Text("提交回答")}
+        if(!resolved)Button(onClick={focus.clearFocus();onSubmit(values)},enabled=!busy&&values.isNotEmpty()&&values.values.none{it.isBlank()}){Text(if(busy)"提交中…" else "提交回答")}
     }
 }
 
-@Composable internal fun NativePairingSheet(vm:NativeViewModel,close:()->Unit){
+@Composable internal fun NativePairingSheet(vm:NativeViewModel,onRemoteDesktop: (()->Unit)?=null,initialSettingsExpanded:Boolean=false,close:()->Unit){
     val context=LocalContext.current
     val state=vm.state
     var address by remember{mutableStateOf(state.address)}
@@ -3103,61 +3139,150 @@ private data class NativeMessageViewState(
         if(granted)scannerOpen=true else scanError="请在系统设置中允许相机权限后扫码"
     }
     var connectionError by remember{mutableStateOf("")}
+    var manualExpanded by rememberSaveable{mutableStateOf(false)}
+    var settingsExpanded by rememberSaveable{mutableStateOf(initialSettingsExpanded)}
+    var routeHint by remember{mutableStateOf("")}
     var legacyOpen by remember{mutableStateOf(false)}
     val legacy=remember(vm,state.recoveryVersion){vm.unassignedMessages()}
     val clipboard=LocalClipboardManager.current
+    fun openScanner(){
+        scanError=""
+        if(androidx.core.content.ContextCompat.checkSelfPermission(context,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED)scannerOpen=true
+        else cameraPermission.launch(android.Manifest.permission.CAMERA)
+    }
+    fun saveAndConnect(){
+        if(vm.connect(address,code=code,publicUrl=publicUrl,remotePassword=remotePassword,certificateSha256=certificate))close()
+        else connectionError=vm.state.error
+    }
+    fun selectRoute(route:ConnectionRoute){
+        routeHint=""
+        if(route==ConnectionRoute.PUBLIC&&!(publicUrl.isNotBlank()&&remotePassword.isNotBlank())){
+            settingsExpanded=true;routeHint="请先在连接设置中填写公网地址和密码";return
+        }
+        vm.connectRoute(route)
+    }
     if(legacyOpen){
         NativeLegacyMessagesSheet(legacy,{clipboard.setText(AnnotatedString(it))}){legacyOpen=false}
         return
     }
     val paired=vm.hasSavedPairing()
+    val host=remember(state.address,state.activeAddress){
+        val raw=state.address.ifBlank{state.activeAddress}
+        (runCatching{java.net.URI(raw).host}.getOrNull()?:runCatching{java.net.URI("https://$raw").host}.getOrNull()).orEmpty().ifBlank{"电脑"}
+    }
     if(scannerOpen)NativePairScanner(onResult={value->
         scannerOpen=false
         val link=parseNativePairLink(value)
         if(link==null)scanError="这不是有效的电脑配对码"
-        else {scanError="";connectionError="";address=link.address;publicUrl=link.publicUrl;certificate=link.certificateSha256;code=link.code}
+        else {scanError="";connectionError="";address=link.address;publicUrl=link.publicUrl;certificate=link.certificateSha256;code=link.code;manualExpanded=true;settingsExpanded=true}
     },onError={message->scannerOpen=false;scanError=message},onClose={scannerOpen=false})
-    Sheet("连接电脑",close){
-        OutlinedButton(onClick={
-            scanError=""
-            if(androidx.core.content.ContextCompat.checkSelfPermission(context,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED)scannerOpen=true
-            else cameraPermission.launch(android.Manifest.permission.CAMERA)
-        },modifier=Modifier.fillMaxWidth()){
-            ModernIcon(R.drawable.ic_lucide_qr_code,null,Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("扫描电脑二维码")
-        }
-        if(scanError.isNotBlank())Text(scanError,fontSize=12.sp,color=MaterialTheme.colors.error)
-        if(legacy.isNotEmpty())TextButton(onClick={legacyOpen=true},modifier=Modifier.fillMaxWidth().testTag("legacyMessagesEntry")){
-            Text("查看旧版消息（${legacy.size}）")
-        }
-        Spacer(Modifier.height(12.dp))
-        NativeConnectionField(address,{address=it;connectionError=""},"内网 HTTPS 地址",modifier=Modifier.testTag("connectionAddress"),keyboardType=androidx.compose.ui.text.input.KeyboardType.Uri)
-        Spacer(Modifier.height(10.dp))
-        NativeConnectionField(publicUrl,{publicUrl=it;connectionError=""},"公网 HTTPS 地址（可选）",modifier=Modifier.testTag("connectionPublicUrl"),keyboardType=androidx.compose.ui.text.input.KeyboardType.Uri)
-        Spacer(Modifier.height(10.dp))
-        NativeConnectionField(remotePassword,{remotePassword=it;connectionError=""},"公网独立密码",modifier=Modifier.testTag("connectionPassword"),secret=true)
-        PublicConnectionTest(vm,publicUrl,remotePassword)
-        if(paired)NativeConnectionRoutes(state.route,state.connecting,publicUrl.isNotBlank()&&remotePassword.isNotBlank()){route->
-            connectionError=if(vm.connect(address,code=code,publicUrl=publicUrl,remotePassword=remotePassword,certificateSha256=certificate,route=route))"" else vm.state.error
-        }
-        if(paired)Text(if(state.connected)"网关在线 · ${if(state.activeAddress==state.publicUrl&&state.publicUrl.isNotBlank())"公网" else "内网"}" else if(state.connecting)"正在连接网关…" else "网关未连接",fontSize=12.sp,color=Muted)
-        if(state.credentialStorageWarning.isNotBlank()){
-            Spacer(Modifier.height(6.dp))
-            Text(state.credentialStorageWarning,fontSize=12.sp,color=MaterialTheme.colors.error,modifier=Modifier.testTag("credentialStorageWarning"))
-            TextButton(onClick={vm.clearStoredCredentials();code="";remotePassword=""}){Text("清除并重新配对")}
-        }
-        Spacer(Modifier.height(10.dp))
-        NativeConnectionField(certificate,{certificate=it;connectionError=""},"本地证书 SHA-256 指纹",modifier=Modifier.testTag("connectionCertificate"))
-        Spacer(Modifier.height(10.dp))
-        NativeConnectionField(code,{code=it;connectionError=""},if(paired)"配对码（重新配对时填写）" else "配对码",modifier=Modifier.testTag("connectionCode"),imeAction=androidx.compose.ui.text.input.ImeAction.Done)
-        Text(if(paired)"已配对，修改公网密码后直接保存即可。" else "扫描后自动填入地址、证书和配对码；公网密码仍需单独填写。",fontSize=12.sp,color=Muted,modifier=Modifier.padding(vertical=12.dp))
-        if(connectionError.isNotBlank())Text(connectionError,fontSize=12.sp,color=MaterialTheme.colors.error,modifier=Modifier.testTag("connectionFormError"))
-        Button(onClick={
-            if(vm.connect(address,code=code,publicUrl=publicUrl,remotePassword=remotePassword,certificateSha256=certificate))close()
-            else connectionError=vm.state.error
-        },enabled=address.isNotBlank()&&(paired||code.isNotBlank()),modifier=Modifier.fillMaxWidth()){
-            Text(if(paired&&code.isBlank())"保存并连接" else "连接")
+    NativeManagementPage("连接电脑","",close,modifier=Modifier.testTag("computerPage")){
+        Column(
+            Modifier.weight(1f).align(Alignment.CenterHorizontally).widthIn(max=600.dp).fillMaxWidth()
+                .nativeManagementScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=12.dp),
+            verticalArrangement=Arrangement.spacedBy(10.dp),
+        ){
+            if(paired){
+                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)){
+                    ModernIcon(R.drawable.ic_lucide_monitor,null,Modifier.size(40.dp),Ink)
+                    Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
+                        Text(host,fontSize=20.sp,fontWeight=FontWeight.SemiBold,color=Ink,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                            Box(Modifier.size(8.dp).background(when{state.connected->AppColor.StatusOk;state.connecting->Accent;else->AppColor.StatusError},CircleShape))
+                            Text(when{
+                                state.connected->"已连接 · ${if(state.activeAddress==state.publicUrl&&state.publicUrl.isNotBlank())"公网" else "内网"}"
+                                state.connecting->"正在连接"
+                                else->"未连接"
+                            },fontSize=13.sp,color=Muted)
+                        }
+                    }
+                }
+                when{
+                    state.connecting->Button(onClick={},enabled=false,modifier=Modifier.fillMaxWidth().height(48.dp).testTag("computerConnecting")){
+                        CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Spacer(Modifier.width(8.dp));Text("正在连接")
+                    }
+                    state.connected->if("remote-desktop" in state.capabilities&&onRemoteDesktop!=null){
+                        Button(onClick=onRemoteDesktop,modifier=Modifier.fillMaxWidth().height(48.dp).testTag("computerRemoteDesktop")){Text("远程桌面")}
+                    }
+                    else->Button(onClick={vm.retryConnect()},modifier=Modifier.fillMaxWidth().height(48.dp).testTag("computerReconnect")){Text("重新连接")}
+                }
+                Text("连接线路",Modifier.padding(top=6.dp),fontSize=15.sp,fontWeight=FontWeight.Medium,color=Ink)
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    listOf(ConnectionRoute.AUTO to "自动",ConnectionRoute.LOCAL to "内网",ConnectionRoute.PUBLIC to "公网").forEach{(route,label)->
+                        val selectedRoute=state.route==route
+                        Box(
+                            Modifier.weight(1f).height(48.dp).clip(Radius.Control)
+                                .background(if(selectedRoute)Accent.copy(alpha=.14f) else Wash)
+                                .clickable{selectRoute(route)}
+                                .semantics(mergeDescendants=true){selected=selectedRoute;role=Role.RadioButton},
+                            contentAlignment=Alignment.Center,
+                        ){Text(label,fontSize=14.sp,fontWeight=if(selectedRoute)FontWeight.SemiBold else FontWeight.Normal,color=if(selectedRoute)Accent else Ink)}
+                    }
+                }
+                if(routeHint.isNotBlank())Text(routeHint,fontSize=12.sp,color=Muted)
+                if(state.error.isNotBlank()&&routeHint.isBlank())Text(state.error,fontSize=12.sp,color=MaterialTheme.colors.error)
+                Divider(color=Ink.copy(alpha=.08f))
+                Row(Modifier.fillMaxWidth().clip(Radius.Field).clickable{settingsExpanded=!settingsExpanded}.padding(vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+                    Text("连接设置",Modifier.weight(1f),fontSize=15.sp,fontWeight=FontWeight.Medium,color=Ink)
+                    ModernIcon(if(settingsExpanded)R.drawable.ic_lucide_chevron_up else R.drawable.ic_lucide_chevron_down,null,Modifier.size(18.dp),Muted)
+                }
+                if(settingsExpanded){
+                    NativeConnectionField(address,{address=it;connectionError=""},"内网 HTTPS 地址",modifier=Modifier.testTag("connectionAddress"),keyboardType=androidx.compose.ui.text.input.KeyboardType.Uri)
+                    NativeConnectionField(publicUrl,{publicUrl=it;connectionError=""},"公网 HTTPS 地址（可选）",modifier=Modifier.testTag("connectionPublicUrl"),keyboardType=androidx.compose.ui.text.input.KeyboardType.Uri)
+                    NativeConnectionField(remotePassword,{remotePassword=it;connectionError=""},"公网独立密码",modifier=Modifier.testTag("connectionPassword"),secret=true)
+                    PublicConnectionTest(vm,publicUrl,remotePassword)
+                    if(state.credentialStorageWarning.isNotBlank()){
+                        Text(state.credentialStorageWarning,fontSize=12.sp,color=MaterialTheme.colors.error,modifier=Modifier.testTag("credentialStorageWarning"))
+                        TextButton(onClick={vm.clearStoredCredentials();code="";remotePassword=""}){Text("清除并重新配对")}
+                    }
+                    NativeConnectionField(certificate,{certificate=it;connectionError=""},"本地证书 SHA-256 指纹",modifier=Modifier.testTag("connectionCertificate"))
+                    NativeConnectionField(code,{code=it;connectionError=""},"配对码（重新配对时填写）",modifier=Modifier.testTag("connectionCode"),imeAction=androidx.compose.ui.text.input.ImeAction.Done)
+                    OutlinedButton(onClick={openScanner()},modifier=Modifier.fillMaxWidth()){
+                        ModernIcon(R.drawable.ic_lucide_qr_code,null,Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("扫描电脑二维码")
+                    }
+                    if(scanError.isNotBlank())Text(scanError,fontSize=12.sp,color=MaterialTheme.colors.error)
+                    if(legacy.isNotEmpty())TextButton(onClick={legacyOpen=true},modifier=Modifier.fillMaxWidth().testTag("legacyMessagesEntry")){
+                        Text("查看旧版消息（${legacy.size}）")
+                    }
+                    if(connectionError.isNotBlank())Text(connectionError,fontSize=12.sp,color=MaterialTheme.colors.error,modifier=Modifier.testTag("connectionFormError"))
+                    Button(onClick={saveAndConnect()},enabled=address.isNotBlank(),modifier=Modifier.fillMaxWidth()){
+                        Text(if(code.isBlank())"保存并连接" else "连接")
+                    }
+                }
+            }else{
+                Button(onClick={openScanner()},modifier=Modifier.fillMaxWidth().height(48.dp)){
+                    ModernIcon(R.drawable.ic_lucide_qr_code,null,Modifier.size(20.dp),MaterialTheme.colors.onPrimary)
+                    Spacer(Modifier.width(8.dp))
+                    Text("扫描电脑二维码")
+                }
+                if(scanError.isNotBlank())Text(scanError,fontSize=12.sp,color=MaterialTheme.colors.error)
+                if(legacy.isNotEmpty())TextButton(onClick={legacyOpen=true},modifier=Modifier.fillMaxWidth().testTag("legacyMessagesEntry")){
+                    Text("查看旧版消息（${legacy.size}）")
+                }
+                Row(Modifier.fillMaxWidth().clip(Radius.Field).clickable{manualExpanded=!manualExpanded}.padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
+                    Text("手动填写",Modifier.weight(1f),fontSize=15.sp,fontWeight=FontWeight.Medium,color=Ink)
+                    ModernIcon(if(manualExpanded)R.drawable.ic_lucide_chevron_up else R.drawable.ic_lucide_chevron_down,null,Modifier.size(18.dp),Muted)
+                }
+                if(manualExpanded){
+                    NativeConnectionField(address,{address=it;connectionError=""},"内网 HTTPS 地址",modifier=Modifier.testTag("connectionAddress"),keyboardType=androidx.compose.ui.text.input.KeyboardType.Uri)
+                    NativeConnectionField(publicUrl,{publicUrl=it;connectionError=""},"公网 HTTPS 地址（可选）",modifier=Modifier.testTag("connectionPublicUrl"),keyboardType=androidx.compose.ui.text.input.KeyboardType.Uri)
+                    NativeConnectionField(remotePassword,{remotePassword=it;connectionError=""},"公网独立密码",modifier=Modifier.testTag("connectionPassword"),secret=true)
+                    PublicConnectionTest(vm,publicUrl,remotePassword)
+                    if(state.credentialStorageWarning.isNotBlank()){
+                        Text(state.credentialStorageWarning,fontSize=12.sp,color=MaterialTheme.colors.error,modifier=Modifier.testTag("credentialStorageWarning"))
+                        TextButton(onClick={vm.clearStoredCredentials();code="";remotePassword=""}){Text("清除并重新配对")}
+                    }
+                    NativeConnectionField(certificate,{certificate=it;connectionError=""},"本地证书 SHA-256 指纹",modifier=Modifier.testTag("connectionCertificate"))
+                    NativeConnectionField(code,{code=it;connectionError=""},"配对码",modifier=Modifier.testTag("connectionCode"),imeAction=androidx.compose.ui.text.input.ImeAction.Done)
+                    Text("扫描后自动填入地址、证书和配对码；公网密码仍需单独填写。",fontSize=12.sp,color=Muted)
+                    if(connectionError.isNotBlank())Text(connectionError,fontSize=12.sp,color=MaterialTheme.colors.error,modifier=Modifier.testTag("connectionFormError"))
+                    Button(onClick={saveAndConnect()},enabled=address.isNotBlank()&&code.isNotBlank(),modifier=Modifier.fillMaxWidth()){
+                        Text("连接")
+                    }
+                }
+            }
         }
     }
 }
@@ -3291,8 +3416,16 @@ internal fun nativeReadableOperationTitle(value:String):Boolean {
     return nativeReadableActivityTitle(text)
 }
 internal fun nativeActivitySummary(events:List<ChatEvent>,running:Boolean=false):String {
+    val reasoningTitle=events.firstNotNullOfOrNull{event->
+        if(event.type=="reasoning.summary"||event.activityGroupId.isNotBlank())
+            nativeActivityLabel(event.activitySummary).takeIf{it.isNotBlank()&&!nativeGenericActivitySummary.matches(it)&&!isIsolatedAsciiWordFragment(it)}
+        else null
+    }
+    if(reasoningTitle!=null)return reasoningTitle.take(80)
     // 压缩组把整段思考折叠成一条事件：正文未回填，组自带的摘要句才是整段思考的结论。
-    val compactThought=events.lastOrNull{it.type=="reasoning.summary"&&it.activityGroupId.isNotBlank()}
+    // 占位首条是思考但组内有操作（activityCount>0）时不是纯思考，不能在这里
+    // 误报思考标题，后面按上报操作数走计数，回填前后标题一致。
+    val compactThought=events.lastOrNull{it.type=="reasoning.summary"&&it.activityGroupId.isNotBlank()&&it.activityCount<=0}
     if(compactThought!=null){
         val groupSummary=events.filter{it.activityGroupId==compactThought.activityGroupId}
             .firstNotNullOfOrNull{it.activitySummary.takeIf(String::isNotBlank)}

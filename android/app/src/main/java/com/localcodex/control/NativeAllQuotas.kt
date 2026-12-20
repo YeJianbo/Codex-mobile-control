@@ -82,11 +82,14 @@ private fun parseQuotaOverview(value:JSONObject):QuotaOverviewSource{
     }
     accounts.forEach{account->
         DashboardCard{
-            Text("$sourceLabel 额度",fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+            Row(verticalAlignment=Alignment.CenterVertically){
+                ModernIcon(R.drawable.ic_lucide_gauge,null,Modifier.size(15.dp),MaterialTheme.colors.primary)
+                Text("$sourceLabel 额度",Modifier.padding(start=6.dp),fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+            }
             QuotaAccountHeading(account)
             val windows=if(account.id in expanded)account.windows else account.windows.take(4)
             windows.chunked(2).forEach{QuotaWindowRow(it)}
-            if(account.windows.size>4)TextButton(onClick={expanded=if(account.id in expanded)expanded-account.id else expanded+account.id},contentPadding=PaddingValues(0.dp)){
+            if(account.windows.size>4)TextButton(onClick={expanded=if(account.id in expanded)expanded-account.id else expanded+account.id},modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){
                 Text(if(account.id in expanded)"收起额度" else "查看其余 ${account.windows.size-4} 项额度",fontSize=12.sp)
             }
             QuotaAccountFoot(account)
@@ -96,7 +99,7 @@ private fun parseQuotaOverview(value:JSONObject):QuotaOverviewSource{
 
 internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:String,val accountId:String,val accountLabel:String)
 
-@Composable internal fun NativeAllQuotas(vm:NativeViewModel,back:()->Unit,onViewUsage:(String)->Unit={}){
+@Composable internal fun NativeAllQuotas(vm:NativeViewModel,back:()->Unit,onWarmup:()->Unit,onViewUsage:(String)->Unit={}){
     val address=vm.state.address
     var sources by remember(vm,address){mutableStateOf(emptyList<QuotaOverviewSource>())}
     var reading by remember(vm,address){mutableStateOf(emptySet<String>())}
@@ -157,7 +160,7 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
             finally{reading=reading-id}
         }
     }}
-    NativeAllQuotasContent(sources,reading,connected,back,catalogError,onViewUsage,agyAccountSwitch={
+    NativeAllQuotasContent(sources,reading,connected,back,onWarmup,catalogError,onViewUsage,agyAccountSwitch={
         NativeAgyQuotaAccountSwitch(vm,onSwitched={revisions=revisions+("agy" to ((revisions["agy"]?:0)+1))})
     },codexAccountSwitch={
         NativeQuotaAccountSwitch(vm,service="codex",label="切换账号",onSwitched={revisions=revisions+("codex" to ((revisions["codex"]?:0)+1))})
@@ -200,7 +203,7 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable internal fun NativeAllQuotasContent(sources:List<QuotaOverviewSource>,reading:Set<String>,connected:Boolean,back:()->Unit,catalogError:String="",onViewUsage:(String)->Unit={},agyAccountSwitch:@Composable ()->Unit={},codexAccountSwitch:@Composable ()->Unit={},onViewHistory:(QuotaHistoryTarget)->Unit={},onRefresh:(String)->Unit){
+@Composable internal fun NativeAllQuotasContent(sources:List<QuotaOverviewSource>,reading:Set<String>,connected:Boolean,back:()->Unit,onWarmup:()->Unit,catalogError:String="",onViewUsage:(String)->Unit={},agyAccountSwitch:@Composable ()->Unit={},codexAccountSwitch:@Composable ()->Unit={},onViewHistory:(QuotaHistoryTarget)->Unit={},onRefresh:(String)->Unit){
     var selectedSource by rememberSaveable{mutableStateOf("all")}
     var currentOnly by rememberSaveable{mutableStateOf(false)}
     var expandedAccounts by rememberSaveable{mutableStateOf(emptyList<String>())}
@@ -209,7 +212,9 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
     LaunchedEffect(sourceOptions,selectedSource){
         if(selectedSource!="all"&&sourceOptions.none{it.first==selectedSource})selectedSource="all"
     }
-    NativeManagementPage("全部额度","",back,actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新全部额度",{onRefresh("all")},enabled=connected&&reading.isEmpty())}){
+    NativeManagementPage("账号额度","",back,actions={
+        TextButton(onClick=onWarmup){Text("自动预热")}
+        ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新全部额度",{onRefresh("all")},enabled=connected&&reading.isEmpty())}){
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("allQuotaSources"),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp))){
             item{
                 QuotaSourceTabs(sourceOptions,selectedSource){selectedSource=it}
@@ -222,16 +227,19 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
             if(catalogError.isNotBlank())item{Text(catalogError,fontSize=12.sp,color=MaterialTheme.colors.error,maxLines=4,overflow=TextOverflow.Ellipsis)}
             sources.filter{it.supported&&(selectedSource=="all"||it.id==selectedSource)}.forEach{source->
                 item(key="source:${source.id}"){
-                    Row(Modifier.fillMaxWidth().padding(top=8.dp,bottom=12.dp),verticalAlignment=Alignment.CenterVertically){
-                        Text(source.label,fontWeight=FontWeight.SemiBold,fontSize=15.sp)
-                        Box(Modifier.padding(start=8.dp).weight(1f).height(22.dp),contentAlignment=Alignment.CenterStart){
-                            if(source.id in reading)NativeRunningTitle("正在更新",rememberNativeRunningPulse(true),fontSize=11.sp)
-                        }
-                        if(source.id=="agy")agyAccountSwitch()
-                        else if(source.id=="codex")codexAccountSwitch()
-                        ChromeButton(R.drawable.ic_lucide_chart_spline,"查看 ${source.label} 用量统计",{onViewUsage(source.id)},enabled=connected)
-                        ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新 ${source.label} 当前账号额度",{onRefresh(source.id)},enabled=connected&&source.refreshable&&source.id !in reading)
-                    }
+                    QuotaSourceHeader(
+                        source=source,
+                        reading=source.id in reading,
+                        connected=connected,
+                        accountSwitch={
+                            when(source.id){
+                                "agy"->agyAccountSwitch()
+                                "codex"->codexAccountSwitch()
+                            }
+                        },
+                        onViewUsage={onViewUsage(source.id)},
+                        onRefresh={onRefresh(source.id)},
+                    )
                 }
                 val accounts=source.accounts.filter{!currentOnly||it.active}
                 accounts.forEach{account->
@@ -260,8 +268,8 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
                         item(key="footer:$accountKey"){
                             QuotaAccountSegment(bottom=true){
                                 Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                                    TextButton(onClick=toggle,contentPadding=PaddingValues(0.dp)){Text("收起额度",fontSize=12.sp)}
-                                    TextButton(onClick=openHistory,contentPadding=PaddingValues(0.dp)){Text("变化表",fontSize=12.sp)}
+                                    TextButton(onClick=toggle,modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){Text("收起额度",fontSize=12.sp)}
+                                    TextButton(onClick=openHistory,modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){Text("变化表",fontSize=12.sp)}
                                 }
                                 QuotaAccountFoot(account)
                             }
@@ -279,21 +287,65 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
 }
 
 @OptIn(ExperimentalLayoutApi::class)
+@Composable private fun QuotaSourceHeader(
+    source:QuotaOverviewSource,
+    reading:Boolean,
+    connected:Boolean,
+    accountSwitch:@Composable ()->Unit,
+    onViewUsage:()->Unit,
+    onRefresh:()->Unit,
+){
+    val muted=MaterialTheme.colors.onSurface.copy(alpha=.62f)
+    val status:@Composable ()->Unit={
+        if(reading)NativeRunningTitle("正在更新",rememberNativeRunningPulse(true),fontSize=11.sp)
+        else if(source.refreshing)Text("刷新中",fontSize=11.sp,color=muted)
+    }
+    val actions:@Composable ()->Unit={
+        accountSwitch()
+        ChromeButton(R.drawable.ic_lucide_chart_spline,"查看 ${source.label} 用量统计",onViewUsage,enabled=connected)
+        ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新 ${source.label} 当前账号额度",onRefresh,enabled=connected&&source.refreshable&&!reading)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top=10.dp,bottom=10.dp)){
+        // Room for the title and its three controls on one line: keep the
+        // compact single row. Below that the title and the actions split into
+        // two rows, so nothing is squeezed (or pushed off-screen) at 390dp.
+        if(maxWidth>=480.dp){
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                ModernIcon(R.drawable.ic_lucide_gauge,null,Modifier.size(16.dp),MaterialTheme.colors.primary)
+                Text(source.label,Modifier.weight(1f),fontWeight=FontWeight.SemiBold,fontSize=15.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                status()
+                actions()
+            }
+        }else{
+            Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(2.dp)){
+                FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){
+                    ModernIcon(R.drawable.ic_lucide_gauge,null,Modifier.size(16.dp),MaterialTheme.colors.primary)
+                    Text(source.label,fontWeight=FontWeight.SemiBold,fontSize=15.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    status()
+                }
+                FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){actions()}
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable private fun QuotaSourceTabs(options:List<Pair<String,String>>,selected:String,onSelect:(String)->Unit){
     val muted=MaterialTheme.colors.onSurface.copy(alpha=.62f)
     FlowRow(Modifier.fillMaxWidth().testTag("quotaSourceTabs"),horizontalArrangement=Arrangement.spacedBy(6.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
         options.forEach{(id,label)->
             val chosen=id==selected
             Surface(shape=Radius.Control,color=if(chosen)MaterialTheme.colors.primary.copy(alpha=.10f) else MaterialTheme.colors.onSurface.copy(alpha=.045f)){
-                Text(label,Modifier.clickable{onSelect(id)}.testTag("quotaSource:$id").padding(horizontal=11.dp,vertical=7.dp),
-                    fontSize=12.sp,fontWeight=if(chosen)FontWeight.SemiBold else FontWeight.Normal,color=if(chosen)MaterialTheme.colors.primary else muted,maxLines=1)
+                Box(Modifier.heightIn(min=48.dp).clickable{onSelect(id)}.testTag("quotaSource:$id").padding(horizontal=12.dp,vertical=8.dp),contentAlignment=Alignment.Center){
+                    Text(label,fontSize=12.sp,fontWeight=if(chosen)FontWeight.SemiBold else FontWeight.Normal,color=if(chosen)MaterialTheme.colors.primary else muted,maxLines=1)
+                }
             }
         }
     }
 }
 
 @Composable private fun QuotaOverviewAccountCard(account:QuotaOverviewAccount,agyGroups:List<AgyWindowGroup<QuotaOverviewWindow>>,onExpand:()->Unit,onViewHistory:()->Unit={}){
-    DashboardCard(Modifier.fillMaxWidth().clickable(onClick=onViewHistory)){
+    DashboardCard(Modifier.fillMaxWidth()){
         QuotaAccountHeading(account)
         if(agyGroups.isNotEmpty()){
             val visibleCount=agyVisibleGroupCount(agyGroups)
@@ -303,20 +355,20 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
             }
             val hiddenWindows=agyGroups.drop(visibleCount).sumOf{it.items.size}
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
-                if(hiddenWindows>0)TextButton(onClick=onExpand,contentPadding=PaddingValues(0.dp)){
+                if(hiddenWindows>0)TextButton(onClick=onExpand,modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){
                     Text("查看其余 $hiddenWindows 项额度",fontSize=12.sp)
                 }else Spacer(Modifier.width(1.dp))
-                TextButton(onClick=onViewHistory,contentPadding=PaddingValues(0.dp)){
+                TextButton(onClick=onViewHistory,modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){
                     Text("变化表",fontSize=12.sp)
                 }
             }
         }else{
             account.windows.take(4).chunked(2).forEach{QuotaWindowRow(it)}
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
-                if(account.windows.size>4)TextButton(onClick=onExpand,contentPadding=PaddingValues(0.dp)){
+                if(account.windows.size>4)TextButton(onClick=onExpand,modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){
                     Text("查看其余 ${account.windows.size-4} 项额度",fontSize=12.sp)
                 }else Spacer(Modifier.width(1.dp))
-                TextButton(onClick=onViewHistory,contentPadding=PaddingValues(0.dp)){
+                TextButton(onClick=onViewHistory,modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(0.dp)){
                     Text("变化表",fontSize=12.sp)
                 }
             }
@@ -329,7 +381,7 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
     val muted=MaterialTheme.colors.onSurface.copy(alpha=.62f)
     var expanded by rememberSaveable(group.key){mutableStateOf(false)}
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-        Row(Modifier.fillMaxWidth().clickable(enabled=group.description.isNotBlank()){expanded=!expanded}.padding(vertical=4.dp),verticalAlignment=Alignment.CenterVertically){
+        Row(Modifier.fillMaxWidth().clickable(enabled=group.description.isNotBlank()){expanded=!expanded}.heightIn(min=48.dp).padding(vertical=4.dp),verticalAlignment=Alignment.CenterVertically){
             Text(group.title,Modifier.weight(1f),fontSize=12.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
             if(group.description.isNotBlank())Text(if(expanded)"收起" else "详情",fontSize=11.sp,color=MaterialTheme.colors.primary)
         }
@@ -356,10 +408,10 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
     val muted=MaterialTheme.colors.onSurface.copy(alpha=.62f)
     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
         Text(account.label,Modifier.weight(1f),fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
-        if(account.active&&account.usageLabel.isBlank())Text("当前",fontSize=11.sp,color=MaterialTheme.colors.primary)
-        if(account.plan.isNotBlank())Text(account.plan.uppercase(Locale.ROOT),fontSize=11.sp,color=muted)
+        if(account.active&&account.usageLabel.isBlank())Text("当前",fontSize=11.sp,color=MaterialTheme.colors.primary,maxLines=1)
+        if(account.plan.isNotBlank())Text(account.plan.uppercase(Locale.ROOT),fontSize=11.sp,color=muted,maxLines=1,overflow=TextOverflow.Ellipsis)
     }
-    if(account.usageLabel.isNotBlank())Text(account.usageLabel,fontSize=11.sp,color=MaterialTheme.colors.primary)
+    if(account.usageLabel.isNotBlank())Text(account.usageLabel,fontSize=11.sp,color=MaterialTheme.colors.primary,maxLines=2,overflow=TextOverflow.Ellipsis)
     if(account.credits!=null)Text("Credits 余额  "+creditLabel(account.credits),fontSize=13.sp,fontWeight=FontWeight.Medium)
 }
 
@@ -485,7 +537,7 @@ private fun quotaEstimateDetail(estimate:JSONObject?):List<String>{
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)){
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                     Text(window.name,Modifier.weight(1f),fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
-                    Text(if(expired)"—" else "${window.remaining.toInt()}%",fontSize=18.sp,fontWeight=FontWeight.Medium)
+                    Text(if(expired)"—" else "${window.remaining.toInt()}%",fontSize=18.sp,fontWeight=FontWeight.Medium,color=if(!expired&&window.remaining<10)MaterialTheme.colors.error else MaterialTheme.colors.onSurface,maxLines=1)
                 }
                 if(!expired)LinearProgressIndicator((window.remaining/100).toFloat(),Modifier.fillMaxWidth().height(5.dp),color=if(window.remaining<10)MaterialTheme.colors.error else MaterialTheme.colors.primary,backgroundColor=MaterialTheme.colors.onSurface.copy(alpha=.065f))
                 if(window.detail.isNotBlank())Text(window.detail,fontSize=10.sp,color=muted,maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -494,7 +546,7 @@ private fun quotaEstimateDetail(estimate:JSONObject?):List<String>{
                 val detailLines=quotaEstimateDetail(window.estimate)
                 if(detailLines.isNotEmpty()){
                     var showEstimateDetail by rememberSaveable("estimate",window.name,window.resetsAt){mutableStateOf(false)}
-                    Text(if(showEstimateDetail)"收起" else "详情",Modifier.clickable{showEstimateDetail=!showEstimateDetail},fontSize=10.sp,color=MaterialTheme.colors.primary)
+                    Text(if(showEstimateDetail)"收起" else "详情",Modifier.clickable{showEstimateDetail=!showEstimateDetail}.padding(vertical=12.dp),fontSize=10.sp,color=MaterialTheme.colors.primary)
                     if(showEstimateDetail)Column(verticalArrangement=Arrangement.spacedBy(2.dp)){
                         detailLines.forEach{Text(it,fontSize=10.sp,color=muted)}
                     }
