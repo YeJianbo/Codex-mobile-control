@@ -3,19 +3,27 @@
 ## 总览
 
 ```text
-Android App / Web 聊天
-  | HTTPS + WebSocket
-  v
-Local Gateway
-  |-- JSON-RPC / stdio / WebSocket --> Codex 共享后端及其他 Harness
-  |-- 文件、终端与预览 --> 本机项目
-  |-- 认证后的固定管理路由 --> Local Console (127.0.0.1:25819)
-                                | 账号、模型、中转、额度、统计与接入
-                                v
-                             本机配置与凭据
+Android / Web / Windows 桌面控制台
+  │ HTTPS / WebSocket
+  ▼
+CMC Gateway
+  ├─ Rust 网关与读取、写入进程 ── 会话历史、用量、索引、状态和任务记录
+  ├─ Node.js / TypeScript ────── 应用路由、事件分发和助手编排
+  ├─ Codex 共享后端与 AgentHost ─ 原生助手会话、消息和审批
+  └─ Local Console ───────────── 账号、模型、额度、设备与统计
 ```
 
-Windows配套发行包同时包含Local Console、Gateway和Android APK。`/console`是聊天页，`/manage/`复用Local Console的管理界面并经网关认证转发API；本机快捷方式直接打开25819。二者是独立进程、同一套配套部署。此仓库包含客户端、网关及整包安装器；打包器读取当前已安装Local Console的运行文件与生产依赖，所以仅克隆并启动Gateway不等于启动了完整管理后台。
+网关默认监听 `38457`。`/console` 提供 Web 聊天，`/manage/` 经网关认证访问管理页。Local Console 的本机管理页默认在 `127.0.0.1:25818`，Local Relay 的模型中转在 `127.0.0.1:25819`。Windows 安装包将这些服务与 Android APK 配套分发。详见 [安装与绑定](installation.md)。
+
+### Rust 与 TypeScript 的分工
+
+`components/cmc-gateway` 提供 Rust 网关、`cmc-read`、`cmc-write` 和 MCP stdio 入口。Windows 安装版复用常驻的读、写进程，通过本地命名管道传递请求。多个会话和读取类别共用进程，并通过独立逻辑通道调度。Windows 发行包中的写入程序名为 `cmc-write-v2.exe`。
+
+`server/src` 负责应用路由、客户端事件、原生助手调用和跨模块编排。会话历史、用量读取、侧栏快照、任务与信箱的部分读写已经交给 Rust。ZCode 用量批量查询、Pi 历史用量复算和桌面本地会话快照共用生产读取路径。使用同一 SQLite 连接的事务和内存账本仍由 TypeScript 管理。
+
+父会话的汇总包含各后代的用量。会话文件清理后，已留存的用量仍可按会话查询，父会话把已删除的后代用量合并显示为「已删除子代理」。
+
+### 助手进程
 
 默认共享模式下，`shared-backend.mjs` 是独立后台进程，负责启动并监督唯一的 WebSocket app-server。Gateway 启动时确保后台存在，异常断线后重连；后台对子进程崩溃做退避重启。桌面的 `desktop-bridge.mjs` 只转发 stdio 到同一个后端，桌面退出不会终止后端。后台保留正在执行的桌面连接及审批转发，桌面结束后手机仍可处理待审批请求。
 
@@ -30,7 +38,7 @@ Windows配套发行包同时包含Local Console、Gateway和Android APK。`/cons
 - Codex app-server 生命周期管理。
 - 事件缓冲和断线重连。
 - 终端、文件、预览代理。
-- Telegram、微信等多入口复用。
+- QQ、微信等多入口复用。
 
 非 Codex CLI 的进程生命周期、网关重启行为与恢复流程见 [CLI Agent Host](agent-host.md)。
 

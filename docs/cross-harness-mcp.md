@@ -1,6 +1,6 @@
 ﻿# 跨 Harness 子代理
 
-更新：2026-11-08。统一层只响应显式委派，复用原生 CLI、会话和用量账本；没有调用时不创建任务库或子代理 Host，不改变普通会话的模型与路由。
+跨 Harness 子代理复用各助手的原生会话和用量账本。网关按父会话的委派策略、可用执行器和模型配置处理任务。
 
 ## 调用
 
@@ -34,18 +34,26 @@ ACP stdio MCP 的 env 使用协议规定的 `{name,value}[]`；AGY CLI settings 
 
 模型条目附 `dispatch` 能力，全部来自服务端实际判定：`available`/`reason` 来自目录与安装状态，`scope` 是适配器实际的范围限制类别，`usage` 表示该适配器类是否保证上报 Token 用量（自定义 ACP/Pi 由各自 ACP 服务决定，标记为不保证）。任务对象（MCP `taskFields` 与 `/api/subagents` 任务接口）附带子会话真实 `usage` 与 `actualModel`；后端未上报时字段缺省，界面显示"未上报/未知"，不伪造 0。直接通道的续聊、取消、进度、审批使用统一工具（`cross_harness_followup/stop/wait` 均可用），适配器是否可执行仍以当前原生状态为准。
 
-## 十个工具
+## 常用任务工具
 
 - `cross_harness_models`：可用模型、思考强度及派发能力，支持 refresh。
 - `cross_harness_roles`：可选角色、技能及实际加载方式。
-- `cross_harness_start`：model? / role? / effort? / text / readOnly? / writablePaths? / clientRequestId? / execution?。指定模型或选择绑定了模型的角色。
+- `cross_harness_start`：model? / role? / effort? / text / readOnly? / writablePaths? / clientRequestId? / execution?。可指定模型或角色。省略模型时由网关按可用执行器和通用池配置选择。
 - `cross_harness_list / status / wait`：当前父会话的任务、结果和有效策略。
 - `cross_harness_view`：当前聊天的任务面板，可传 taskId 聚焦。默认通过 MCP Apps 原生入口在聊天中内嵌，返回 childId、实际模型、状态、结果和用量，不启动浏览器服务。仅在无法渲染或用户明确选择时传 `mode:"browser"`，再用返回的 viewUrl 打开右侧备用面板。
-- `cross_harness_followup`：taskId / text / readOnly? / writablePaths? / clientRequestId?，终态后继续同一原生子会话。
+- `cross_harness_followup` 在任务结束后继续同一原生子会话。`cross_harness_steer` 用于补充运行中任务。
 - `cross_harness_stop`：停止确认运行或等待审批的子任务。
 - `cross_harness_archive`：收起已结束任务，保留历史及用量。
 
 本机 GET/PUT `/api/cross-harness/roles` 管理网关自己的 `subagent-roles.json`：名称、指令、模型、思考强度、所选技能及可选范围。内置实现和审查角色；审查角色需要支持只读的后端。
+
+## Huddle 会话通信
+
+已识别的主会话可以直接向其他主会话发消息，支持跨项目；群组用于多人协作。通过 `huddle_me` 可选查看或更新协作名片。
+
+- `cross_harness_peer_send` 接受目标会话和消息类型。`tell` 用于告知，`ask` 用于请求答复，`reply` 通过 `replyTo` 关联原消息。
+- `cross_harness_peer_history` 可查看当前会话的往来记录，并按需要确认已读。
+- 消息入箱、宿主接收、对端已读和关联回复分别记录。同事消息沿用接收会话已有的职责与权限。
 
 ## ZCode 原生定时通道
 

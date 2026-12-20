@@ -1,10 +1,47 @@
 # 开发与验证
 
+## 从源码构建
+
+网关和 Local Console 使用 Node.js 24。完整网关构建需要 Rust 和对应系统的链接工具。Android 使用 Gradle Wrapper，准备 JDK 和 Android SDK 35。
+
+在仓库根目录执行以下命令构建 Windows 网关。构建脚本会把 TypeScript、Rust 可执行文件、桌面聊天资源及 MCP 插件产物准备到各自目录。
+
+```powershell
+rustup target add wasm32-unknown-unknown
+Set-Location server
+npm ci
+npm run typecheck
+npm run build
+npm start
+```
+
+`npm run dev` 用于监听 TypeScript 改动。初次启动或修改 Rust 代码后，先执行 `npm run build`。网关先读取本机配置，再启动或连接已配置的助手。安装与配对步骤见 [安装说明](installation.md)。
+
+Local Console 和 Windows 桌面控制台有各自的依赖与构建命令。
+
+| 组件 | 工作目录 | 命令 |
+| --- | --- | --- |
+| Local Console | `components/local-console` | `npm ci`、`npm run build`、`npm start` |
+| Windows 桌面控制台 | `desktop` | `npm ci`、`npm start` |
+| Android 调试包 | `android` | `.\gradlew.bat :app:assembleDebug` |
+
+桌面控制台启动前会构建 DSH 传输层。修改 CMC 桌面插件时可在 `desktop` 运行 `npm run build:plugins`。插件源码在 `desktop/dsh-app/plugins-src`。
+
+### 定向验证
+
+在 `server` 完成构建后，可运行与当前改动相关的已有测试。
+
+```powershell
+node --test scripts/subagent-close.test.mjs scripts/desktop-local-agent.test.mjs
+```
+
+---
+
+## 开发备注
+
 手机「设置 → 助手指令」编辑各助手实际读取的全局文件：Codex 的 `AGENTS.md`、Claude 的 `CLAUDE.md`、AGY 的 `GEMINI.md`、Grok / DeepSeek / OpenCode / ZCode 的各自 `AGENTS.md`，以及 Hermes 的 `SOUL.md`。路径按该进程的配置目录解析；保存前核对读取版本，避免覆盖其他端的修改。
 
 会话菜单中的「工作区指令」编辑该会话所在项目的原生文件：Claude 使用 `CLAUDE.md`，其他助手使用 `AGENTS.md`。同一项目的会话共享文件，由助手按自身规则读取；网关不再向消息注入指令。旧版独立会话指令文件保留，不自动合并到项目文件；旧消息中的包装标记仍在展示时处理。
-
-以下命令从仓库根目录执行。
 
 账号额度提供「自动预热」：开关与 5 小时／7 天窗口选项在 Web 额度页及 Android 额度卡中共用 `GET/POST /api/usage/warmup`（手机走已有 `console-management` 配对入口）。安装默认关闭、选中 7 天；当前开发机按用户要求启用 7 天，5 小时可另选。选项保存在本地控制台 settings.json，按账号保存的观察值、候选重置和发送结果在 quota-warmup.json。由常驻控制台后台执行，手机离线不影响检测。
 
@@ -198,13 +235,7 @@ Token 总览将标题、大号总量、日期依次排列，计量记录数放�
 
 每次编译完成并确认结果可用、当前安装包交付成功后，清理较早的生成产物；不使用定时任务。`scripts/cleanup-workspace.ps1 -KeepVersion 0.6.447,0.6.446,0.6.445` 显式保留当前验证通过的 Android 与 Windows 版本，只删除更早的版本 APK/EXE/ZIP、发行清单和 `artifacts/portable-*` 展开目录；版本号随实际交付更新。`-Preview` 只列出目标，构建或发行验证运行中跳过清理。清理时保留当前构建输出、源码、Git、非发行参考文件和下载入口。D 盘的版本交付也在每次确认成功后清理旧版本，保留当前可用发行包。Windows 打包的编译临时文件、展开运行时和 payload 使用系统临时目录，打包后自动释放。
 
-## 电脑端 Gateway
-
-```powershell
-cd server
-npm install
-npm run dev
-```
+## 网关配置
 
 启动后查看日志里的 token。配置文件位于：
 
@@ -313,10 +344,10 @@ Smoke test 会通过临时 `CODEX_MOBILE_CONTROL_HOME` 运行 Gateway，不写�
 ## Web 控制台
 
 ```text
-http://127.0.0.1:38457/console
+https://127.0.0.1:38457/console
 ```
 
-打开当前 Gateway 的网页后，使用 Token 或配对码连接。网页版是当前主要使用与调试入口，提供项目、会话、文件、diff、PTY 终端和预览。运行 `npm run test:web` 验证实际浏览器操作；覆盖范围见 网页验证。原生 Android 后续按网页版设计移植。
+打开网关的 Web 聊天页后，使用网关令牌或配对码连接。网页提供会话、文件、差异、PTY 终端与预览。在 `server` 运行 `npm run test:web` 可构建网关并验证浏览器流程。
 
 ## Android
 
