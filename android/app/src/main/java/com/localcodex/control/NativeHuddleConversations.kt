@@ -66,6 +66,7 @@ internal fun NativeHuddleConversationMessage.receiptLine():String{
         "read"->"已读"
         "processed"->"已处理"
         "replied"->"已回复"
+        "replaced"->"已替换"
         "failed"->"发送失败"
         "expired"->"已过期"
         else->value

@@ -229,6 +229,7 @@ struct RawMessage {
     read_at: Option<String>,
     injected_at: Option<String>,
     expires_at: Option<String>,
+    replaced_by: Option<String>,
 }
 
 fn encode_cursor<T: Serialize>(cursor: &T) -> Result<String, String> {
@@ -293,6 +294,7 @@ fn query_messages(
                 read_at: r.get(10)?,
                 injected_at: r.get(11)?,
                 expires_at: r.get(12)?,
+                replaced_by: r.get(13)?,
             })
         })
         .map_err(|_| "query failed")?
@@ -331,14 +333,18 @@ fn query_messages(
             } else {
                 &row.text
             };
-            let delivery = view::delivery_state(
-                &row.state,
-                row.replied_at.as_deref(),
-                row.processed_at.as_deref(),
-                row.injected_at.as_deref(),
-                row.expires_at.as_deref(),
-                now,
-            )
+            let delivery = if row.replaced_by.is_some() {
+                "replaced"
+            } else {
+                view::delivery_state(
+                    &row.state,
+                    row.replied_at.as_deref(),
+                    row.processed_at.as_deref(),
+                    row.injected_at.as_deref(),
+                    row.expires_at.as_deref(),
+                    now,
+                )
+            }
             .to_owned();
             let mut item = Map::new();
             item.insert("id".into(), Value::String(row.id));
@@ -538,7 +544,7 @@ pub fn run(input: &Value) -> Result<Value, String> {
         params.push(SqlValue::Integer(limit + 1));
         let sql = format!(
             "WITH page AS MATERIALIZED ({union} ORDER BY createdAt DESC,pos DESC LIMIT ?)
-             SELECT page.pos,m.id,m.senderTaskId,m.text,m.createdAt,m.kind,m.state,m.replyTo,m.processedAt,m.repliedAt,m.readAt,m.injectedAt,m.expiresAt
+             SELECT page.pos,m.id,m.senderTaskId,m.text,m.createdAt,m.kind,m.state,m.replyTo,m.processedAt,m.repliedAt,m.readAt,m.injectedAt,m.expiresAt,m.replacedBy
              FROM page JOIN peer_messages m ON m.rowid=page.pos ORDER BY page.createdAt DESC,page.pos DESC"
         );
         return query_messages(

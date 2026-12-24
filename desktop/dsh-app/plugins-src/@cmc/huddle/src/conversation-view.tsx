@@ -86,6 +86,7 @@ export function ContactHistory({ sessionId, name, peer, selectedId, onSelect, pr
           : msg.deliveryState === 'replied' ? (msg.processedAt ? '已回复 · 已处理' : '已回复')
           : msg.deliveryState === 'read' ? '已读'
           : msg.deliveryState === 'injected' ? '已注入'
+          : msg.deliveryState === 'replaced' ? '已替换'
           : msg.deliveryState === 'failed' ? '失败'
           : msg.deliveryState === 'expired' ? '已过期'
           : msg.state === 'read' ? '已读' : '';
