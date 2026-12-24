@@ -2,6 +2,7 @@ import {basename,isAbsolute} from 'node:path';
 import type {CrossHarnessTasks} from './crossHarnessTasks.js';
 import {rustRead} from './rustRead.js';
 import {gatewayPolicy} from './gatewayPolicy.js';
+import {submissionFailureKind} from './submissionErrors.js';
 
 // Action codes shared with policy/huddle.rs.
 const Mail={
@@ -19,6 +20,11 @@ type Host={
     completed:(id:string)=>boolean;
     wake:(id:string,claim:string)=>Promise<void>;
     history:(id:string)=>Promise<string|undefined>;
+  };
+  hosted?:{
+    matches:(id:string)=>boolean;
+    completed:(id:string)=>boolean;
+    wake:(id:string,claim:string,text:string)=>Promise<void>;
   };
 };
 type Job={timer?:NodeJS.Timeout;running:boolean;again:boolean;revision:number;epoch:number;failures:number;tool:boolean;fresh:boolean;started?:boolean;remindAt?:number};
@@ -142,8 +148,10 @@ export class HuddleDelivery {
   // Explicit room invitations can target an already loaded Desktop session
   // even when this gateway did not witness its last turn.
   async canContactIdle(threadId:string){
+    const matchesHosted=Boolean(this.host.hosted?.matches(threadId));
+    const completedHosted=Boolean(matchesHosted&&this.host.hosted?.completed(threadId));
     const gate=gatewayPolicy.huddle_contact_gate(+this.closed,+this.host.available(threadId),+this.host.busy(threadId),
-      +!!this.host.pi?.matches(threadId),+!!this.host.pi?.completed(threadId));
+      +!!(this.host.pi?.matches(threadId)||matchesHosted),+!!(this.host.pi?.completed(threadId)||completedHosted));
     if(gate===0)return false;
     if(gate===1)return true;
     // Only discovery callers can share a probe. Actual delivery always
@@ -229,6 +237,38 @@ export class HuddleDelivery {
       await this.mail.finishPeerMail(id,batch.claim,outcome);
     }
   }
+  private async deliverHosted(id:string,changed:()=>boolean){
+    const hosted=this.host.hosted!;
+    if(changed()||!hosted.completed(id)||this.host.busy(id))return;
+    const batch=await this.mail.claimPeerMail(id,true,true);
+    if(!batch)return;
+    let outcome:'release'|'woken'|'retry'='release';
+    let clearWake=false;
+    try{
+      // Never replay an uncertain wake or re-deliver without fresh body text.
+      if(batch.uncertain.length>0||!batch.text||changed()||!hosted.completed(id)||this.host.busy(id))return;
+      const reserved=await this.mail.reservePeerWake(id,batch.claim,'hosted:'+batch.claim,batch.ids.length);
+      if(!reserved)return;
+      // 确定未调用 hosted.wake：释放本次占用的 hosted wakeTurn，后续空闲仍可投递。
+      if(changed()||!hosted.completed(id)||this.host.busy(id)){clearWake=true;return;}
+      try{
+        await hosted.wake(id,batch.claim,batch.text);
+      }catch(error){
+        const kind=submissionFailureKind(error);
+        if(kind==='not_started'||kind==='writer_occupied'){clearWake=true;throw error;}
+        // 其他异常可能已触发模型 turn，保留 wakeTurn 并计为 retry 去重，绝不重放。
+        outcome='retry';
+        throw error;
+      }
+      // wake 已受理：一旦 confirm 失败或返回 false，保留 wakeTurn 并标记 retry，避免重复唤醒。
+      outcome='retry';
+      const confirmed=await this.mail.confirmPeerMail(id,batch.claim,true);
+      if(!confirmed)throw Error('Huddle 唤醒回执确认失败');
+      outcome='woken';
+    }finally{
+      await this.mail.finishPeerMail(id,batch.claim,outcome,clearWake);
+    }
+  }
   // Codex may issue the first Goal request before turn/started reaches us.
   // Use the existing mailbox lease, never start a turn or delay a resume on a stalled host.
   async beforeGoalResume(threadId:string,automatic=false){
@@ -272,6 +312,7 @@ export class HuddleDelivery {
     // here never loses that mail.
     if(changed())return;
     if(this.host.pi?.matches(threadId))return this.deliverPi(threadId,changed);
+    if(this.host.hosted?.matches(threadId))return this.deliverHosted(threadId,changed);
     // A native Goal can continue without a gateway command. Check the live
     // goal at the completed boundary; a paused Goal must stay asleep. The
     // policy gate decides abort/proceed from the fetched scalars, asking

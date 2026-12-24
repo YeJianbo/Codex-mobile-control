@@ -5,6 +5,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {CrossHarnessTasks} from '../dist/services/crossHarnessTasks.js';
+import {HuddleDelivery} from '../dist/services/huddleDelivery.js';
 
 // Isolated live-session peer fixture: two gateway-hosted ordinary sessions
 // (pi + claude) in one project exchange messages through the durable mailbox
@@ -176,9 +177,11 @@ try{
     const previousHome=process.env.CODEX_MOBILE_CONTROL_HOME;
     const previousChild=process.env.CODEX_MOBILE_CONTROL_PEER_CHILD_ID;
     const previousProof=process.env.CODEX_MOBILE_CONTROL_PEER_PROOF;
+    const previousAskParent=process.env.CODEX_MOBILE_CONTROL_ASK_PARENT;
     process.env.CODEX_MOBILE_CONTROL_HOME=gatewayHome;
     process.env.CODEX_MOBILE_CONTROL_PEER_CHILD_ID=A.sessionId;
     process.env.CODEX_MOBILE_CONTROL_PEER_PROOF=proofA;
+    process.env.CODEX_MOBILE_CONTROL_ASK_PARENT='1';
     try{
       const {default:piPeerExtension}=await import('../dist/services/piPeerExtension.js');
       const tools=new Map();
@@ -220,6 +223,7 @@ try{
       if(previousHome===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;else process.env.CODEX_MOBILE_CONTROL_HOME=previousHome;
       if(previousChild===undefined)delete process.env.CODEX_MOBILE_CONTROL_PEER_CHILD_ID;else process.env.CODEX_MOBILE_CONTROL_PEER_CHILD_ID=previousChild;
       if(previousProof===undefined)delete process.env.CODEX_MOBILE_CONTROL_PEER_PROOF;else process.env.CODEX_MOBILE_CONTROL_PEER_PROOF=previousProof;
+      if(previousAskParent===undefined)delete process.env.CODEX_MOBILE_CONTROL_ASK_PARENT;else process.env.CODEX_MOBILE_CONTROL_ASK_PARENT=previousAskParent;
       gateway.close();rmSync(gatewayHome,{recursive:true,force:true});
     }
   }
@@ -462,6 +466,37 @@ try{
   const searched=await tasks.peerTargets(A.sessionId,{query:'bulk07'});
   assert.equal(searched.length,1,'history search finds an idle participant by name');
   assert.equal(searched[0].name,'Bulk07');assert.equal(searched[0].running,false);
+
+  const hosted={sessionId:'antigravity-99999999-9999-4999-8999-999999999999',agent:'antigravity',projectPath:projectA,running:true,canSteer:false};
+  sessions.push(hosted);
+  const wakeTexts=[];
+  let receiptLost=true;
+  const hostedDelivery=new HuddleDelivery({
+    claimPeerMail:(...args)=>tasks.claimPeerMail(...args),
+    reservePeerWake:(...args)=>tasks.reservePeerWake(...args),
+    async confirmPeerMail(...args){
+      if(receiptLost){receiptLost=false;throw Error('fixture: lost wake receipt');}
+      return tasks.confirmPeerMail(...args);
+    },
+    finishPeerMail:(...args)=>tasks.finishPeerMail(...args),
+  },{
+    available:()=>true,busy:()=>false,
+    hosted:{completed:()=>true,wake:async(_id,_claim,text)=>{wakeTexts.push(text);}},
+  });
+  try {
+    await tasks.peerSend(A.sessionId,{kind:'ask',targetTaskId:hosted.sessionId,text:'first hosted wake'});
+    const wake=()=>hostedDelivery.deliverHosted(hosted.sessionId,()=>false);
+    await assert.rejects(wake(),/fixture: lost wake receipt/);
+    await wake();
+    assert.equal(wakeTexts.length,1);
+    await tasks.peerSend(A.sessionId,{kind:'ask',targetTaskId:hosted.sessionId,text:'independent hosted wake'});
+    await wake();
+    assert.equal(wakeTexts.length,2);
+    assert.match(wakeTexts[1],/independent hosted wake/);
+    assert.doesNotMatch(wakeTexts[1],/first hosted wake/);
+  } finally {
+    hostedDelivery.close();
+  }
 
   console.log('cross-harness live-session mailbox, grant, acknowledgement and restart rules: ok');
 }finally{

@@ -5765,7 +5765,7 @@ export class CrossHarnessTasks {
     const claim=(native?'native:':'')+randomUUID();
     const plan=await this.mailWriter.claim(childId,claim,rows.map(row=>({
       id:row.id,
-      fresh:!row.injectedAt,reserved:Boolean(idle&&row.wakeTurn&&!row.wakeTurn.startsWith('pi:native:')),
+      fresh:!row.injectedAt,reserved:Boolean(idle&&row.wakeTurn&&!row.wakeTurn.startsWith('pi:native:')&&!row.wakeTurn.startsWith('hosted:')),
       pendingReply:idle&&row.kind==='reply',remind:!idle&&Boolean(row.injectedAt),
       hintClaim:row.hintClaim,injectedAt:row.injectedAt,wakeTurn:row.wakeTurn,
       remindedAt:row.remindedAt,attempts:row.attempts,grantId:row.grantId
@@ -5780,7 +5780,7 @@ export class CrossHarnessTasks {
     return {claim,text:plan.text,ids,
       fresh:selected.filter(r=>!r.injectedAt).map(r=>r.id),
       turns:selected.flatMap(r=>r.wakeTurn?[r.wakeTurn]:[]),
-      uncertain:selected.filter(r=>!r.injectedAt&&(r.hintClaim?.startsWith('native:')||r.attempts)).map(r=>r.id)};
+      uncertain:selected.filter(r=>!r.injectedAt&&(r.hintClaim?.startsWith('native:')||r.attempts||r.wakeTurn?.startsWith('hosted:'))).map(r=>r.id)};
   }
   private validMailClaim(childId:string,claim:string,count:number){
     if(this.closed)return false;
@@ -5818,9 +5818,9 @@ export class CrossHarnessTasks {
     if(this.closed)return false;
     return await this.mailWriter.execute({op:'reserve',childId,claim,turnId,count})&&await this.validMailClaimAsync(childId,claim,count);
   }
-  async finishPeerMail(childId:string,claim:string,outcome:'release'|'woken'|'retry'){
+  async finishPeerMail(childId:string,claim:string,outcome:'release'|'woken'|'retry',clearWake=false){
     if(this.closed)return;
-    await this.mailWriter.execute({op:'finish',childId,claim,outcome});
+    await this.mailWriter.execute({op:'finish',childId,claim,outcome,...(outcome==='release'&&clearWake?{clearWake:true}:{})});
     if(outcome==='woken'&&this.settings.autoRead&&!this.receiptReaders.has(childId))this.receiptReaders.set(childId,Date.now());
     // A tool may have hit its 200 ms deadline while the native claim was
     // committing. Re-arm the next boundary without starting a model turn.
@@ -6203,7 +6203,8 @@ export class CrossHarnessTasks {
       if(message.deliveryState!=='inboxed'||sent.deliveryMode!=='mailbox'||externalReply||
         target.kind!=='live'||target.workflowRunId||target.workflowNodeId||target.live?.hidden)return message;
       const agent=target.live?.agent||threadAgent(target.childId);
-      if(agent!=='codex'&&agent!=='pi')return {...message,wakePolicy:'passive',autoWake:false,
+      const wakeableHarnesses=new Set(['codex','pi','antigravity','claude','zcode','opencode','grok','deepseek','hermes','commandcode','acp']);
+      if(!wakeableHarnesses.has(agent))return {...message,wakePolicy:'passive',autoWake:false,
         deliveryHint:message.deliveryHint??'已入箱，该会话不会自动唤醒。'};
       if(sent.kind==='tell'){
         const tellWakeThreshold=this.settings.tellWakeThreshold;
@@ -6486,11 +6487,9 @@ export class CrossHarnessTasks {
     // An inbox receipt is not a promise of a new turn. Give the owner a
     // concrete next step without converting peer text into a paid dispatch.
     const waiting=deliveryState==='inboxed'&&row.deliveryMode==='mailbox'&&row.senderTaskId===viewerTaskId;
-    const passiveAgy=waiting&&row.targetTaskId===row.targetChildId&&row.targetTaskId.startsWith('antigravity-')&&
-      (row.kind==='ask'||row.kind==='reply');
     const idleTask=waiting&&this.idleTaskAsk(row,target);
     const owner=idleTask&&target?.parentId===row.senderChildId;
-    return {deliveryState,...(passiveAgy?{autoWake:false,deliveryHint:'已入箱，AGY 可在后续协作工具调用时收取，不会自动唤醒。'}:{}),
+    return {deliveryState,
       ...(idleTask?{autoWake:false,
       deliveryHint:owner?'已入箱，子任务未运行。如需处理，请在原授权内用 cross_harness_followup 续派此任务，引用 messageId；不要重发或轮询。':'已入箱，子任务未运行，不会自动唤醒。需要回复时请联系其父会话。',
       ...(owner?{followupTaskId:row.targetTaskId}:{})}:{}),messageId:row.id,roundId:row.roundId,direction:row.senderTaskId===viewerTaskId?'outgoing' as const:'incoming' as const,

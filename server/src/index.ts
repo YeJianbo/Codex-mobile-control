@@ -1261,7 +1261,7 @@ crossHarnessTasks=new CrossHarnessTasks(path.join(appHome(),'cross-harness.sqlit
   }),
   liveSession:id=>livePeerSession(store.visibleThread(id)),
   workflowInputPending:id=>followups.list(id).some(entry=>entry.status==='queued'||entry.status==='sending'),
-  peerMailArrived:id=>{if(['codex','pi'].includes(threadAgent(id)))huddleDelivery.arrived(id);},
+  peerMailArrived:id=>{huddleDelivery.arrived(id);},
   connected:threadId=>threadAgent(threadId)==='codex'?codex.connectionState().initialized:hostedAgents.connected(threadId),
   // Same admission predicate as Gemini discovery: recent settled successful
   // turn (bus hot store) + connected executor + main-session identity.
@@ -1429,12 +1429,21 @@ const huddleDelivery:HuddleDelivery=new HuddleDelivery(crossHarnessTasks,{
       return session?findPiSessionFile(session,store.visibleThread(id)?.projectPath):undefined;
     },
   },
+  hosted:{
+    matches:id=>{const a=threadAgent(id);return a!=='codex'&&a!=='pi';},
+    completed:id=>{const s=store.visibleThread(id)?.status;return s==='completed'||s==='idle';},
+    wake:(threadId,claim,text)=>sessions.agents.handle({type:'huddle.wake',threadId,claim,text}),
+  },
   request:(method,params)=>codex.request(method,params),
   available:id=>{
-    if(threadAgent(id)==='pi'){
-      const meta=store.readAgentMeta(id) as {session?:string;workflowPeer?:unknown;workflowCoordinator?:unknown;subagentPolicy?:unknown}|undefined;
+    const agent=threadAgent(id);
+    if(agent==='codex'){
+      if(!codex.connectionState().initialized)return false;
+    }else{
+      const meta=store.readAgentMeta(id) as {session?:string;transport?:string;workflowPeer?:unknown;workflowCoordinator?:unknown;subagentPolicy?:unknown}|undefined;
       if(!meta?.session||meta.workflowPeer||meta.workflowCoordinator||meta.subagentPolicy||store.isThreadHidden(id)||store.sideParent(id))return false;
-    }else if(threadAgent(id)!=='codex'||!codex.connectionState().initialized)return false;
+      if(agent==='antigravity'&&!['cli','acp'].includes(meta.transport||''))return false;
+    }
     const thread=store.visibleThread(id);
     return Boolean(thread&&!thread.readOnly&&!thread.ephemeral&&!thread.closureKind&&!thread.subagent?.parentThreadId&&
       !crossHarnessTasks?.linked(id)&&thread.source!=='cloudCodex'&&thread.source!=='cloudSnapshot'&&
@@ -1644,7 +1653,7 @@ const huddleOnlineIdleAgents=(projectPath:string,exactProject=false)=>{
   return out.filter((row):row is NonNullable<typeof row>=>Boolean(row));
 };
 const huddleConfirmedIdle=async(thread:ThreadRecord|undefined):Promise<boolean>=>{
-  if(!thread||!thread.projectPath||!['idle','completed'].includes(thread.status)||!['codex','pi'].includes(threadAgent(thread.id)))return false;
+  if(!thread||!thread.projectPath||!['idle','completed'].includes(thread.status))return false;
   const meta=store.readAgentMeta(thread.id) as {workflowPeer?:{runId?:string}}|undefined;
   return !meta?.workflowPeer?.runId&&huddleDelivery.canContactIdle(thread.id);
 };

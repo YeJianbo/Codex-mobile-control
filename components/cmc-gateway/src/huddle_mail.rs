@@ -46,6 +46,7 @@ AND (grantId IS NULL OR EXISTS(SELECT 1 FROM peer_grants g WHERE g.id=peer_messa
 
 const SQL_RESERVE: &str = "UPDATE peer_messages SET wakeTurn=? \
 WHERE targetChildId=? AND hintClaim=? AND state='inboxed' AND wokenAt IS NULL \
+AND (wakeTurn IS NULL OR (wakeTurn NOT LIKE 'hosted:%' AND ? NOT LIKE 'hosted:%')) \
 AND readAt IS NULL AND hintUntil>strftime('%Y-%m-%dT%H:%M:%fZ','now') \
 AND (expiresAt IS NULL OR expiresAt>?) \
 AND (grantId IS NULL OR EXISTS(SELECT 1 FROM peer_grants g WHERE g.id=peer_messages.grantId AND g.revokedAt IS NULL))";
@@ -65,6 +66,12 @@ const SQL_FINISH: &str =
 attempts=attempts+?,error=CASE WHEN attempts+?>=3 THEN 'Huddle 投递重试耗尽' ELSE error END, \
 failedAt=CASE WHEN attempts+?>=3 THEN ? ELSE failedAt END, \
 state=CASE WHEN attempts+?>=3 AND injectedAt IS NULL THEN 'failed' ELSE state END \
+WHERE targetChildId=? AND hintClaim=? AND state='inboxed'";
+
+// 仅用于确定未发出时的释放：清掉本次写入的 hosted wakeTurn，不碰已确认或他通道状态。
+const SQL_FINISH_CLEAR_WAKE: &str =
+    "UPDATE peer_messages SET hintClaim=NULL,hintUntil=NULL, \
+wakeTurn=CASE WHEN injectedAt IS NULL AND wokenAt IS NULL AND COALESCE(wakeTurn,'') LIKE 'hosted:%' THEN NULL ELSE wakeTurn END \
 WHERE targetChildId=? AND hintClaim=? AND state='inboxed'";
 
 const SQL_RECONCILE: &str = "UPDATE peer_messages SET injectedAt=?,hintedAt=? \
@@ -109,6 +116,8 @@ struct Request {
     hold_for_wake: Option<bool>,
     #[serde(default)]
     outcome: Option<String>,
+    #[serde(rename = "clearWake", default)]
+    clear_wake: Option<bool>,
     #[serde(default)]
     ids: Option<Vec<String>>,
     #[serde(default)]
@@ -157,6 +166,7 @@ fn pending_sql() -> String {
         "state='inboxed' AND (wokenAt IS NULL OR (kind='ask' AND ackPolicy IS NOT NULL AND remindedAt IS NULL AND injectedAt IS NOT NULL)) AND deliveryMode='mailbox' \
          AND targetChildId NOT GLOB 'gemini-remote:*' \
          AND readAt IS NULL AND attempts<3 \
+         AND NOT (injectedAt IS NULL AND wokenAt IS NULL AND COALESCE(wakeTurn,'') LIKE 'hosted:%') \
          AND (expiresAt IS NULL OR {expires} > {NOW_MS}) \
          AND (injectedAt IS NULL OR kind='ask' OR (kind IN ('reply','tell') AND wakeTurn IS NOT NULL)) \
          AND (grantId IS NULL OR EXISTS(SELECT 1 FROM peer_grants g WHERE g.id=peer_messages.grantId \
@@ -565,7 +575,7 @@ fn process(conn: &Connection, req: &Request) -> Result<bool, Fail> {
                 }
                 Some(turn) => {
                     let changed = db
-                        .execute(SQL_RESERVE, params![turn, child, claim, now])
+                        .execute(SQL_RESERVE, params![turn, child, claim, turn, now])
                         .map_err(|e| fail_of(&e))?;
                     Ok(u64::try_from(changed).unwrap_or(u64::MAX) == count as u64)
                 }
@@ -587,6 +597,11 @@ fn process(conn: &Connection, req: &Request) -> Result<bool, Fail> {
                 return Err(Fail::Invalid);
             }
             transact(conn, |db, now, _until| {
+                if outcome == "release" && req.clear_wake == Some(true) {
+                    db.execute(SQL_FINISH_CLEAR_WAKE, params![child, claim])
+                        .map_err(|e| fail_of(&e))?;
+                    return Ok(true);
+                }
                 let retry: i64 = if outcome == "retry" { 1 } else { 0 };
                 let woken: Option<&str> = if outcome == "woken" { Some(now) } else { None };
                 db.execute(

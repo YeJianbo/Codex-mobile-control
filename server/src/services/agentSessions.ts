@@ -1336,20 +1336,26 @@ export class AgentSessions {
   // surface from that one attempt as bounded failures; nothing retries.
   private async startHuddleWake(command:any){
     const threadId=command.threadId,claim=command.claim;
-    if(typeof threadId!=='string'||!threadId)throw Error('Huddle 唤醒缺少会话');
-    if(typeof claim!=='string'||!/^native:[a-f0-9-]{36}$/.test(claim))throw Error('Huddle 唤醒 claim 无效');
-    if(threadAgent(threadId)!=='pi')throw Error('Huddle 唤醒仅支持 Pi 会话');
-    const thread=lookupStoreThread(this.store,threadId);
-    if(!thread)throw Error('会话不存在');
-    if(thread.status!=='completed')throw Error('Huddle 唤醒仅支持已自然完成的 Pi 会话');
-    if(this.active.has(threadId)||this.starting.has(threadId))throw Error('任务仍在运行，无法唤醒');
+    if(typeof threadId!=='string'||!threadId)throw new SubmissionFailure('not_started','Huddle 唤醒缺少会话');
+    if(typeof claim!=='string'||!/^native:[a-f0-9-]{36}$/.test(claim))throw new SubmissionFailure('not_started','Huddle 唤醒 claim 无效');
+    const agent=threadAgent(threadId);
+    if(agent==='codex')throw new SubmissionFailure('not_started','Codex 会话请走原生 Huddle 唤醒通道');
+    // agentHost 是独立长寿进程，内存 threadsById 可能滞后于主网关写入 SQLite 的最新终态。
+    const thread=(typeof this.store.findStoredThread==='function'?this.store.findStoredThread(threadId):undefined)??lookupStoreThread(this.store,threadId);
+    if(!thread)throw new SubmissionFailure('not_started','会话不存在');
+    const isPi=agent==='pi';
+    if(isPi&&thread.status!=='completed')throw new SubmissionFailure('not_started','Huddle 唤醒仅支持已自然完成的 Pi 会话');
+    if(!isPi&&thread.status!=='completed'&&thread.status!=='idle')throw new SubmissionFailure('not_started','Huddle 唤醒仅支持已完成或空闲会话');
+    if(this.active.has(threadId)||this.starting.has(threadId))throw new SubmissionFailure('writer_occupied','任务仍在运行，无法唤醒');
     const meta:Meta=this.store.readAgentMeta(threadId)||{};
     if(command.workflowPeer||command.workflowCoordinator||command.subagentPolicy||meta.subagentPolicy||meta.workflowPeer||meta.workflowCoordinator||this.subagentContext(threadId))
-      throw Error('Huddle 唤醒不支持工作流或子任务会话');
-    if(!thread.projectPath)throw Error('会话尚未建立');
+      throw new SubmissionFailure('not_started','Huddle 唤醒不支持工作流或子任务会话');
+    if(!thread.projectPath)throw new SubmissionFailure('not_started','会话尚未建立');
+    const wakeText=isPi?`/cmc-huddle ${claim}`:String(command.text??'').trim();
+    if(!wakeText)throw new SubmissionFailure('not_started','Huddle 唤醒缺少消息内容');
     this.starting.add(threadId);
     try{
-      await this.start({type:'turn.start',threadId,projectPath:thread.projectPath,text:`/cmc-huddle ${claim}`,
+      await this.start({type:'turn.start',threadId,projectPath:thread.projectPath,text:wakeText,
         model:meta.model,effort:meta.effort,permission:meta.permission||'ask',
         ...(typeof command.requestId==='string'?{requestId:command.requestId}:{}),
         huddleWake:{claim}});
