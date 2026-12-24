@@ -34,6 +34,19 @@ export interface UsageRoutesDeps {
   crossHarnessTasks: () => CrossHarnessTasks | undefined;
 }
 
+export function normalizeAgyAcpLegacyTokens(meta:any,tokens:any){
+  if(!tokens||meta?.transport!=='acp'||meta?.tokensAccounting==='cache-in-input')return tokens;
+  const cached=typeof tokens.cached==='number'&&Number.isFinite(tokens.cached)?tokens.cached:0;
+  const input=typeof tokens.input==='number'&&Number.isFinite(tokens.input)?tokens.input:null;
+  const output=typeof tokens.output==='number'&&Number.isFinite(tokens.output)?tokens.output:null;
+  const window=typeof tokens.contextWindow==='number'&&Number.isFinite(tokens.contextWindow)?tokens.contextWindow:null;
+  const context=typeof tokens.context==='number'&&Number.isFinite(tokens.context)?tokens.context:null;
+  const repairedInput=input!==null&&cached>0?input+cached:input;
+  const repairedTotal=repairedInput!==null&&output!==null&&cached>0?repairedInput+output:tokens.total;
+  const repairedLast=window&&window>0&&typeof tokens.last==='number'&&tokens.last>window&&context!==null&&context>=0?context:tokens.last;
+  return {...tokens,input:repairedInput,total:repairedTotal,last:repairedLast};
+}
+
 export function registerUsageRoutes(app: FastifyInstance, deps: UsageRoutesDeps) {
   const {codex,hub,store,sessions,quotaService,sessionSpeedClient,crossHarnessTasks}=deps;
   const pendingCodexUsage=new Map<string,ReturnType<UsageReader['readTokens']>>();
@@ -133,6 +146,9 @@ export function registerUsageRoutes(app: FastifyInstance, deps: UsageRoutesDeps)
         query.threadId?agyWorkerCall<AgyTokens>('readAgyThreadTokens',[query.threadId]):null,
       ]);
       let tokens:any=nativeTokens||meta?.tokens||null;
+      // Fold cached reads into input for legacy AGY-ACP snapshots recorded
+      // before cache-in-input accounting was enabled (mirrors agentSessions.ts).
+      if(!nativeTokens&&tokens)tokens=normalizeAgyAcpLegacyTokens(meta,tokens);
       if(query.threadId&&isDesktop&&host){
         const modelHint=storedModel||desktopModel||selectedModel;
         const desktop=await agyDesktopUsage(query.threadId.slice('antigravity-'.length),host,modelHint).catch(()=>null);

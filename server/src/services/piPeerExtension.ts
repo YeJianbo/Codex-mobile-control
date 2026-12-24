@@ -265,7 +265,7 @@ function registerPeerTools(pi:any,child:string){
       return {content: [text(value)], details: value};
     },
   });
-  const peerSendDescription = '依赖对方接手、验收、避让或答复用 ask。需确认收到加 ackPolicy=received，需回报结果加 ackPolicy=completed。仅供知悉才用 tell，入箱不等于唤醒。targetTaskId 填任务或会话 ID。负责人不明时用 discover_agents，按 charter 选人、doing 避重。本机已连接项目可直接私聊，撤权后不重连。忙时随工具附带，不打断。Codex、Pi 主会话自然空闲时合并唤醒未处理的 ask 和有效回复，tell 达到设定条数后合并唤醒（默认 10 条）。autoWake=false 仅留言，原子任务需继续时用 followupTaskId 续派并引用 messageId。收到 ask 用 reply 和原消息 ID 回复。完成型交接需填 ackStatus=completed 或 blocked。reply 不回谢，不轮询。响应丢失用原 clientRequestId 重试。';
+  const peerSendDescription = '需要对方核对、接手或回复时显式传 kind=ask，空闲或运行状态未知也一样。确认收到用 ackPolicy=received，要求回报结果用 completed。仅供知悉用 tell。发送后看 deliveryState 和 autoWake；只入箱或 autoWake=false 时说明待对方读取，勿重复发送。targetTaskId 填任务或会话 ID。负责人不明时用 discover_agents，按 charter 选人、doing 避重。本机已连接项目可直接私聊，撤权后不重连。忙时随工具附带，不打断。Codex、Pi 主会话自然空闲时合并唤醒未处理的 ask 和有效回复，tell 达到设定条数后合并唤醒（默认 10 条）。autoWake=false 仅留言，原子任务需继续时用 followupTaskId 续派并引用 messageId。收到 ask 用 reply 和原消息 ID 回复。完成型交接需填 ackStatus=completed 或 blocked。reply 不回谢，不轮询。响应丢失用原 clientRequestId 重试。';
   const sendPeerParameters = {
     type: 'object',
     properties: {

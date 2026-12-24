@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {AgyUsageReader,agyQuotaWindows} from '../src/services/agyUsage.ts';
+import {normalizeAgyAcpLegacyTokens} from '../src/routes/usage.ts';
 const record={status:'SUCCESS',command:{name:'usage',data:{groups:[{name:'Gemini Models',buckets:[{window:'5h',remaining_fraction:.09,reset_time:'2026-10-18T03:45:27Z'},{window:'weekly',remaining_fraction:1}]},{name:'Claude and GPT models',buckets:[{window:'5h',remaining_fraction:.5}]}]}}};
 test('AGY quota keeps exact fractions, reset times and model group; caches concurrent reads and stale failures',async()=>{
   const rows=agyQuotaWindows(record);assert.equal(rows[0].durationMins,300);assert.equal(rows[0].remainingPercent,9);assert.equal(rows[0].resetsAt,Date.parse('2026-10-18T03:45:27Z')/1000);assert.equal(rows[1].durationMins,10080);
@@ -37,4 +38,17 @@ test('AGY model routes keep paid and Flash quota caches and concurrent refreshes
   if(beforeProfile===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=beforeProfile;
   await fs.rm(home,{recursive:true,force:true});
  }
+});
+
+test('AGY-ACP legacy meta fallback folds cached reads into input and preserves cache-in-input snapshots',()=>{
+ const legacy={input:5407545,cached:123186337,output:401965,total:5809510,context:396873,last:5016061,contextWindow:1048576};
+ const repaired=normalizeAgyAcpLegacyTokens({transport:'acp'},legacy);
+ assert.equal(repaired.input,128593882);
+ assert.equal(repaired.cached,123186337);
+ assert.equal(repaired.output,401965);
+ assert.equal(repaired.total,128995847);
+ assert.equal(repaired.last,396873);
+ const alreadyMarked={input:128593882,cached:123186337,output:401965,total:128995847,context:396873,last:396873,contextWindow:1048576};
+ assert.deepEqual(normalizeAgyAcpLegacyTokens({transport:'acp',tokensAccounting:'cache-in-input'},alreadyMarked),alreadyMarked);
+ assert.deepEqual(normalizeAgyAcpLegacyTokens({transport:'cli'},legacy),legacy);
 });

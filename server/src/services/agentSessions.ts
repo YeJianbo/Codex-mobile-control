@@ -909,10 +909,10 @@ export class AgentSessions {
   async usage(id:string,agent:Agent=threadAgent(id),selectedModel?:string,metaSnapshot?:Meta|null){
     // null means the gateway already checked and found no session.
     const meta:Meta=metaSnapshot!==undefined?metaSnapshot||{}:id?(await this.store.readUsageMeta(id))||{}:{};
-    // A Pi snapshot written before cache reads were folded into input keeps the
-    // two counters apart, so the phone's hit rate can exceed 100%. Idle
-    // sessions are repaired once here; live turns repair through the marker.
-    if(agent==='pi')this.normalizePiTokens(meta);
+    // A Pi or AGY-ACP snapshot written before cache reads were folded into
+    // input keeps the two counters apart, so the phone's hit rate exceeds 100%
+    // and total omits cache reads. Repair idle snapshots here; live turns repair via the marker.
+    if(agent==='pi'||(agent==='antigravity'&&meta.transport==='acp'))this.normalizePiTokens(meta);
     const agySession=agent==='antigravity'&&meta.transport!=='acp'?(typeof meta.session==='string'&&meta.session?meta.session:/^antigravity-[a-f0-9-]{36}$/i.test(id)?id.slice('antigravity-'.length):''):'';
     const nativeTokens=agent==='deepseek'&&meta.session?await deepseekNativeSessions.usage(meta.session):agySession?await agyWorkerCall<AgyTokens>('readAgySessionTokens',[agySession,undefined,meta.actualModel||meta.model]):null;
     let tokens:Record<string,number|string|null>|null=nativeTokens?{...meta.tokens,...nativeTokens}:meta.tokens||null;
@@ -949,6 +949,11 @@ export class AgentSessions {
       if(input!==null&&cached>0){
         tokens.input=input+cached;
         if(typeof tokens.output==='number')tokens.total=tokens.input+tokens.output;
+      }
+      const window=typeof tokens.contextWindow==='number'?tokens.contextWindow:null;
+      const context=typeof tokens.context==='number'?tokens.context:null;
+      if(window&&window>0&&typeof tokens.last==='number'&&tokens.last>window&&context!==null&&context>=0){
+        tokens.last=context;
       }
     }
     meta.tokensAccounting='cache-in-input';
@@ -2035,10 +2040,11 @@ export class AgentSessions {
               const metric=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
               const cached=metric(u.cache_read_input_tokens??u.cache_read_tokens),rawOutput=metric(u.output_tokens),rawInput=metric(u.input_tokens);
               const output=rawOutput===null?null:rawOutput+(agent==='opencode'?(metric(u.thinking_tokens)??0):0);
-              // Pi's own usage reports cache reads apart from fresh input; fold
-              // them in like Claude/AGY/OpenCode so "输入" and the hit rate use
-              // the same base instead of letting cache exceed input.
-              const cacheInInput=agent==='claude'||legacyAgy||agent==='opencode'||agent==='commandcode'||agent==='pi';
+              // Pi and AGY-ACP report cache reads apart from fresh input; fold
+              // them in like Claude/AGY-CLI/OpenCode so "输入", total, and the
+              // hit rate all use the same prompt-total base.
+              const agyAcp=agent==='antigravity'&&meta.transport==='acp';
+              const cacheInInput=agent==='claude'||legacyAgy||agyAcp||agent==='opencode'||agent==='commandcode'||agent==='pi';
               const input=rawInput===null?null:rawInput+(cacheInInput?(cached??0)+(metric(u.cache_creation_input_tokens)??0):0);
               const total=input!==null&&output!==null?input+output:metric(u.total_tokens);
               const accumulate=(previous:number|null|undefined,value:number|null)=>value===null?previous??null:legacyAgy?value:(previous??0)+value;
@@ -2049,7 +2055,7 @@ export class AgentSessions {
               const agyWindow=legacyAgy&&reportedWindow==null?await agyWorkerCall<number|null>('agyContextWindow',[meta.actualModel||meta.model||model,{observedContext:observedStepContext}]):null;
               const contextWindow=reportedWindow??agyWindow??old.contextWindow??null;
               const context=metric(u.context_used)??old.context??null;
-              const last=metric(u.total_tokens)??old.last??(legacyAgy?null:total);
+              const last=agyAcp?(context??metric(u.total_tokens)??old.last??total):metric(u.total_tokens)??old.last??(legacyAgy?null:total);
               if(agent==='pi'&&u.cumulative===true){
                 // Pi's settled stats already hold whole-session totals; adding
                 // them again every turn would double the same history.
@@ -2057,14 +2063,14 @@ export class AgentSessions {
                   reasoning:metric(u.thinking_tokens)??old.reasoning??null,total:input!==null&&output!==null?input+output:old.total??null,
                   last:last??context,contextWindow,context};
               }else{
-                // Repair one legacy Pi snapshot before adding this turn.
-                if(agent==='pi'&&meta.tokensAccounting!=='cache-in-input'&&typeof old.cached==='number'&&old.cached>0&&typeof old.input==='number'){
+                // Repair one legacy Pi / AGY-ACP snapshot before adding this turn.
+                if((agent==='pi'||agyAcp)&&meta.tokensAccounting!=='cache-in-input'&&typeof old.cached==='number'&&old.cached>0&&typeof old.input==='number'){
                   old.input+=old.cached;
                   if(typeof old.output==='number')old.total=old.input+old.output;
                 }
                 meta.tokens={input:accumulate(old.input,input),cached:accumulate(old.cached,cached),output:accumulate(old.output,output),reasoning:accumulate(old.reasoning,metric(u.thinking_tokens)),total:accumulate(old.total,total),last,contextWindow,context};
               }
-              if(agent==='pi')meta.tokensAccounting='cache-in-input';
+              if(agent==='pi'||agyAcp)meta.tokensAccounting='cache-in-input';
               this.store.writeAgentMeta(id,meta);
               this.hub.publish({type:'usage.updated',threadId:id});
             }
