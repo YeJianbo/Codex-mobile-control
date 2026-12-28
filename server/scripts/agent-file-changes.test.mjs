@@ -1,7 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {editedFilePaths,claudeFileChange,acpFileChanges} from '../src/services/agentFileChanges.ts';
-import {summarizeFileChanges} from '../src/services/fileChanges.ts';
+import {summarizeFileChanges,confirmedToolChanges} from '../src/services/fileChanges.ts';
+
+test('patch completion requires one successful matching call and respects cancellation',()=>{
+ const start={type:'tool.started',itemId:'call',threadId:'t',turnId:'a',detail:'*** Begin Patch\n*** Add File: foo\n+ok\n*** End Patch'};
+ const end={type:'tool.completed',itemId:'call',threadId:'t',turnId:'a',status:'ok'};
+ for(const status of ['ok','cancelled','error'])for(const detail of ['Success','Script error'])
+ for(const threadId of ['t','x'])for(const turnId of ['a','b']){
+   const [,first,repeat]=confirmedToolChanges([start,{...end,status,detail,threadId,turnId},end]);
+   const same=threadId==='t'&&turnId==='a';
+   assert.equal(!!first.fileChanges,same&&status==='ok'&&detail==='Success');
+   assert.equal(!!repeat.fileChanges,!same);
+ }
+ assert.equal(confirmedToolChanges([start,{...start,detail:'read'},end])[2].fileChanges,undefined);
+});
 
 test('Only known edit tools supply changed file candidates; reads and shell commands do not',()=>{
  assert.deepEqual(editedFilePaths('write_to_file',{TargetFile:'file.txt'}),['file.txt']);

@@ -661,13 +661,13 @@ export class RemoteAgentSessions implements AgentSessionPort {
     const fetchCatalog=async()=>{
       const current=await this.catalogHost();
       const primary=this.client.request('pickerCatalog',[refresh,viaPublic]) as ReturnType<AgentSessionPort['pickerCatalog']>;
-      if(!current)return primary.then(value=>({piSourceStamp:value.piSourceStamp,models:value.models.filter(row=>this.harnessAllowed(modelAgent(row.model))),
+      if(!current)return primary.then(value=>({sourceTimings:value.sourceTimings,piSourceStamp:value.piSourceStamp,models:value.models.filter(row=>this.harnessAllowed(modelAgent(row.model))),
         pending:value.pending.filter(agent=>this.harnessAllowed(agent)),backends:this.keepEnabled(value.backends)}));
       const [old,latest]=await Promise.all([primary.then(value=>{
         this.primaryPickers.set(read!,value);
         return value;
       }),current.request('pickerCatalog',[refresh,viaPublic]) as ReturnType<AgentSessionPort['pickerCatalog']>]);
-      return {piSourceStamp:old.piSourceStamp,models:[...old.models.filter(row=>modelAgent(row.model)!=='zcode'),...latest.models.filter(row=>modelAgent(row.model)==='zcode')].filter(row=>this.harnessAllowed(modelAgent(row.model))),
+      return {sourceTimings:[...(old.sourceTimings??[]).filter(t=>t.agent!=='zcode'),...(latest.sourceTimings??[]).filter(t=>t.agent==='zcode')],piSourceStamp:old.piSourceStamp,models:[...old.models.filter(row=>modelAgent(row.model)!=='zcode'),...latest.models.filter(row=>modelAgent(row.model)==='zcode')].filter(row=>this.harnessAllowed(modelAgent(row.model))),
         pending:[...old.pending.filter(agent=>agent!=='zcode'),...latest.pending.filter(agent=>agent==='zcode')].filter(agent=>this.harnessAllowed(agent)),backends:this.keepEnabled(replaceZcode(old.backends,latest.backends))};
     };
     if(!read){
@@ -688,8 +688,7 @@ export class RemoteAgentSessions implements AgentSessionPort {
     };
     if(options?.budgetMs===undefined){
       try{
-        const value=await read;
-        const probe=await this.probeInstalled(undefined,refresh).catch(()=>undefined);
+        const [value,probe]=await Promise.all([read,this.probeInstalled(undefined,refresh).catch(()=>undefined)]);
         cacheWrite(value);
         return {...value,backends:this.withInstalledAvailability(value.backends,viaPublic,probe)};
       }
@@ -826,17 +825,26 @@ export class RemoteAgentSessions implements AgentSessionPort {
     const owner=[...this.owners].find(([,owned])=>value.threadId&&owned.has(value.threadId))?.[0];
     let client=owner||(value.subagentPolicy?.geminiWorkspace?this.geminiHost():value.subagentPolicy?this.delegationHost():this.forThread(value.threadId,value.model));
     const commandType=(command as {type?:string}).type;
+    const switchOutdated=async()=>{
+      if(!((commandType==='thread.start'||commandType==='turn.start'||commandType==='huddle.wake')
+        &&client.outdated&&(client.connected||client.version)&&owner!==client
+        &&!(value.threadId&&client.runningIds?.has(value.threadId))))return;
+      const isPrimary=client===this.client;
+      const base=client===this.geminiClient?'gemini':client===this.delegatedClient?'subagents':isPrimary?'primary':target;
+      if(!base)return;
+      this.releaseOldHost(client);
+      const next=this.scopedHost(await currentHostScope(base));
+      if(next===client)return;
+      client=next;
+      if(isPrimary)this.client=client;
+      else if(base==='subagents')this.delegatedClient=client;
+      else if(base==='gemini')this.geminiClient=client;
+    };
     if(!owner&&['thread.start','turn.start','huddle.wake'].includes(commandType||'')){
-      const base=client===this.geminiClient?'gemini':client===this.delegatedClient?'subagents':target;
-      if(base&&client!==this.client){
-        if(!client.connected&&await readAgentHostInfoAsync(base))await client.connectExisting();
-        if(client.outdated&&(client.connected||client.version)&&!(value.threadId&&client.runningIds.has(value.threadId))){
-          this.releaseOldHost(client);
-          client=this.scopedHost(await currentHostScope(base));
-          if(base==='subagents')this.delegatedClient=client;
-          else if(base==='gemini')this.geminiClient=client;
-        }
-      }
+      const isPrimary=client===this.client;
+      const base=client===this.geminiClient?'gemini':client===this.delegatedClient?'subagents':isPrimary?'primary':target;
+      if(base&&!isPrimary&&!client.connected&&await readAgentHostInfoAsync(base))await client.connectExisting();
+      await switchOutdated();
     }
     try{
       if(value.subagentPolicy?.geminiWorkspace){
@@ -846,6 +854,11 @@ export class RemoteAgentSessions implements AgentSessionPort {
           throw Error('Gemini 子代理执行器正在更新工作区权限，请稍后重试');
         }
       }
+      // Connect-time discovery can mark a previously unknown host outdated
+      // (e.g. a freshly upgraded gateway before any turn ran). Switch once
+      // to the current revision for idle fresh turns while leaving live owners
+      // untouched to drain.
+      await switchOutdated();
       // A fresh turn never starts on an outdated generation — including an
       // independent scope that itself expired. The owning host of a live
       // turn is exempt (it keeps draining); an idle outdated host detaches

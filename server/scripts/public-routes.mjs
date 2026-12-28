@@ -26,7 +26,8 @@ export function permittedPublicRequest(method,rawUrl) {
   if(pathname==='/api/agent-instructions')return method==='GET'||method==='PUT';
   if(/^\/api\/threads\/[^/]+\/fast$/.test(pathname))return method==='GET'||method==='PUT';
   if(/^\/raw\/projects\/[^/]+\/file$/.test(pathname))return method==='GET'||method==='HEAD';
-  if(['/api/sidebar','/api/sidebar/pins','/api/projects','/api/threads','/api/threads/search','/api/models','/api/usage','/api/approvals','/api/codex/status','/api/codex/compatibility','/api/settings/approval-summary'].includes(pathname))return method==='GET';
+  if(pathname==='/api/projects')return method==='GET'||method==='POST';
+  if(['/api/sidebar','/api/sidebar/pins','/api/config/project-roots','/api/threads','/api/threads/search','/api/models','/api/usage','/api/approvals','/api/codex/status','/api/codex/compatibility','/api/settings/approval-summary'].includes(pathname))return method==='GET';
   if(pathname==='/api/cloud-snapshots')return method==='GET';
   if(pathname==='/api/automations')return method==='GET'||method==='POST';
   if(pathname==='/api/automations/targets')return method==='GET';
@@ -45,7 +46,7 @@ export function permittedPublicRequest(method,rawUrl) {
   if(pathname==='/api/mobile-management/statistics/quotas/refresh')return method==='POST';
   if(pathname==='/api/mobile-management/statistics/quota/warmup')return method==='GET'||method==='POST';
   if(pathname==='/api/mobile-management/huddle/settings')return method==='GET'||method==='POST';
-  if(pathname==='/api/mobile-management/statistics/subagent-retention')return method==='GET'||method==='POST';
+  if(pathname==='/api/mobile-management/statistics/subagent-retention'||pathname==='/api/mobile-management/statistics/request-retention')return method==='GET'||method==='POST';
   if(pathname==='/api/local-console/actions')return method==='POST';
   if(pathname==='/api/agents/health'||pathname==='/api/agents/updates')return method==='GET';
   if(['/api/mobile-management/statistics/tokens','/api/mobile-management/statistics/activity','/api/mobile-management/statistics/speed','/api/mobile-management/statistics/quota','/api/mobile-management/statistics/accounts','/api/mobile-management/statistics/requests','/api/mobile-management/sessions','/api/mobile-management/channels'].includes(pathname))return method==='GET';

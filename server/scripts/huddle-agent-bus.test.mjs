@@ -478,7 +478,8 @@ test('HTTP routes enforce admin identity, peer proof and server-side actors', as
   const view=mobile.json(), visible=[...view.soloAgents,...view.groups.flatMap(g=>g.members)];
   assert.deepEqual(visible.map(row=>row.sessionId),['sess-solo']);
   assert(!('counts' in view));
-  for(const key of ['externalMail','workspace','initiator','recentActivities','currentTask'])assert(!(key in visible[0]));
+  for(const key of ['externalMail','workspace','initiator','recentActivities'])assert(!(key in visible[0]));
+  assert.equal(visible[0].currentTask,'Solo','visible device members retain the task label used by Android');
   const stateBody = state.json();
   assert.ok(Array.isArray(stateBody.groups) && stateBody.counts.pendingInteractions >= 0);
 
@@ -606,6 +607,73 @@ test('concrete huddle routes win over the console-management wildcard', async ()
   });
   assert.equal(patched.statusCode, 404, 'PATCH reaches the huddle handler (unknown group), not a wildcard 404 body');
   assert.match(patched.body, /协作组不存在/);
+});
+
+test('SSE defers invalidations under backpressure and detaches on disconnect',async()=>{
+  const app=Fastify();
+  let raw,notify,reads=0,removed=0,blocked=false;
+  app.addHook('preHandler',async(request,reply)=>{
+    request.gatewayIdentity=testIdentity(request);
+    raw=reply.raw;
+    Object.defineProperty(raw,'writableNeedDrain',{configurable:true,get:()=>blocked});
+  });
+  registerHuddleRoutes(app,{
+    bus:{subscribe(fn){notify=fn;return ()=>removed++;},async snapshot(){return {revision:++reads};}},
+    assertCrossHarnessLocal:()=>{},assertPeerSession:async()=>true,
+  });
+  const address=await app.listen({port:0,host:'127.0.0.1'});
+  const controller=new AbortController();
+  try{
+    const response=await fetch(address+'/api/console-management/huddle/stream',{headers:{'x-test-admin':'1'},signal:controller.signal});
+    const reader=response.body.getReader();
+    await reader.read();
+    blocked=true;
+    notify();notify();
+    await new Promise(resolve=>setTimeout(resolve,1100));
+    assert.equal(reads,1);
+    blocked=false;
+    raw.emit('drain');
+    const timeout=setTimeout(()=>controller.abort(),3000);
+    try{assert.match(new TextDecoder().decode((await reader.read()).value),/"revision":2/);}
+    finally{clearTimeout(timeout);}
+    const closed=new Promise(resolve=>raw.once('close',resolve));
+    controller.abort();
+    await closed;
+    assert.equal(removed,1);
+    assert.equal(raw.listenerCount('drain'),0);
+  }finally{controller.abort();await app.close();}
+});
+
+test('SSE retries a failed initial snapshot and shares one frame across encodings',async()=>{
+  const app=Fastify();
+  let attempts=0,serializations=0;
+  const snapshot={revision:1,toJSON(){serializations++;return {revision:this.revision};}};
+  app.addHook('preHandler',async request=>{request.gatewayIdentity=testIdentity(request);});
+  registerHuddleRoutes(app,{
+    bus:{subscribe:()=>()=>{},async snapshot(){if(++attempts===1)throw Error('transient');return snapshot;}},
+    assertCrossHarnessLocal:()=>{},assertPeerSession:async()=>true,
+  });
+  const address=await app.listen({port:0,host:'127.0.0.1'});
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),5000);
+  try{
+    await Promise.all(['identity','gzip'].map(async encoding=>{
+      const response=await fetch(address+'/api/console-management/huddle/stream',{
+        headers:{'x-test-admin':'1','accept-encoding':encoding},signal:controller.signal,
+      });
+      assert.equal(response.headers.get('content-encoding')??'identity',encoding);
+      const reader=response.body.getReader();
+      let frame='';
+      while(!frame.includes('\n\n')){
+        const chunk=await reader.read();
+        assert(!chunk.done);
+        frame+=new TextDecoder().decode(chunk.value);
+      }
+      assert.equal(frame,'data: {"revision":1}\n\n');
+    }));
+    assert.equal(attempts,3);
+    assert.equal(serializations,1);
+  }finally{clearTimeout(timeout);controller.abort();await app.close();}
 });
 
 test('SSE stream sends an initial snapshot and unbinds on close', async () => {
@@ -788,6 +856,51 @@ test('interleaved tools, stale turns and terminal status stay tied to the active
   note('turn.started', '11', { turnId: 'turn-3' });
   note('turn.completed', '12', { turnId: 'turn-3', status: 'failed' });
   assert.equal((await current()).activity.label, '回合出错');
+});
+
+test('phased commentary updates doing without prefix and ACP toolKind/detail expose safe file basename', async () => {
+  const threadId = 'sess-r1';
+  const note = (type, second, fields = {}) => bus.noteGatewayEvent({
+    threadId, type, createdAt: `2026-12-11T10:20:${second}.000Z`, ...fields,
+  });
+  note('turn.started', '01', { turnId: 't1' });
+  note('message.delta', '02', { turnId: 't1', phase: 'commentary', text: '正在核对 usage.ts 的上下文窗口估算逻辑', textComplete: true });
+  let cur = findAgent(await bus.snapshot(true), threadId);
+  assert.equal(cur.doing, '正在核对 usage.ts 的上下文窗口估算逻辑');
+  assert.equal(cur.doingSource, 'commentary');
+
+  note('message.delta', '03', { turnId: 't1', phase: 'commentary', text: 'Bearer sk-1234567890abcdef', textComplete: true });
+  cur = findAgent(await bus.snapshot(true), threadId);
+  assert.equal(cur.doing, '正在核对 usage.ts 的上下文窗口估算逻辑', 'unsafe commentary is rejected');
+
+  note('tool.started', '04', {
+    turnId: 't1', itemId: 'r1', toolName: 'Read file', toolKind: 'read',
+    detail: JSON.stringify({ Path: 'F:/repo/server/src/routes/usage.ts' }),
+  });
+  cur = findAgent(await bus.snapshot(true), threadId);
+  assert.equal(cur.activity.label, '读取文件 usage.ts');
+  assert.equal(cur.activity.kind, 'read');
+
+  note('tool.started', '05', {
+    turnId: 't1', itemId: 'e1', toolName: 'Run command', toolKind: 'execute',
+    detail: JSON.stringify({ CommandLine: 'curl https://example.com?token=SECRET' }),
+  });
+  cur = findAgent(await bus.snapshot(true), threadId);
+  assert.equal(cur.activity.label, '运行命令', 'exec tools never leak command lines');
+
+  note('tool.started', '06', {
+    turnId: 't1', itemId: 'e2', toolName: 'Run command', toolKind: 'execute',
+    detail: JSON.stringify({ CommandLine: 'node test.mjs', toolSummary: '运行 Hive 单测' }),
+  });
+  cur = findAgent(await bus.snapshot(true), threadId);
+  assert.equal(cur.activity.label, '运行命令 · 运行 Hive 单测', 'safe toolSummary enriches activity label');
+
+  note('tool.started', '07', {
+    turnId: 't1', itemId: 'e3', toolName: 'Run command', toolKind: 'execute',
+    detail: JSON.stringify({ CommandLine: 'curl x', toolSummary: 'curl https://example.com?token=SECRET' }),
+  });
+  cur = findAgent(await bus.snapshot(true), threadId);
+  assert.equal(cur.activity.label, '运行命令', 'unsafe toolSummary is rejected');
 });
 
 test('batch groups share the workflow topology: solo dedup, dependencies, terminal cap, leases/artifacts, agent actions', async (t) => {

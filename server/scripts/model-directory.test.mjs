@@ -17,6 +17,34 @@ process.env.CODEX_MOBILE_CONTROL_AGENTS='antigravity';
 after(async()=>{for(const [key,value] of Object.entries(before)){if(value===undefined)delete process.env[key];else process.env[key]=value;}await fs.rm(home,{recursive:true,force:true});});
 const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
 
+test('full directory shares only concurrent equivalent reads and releases failures',async()=>{
+  const gate=deferred(), calls=[], url='/api/models?agents=all';
+  const cli={model:'antigravity::cli'},desktop={model:'antigravity::desktop/test'};
+  let fail=false,merged=0;
+  const agents={
+    async models(refresh){calls.push(refresh);await gate.promise;if(fail)throw Error('offline');return [cli];},
+    async pickerCatalog(_refresh,_public,options){
+      if(options)return {models:[],pending:['antigravity'],backends:[]};
+      merged++;return {models:[desktop],pending:[],backends:[]};
+    },
+  };
+  const app=Fastify();registerModelDirectory(app,{request:async()=>({data:[]})},agents);
+  const read=(suffix='')=>app.inject(url+suffix).then(response=>response.json());
+  try{
+    await app.ready();
+    const all=Promise.all([read(),read(),read('&refresh=1'),read('&refresh=1')]);
+    const partial=await read('&partial=1');
+    assert(partial.pending.includes('antigravity'));
+    assert.deepEqual(calls,[false,true]);
+    gate.resolve();
+    for(const result of await all)assert.deepEqual(result.models.map(row=>row.model),[cli.model,desktop.model]);
+    assert.equal(merged,2);
+    fail=true;assert.deepEqual((await read()).models,[]);
+    fail=false;assert.equal((await read()).models.length,2);
+    assert.deepEqual(calls,[false,true,false,false]);
+  }finally{gate.resolve();await app.close();}
+});
+
 test('partial Codex reads share work, finish without a slow source, and retain success on failure',async()=>{
   const gate=deferred();let reads=0;
   const codex={request:async()=>{reads++;return gate.promise;}};

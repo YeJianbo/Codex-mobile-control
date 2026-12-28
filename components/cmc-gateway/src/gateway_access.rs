@@ -50,6 +50,10 @@ impl Credentials {
 fn guard(route: &str, method: &str) -> &'static str {
     let write = !matches!(method, "GET" | "HEAD");
     if let Some(path) = route.strip_prefix("/api/mobile-management/") {
+        // Paired devices can tune message delivery through the mobile settings page.
+        if path == "huddle/settings" && method == "POST" {
+            return "authenticated";
+        }
         if ["channels", "pi/providers", "opencode"]
             .iter()
             .any(|&prefix| {

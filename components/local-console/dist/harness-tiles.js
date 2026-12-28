@@ -83,8 +83,21 @@ function appFor(key) {
   return id ? (harnesses?.apps?.[id] || null) : null;
 }
 
-function currentName(app) {
+function currentName(app, key, pane) {
   const profiles = app?.profiles || [];
+  if (key === 'claude-desktop') {
+    // 优先读取实时 DOM 中高亮为「当前」的行，避免切换后缓存未刷新导致错显 CC Switch 的默认项（如 Krill copy）。
+    const liveRow = [...(pane?.querySelectorAll('.harness-profile') || [])]
+      .find((row) => row.querySelector('.badge.green, .badge')?.textContent?.trim() === '当前');
+    const liveName = liveRow?.querySelector('b')?.textContent?.trim();
+    if (liveName) return liveName;
+    const desktop = harnesses?.desktop;
+    if (desktop?.mode === '1p') return profiles.find((row) => row.category === 'official')?.name || '官方模式';
+    if (desktop?.profileApplied && desktop?.providerId) {
+      const hit = profiles.find((row) => row.id === desktop.providerId);
+      if (hit) return hit.name;
+    }
+  }
   if (app?.activeId) {
     const hit = profiles.find((row) => row.id === app.activeId);
     if (hit) return hit.name;
@@ -103,7 +116,7 @@ function statusTile(key) {
   const rows = pane ? pane.querySelectorAll('.hrow').length : 0;
   const piCards = key === 'pi' && pane ? pane.querySelectorAll('.pi-provider-card').length : 0;
   const profiles = (app?.profiles?.length || 0) || rows || piCards;
-  const current = (key === 'pi' ? '' : currentName(app))
+  const current = (key === 'pi' ? '' : currentName(app, key, pane))
     || pane?.querySelector('.hrow strong')?.textContent?.trim()
     || pane?.querySelector('.model-account-card .panel-head .muted, .model-account-card .panel-head span')?.textContent?.trim()
     || '';
@@ -151,17 +164,8 @@ function decorate(pane) {
   const key = pane.dataset.harnessPane;
   const providers = pane.querySelector(':scope > .harness-codex-providers');
   if (providers) providers.dataset.htWide = '1';
-  const MOVABLE = ['额度操作', '混合供应商'];
-  for (const panel of document.querySelectorAll('main [data-harness-pane] > .panel')) {
-    const title = panel.querySelector(':scope > .panel-head h3');
-    if (title && title.textContent.trim() === 'Codex 额度') title.textContent = '额度操作';
-    if (key !== 'codex') continue;
-    const name = title?.textContent?.trim();
-    if (!MOVABLE.includes(name) || panel.parentElement === pane) continue;
-    if (name === '混合供应商') panel.dataset.htWide = '1';
-    const anchor = name === '混合供应商' ? (providers || null) : (pane.querySelector(':scope > [data-ht-wide]') || providers || null);
-    pane.insertBefore(panel, anchor);
-  }
+  // 不再把 Claude Desktop 的「混合供应商」「Codex 额度」强行搬进 codex pane，
+  // 它们属于 Claude Desktop 自己，各自留在所属 pane 内展示。
   for (const panel of pane.querySelectorAll(':scope > .panel')) {
     const heavy = panel.matches('.claude-profile-manager, .desktop-mixed-route') || Boolean(panel.querySelector('form, .hlist'));
     if (heavy) panel.dataset.htWide = '1';

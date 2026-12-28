@@ -269,6 +269,56 @@ async function peerClient(config, ports) {
   return {client, close: async () => { await client.close(); await server.close(); }};
 }
 
+test('remote Huddle searches idle workspace sessions before limiting results or resolving a recipient', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-huddle-visible-'));
+  const idle = [
+    ...Array.from({length: 55}, (_, index) => ({sessionId: 'codex-' + index, name: 'Codex ' + index, harness: 'codex'})),
+    {sessionId: 'antigravity-hive', name: 'Agent Hive', harness: 'antigravity'},
+    {sessionId: 'pi-hive', name: 'Agent Hive', harness: 'pi'},
+  ];
+  const sent = [];
+  const scoped = {...config, workspaces: [{...config.workspaces[0], path: root}]};
+  try {
+    const fixture = await peerClient(scoped, {
+      tasks, models: async () => [], validateProject: async value => value,
+      huddle: {
+        snapshot: async () => ({soloAgents: [], groups: []}),
+        idleAgents: async (project, matches, limit) => {
+          assert.equal(project, fs.realpathSync.native(root));
+          return idle.filter(matches).slice(0, limit);
+        },
+        huddleExternalSend: async (_parent, _project, input) => {
+          sent.push(input.targetTaskId);
+          return {state: 'inboxed'};
+        },
+        huddleExternalMessages: async () => ({messages: []}),
+      },
+    });
+    try {
+      const discover = (query, limit) => fixture.client.callTool({name: 'discover_agents',
+        arguments: {workspaceId: 'gateway', query, limit}});
+      const result = await discover('hive', 2);
+      assert.equal(result.isError, undefined);
+      const entries = JSON.parse(result.content[0].text);
+      assert.deepEqual(entries.agents.map(({agentId,harness,status}) => ({agentId,harness,status})), [
+        {agentId: 'antigravity-hive', harness: 'antigravity', status: 'idle'},
+        {agentId: 'pi-hive', harness: 'pi', status: 'idle'},
+      ]);
+      const send = target => fixture.client.callTool({name: 'huddle_send',
+        arguments: {workspaceId: 'gateway', ...target, kind: 'ask', message_id: 'hive-review', text: 'Review'}});
+      const exact = await send({agentId: 'antigravity-hive'});
+      assert.equal(exact.isError, undefined);
+      assert.deepEqual(sent, ['antigravity-hive']);
+      assert.equal((await send({name: 'Agent Hive'})).isError, true);
+      assert.deepEqual(sent, ['antigravity-hive']);
+    } finally {
+      await fixture.close();
+    }
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
 const ownTaskId = '22222222-2222-4222-8222-222222222222';
 const foreignParentTaskId = '33333333-3333-4333-8333-333333333333';
 const otherProjectTaskId = '44444444-4444-4444-8444-444444444444';

@@ -16,6 +16,7 @@
 //                         busy_timeout), logs slow/busy attempts, rethrows.
 
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { gatewayPolicy } from './gatewayPolicy.js';
 
 export type SqliteWriteLogRecord = {
   site: string;
@@ -46,8 +47,8 @@ export function isSqliteBusyError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const candidate = error as { code?: unknown; errcode?: unknown; message?: unknown };
   // Primary result codes: SQLITE_BUSY=5, SQLITE_LOCKED=6 (extended codes keep
-  // the primary code in the low byte).
-  if (typeof candidate.errcode === 'number' && ((candidate.errcode & 0xff) === 5 || (candidate.errcode & 0xff) === 6)) return true;
+  // the primary code in the low byte) — classified via Rust WASM policy.
+  if (typeof candidate.errcode === 'number' && gatewayPolicy.sqlite_is_busy_code(candidate.errcode) === 1) return true;
   if (candidate.code === 'SQLITE_BUSY' || candidate.code === 'SQLITE_LOCKED') return true;
   const message = typeof candidate.message === 'string' ? candidate.message : '';
   return /database is locked|database table is locked|database is busy|SQLITE_BUSY|SQLITE_LOCKED/.test(message);
@@ -151,11 +152,13 @@ async function runAttempts<T>(
         throw error;
       }
       retries += 1;
+      const delayMs = gatewayPolicy.sqlite_retry_delay_ms(retries, durationMs, budgetMs, baseDelayMs, maxDelayMs);
+      if (delayMs < 0) throw error;
       // Yield the event loop between attempts: a bare timer would still let
       // the loop breathe, setImmediate makes the scheduling point explicit
       // and keeps heartbeats ahead of the backoff timer.
       await yieldToEventLoop();
-      await new Promise<void>((resolve) => { setTimeout(resolve, Math.min(maxDelayMs, baseDelayMs * 2 ** (retries - 1))); });
+      await new Promise<void>((resolve) => { setTimeout(resolve, delayMs); });
     }
   }
 }

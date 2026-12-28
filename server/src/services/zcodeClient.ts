@@ -270,16 +270,26 @@ function sessionProjectionActivity(projection:any){
   return {hard,residual,busy:hard||residual};
 }
 const nativeTurnId=(event:any,payload:any)=>typeof event?.turnId==='string'&&event.turnId?event.turnId:typeof payload?.turnId==='string'&&payload.turnId?payload.turnId:undefined;
+// ZCode reports drained inputs as either id lists or full input records.
+const steerDrainedInputIds=(payload:any):string[]=>{
+  const ids:string[]=[];
+  const add=(value:unknown)=>{if(typeof value==='string'&&value)ids.push(value);};
+  if(Array.isArray(payload?.pendingInputIds))for(const id of payload.pendingInputIds)add(id);
+  if(Array.isArray(payload?.drainedInputs))for(const input of payload.drainedInputs){add(input?.pendingInputId);add(input?.inputId);add(input?.queueItemId);}
+  add(payload?.pendingInputId);add(payload?.inputId);add(payload?.queueItemId);
+  return ids;
+};
 
 export type RunOptions={executable:AgentExecutable;cwd:string;session?:string;model:string;effort?:string;mode?:string;permission?:string;prompt:string;images?:{absolutePath:string;name:string;mime:string;size:number}[];approve:(params:any)=>Promise<boolean>;ask:(params:any)=>Promise<Record<string,string>|null>;recovery?:{enabled:()=>Promise<boolean>;delay:(attempt:number)=>number};parentThreadId?:string;subagentMcp?:boolean;
   /** Host-issued child id for a Gemini-delegated task: enables the peer-only MCP descriptor for this session only. */
   peerOnlyMcpThreadId?:string;
   /** Host-minted per-session peer proof, carried only in the MCP descriptor env. */
   peerProof?:string;
-  execution?:'direct'|'native-schedule';requestId?:string;inheritSessionModel?:boolean};
+  execution?:'direct'|'native-schedule';requestId?:string;inheritSessionModel?:boolean;interactiveMain?:boolean};
 /** Emits the existing timeline wire format; only this adapter knows ZCode's event schema. */
 export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:typeof execa=execa){
   if(options.execution==='native-schedule')return zcodeScheduledProcess(options);
+  const runStartedAt=Date.now();
   const stdout=new PassThrough(),stderr=new PassThrough(),lifecycle=new AbortController();let connection:ZcodeConnection|undefined,sessionId=options.session,ending=false,stopped=false;
   let resident:ResidentConnection|undefined,detachAbort:(()=>void)|undefined,reusable=false;let recoveredSession=false;
   let syncAccount:Awaited<ReturnType<typeof connect>>['syncAccount']|undefined;
@@ -308,7 +318,6 @@ export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:
   type OwnedJob={toolCallId?:string;childSessionId?:string;seen:boolean;state:'running'|'unnotified'|'notified'|'done'};
   const backgroundJobs=new Map<string,OwnedJob>();
   const launchToolCallIds=new Set<string>();
-  const seenToolCallIds=new Set<string>();
   const notificationTurns=new Map<string,string>();
   // Dynamic workflow events omit runId except on run-started/run payloads;
   // remember the last seen one so every progress record stays attributable.
@@ -333,7 +342,12 @@ export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:
     for(const job of projection.backgroundJobs){
       const taskId=typeof job?.taskId==='string'?job.taskId:undefined;if(!taskId)continue;
       const toolCallId=typeof job.toolCallId==='string'?job.toolCallId:undefined;
-      if(!backgroundJobs.has(taskId)&&!(toolCallId&&(launchToolCallIds.has(toolCallId)||seenToolCallIds.has(toolCallId))))continue;
+      // A job started before this run cannot belong to it. Replayed tool
+      // updates or a shared session snapshot may mention its toolCallId, but
+      // an earlier background task must not keep this run open forever.
+      const started=typeof job.startedAt==='number'?job.startedAt:typeof job.startedAt==='string'?Date.parse(job.startedAt):NaN;
+      if(Number.isFinite(started)&&started<runStartedAt-500){backgroundJobs.delete(taskId);continue;}
+      if(!backgroundJobs.has(taskId)&&!(toolCallId&&launchToolCallIds.has(toolCallId)))continue;
       present.add(taskId);
       let entry=backgroundJobs.get(taskId);
       if(!entry){entry={toolCallId,childSessionId:typeof job.childSessionId==='string'?job.childSessionId:undefined,seen:true,state:'running'};backgroundJobs.set(taskId,entry);}
@@ -353,8 +367,7 @@ export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:
     for(const entry of backgroundJobs.values()){if(entry.state==='running')running=true;else if(entry.state==='unnotified')unnotified=true;}
     return {running,unnotified};
   };
-  const projectionStamp=(snapshot:any,projection:any)=>{
-    const jobs=[...backgroundJobs.entries()].map(([taskId,entry])=>taskId+':'+entry.state).sort().join(',');
+  const projectionStamp=(snapshot:any,projection:any,jobs:string)=>{
     return [projection?.turnCount,snapshot?.runtime?.eventSeq,projection?.currentTurnId,projection?.status,jobs].join('|');
   };
   const backgroundNotificationWorkId=(payload:any):string|undefined=>{
@@ -378,11 +391,16 @@ export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:
     const part=payload?.part;
     const toolCallId=typeof payload?.toolCallId==='string'?payload.toolCallId:typeof part?.callID==='string'?part.callID:typeof part?.toolCallId==='string'?part.toolCallId:undefined;
     if(!toolCallId)return;
-    if(event.type==='tool.updated'||event.type==='part.upserted'||event.type==='part.started'||event.type==='model.streaming')seenToolCallIds.add(toolCallId);
     const inputs=[payload?.input,part?.state?.input];
     if(inputs.some(input=>input&&typeof input==='object'&&input.run_in_background===true))launchToolCallIds.add(toolCallId);
+    const toolName=payload?.toolName??part?.tool;
     for(const value of [payload?.result,payload?.error,part?.state?.output]){
       const text=zcodeToolText(value);if(!text)continue;
+      // Native Agent launches asynchronously even when the input has no
+      // run_in_background flag. Keep this run's approval handler attached.
+      if((toolName==='Agent'||toolName==='Task'||toolName==='subagent')&&text.startsWith('Async agent launched successfully.')){
+        launchToolCallIds.add(toolCallId);
+      }
       const match=text.match(/running in background with ID:\s*(exec_[0-9a-fA-F-]{36,})/)||(launchToolCallIds.has(toolCallId)?text.match(/\b(exec_[0-9a-fA-F-]{36,})\b/):null);
       if(!match)continue;
       launchToolCallIds.add(toolCallId);
@@ -408,7 +426,7 @@ export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:
       //   start, then is done if the projection stays stable;
       // - leftover activity with no live turn gets the short residual budget.
       let snapshot:any;
-      let quietPolls=0,unnotifiedStable=0,lastStamp:string|undefined;
+      let quietPolls=0,unnotifiedStable=0,idleShellPolls=0,lastStamp:string|undefined,idleJobs:string|undefined;
       for(;;){
         snapshot=await connection!.request('session/read',{sessionId,contentProfile:'index'});
         // A guide can fall back to ZCode's own queue. Keep its process alive until
@@ -418,12 +436,24 @@ export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:
         observeBackgroundJobs(projection);
         const activity=sessionProjectionActivity(projection);
         const owned=ownedBackgroundState();
-        const stamp=projectionStamp(snapshot,projection);
+        const stampJobs=[...backgroundJobs.entries()].map(([taskId,entry])=>taskId+':'+entry.state).sort().join(',');
+        const stamp=projectionStamp(snapshot,projection,stampJobs);
         if(lastStamp!==undefined&&stamp!==lastStamp){quietPolls=0;unnotifiedStable=0;}
         lastStamp=stamp;
         if(owned.running){
-          // Keep the subscription up until the job ends and its notification
-          // turn settles. Interrupt/kill/disconnect still exit via guards.
+          // A service launched by an interactive turn can live indefinitely.
+          // Keep the native process alive, releasing only our turn subscription.
+          // Finished siblings can still be awaiting a notification. The
+          // unnotified branch below cannot run while a server stays alive.
+          // Give each job transition a fresh grace period for that notification.
+          const idleShell=options.interactiveMain&&projection?.status==='idle'&&!activity.hard
+            &&!projection.pendingPermissions?.length&&projection.target?.status!=='active'
+            &&!projection.activeToolCalls?.some((tool:any)=>['pending','running'].includes(tool.status))
+            &&[...backgroundJobs].every(([id,job])=>job.state!=='running'||
+              projection.backgroundJobs?.some((row:any)=>row.taskId===id&&row.taskKind==='bash'&&row.status==='running'));
+          idleShellPolls=idleShell?(idleJobs===stampJobs?idleShellPolls+1:1):0;
+          idleJobs=stampJobs;
+          if(idleShellPolls>terminalRecheckDefaults.residualAttempts)break;
         }else if(activity.hard){
           if(++quietPolls>terminalRecheckDefaults.hardAttempts)break;
         }else if(owned.unnotified){
@@ -495,8 +525,11 @@ export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:
     if(typeof event.seq==='number'&&(eventSeq===undefined||event.seq>eventSeq))eventSeq=event.seq;
     trackToolEvent(event,payload);
     if(event.type==='turn.steerQueued'&&payload.pendingInputId)pendingInputs.add(payload.pendingInputId);
-    if(event.type==='turn.steerDrained'||event.type==='session.updated'&&Array.isArray(payload.pendingInputIds)){
-      for(const id of payload.pendingInputIds||[])pendingInputs.delete(id);
+    if(event.type==='turn.steerDrained'){
+      for(const id of steerDrainedInputIds(payload))pendingInputs.delete(id);
+      if(terminal)void settleTerminal();
+    }else if(event.type==='session.updated'&&Array.isArray(payload.pendingInputIds)){
+      for(const id of payload.pendingInputIds)if(typeof id==='string')pendingInputs.delete(id);
       if(terminal)void settleTerminal();
     }
     if(event.type==='turn.started'){
@@ -606,7 +639,9 @@ export function zcodeRun(options:RunOptions,launch:typeof execa=execa,terminate:
       // submitted prompt; the prompt itself remains a single logical send.
       try{await connection!.request('session/setMode',{sessionId,mode});}
       catch(reason){
-        if(!resident?.ready||(reason as {code?:number}).code!==-32004)throw reason;
+        // Releasing the bridge lease cleared ready. A resumed session can
+        // still be evicted between resume and setMode on the same socket.
+        if(!resident||!options.session||(reason as {code?:number}).code!==-32004)throw reason;
         // Native resident pools can evict an idle session without dropping the
         // socket. Restore it before submission; never retry a written prompt.
         if(effort>0)throw reason;

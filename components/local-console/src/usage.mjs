@@ -41,7 +41,7 @@ export class UsageService {
   async capture(){const accountKey=activeAccount(this.store);const auth=this.store.auth();const headers={Authorization:'Bearer '+auth.tokens.access_token};if(auth.tokens.account_id)headers['ChatGPT-Account-Id']=auth.tokens.account_id;
     const r=await this.fetch('https://chatgpt.com/backend-api/wham/usage',{headers,redirect:'error',signal:AbortSignal.timeout(20000)});if(!r.ok)throw new Error(`官方额度接口 HTTP ${r.status}`);const v=await r.json();
     const record={accountKey,at:new Date(this.now()).toISOString(),plan:v.plan_type||null,credits:normalizeCredits(v.credits),...normalizeWindows(v.rate_limit)};
-    const prior=json(this.latestFile),history=this.recordPending===false?[]:[...tailRows(this.historyFile+'.previous'),...tailRows(this.historyFile)];
+    const prior=json(this.latestFile),history=this.recordPending===false?[]:[...this._historyRows(this.historyFile+'.previous'),...this._historyRows(this.historyFile)];
     const baseline=history.at(-1);
     const previous=baseline?.accountKey===accountKey?{accountKey,plan:baseline.plan,at:new Date(baseline.timestamp*1000).toISOString(),credits:normalizeCredits(baseline.credits),primary:{used_percent:baseline.primaryUsedPercent,reset_at:baseline.primaryResetAt},secondary:{used_percent:baseline.secondaryUsedPercent,reset_at:baseline.secondaryResetAt}}:null;
     const calibration={};
@@ -84,10 +84,62 @@ export class UsageService {
     }
     atomicWrite(this.latestFile,record);if(activeAccount(this.store)===accountKey)this.store.usage=record;return record;
   }
+  _historyRows(file){
+    const maxBytes=4*1024*1024,cache=this.historyFileCache??=new Map();
+    let stat;try{stat=fs.statSync(file);}catch{return [];}
+    const stamp=`${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const hit=cache.get(file);
+    if(hit&&hit.stamp===stamp)return hit.rows;
+    let fd;try{fd=fs.openSync(file,'r');}catch{return [];}
+    try{
+      const info=fs.fstatSync(fd),liveStamp=`${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`,current=cache.get(file);
+      if(current&&current.stamp===liveStamp)return current.rows;
+      if(current&&current.ino===String(info.ino)&&info.size<=maxBytes&&current.offset===current.size&&info.size>current.size&&current.size>0){
+        const length=info.size-current.offset,buffer=Buffer.alloc(length);
+        let read=0;while(read<length){const n=fs.readSync(fd,buffer,read,length-read,current.offset+read);if(!n)break;read+=n;}
+        let end=read;while(end>0&&buffer[end-1]!==10)end--;
+        if(end>0){
+          const appended=buffer.toString('utf8',0,end).split('\n').filter(Boolean).flatMap(line=>{try{const value=JSON.parse(line);return value?[value]:[];}catch{return [];}});
+          const rows=current.rows.concat(appended),entry={stamp:liveStamp,ino:String(info.ino),size:info.size,offset:current.offset+end,rows};
+          cache.delete(file);cache.set(file,entry);if(cache.size>8)cache.delete(cache.keys().next().value);
+          return rows;
+        }
+      }
+      const start=info.size>maxBytes?info.size-maxBytes:0,length=info.size-start,buffer=Buffer.alloc(length);
+      let read=0;while(read<length){const n=fs.readSync(fd,buffer,read,length-read,start+read);if(!n)break;read+=n;}
+      let text=buffer.toString('utf8',0,read);
+      if(info.size>maxBytes){const at=text.indexOf('\n');if(at>=0)text=text.slice(at+1);else text='';}
+      let consumed=info.size;
+      if(info.size<=maxBytes&&text.length&&!text.endsWith('\n')){
+        const last=text.lastIndexOf('\n');
+        if(last>=0){text=text.slice(0,last+1);consumed=start+Buffer.byteLength(text,'utf8');}
+        else{text='';consumed=start;}
+      }
+      const rows=text.split('\n').filter(Boolean).flatMap(line=>{try{const value=JSON.parse(line);return value?[value]:[];}catch{return [];}});
+      const entry={stamp:liveStamp,ino:String(info.ino),size:info.size,offset:consumed,rows};
+      cache.delete(file);cache.set(file,entry);if(cache.size>8)cache.delete(cache.keys().next().value);
+      return rows;
+    }finally{fs.closeSync(fd);}
+  }
+  _historyAccountRows(accountKey){
+    const files=[path.join(this.store.home,'codexmate/quota-history.jsonl'),this.historyFile+'.previous',this.historyFile];
+    const stamp=files.map(file=>{try{const s=fs.statSync(file);return `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;}catch{return 'missing';}}).join('|');
+    const cache=this.historyAccountCache??=new Map(),hit=cache.get(accountKey);
+    if(hit&&hit.stamp===stamp)return hit.rows;
+    const rows=[];
+    for(const file of files)for(const row of this._historyRows(file)){
+      if(row.accountKey!==accountKey)continue;
+      const time=typeof row.timestamp==='number'?(row.timestamp>1e12?row.timestamp/1000:row.timestamp):Date.parse(row.timestamp)/1000;
+      if(!Number.isFinite(time))continue;
+      rows.push({time,primary:percent(row.primaryUsedPercent),secondary:percent(row.secondaryUsedPercent),credits:normalizeCredits(row.credits)});
+    }
+    cache.delete(accountKey);cache.set(accountKey,{stamp,rows});if(cache.size>16)cache.delete(cache.keys().next().value);
+    return rows;
+  }
   history(accountKey=activeAccount(this.store),days=7,range=null,bounds={}){
     if(![1,7,30,90].includes(Number(days)))throw new Error('不支持该时间范围');
-    const window=range?calendarRange(range,this.now(),bounds):{since:this.now()-Number(days)*86400000,until:this.now()};const cutoff=window.since/1000,until=window.until/1000;const files=[path.join(this.store.home,'codexmate/quota-history.jsonl'),this.historyFile+'.previous',this.historyFile];const map=new Map();let rawCount=0;
-    for(const file of files)for(const row of tailRows(file)){const time=typeof row.timestamp==='number'?(row.timestamp>1e12?row.timestamp/1000:row.timestamp):Date.parse(row.timestamp)/1000;if(row.accountKey!==accountKey||!Number.isFinite(time)||time<cutoff||time>until)continue;rawCount++;map.set(time,{timestamp:time,primary:percent(row.primaryUsedPercent),secondary:percent(row.secondaryUsedPercent),credits:normalizeCredits(row.credits)});}
+    const window=range?calendarRange(range,this.now(),bounds):{since:this.now()-Number(days)*86400000,until:this.now()};const cutoff=window.since/1000,until=window.until/1000;const map=new Map();let rawCount=0;
+    for(const row of this._historyAccountRows(accountKey)){if(row.time<cutoff||row.time>until)continue;rawCount++;map.set(row.time,{timestamp:row.time,primary:row.primary,secondary:row.secondary,credits:row.credits});}
     const latest=json(this.latestFile),latestTime=Date.parse(latest?.at)/1000;
     if(latest?.accountKey===accountKey&&latestTime>=cutoff&&latestTime<=until)map.set(latestTime,{timestamp:latestTime,primary:percent(latest.primary?.used_percent),secondary:percent(latest.secondary?.used_percent),credits:normalizeCredits(latest.credits)});
     let points=[...map.values()].sort((a,b)=>a.timestamp-b.timestamp);const sampleCount=points.length,creditUsage=creditConsumption(points);if(points.length>2000){const buckets=new Map();const width=Math.max(1,(until-cutoff)/2000);for(const p of points)buckets.set(Math.min(1999,Math.floor((p.timestamp-cutoff)/width)),p);points=[...buckets.values()];}
@@ -98,7 +150,7 @@ export class UsageService {
     const key=files.map(file=>{try{const s=fs.statSync(file);return `${s.size}:${s.mtimeMs}`;}catch{return '';}}).join('/');
     if(this.creditCache?.key===key)return this.creditCache.rows;
     const rows=new Map();
-    for(const file of files)for(const row of tailRows(file)){
+    for(const file of files)for(const row of this._historyRows(file)){
       const credits=normalizeCredits(row.credits),at=Number(row.timestamp)*1000;
       if(typeof row.accountKey!=='string'||!credits||!Number.isFinite(at))continue;
       if(at>=(rows.get(row.accountKey)?.at??0))rows.set(row.accountKey,{credits,at});
@@ -121,20 +173,64 @@ export class UsageService {
       reasoningTokens:number(record.usage?.output_tokens_details?.reasoning_tokens),test:!!record.test,
       ...(record.errorSummary?{errorSummary:record.errorSummary}:{}),...(record.errorCode?{errorCode:record.errorCode}:{})});
   }
-  routingWindow(days,range,bounds){
+  _routingState(journal){
+    const requests=journal.db.prepare('SELECT COUNT(*) count, COALESCE(MAX(rowid),0) maxRowid FROM requests').get(),
+      daily=journal.db.prepare('SELECT COUNT(*) count, COALESCE(MAX(rowid),0) maxRowid FROM request_daily').get();
+    let cache=this.routingCache;
+    if(cache&&cache.journal===journal&&cache.requestsCount===requests.count&&cache.requestsMaxRowid===requests.maxRowid&&cache.dailyCount===daily.count&&cache.dailyMaxRowid===daily.maxRowid)return cache;
+    cache=null;
+    const previous=this.routingCache;
+    if(previous&&previous.journal===journal&&requests.maxRowid>=previous.requestsMaxRowid&&requests.count>=previous.requestsCount){
+      const added=journal.db.prepare('SELECT id,at,data FROM requests WHERE rowid>? ORDER BY rowid').all(previous.requestsMaxRowid);
+      if(added.length===requests.count-previous.requestsCount){
+        const rows=previous.rows.slice();
+        for(const row of added)rows.push({at:row.at,id:row.id,data:JSON.parse(row.data)});
+        let sorted=true;
+        for(let index=rows.length-added.length;index<rows.length&&sorted;index++){
+          const before=rows[index-1],current=rows[index];
+          if(before&&(current.at<before.at||(current.at===before.at&&current.id<before.id)))sorted=false;
+        }
+        if(!sorted)rows.sort((a,b)=>a.at-b.at||(a.id<b.id?-1:a.id>b.id?1:0));
+        cache={journal,rows,requestsCount:requests.count,requestsMaxRowid:requests.maxRowid,daily:previous.daily,dailyCount:previous.dailyCount,dailyMaxRowid:previous.dailyMaxRowid};
+      }
+    }
+    if(!cache){
+      const rows=journal.db.prepare('SELECT id,at,data FROM requests ORDER BY at,id').all().map(row=>({at:row.at,id:row.id,data:JSON.parse(row.data)}));
+      cache={journal,rows,requestsCount:requests.count,requestsMaxRowid:requests.maxRowid,daily:[],dailyCount:-1,dailyMaxRowid:-1};
+    }
+    if(cache.dailyCount!==daily.count||cache.dailyMaxRowid!==daily.maxRowid){
+      cache.daily=journal.db.prepare('SELECT day,data FROM request_daily ORDER BY day').all().map(row=>({day:row.day,data:JSON.parse(row.data)}));
+      cache.dailyCount=daily.count;cache.dailyMaxRowid=daily.maxRowid;
+    }
+    this.routingCache=cache;
+    return cache;
+  }
+  _routingWindow(days,range,bounds){
     const now=this.now(),{since,until}=range?calendarRange(range,now,bounds):{since:now-Number(days)*86400000,until:now};
     const journal=this.journal();
     journal.db.exec('BEGIN');
-    try{return {rows:journal.rows(since,until),daily:journal.daily(since,until)};}
+    let cache;
+    try{cache=this._routingState(journal);}
     finally{journal.db.exec('COMMIT');}
+    const rows=[];for(const entry of cache.rows)if(entry.at>=since&&entry.at<=until)rows.push(entry.data);
+    const daily=[];for(const entry of cache.daily)if(entry.day>=since&&entry.day<=until)daily.push(entry.data);
+    return {rows,daily,since,until,now,version:`${cache.requestsCount}:${cache.requestsMaxRowid}:${cache.dailyCount}:${cache.dailyMaxRowid}`};
+  }
+  routingWindow(days,range,bounds){
+    const {rows,daily}=this._routingWindow(days,range,bounds);
+    return {rows,daily};
   }
   speed(range='week',bounds={},filters={}){
-    const {rows,daily}=this.routingWindow(7,range,bounds);
+    const window=this._routingWindow(7,range,bounds),{rows,daily}=window;
+    const providers=this.store.providers(),names=new Map(providers.map(p=>[p.id,p.name])),
+      cacheKey=JSON.stringify([range,bounds.from??null,bounds.to??null,window.since,window.version,filters.model??null,filters.provider??null,providers.map(p=>[p.id,p.name])]),
+      cached=this.speedCache;
+    if(cached&&cached.key===cacheKey&&window.now-cached.at<60000)return {...cached.result};
     const result=tokenSpeedStats(rows,filters);
     if(daily.length)mergeDailySpeed(result,daily);
-    const names=new Map(this.store.providers().map(p=>[p.id,p.name]));
     for(const option of result.options.provider)if(option.value!=='missing')option.label=option.value==='v:openai'?'OpenAI':names.get(option.value.slice(2))||option.label;
     for(const row of [...result.groups,...result.recent])row.providerName=row.provider==='openai'?'OpenAI':names.get(row.provider)||row.provider||'未记录';
+    this.speedCache={key:cacheKey,at:window.now,result};
     return result;
   }
   requests(days=7,range=null,bounds={}){
@@ -143,7 +239,7 @@ export class UsageService {
     return {scope:'local-router-only',...totals,recent:rows.slice(-30).reverse()};
   }
   start(){if(this.timer)return;const tick=async()=>{try{if(this.store.data.usageAutoSample!==false&&json(path.join(this.store.home,'auth.json'),{}).tokens?.access_token)await this.refresh();}catch{}finally{if(!this.closed){this.timer=setTimeout(tick,300000);this.timer.unref();}}};this.timer=setTimeout(tick,5000);this.timer.unref();}
-  stop(){this.closed=true;clearTimeout(this.timer);this.requestJournal?.close();this.requestJournal=null;}
+  stop(){this.closed=true;clearTimeout(this.timer);this.requestJournal?.close();this.requestJournal=null;this.routingCache=null;this.speedCache=null;}
 }
 export function usageObserver({now=()=>performance.now(),startedAt=now()}={}){
  let pending='',usage=null,tier=null,failure=null,completed=false,expectSSE=true,jsonOverflow=false;const decoder=new TextDecoder();

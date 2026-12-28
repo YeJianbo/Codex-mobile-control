@@ -9,6 +9,7 @@ import {inspectGitDiff, observeCommandNode, observeDiffNode, observeHandoffNode,
 import {batchScopeKey, normalizeLeasePath, projectScopeKey, type ArtifactRegistry, type CollaborationArtifact} from './collaborationArtifacts.js';
 import {runSqliteWriteSync} from './sqliteWriteRetry.js';
 import {rustRead} from './rustRead.js';
+import {rustCount} from './rustTransport.js';
 import {gatewayPolicy} from './gatewayPolicy.js';
 import {HuddleMailWriter} from './huddleSubagents.js';
 import type {CrossHarnessTasks, DagPollProjection} from './crossHarnessTasks.js';
@@ -792,6 +793,7 @@ export class WorkflowDagStudio {
     let fallbackError: unknown;
     let pending: Promise<unknown> | undefined;
     try {
+      rustCount('workflow_dag_read','reader_retry');
       pending = this.dagWriteRust<unknown>({action: 'read', ...query});
       this.activeReads.add(pending);
       const res = await pending;
@@ -1100,6 +1102,9 @@ export class WorkflowDagStudio {
     } catch (error) {
       throw new DagStudioError(503, `DAG 命令预设规划失败：${boundedText(error instanceof Error ? error.message : String(error), 300)}`);
     }
+    if (result === undefined) {
+      return planCommandLocal(request);
+    }
     const parsed = parseCommandPlanResult(result, request);
     if (!parsed) throw new DagStudioError(503, 'DAG 命令预设规划失败：Rust 规划结果无效');
     return parsed;
@@ -1117,11 +1122,6 @@ export class WorkflowDagStudio {
       ...(recheckAccess ? {} : {catalogAllowed: parent.commandAccess === true}),
     });
     return plan.types as DagStudioNodeType[];
-  }
-
-  listRuns(): DagStudioRun[] {
-    const rows = this.database().prepare('SELECT payload FROM workflow_dag_runs ORDER BY createdAt DESC LIMIT 100').all() as {payload: string}[];
-    return rows.map((row) => this.toRun(JSON.parse(row.payload) as InternalRun));
   }
 
   async readyForDirectRead(): Promise<boolean> {

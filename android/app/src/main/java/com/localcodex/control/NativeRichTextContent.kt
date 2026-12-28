@@ -154,7 +154,7 @@ internal val LocalChatMarkdownCache=staticCompositionLocalOf<NativeMarkdownRende
         val columns=rows.firstOrNull()?.size?:1
         Column(Modifier.fillMaxWidth()){
             Box(Modifier.align(Alignment.End)){
-                IconButton(onClick={copyMenu=true},modifier=Modifier.size(36.dp)){
+                IconButton(onClick={copyMenu=true},modifier=Modifier.size(48.dp)){
                     ModernIcon(if(copied)R.drawable.ic_lucide_check else R.drawable.ic_lucide_copy,"复制表格",Modifier.size(17.dp),NativeMuted)
                 }
                 NativeDropdownMenu(expanded=copyMenu,onDismissRequest={copyMenu=false}){

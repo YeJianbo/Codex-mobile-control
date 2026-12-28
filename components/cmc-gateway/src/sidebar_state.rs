@@ -1,5 +1,5 @@
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -11,6 +11,90 @@ pub fn run(
     mut emit: Option<&mut dyn FnMut(Value) -> Result<(), String>>,
 ) -> Result<Value, String> {
     let file = input["file"].as_str().ok_or("missing state database")?;
+    match input.get("action").and_then(Value::as_str) {
+        Some("refresh_approval") => {
+            let id = input
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .ok_or("missing approval id")?;
+            let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| e.to_string())?;
+            db.busy_timeout(Duration::from_millis(500))
+                .map_err(|e| e.to_string())?;
+            let row = db
+                .query_row(
+                    "SELECT id,rpc_id,method,thread_id,turn_id,item_id,approval_id,approval_type,title,detail,status,created_at,resolved_at FROM approvals WHERE id=?1",
+                    [id],
+                    |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "rpc_id": r.get::<_, String>(1)?,
+                            "method": r.get::<_, String>(2)?,
+                            "thread_id": r.get::<_, String>(3)?,
+                            "turn_id": r.get::<_, Option<String>>(4)?,
+                            "item_id": r.get::<_, Option<String>>(5)?,
+                            "approval_id": r.get::<_, Option<String>>(6)?,
+                            "approval_type": r.get::<_, String>(7)?,
+                            "title": r.get::<_, String>(8)?,
+                            "detail": r.get::<_, Option<String>>(9)?,
+                            "status": r.get::<_, String>(10)?,
+                            "created_at": r.get::<_, String>(11)?,
+                            "resolved_at": r.get::<_, Option<String>>(12)?,
+                        }))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            return Ok(json!({"row": row}));
+        }
+        Some("host_cursor") => {
+            let scope = input
+                .get("scope")
+                .and_then(Value::as_str)
+                .ok_or("missing cursor scope")?;
+            let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| e.to_string())?;
+            db.busy_timeout(Duration::from_millis(500))
+                .map_err(|e| e.to_string())?;
+            let row = db
+                .query_row(
+                    "SELECT scope,host_id,seq FROM host_event_cursors WHERE scope=?1",
+                    [scope],
+                    |r| {
+                        Ok(json!({
+                            "scope": r.get::<_, String>(0)?,
+                            "hostId": r.get::<_, String>(1)?,
+                            "seq": r.get::<_, i64>(2)?,
+                        }))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            return Ok(json!({"row": row}));
+        }
+        Some("is_archived") => {
+            let id = input
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .ok_or("missing thread id")?;
+            let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| e.to_string())?;
+            db.busy_timeout(Duration::from_millis(500))
+                .map_err(|e| e.to_string())?;
+            let found: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM archived_threads WHERE id=?1 LIMIT 1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            return Ok(json!({"archived": found.is_some()}));
+        }
+        _ => {}
+    }
     let (history, local_threads) = match input.get("action") {
         None | Some(Value::Null) => (false, false),
         Some(Value::String(action)) if action.as_str() == "agent_history" => (true, false),

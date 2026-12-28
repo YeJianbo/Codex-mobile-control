@@ -355,7 +355,7 @@ export function OfficialBrandName() {
           aria-label="切换助手"
           data-harness-switcher-menu
           onKeyDown={closeOnEscape}
-          style={{ width: 240, maxWidth: 'calc(100vw - 16px)', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 4, padding: 6, borderRadius: 8, border: '1px solid rgba(127,127,127,0.35)', background: '#fff', color: 'inherit', boxShadow: '0 8px 28px rgba(0,0,0,0.18)', userSelect: 'none' }}
+          style={{ width: 240, maxWidth: 'calc(100vw - 16px)', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 4, padding: 6, borderRadius: 12, border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.28))', background: 'var(--dsw-alias-bg-layer-2, var(--bg-elevated, Canvas))', color: 'var(--dsw-alias-label-primary, CanvasText)', backdropFilter: 'blur(14px)', boxShadow: '0 10px 30px rgba(0,0,0,0.18)', userSelect: 'none' }}
         >
           {catalog.items.map(item => (
             <button

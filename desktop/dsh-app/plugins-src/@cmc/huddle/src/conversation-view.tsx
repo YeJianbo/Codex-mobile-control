@@ -25,6 +25,17 @@ import {
 import { styles } from './styles';
 import { activeMembers, extractTaskTitle } from './agent-view-model';
 
+export const BROADCAST_TARGET = '__broadcast__';
+
+export function extractBroadcastMentions(text: string, memberIds: string[]): string[] {
+  const found: string[] = [];
+  for (const match of text.matchAll(/@([^\s@,，。；;!?！？:：]+)/g)) {
+    const token = match[1];
+    if (memberIds.includes(token) && !found.includes(token)) found.push(token);
+  }
+  return found;
+}
+
 export function ContactHistory({ sessionId, name, peer, selectedId, onSelect, preview }: {
   sessionId: string; name: string; peer?: Contact; selectedId?: string; onSelect?: (contact: Contact) => void; preview?: boolean;
 }) {
@@ -235,6 +246,12 @@ export function renderCommDetail(opts: {
                   <b>{e.fromAgentId === focusedAgentId ? '我方' : e.fromAgentId ? agentNameById(e.fromAgentId) : '系统'}</b>
                   {e.toAgentId ? <span> → {agentNameById(e.toAgentId)}</span> : null}
                   <span style={styles.badge}>{eventKindLabel(e.kind)}</span>
+                  {e.blindRoundId ? <span style={styles.badge} title={e.blindRoundId}>盲答</span> : null}
+                  {e.mentions && e.mentions.length > 0 ? (
+                    <span style={styles.badge} title={e.mentions.map(agentNameById).join('、')}>
+                      @{e.mentions.length}
+                    </span>
+                  ) : null}
                   <span style={styles.rowMeta}> {timeText(e.createdAt)}</span>
                   <span style={{ display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{e.text}</span>
                 </p>
@@ -253,14 +270,36 @@ export function renderCommDetail(opts: {
                     aria-label="消息目标" style={{ ...styles.input, margin: 0 }}
                     value={composerTarget} onChange={(e) => setComposerTarget(e.target.value)}
                   >
+                    <option value={BROADCAST_TARGET}>群播（仅唤醒 @提及）</option>
                     {selectedGroup.memberAgentIds.map((id) => <option key={id} value={id}>{agentNameById(id)}</option>)}
                   </select>
                   <input
                     ref={commandRef} aria-label="联调命令输入" style={{ ...styles.input, margin: 0, flex: '1 1 160px', minWidth: '0' }}
-                    placeholder="/huddle @目标 消息，或 /delegate harness/model 任务，或给所选目标发消息"
+                    placeholder={composerTarget === BROADCAST_TARGET
+                      ? '群播消息：输入 @成员ID 仅唤醒被点名者，否则仅记录不唤醒'
+                      : '/huddle @目标 消息，或 /delegate harness/model 任务，或给所选目标发消息'}
                     value={composerText} onChange={(e) => setComposerText(e.target.value)}
                   />
                   <button type="submit" style={styles.smallButton} disabled={unavailable || !composerText.trim()}>发送</button>
+                  {composerTarget === BROADCAST_TARGET && selectedGroup.memberAgentIds.length > 0 ? (
+                    <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', flexBasis: '100%' }} aria-label="快捷点名">
+                      {selectedGroup.memberAgentIds.map((id) => (
+                        <button
+                          key={id}
+                          type="button"
+                          style={styles.smallButton}
+                          onClick={() => {
+                            const token = '@' + id;
+                            if (!composerText.includes(token)) {
+                              setComposerText((composerText ? composerText.trimEnd() + ' ' : '') + token + ' ');
+                            }
+                          }}
+                        >
+                          @{agentNameById(id)}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                 </form>
               )}
             </>

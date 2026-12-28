@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {LocalConsoleClient} from './localConsole.js';
 import {piProviderStore} from './piProviderStore.js';
-import {requireAdmin} from '../routes/roleAuth.js';
+import {requireAdminOrPairedDevice} from '../routes/roleAuth.js';
 
 type Data=Record<string,any>;
 const object=(value:unknown):Data=>value&&typeof value==='object'&&!Array.isArray(value)?value as Data:{};
@@ -110,11 +110,11 @@ export function registerMobileMaintenance(app:FastifyInstance,client=new LocalCo
   const requiresLocalAdmin=(suffix:string)=>/^(?:channels|pi\/providers|opencode)(?:\/|$)/.test(suffix);
   const get=(suffix:string,work:()=>Promise<Data>)=>app.get('/api/mobile-management/'+suffix,async(request,reply)=>{
     const local=requiresLocalAdmin(suffix);
-    if((local||suffix==='maintenance/report')&&!await requireAdmin(request,reply,{localOnly:local}))return;
+    if((local||suffix==='maintenance/report')&&!await requireAdminOrPairedDevice(request,reply,{localOnly:local}))return;
     return respond(reply,async()=>{empty.parse(request.query);return work();});
   });
   const post=<S extends z.ZodType>(suffix:string,schema:S,work:(body:z.output<S>,request:FastifyRequest)=>Promise<Data>)=>app.post('/api/mobile-management/'+suffix,async(request,reply)=>{
-    if(!await requireAdmin(request,reply,{localOnly:requiresLocalAdmin(suffix)}))return;
+    if(!await requireAdminOrPairedDevice(request,reply,{localOnly:requiresLocalAdmin(suffix)}))return;
     return respond(reply,async()=>{empty.parse(request.query);return work(schema.parse(request.body),request);});
   });
   const local=(route:string,body?:Data)=>client.managementRequest('/api/'+route,body,route==='backend/restart'?135000:65000);

@@ -1027,6 +1027,13 @@ test('ipc/chat.js chat:api 只读白名单放行 huddle 状态与定形事件页
   const allowed = (path) => allowlist.some((pattern) => pattern.test(path));
   assert.ok(allowed('/api/console-management/huddle/state'));
   assert.ok(allowed('/api/console-management/huddle/groups/huddle:room-1/events?limit=50'));
+  assert.ok(allowed('/api/console-management/huddle/groups/huddle:room-1/tasks'));
+  assert.ok(allowed('/api/console-management/huddle/groups/huddle%3Aroom-1/blind-rounds'));
+  assert.ok(allowed('/api/console-management/huddle/groups/huddle:room-1/policies'));
+  assert.ok(allowed('/api/console-management/huddle/proposals?status=pending'));
+  assert.ok(allowed('/api/console-management/huddle/approval-rules?groupId=huddle%3Aroom-1'));
+  assert.ok(!allowed('/api/console-management/huddle/proposals?status=evil'));
+  assert.ok(!allowed('/api/console-management/huddle/groups/huddle:room-1/tasks?extra=1'));
   assert.ok(allowed('/api/console-management/huddle/groups/workflow:run-1:n2/events?limit=20&cursor=ev-9'));
   assert.ok(allowed('/api/console-management/huddle/groups/workflow:run-1:n2/events?limit=20&cursor=msg%3A7'), '编码后的游标放行');
   assert.ok(allowed('/api/console-management/huddle/groups/huddle%3Aroom-1/events?limit=50&cursor=ev-9'), '客户端 encodeURIComponent 后的组 id（%3A）放行');
@@ -2050,4 +2057,98 @@ test('定向打开忽略 fullscreen 旗标，旧 open-full 保留原生页签入
   api.openHuddleRightPanel();
   assert.deepEqual(dispatched, ['cmc-huddle:open-full', 'cmc-huddle:open-right']);
   assert.equal(api.HUDDLE_OPEN_FULL_EVENT, 'cmc-huddle:open-full');
+});
+
+test('main.js Agent Hive 写路由：严格校验 body 键名、范围与危险降级字段', async () => {
+  const chatPath = path.join(here, '..', 'ipc', 'chat.js');
+  const mod = {exports: {}};
+  const fakeRequire = (spec) => {
+    if (spec === 'node:fs') return fs;
+    if (spec === 'node:http') return {};
+    if (spec === 'node:https') return {};
+    if (spec === '../dsh-app/huddle-stream.js') return {createHuddleStreamSession: () => ({})};
+    if (spec.startsWith('../dsh-app/android-')) return () => undefined;
+    throw new Error('意外依赖：' + spec);
+  };
+  vm.runInNewContext(fs.readFileSync(chatPath, 'utf8'), {require: fakeRequire, module: mod, exports: mod.exports, URLSearchParams, Set, Map, JSON, Number, Array, Object, String, Boolean, Error});
+  let handler;
+  const forwarded = [];
+  mod.exports.registerChatIpc({
+    ipcMain: {handle: (ch, fn) => { if (ch === 'chat:api') handler = fn; }},
+    isChatSender: () => true,
+    installKey: '',
+    gatewayConfigOrThrow: () => ({}),
+    gatewaySessionFor: () => ({}),
+    gatewayRequest: async (method, target, body) => { forwarded.push({method, target, body}); return {ok: true}; },
+    readWorkspacePreview: () => {},
+    openManagement: () => {},
+    convertOfficePreview: () => {},
+  });
+  const call = (method, target, body) => handler({}, {method, path: target, body});
+
+  // 群播 @mentions 正例 + 反例
+  await call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/message', {
+    text: '请评审', requestId: 'req-hive-001', mentions: ['a1', 'a2'], rootAskId: 'ask-1', parentAskId: 'ask-0',
+  });
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/message', {
+    text: '请评审', requestId: 'req-hive-002', mentions: Array.from({length: 17}, (_, i) => 'a' + i),
+  }), /格式无效/);
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/message', {
+    text: '请评审', requestId: 'req-hive-003', extraField: 1,
+  }), /格式无效/);
+
+  // 看板创建 / 认领 / 结项
+  await call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/tasks', {
+    tasks: [{taskId: 't1', title: '补单测', files: ['src/a.ts']}],
+  });
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/tasks', {
+    tasks: [],
+  }), /格式无效/);
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/tasks', {
+    tasks: [{title: '缺校验', extra: true}],
+  }), /格式无效/);
+  await call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/tasks/t1/claim', {
+    assigneeAgentId: 'agent:1', expectedRevision: 1, files: ['src/a.ts'],
+  });
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/tasks/t1/claim', {
+    assigneeAgentId: 'agent:1', expectedRevision: 0,
+  }), /格式无效/);
+  await call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/tasks/t1/complete', {
+    expectedRevision: 2, files: ['src/a.ts'], status: 'done',
+  });
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/tasks/t1/complete', {
+    status: 'invalid',
+  }), /格式无效/);
+
+  // 盲答轮次
+  await call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/blind-rounds', {
+    prompt: '独立分析根因', participantIds: ['a1', 'a2'],
+  });
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/groups/huddle%3Ar1/blind-rounds', {
+    prompt: '  ',
+  }), /格式无效/);
+
+  // 席位五档权限
+  await call('PATCH', '/api/console-management/huddle/groups/huddle%3Ar1/members/agent%3A1/policy', {tier: 'readonly'});
+  await assert.rejects(() => call('PATCH', '/api/console-management/huddle/groups/huddle%3Ar1/members/agent%3A1/policy', {tier: 'godmode'}), /格式无效/);
+  await assert.rejects(() => call('PATCH', '/api/console-management/huddle/groups/huddle%3Ar1/members/agent%3A1/policy', {tier: 'readonly', extra: 1}), /格式无效/);
+
+  // 建房提案审批 + 撤销审批规则
+  await call('POST', '/api/console-management/huddle/proposals/prop-1/decide', {decision: 'approved'});
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/proposals/prop-1/decide', {decision: 'maybe'}), /格式无效/);
+  await call('DELETE', '/api/console-management/huddle/approval-rules/rule-1', {});
+  await assert.rejects(() => call('DELETE', '/api/console-management/huddle/approval-rules/rule-1', {force: true}), /格式无效/);
+
+  // 审批作用域扩展
+  await call('POST', '/api/console-management/huddle/interactions/req-1/respond', {
+    decision: 'accept', scope: 'group', isDangerous: false, isOutOfBounds: false, pattern: 'git status',
+  });
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/interactions/req-1/respond', {
+    decision: 'accept', scope: 'forever',
+  }), /格式无效/);
+  await assert.rejects(() => call('POST', '/api/console-management/huddle/interactions/req-1/respond', {
+    decision: 'accept', isDangerous: 'yes',
+  }), /格式无效/);
+
+  assert.equal(forwarded.length, 9);
 });

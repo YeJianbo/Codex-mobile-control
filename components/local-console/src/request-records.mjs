@@ -194,6 +194,24 @@ export function requestRecord(row,{id,source,pricing='codex',router=false,speedO
 /** Page existing indexes; no raw conversations are scanned by the request-list endpoint. */
 export class RequestRecords{
   constructor({directory,home=path.resolve(directory,'../..'),usage,refresh,indexing=()=>false,now=()=>Date.now()}){this.directory=directory;this.home=home;this.usage=usage;this.refresh=refresh;this.indexing=indexing;this.now=now;this.refreshing=null;this.lastRefresh=0;}
+  _externalVersions(raw){
+    const cache=this.externalVersionCache;
+    if(cache&&cache.raw===raw)return cache;
+    const file=path.join(this.directory,'analytics','external-history.sqlite'),info={raw,available:false,versions:new Map()};
+    try{
+      if(fs.existsSync(file)){
+        const db=new DatabaseSync(file,{readOnly:true});
+        try{
+          if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_source_state'").get()){
+            info.available=true;
+            for(const row of db.prepare('SELECT source,version,at FROM usage_source_state').all())info.versions.set(row.source,`${row.version}:${row.at??0}`);
+          }
+        }finally{db.close();}
+      }
+    }catch{info.available=false;info.versions.clear();}
+    this.externalVersionCache=info;
+    return info;
+  }
   update(){
     if(this.refreshing)return this.refreshing;
     this.lastRefresh=this.now();
@@ -239,12 +257,16 @@ export class RequestRecords{
     const now=this.now(),indexes=this.modelIndexCache??=new Map();
     const limit=MODEL_OPTION_LIMIT,cap=limit+1,values=new Set(),
       add=value=>{if(typeof value==='string'){const model=value.trim();if(model&&model!=='null')values.add(model);}},
+      addModels=models=>{for(const model of models)add(model);},
       full=()=>values.size>=cap,
       indexed=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name),
-      collect=(file,name,query)=>{
-        const entryKey=JSON.stringify([file,name,purpose,scopeKey]);
-        const stamp=JSON.stringify(signature.filter(([entry])=>entry===file||entry===file+'-wal'));
-        let entry=indexes.get(entryKey);
+      entryInfo=(file,name,stampOverride)=>{
+        const entryKey=JSON.stringify([file,name,purpose,scopeKey]),stamp=stampOverride!==undefined?stampOverride:JSON.stringify(signature.filter(([entry])=>entry===file||entry===file+'-wal')),entry=indexes.get(entryKey);
+        return {entryKey,stamp,entry,fresh:!!entry&&entry.stamp===stamp&&now-entry.at<60000};
+      },
+      collect=(file,name,query,stampOverride)=>{
+        const {entryKey,stamp,entry:existing}=entryInfo(file,name,stampOverride);
+        let entry=existing;
         // A WAL write invalidates only the options read from that index. An
         // all-source page can still reuse the other indexes' model lists.
         if(!entry||entry.stamp!==stamp||now-entry.at>=60000){
@@ -252,7 +274,7 @@ export class RequestRecords{
           indexes.delete(entryKey);indexes.set(entryKey,entry);
           if(indexes.size>96)indexes.delete(indexes.keys().next().value);
         }
-        for(const model of entry.models)add(model);
+        addModels(entry.models);
       },
       scan=(file,query)=>{
         const filename=path.join(this.directory,file);
@@ -274,39 +296,53 @@ export class RequestRecords{
       });}catch{}
     }
     const activityFile='analytics/activity.sqlite',agyFile='analytics/agy-usage.sqlite',externalFile='analytics/external-history.sqlite';
-    if(includes('codex')&&(purpose==='all'||purpose==='normal'))scan(activityFile,db=>{
+    const cachedModels=(file,name)=>{const info=entryInfo(file,name);if(!info.fresh)return false;if(!full())addModels(info.entry.models);return true;};
+    if(includes('codex')&&(purpose==='all'||purpose==='normal')&&!cachedModels(activityFile,'codex'))scan(activityFile,db=>{
       collect(activityFile,'codex',()=>{
         const hint=!sessionIds&&indexed(db,'events_token_summary')?' INDEXED BY events_token_summary':'',session=bySession('session');
         return db.prepare(`SELECT DISTINCT model FROM events${hint} WHERE kind='token' AND time>=? AND time<=? AND model IS NOT NULL AND model<>''${session.sql} LIMIT ?`).all(bounds.since,bounds.until,...session.args,cap);
       });
     });
-    if(includes('agy')&&(purpose==='all'||purpose==='normal'))scan(agyFile,db=>{
+    if(includes('agy')&&(purpose==='all'||purpose==='normal')&&!cachedModels(agyFile,'agy'))scan(agyFile,db=>{
       collect(agyFile,'agy',()=>{
         const hint=!sessionIds&&indexed(db,'usage_time')?' INDEXED BY usage_time':'',session=bySession('file',sessionIds&&agySessionFiles(db,sessionIds));
         return db.prepare(`SELECT DISTINCT json_extract(data,'$.model') model FROM usage${hint} WHERE time>=? AND time<=? AND json_extract(data,'$.model') IS NOT NULL AND json_extract(data,'$.model')<>''${session.sql} LIMIT ?`).all(bounds.since,bounds.until,...session.args,cap);
       });
     });
     const external=REQUEST_SOURCES.filter(name=>!['router','codex','agy'].includes(name)&&includes(name));
-    if(external.length)scan(externalFile,db=>{
-      const hint=!sessionIds&&indexed(db,'usage_source_page')?' INDEXED BY usage_source_page':'';
-      const modelHint=!sessionIds&&indexed(db,'usage_request_model_page')?' INDEXED BY usage_request_model_page':'';
-      for(const name of external){
-        if(full())break;
-        collect(externalFile,name,()=>{
-          const session=bySession("json_extract(data,'$.sessionId')");
-          let where=`WHERE source=? AND time>=? AND time<=? AND json_extract(data,'$.model') IS NOT NULL AND json_extract(data,'$.model')<>'' AND COALESCE(json_extract(data,'$.requests'),0)>0${session.sql}`,
-            args=[name,bounds.since,bounds.until,...session.args];
-          if(purpose!=='all'){where+=" AND COALESCE(json_extract(data,'$.purpose'),'normal')=?";args.push(purpose);}
-          const query=index=>db.prepare(`SELECT DISTINCT json_extract(data,'$.model') model FROM usage${index} ${where} LIMIT ?`).all(...args,cap);
-          if(modelHint){
-            const models=query(modelHint);
-            // At the cap, preserve the time-ordered index's selection of models.
-            if(models.length<cap)return models;
-          }
-          return query(hint);
-        });
-      }
-    });
+    if(external.length){
+      const externalRaw=JSON.stringify(signature.filter(([entry])=>entry==='analytics/external-history.sqlite'||entry==='analytics/external-history.sqlite-wal'));
+      const externalVersions=this._externalVersions(externalRaw),externalStamp=name=>externalVersions.available&&externalVersions.versions.has(name)?`state:${externalVersions.versions.get(name)}`:`file:${externalRaw}`;
+      const externalInfo=name=>entryInfo(externalFile,name,externalStamp(name));
+      const collectExternal=db=>{
+        const hint=!sessionIds&&indexed(db,'usage_source_page')?' INDEXED BY usage_source_page':'';
+        const modelHint=!sessionIds&&indexed(db,'usage_request_model_page')?' INDEXED BY usage_request_model_page':'';
+        for(const name of external){
+          if(full())break;
+          const info=externalInfo(name);
+          if(info.fresh){addModels(info.entry.models);continue;}
+          collect(externalFile,name,()=>{
+            const session=bySession("json_extract(data,'$.sessionId')");
+            let where=`WHERE source=? AND time>=? AND time<=? AND json_extract(data,'$.model') IS NOT NULL AND json_extract(data,'$.model')<>'' AND COALESCE(json_extract(data,'$.requests'),0)>0${session.sql}`,
+              args=[name,bounds.since,bounds.until,...session.args];
+            if(purpose!=='all'){where+=" AND COALESCE(json_extract(data,'$.purpose'),'normal')=?";args.push(purpose);}
+            const query=index=>db.prepare(`SELECT DISTINCT json_extract(data,'$.model') model FROM usage${index} ${where} LIMIT ?`).all(...args,cap);
+            if(modelHint){
+              const models=query(modelHint);
+              // At the cap, preserve the time-ordered index's selection of models.
+              if(models.length<cap)return models;
+            }
+            return query(hint);
+          },externalStamp(name));
+        }
+      };
+      // Open the shared external database only when at least one of its
+      // sources is missing from the per-index cache; fresh sources still add
+      // their models in source order without touching SQLite.
+      const cold=external.some(name=>!externalInfo(name).fresh);
+      if(cold)scan(externalFile,collectExternal);
+      else for(const name of external){if(full())break;const info=externalInfo(name);addModels(info.entry.models);}
+    }
     const result={modelOptions:[...values].sort((a,b)=>modelOptionLabel(a).localeCompare(modelOptionLabel(b),'en')||a.localeCompare(b,'en')).slice(0,limit)
       .map(value=>({value,label:modelOptionLabel(value)})),modelOptionsTruncated:values.size>limit};
     cache.set(key,{at:this.now(),result});if(cache.size>24)cache.delete(cache.keys().next().value);
@@ -439,6 +475,7 @@ export class RequestRecords{
     const files=[...(includes('router')?['request-records.sqlite']:[]),...(includes('codex')?['analytics/activity.sqlite','native-speed.sqlite']:[]),
       ...(includes('agy')?['analytics/agy-usage.sqlite']:[]),...(external.length?['analytics/external-history.sqlite']:[])];
     const signature=files.flatMap(name=>[name,name+'-wal']).map(name=>{try{const s=fs.statSync(path.join(this.directory,name),{bigint:true});return [name,String(s.ino),String(s.size),String(s.mtimeNs),String(s.ctimeNs)];}catch{return [name,null];}});
+    const stampByFile=new Map(signature.map(([name,...rest])=>[name,rest.join(':')]));
     const rangeKey=[range,query.from??null,query.to??null,new Date(now).setHours(0,0,0,0),cutoff];
     const cacheKey=JSON.stringify([query,rangeKey,pricingVersion(now),signature]),pages=this.pages??=new Map(),cached=pages.get(cacheKey);
     if(cached&&this.now()-cached.at<60000)return {...cached.result,refreshing:!!this.refreshing||this.indexing(),updatedAt:this.now()};
@@ -450,15 +487,38 @@ export class RequestRecords{
       if(ids){const session=sessionPredicate(sessionColumn,ids);sql+=session.sql;args.push(...session.args);}
       return {sql,args};
     };
-    const take=(row,id,name,router=false)=>{
+    const takeInto=(rows,row,id,name,router=false)=>{
       const value=requestRecord(row,{id,source:name,pricing,router,now:this.now()});
       if((purpose!=='all'&&value.purpose!==purpose)||(scope&&protocol!=='all'&&value.protocol!==protocol))return false;
-      candidates.push(value);return true;
+      rows.push(value);return true;
     };
     const cap=scope&&protocol!=='all'?-1:pageSize+1;
-    const takeRows=(records,name,id=row=>row.id)=>{
+    const takeRows=(rows,records,name,id=row=>row.id)=>{
       let count=0;
-      for(const row of records)if(take(JSON.parse(row.data),id(row),name,name==='router')&&++count>pageSize)break;
+      for(const row of records)if(takeInto(rows,JSON.parse(row.data),id(row),name,name==='router')&&++count>pageSize)break;
+    };
+    const stampOf=names=>names.map(name=>stampByFile.get(name)??'missing').join('|');
+    const sourceCache=this.sourceCaches??=new Map();
+    // The first page's synthetic cursor is derived from the moving `until`
+    // bound and imposes no extra row restriction, so keeping it out of the key
+    // lets source caches survive when only another source file changes.
+    const cursorKey=cursor?[before.time,before.id]:null;
+    const sourceKey=(name,...parts)=>JSON.stringify([name,range,query.from??null,query.to??null,pricing,purpose,protocol,model,bounds.since,cutoff,cursorKey,pageSize,pricingVersion(now),...parts]);
+    const cachedSource=(key,load)=>{
+      if(!scope){
+        const hit=sourceCache.get(key);
+        if(hit&&now-hit.at<60000)return hit.value;
+      }
+      const value=load();
+      if(!scope){
+        sourceCache.delete(key);sourceCache.set(key,{at:now,value});
+        if(sourceCache.size>64)sourceCache.delete(sourceCache.keys().next().value);
+      }
+      return value;
+    };
+    const appendSource=value=>{
+      for(const row of value.rows)candidates.push({...row});
+      for(const part of value.coverage)coverage.push(part);
     };
     // One relay call is visible twice: the gateway journal knows the upstream
     // provider and the billed cost, the harness transcript knows the real
@@ -497,84 +557,131 @@ export class RequestRecords{
       }).filter(row=>!(row.source==='router'&&used.has(row.id)));
     };
     if(includes('router')){
-      const journal=this.usage.journal(),filter=where('at',"'router:'||id");
-      let clause=filter.sql;if(purpose!=='all'){clause+=" AND COALESCE(json_extract(data,'$.purpose'),'normal')=?";filter.args.push(purpose);}
-      takeRows(journal.db.prepare(`SELECT id,data FROM requests WHERE ${clause} ORDER BY at DESC,id DESC LIMIT ?`).iterate(...filter.args,cap),'router',row=>'router:'+row.id);
-      coverage.push({source:'router',available:true});
-    }
-    const read=(file,name,callback)=>{
-      if(!fs.existsSync(file)){coverage.push({source:name,available:false});return;}
-      const db=new DatabaseSync(file,{readOnly:true});try{db.exec('PRAGMA busy_timeout=250');callback(db);coverage.push({source:name,available:true});}catch(error){coverage.push({source:name,available:false});}finally{db.close();}
-    };
-    if(includes('codex')&&(purpose==='all'||purpose==='normal'))read(path.join(this.directory,'analytics','activity.sqlite'),'codex',db=>{
-      const pageIndex=!scope&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_request_page'").get()?' INDEXED BY events_request_page':'';
-      // Native text streaming has its own token estimator. Keep that numerator
-      // paired with its timing; billing output includes reasoning and cannot replace it.
-      let speed;
-      const speedFile=path.join(this.directory,'native-speed.sqlite');
-      if(fs.existsSync(speedFile))speed=new DatabaseSync(speedFile,{readOnly:true});
-      const turnTimings=new Map();
-      const withTiming=row=>{
-        if(!speed||row.durationMs!=null)return row;
-        const turn=/^token:([^:]+):/.exec(row.key)?.[1];if(!turn)return row;
-        const scope=JSON.stringify([row.session,turn,row.model]);
-        let groups=turnTimings.get(scope);
-        if(!groups){
-          groups=new Map();turnTimings.set(scope,groups);
-          const prefix='token:'+turn+':';
-          const ids=[...(sessionGroups.get(row.session)||[row.session])],marks=ids.map(()=>'?').join(',');
-          const events=db.prepare(`SELECT key,time,model FROM events WHERE key>=? AND key<? AND session IN (${marks}) AND +kind='token' ORDER BY +time`).all(prefix,prefix+'\uffff',...ids);
-          const items=speed.prepare(`SELECT * FROM items WHERE session IN (${marks}) AND turn_id=? AND model=? AND end_ms>=? AND (reason IS NULL AND tokens>0 OR reason='reasoning-timing') AND end_ms>start_ms`).all(...ids,turn,row.model,cutoff);
-          for(const item of items){
-            let low=0,high=events.length;
-            while(low<high){const mid=(low+high)>>>1;if(events[mid].time<item.end_ms-1000)low=mid+1;else high=mid;}
-            const match=events[low],next=events[low+1];
-            if(!match||match.model!==item.model||match.time-item.end_ms>30000||next&&next.time===match.time)continue;
-            if(!groups.has(match.key))groups.set(match.key,[]);
-            groups.get(match.key).push(item);
-          }
-        }
-        const matched=groups.get(row.key)||[];
-        if(!matched.length)return row;
-        const intervals=matched.map(item=>[item.start_ms,item.end_ms]).sort((a,b)=>a[0]-b[0]);
-        let durationMs=0,end=-Infinity;for(const [start,until] of intervals){durationMs+=Math.max(0,until-Math.max(start,end));end=Math.max(end,until);}
-        const includesReasoning=matched.some(item=>item.reason==='reasoning-timing');
-        return {...row,durationMs,speedOutputTokens:includesReasoning?row.output:matched.reduce((sum,item)=>sum+item.tokens,0),timingBasis:includesReasoning?'model-output-estimate':'visible-text-estimate'};
-      };
-      try{
-      if(speed&&!scope)sessionGroups=nativeSessionGroups(this.home);
-      const baseFilter=where('time',"'codex:'||key");let filter=baseFilter,batch;
-      let accepted=0;
-      do{
-       batch=db.prepare(`SELECT * FROM events${pageIndex} WHERE kind='token' AND ${filter.sql} ORDER BY time DESC,key DESC LIMIT ?`).all(...filter.args,pageSize+1);
-       for(const row of batch){
-        if(take(withTiming(row),'codex:'+row.key,'codex'))accepted++;
-        if(scope&&accepted>pageSize)break;
-       }
-       const last=batch.at(-1);if(!last||accepted>pageSize)break;
-       filter={sql:baseFilter.sql+' AND (time<? OR (time=? AND key<?))',args:[...baseFilter.args,last.time,last.time,last.key]};
-      }while(batch.length===pageSize+1);
-      }finally{speed?.close();}
-    });
-    if(includes('agy')&&(purpose==='all'||purpose==='normal'))read(path.join(this.directory,'analytics','agy-usage.sqlite'),'agy',db=>{
-      const identity="'agy:'||json_extract(data,'$.model')||':'||COALESCE(NULLIF(json_extract(data,'$.messageId'),''),file||':'||idx)";
-      const ids=sessionIds&&agySessionFiles(db,sessionIds);
-      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='usage_identity_page'").get()){
-        const qualified=alias=>identity.replace(/\b(data|file|idx)\b/g,word=>alias+'.'+word),id=qualified('u'),filter=where('u.time',id,"json_extract(u.data,'$.model')",'u.file',ids);
-        const session=ids?sessionPredicate('n.file',ids):{sql:'',args:[]};
-        const sql=`SELECT ${id} id,u.data FROM usage u WHERE ${filter.sql} AND NOT EXISTS(SELECT 1 FROM usage n WHERE ${qualified('n')}=${id} AND n.time>=? AND n.time<=?${session.sql} AND (n.time>u.time OR n.time=u.time AND (n.file>u.file OR n.file=u.file AND n.idx>u.idx))) ORDER BY u.time DESC,id DESC LIMIT ?`;
-        takeRows(db.prepare(sql).iterate(...filter.args,bounds.since,bounds.until,...session.args,cap),'agy');
-        return;
-      }
-      const canonicalWhere=where('time','id',"json_extract(data,'$.model')",'file',null),session=ids?sessionPredicate('file',ids):{sql:'',args:[]};
-      takeRows(db.prepare(`WITH canonical AS (SELECT ${identity} id,time,data,ROW_NUMBER() OVER (PARTITION BY ${identity} ORDER BY time DESC,file DESC,idx DESC) occurrence FROM usage WHERE time>=? AND time<=?${session.sql}) SELECT id,data FROM canonical WHERE occurrence=1 AND ${canonicalWhere.sql} ORDER BY time DESC,id DESC LIMIT ?`).iterate(bounds.since,bounds.until,...session.args,...canonicalWhere.args,cap),'agy');
-    });
-    if(external.length){
-      read(path.join(this.directory,'analytics','external-history.sqlite'),'harnesses',db=>{
-        for(const name of external){const filter=where('time',"source||':'||id","json_extract(data,'$.model')","json_extract(data,'$.sessionId')");
-          if(purpose!=='all'){filter.sql+=" AND COALESCE(json_extract(data,'$.purpose'),'normal')=?";filter.args.push(purpose);}
-          takeRows(db.prepare(`SELECT id,data FROM usage WHERE source=? AND ${filter.sql} AND COALESCE(json_extract(data,'$.requests'),0)>0 ORDER BY time DESC,id DESC LIMIT ?`).iterate(name,...filter.args,cap),name,row=>name+':'+row.id);}
+      const entry=cachedSource(sourceKey('page-router',stampOf(['request-records.sqlite','request-records.sqlite-wal'])),()=>{
+        const rows=[],journal=this.usage.journal(),filter=where('at',"'router:'||id");
+        let clause=filter.sql;if(purpose!=='all'){clause+=" AND COALESCE(json_extract(data,'$.purpose'),'normal')=?";filter.args.push(purpose);}
+        takeRows(rows,journal.db.prepare(`SELECT id,data FROM requests WHERE ${clause} ORDER BY at DESC,id DESC LIMIT ?`).iterate(...filter.args,cap),'router',row=>'router:'+row.id);
+        return {rows,coverage:[{source:'router',available:true}]};
       });
+      appendSource(entry);
+    }
+    if(includes('codex')&&(purpose==='all'||purpose==='normal')){
+      const entry=cachedSource(sourceKey('page-codex',sessionIds??null,stampOf(['analytics/activity.sqlite','analytics/activity.sqlite-wal','native-speed.sqlite','native-speed.sqlite-wal'])),()=>{
+        const rows=[],coveragePart=[],file=path.join(this.directory,'analytics','activity.sqlite');
+        if(!fs.existsSync(file)){coveragePart.push({source:'codex',available:false});return {rows,coverage:coveragePart};}
+        let db,speed;
+        try{
+          db=new DatabaseSync(file,{readOnly:true});db.exec('PRAGMA busy_timeout=250');
+          const pageIndex=!scope&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_request_page'").get()?' INDEXED BY events_request_page':'';
+          // Native text streaming has its own token estimator. Keep that numerator
+          // paired with its timing; billing output includes reasoning and cannot replace it.
+          const speedFile=path.join(this.directory,'native-speed.sqlite');
+          if(fs.existsSync(speedFile))speed=new DatabaseSync(speedFile,{readOnly:true});
+          const turnTimings=new Map();
+          const withTiming=row=>{
+            if(!speed||row.durationMs!=null)return row;
+            const turn=/^token:([^:]+):/.exec(row.key)?.[1];if(!turn)return row;
+            const scope=JSON.stringify([row.session,turn,row.model]);
+            let groups=turnTimings.get(scope);
+            if(!groups){
+              groups=new Map();turnTimings.set(scope,groups);
+              const prefix='token:'+turn+':';
+              const ids=[...(sessionGroups.get(row.session)||[row.session])],marks=ids.map(()=>'?').join(',');
+              const events=db.prepare(`SELECT key,time,model FROM events WHERE key>=? AND key<? AND session IN (${marks}) AND +kind='token' ORDER BY +time`).all(prefix,prefix+'\uffff',...ids);
+              const items=speed.prepare(`SELECT * FROM items WHERE session IN (${marks}) AND turn_id=? AND model=? AND end_ms>=? AND (reason IS NULL AND tokens>0 OR reason='reasoning-timing') AND end_ms>start_ms`).all(...ids,turn,row.model,cutoff);
+              for(const item of items){
+                let low=0,high=events.length;
+                while(low<high){const mid=(low+high)>>>1;if(events[mid].time<item.end_ms-1000)low=mid+1;else high=mid;}
+                const match=events[low],next=events[low+1];
+                if(!match||match.model!==item.model||match.time-item.end_ms>30000||next&&next.time===match.time)continue;
+                if(!groups.has(match.key))groups.set(match.key,[]);
+                groups.get(match.key).push(item);
+              }
+            }
+            const matched=groups.get(row.key)||[];
+            if(!matched.length)return row;
+            const intervals=matched.map(item=>[item.start_ms,item.end_ms]).sort((a,b)=>a[0]-b[0]);
+            let durationMs=0,end=-Infinity;for(const [start,until] of intervals){durationMs+=Math.max(0,until-Math.max(start,end));end=Math.max(end,until);}
+            const includesReasoning=matched.some(item=>item.reason==='reasoning-timing');
+            return {...row,durationMs,speedOutputTokens:includesReasoning?row.output:matched.reduce((sum,item)=>sum+item.tokens,0),timingBasis:includesReasoning?'model-output-estimate':'visible-text-estimate'};
+          };
+          if(speed&&!scope)sessionGroups=nativeSessionGroups(this.home);
+          const baseFilter=where('time',"'codex:'||key");let filter=baseFilter,batch;
+          let accepted=0;
+          do{
+           batch=db.prepare(`SELECT * FROM events${pageIndex} WHERE kind='token' AND ${filter.sql} ORDER BY time DESC,key DESC LIMIT ?`).all(...filter.args,pageSize+1);
+           for(const row of batch){
+            if(takeInto(rows,withTiming(row),'codex:'+row.key,'codex'))accepted++;
+            if(scope&&accepted>pageSize)break;
+           }
+           const last=batch.at(-1);if(!last||accepted>pageSize)break;
+           filter={sql:baseFilter.sql+' AND (time<? OR (time=? AND key<?))',args:[...baseFilter.args,last.time,last.time,last.key]};
+          }while(batch.length===pageSize+1);
+          coveragePart.push({source:'codex',available:true});
+        }catch{coveragePart.push({source:'codex',available:false});}
+        finally{speed?.close();db?.close();}
+        return {rows,coverage:coveragePart};
+      });
+      appendSource(entry);
+    }
+    if(includes('agy')&&(purpose==='all'||purpose==='normal')){
+      const entry=cachedSource(sourceKey('page-agy',sessionIds??null,stampOf(['analytics/agy-usage.sqlite','analytics/agy-usage.sqlite-wal'])),()=>{
+        const rows=[],coveragePart=[],file=path.join(this.directory,'analytics','agy-usage.sqlite');
+        if(!fs.existsSync(file)){coveragePart.push({source:'agy',available:false});return {rows,coverage:coveragePart};}
+        let db;
+        try{
+          db=new DatabaseSync(file,{readOnly:true});db.exec('PRAGMA busy_timeout=250');
+          const identity="'agy:'||json_extract(data,'$.model')||':'||COALESCE(NULLIF(json_extract(data,'$.messageId'),''),file||':'||idx)";
+          const ids=sessionIds&&agySessionFiles(db,sessionIds);
+          if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='usage_identity_page'").get()){
+            const qualified=alias=>identity.replace(/\b(data|file|idx)\b/g,word=>alias+'.'+word),id=qualified('u'),filter=where('u.time',id,"json_extract(u.data,'$.model')",'u.file',ids);
+            const session=ids?sessionPredicate('n.file',ids):{sql:'',args:[]};
+            const sql=`SELECT ${id} id,u.data FROM usage u WHERE ${filter.sql} AND NOT EXISTS(SELECT 1 FROM usage n WHERE ${qualified('n')}=${id} AND n.time>=? AND n.time<=?${session.sql} AND (n.time>u.time OR n.time=u.time AND (n.file>u.file OR n.file=u.file AND n.idx>u.idx))) ORDER BY u.time DESC,id DESC LIMIT ?`;
+            takeRows(rows,db.prepare(sql).iterate(...filter.args,bounds.since,bounds.until,...session.args,cap),'agy');
+          }else{
+            const canonicalWhere=where('time','id',"json_extract(data,'$.model')",'file',null),session=ids?sessionPredicate('file',ids):{sql:'',args:[]};
+            takeRows(rows,db.prepare(`WITH canonical AS (SELECT ${identity} id,time,data,ROW_NUMBER() OVER (PARTITION BY ${identity} ORDER BY time DESC,file DESC,idx DESC) occurrence FROM usage WHERE time>=? AND time<=?${session.sql}) SELECT id,data FROM canonical WHERE occurrence=1 AND ${canonicalWhere.sql} ORDER BY time DESC,id DESC LIMIT ?`).iterate(bounds.since,bounds.until,...session.args,...canonicalWhere.args,cap),'agy');
+          }
+          coveragePart.push({source:'agy',available:true});
+        }catch{coveragePart.push({source:'agy',available:false});}
+        finally{db?.close();}
+        return {rows,coverage:coveragePart};
+      });
+      appendSource(entry);
+    }
+    if(external.length){
+      const externalRaw=stampOf(['analytics/external-history.sqlite','analytics/external-history.sqlite-wal']),externalVersions=this._externalVersions(externalRaw);
+      const externalStamp=external.map(name=>externalVersions.available&&externalVersions.versions.has(name)?`${name}=state:${externalVersions.versions.get(name)}`:`${name}=file:${externalRaw}`).join(',');
+      const entry=cachedSource(sourceKey('page-external',external.join(','),sessionIds??null,externalStamp),()=>{
+        const rows=[],coveragePart=[],file=path.join(this.directory,'analytics','external-history.sqlite');
+        if(!fs.existsSync(file)){coveragePart.push({source:'harnesses',available:false});return {rows,coverage:coveragePart};}
+        let db;
+        try{
+          db=new DatabaseSync(file,{readOnly:true});db.exec('PRAGMA busy_timeout=250');
+          if(!scope&&external.length>1){
+            // One indexed top-N branch per source, merged once. This keeps the
+            // same SQL LIMIT per source as the old loop while the outer LIMIT
+            // discards rows that cannot reach the global page.
+            const branches=external.map(name=>{
+              const filter=where('time',"source||':'||id","json_extract(data,'$.model')","json_extract(data,'$.sessionId')");
+              if(purpose!=='all'){filter.sql+=" AND COALESCE(json_extract(data,'$.purpose'),'normal')=?";filter.args.push(purpose);}
+              return {sql:`SELECT source,id,data,time FROM usage WHERE source=? AND ${filter.sql} AND COALESCE(json_extract(data,'$.requests'),0)>0 ORDER BY time DESC,id DESC LIMIT ?`,args:[name,...filter.args,cap]};
+            });
+            const sql=`SELECT source,id,data,time FROM (${branches.map(branch=>`SELECT * FROM (${branch.sql})`).join(' UNION ALL ')}) ORDER BY time DESC,(source||':'||id) DESC LIMIT ?`;
+            const statement=db.prepare(sql),args=[...branches.flatMap(branch=>branch.args),cap];
+            let count=0;
+            for(const row of statement.iterate(...args))if(takeInto(rows,JSON.parse(row.data),row.source+':'+row.id,row.source)&&++count>pageSize)break;
+          }else{
+            for(const name of external){const filter=where('time',"source||':'||id","json_extract(data,'$.model')","json_extract(data,'$.sessionId')");
+              if(purpose!=='all'){filter.sql+=" AND COALESCE(json_extract(data,'$.purpose'),'normal')=?";filter.args.push(purpose);}
+              takeRows(rows,db.prepare(`SELECT id,data FROM usage WHERE source=? AND ${filter.sql} AND COALESCE(json_extract(data,'$.requests'),0)>0 ORDER BY time DESC,id DESC LIMIT ?`).iterate(name,...filter.args,cap),name,row=>name+':'+row.id);}
+          }
+          coveragePart.push({source:'harnesses',available:true});
+        }catch{coveragePart.push({source:'harnesses',available:false});}
+        finally{db?.close();}
+        return {rows,coverage:coveragePart};
+      });
+      appendSource(entry);
     }
     const merged=mergeRouter(candidates);
     const unique=[...new Map(merged.map(row=>[row.id,row])).values()].sort(compare).filter(row=>protocol==='all'||row.protocol===protocol),rows=unique.slice(0,pageSize),last=rows.at(-1);

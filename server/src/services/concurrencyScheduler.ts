@@ -1,3 +1,5 @@
+import {gatewayPolicy} from './gatewayPolicy.js';
+
 /**
  * Multi-dimensional concurrency scheduling for cross-harness subagent tasks
  * (Batch D / P0-4).
@@ -330,26 +332,38 @@ export function evaluateHarnessConcurrency(
 ) {
   const blocks: ConcurrencyBlock[] = [];
   const reasons: string[] = [];
+  const perParent = countWhere(active, task => task.parentId === parentId);
+  const parentPi = harness === 'pi'
+    ? countWhere(active, task => task.parentId === parentId && (task.harness ?? harnessOfModel(task.model)) === 'pi')
+    : 0;
+  const perHarnessLimit = policy.perHarness[harness] ?? policy.defaultPerHarness;
+  const perHarness = countWhere(active, task => (task.harness ?? harnessOfModel(task.model)) === harness);
 
-  if (active.length >= policy.globalMax) {
+  // Rust WASM evaluates all harness-level limits synchronously in one call.
+  const mask = gatewayPolicy.concurrency_harness_gate(
+    active.length,
+    policy.globalMax,
+    perParent,
+    policy.perParentMax,
+    harness === 'pi' ? 1 : 0,
+    parentPi,
+    PI_PER_PARENT_MAX,
+    perHarness,
+    perHarnessLimit,
+  );
+  if (mask & 1) {
     blocks.push({dimension: 'global', limit: policy.globalMax, active: active.length});
     reasons.push(`统一并发已达上限 globalMax=${policy.globalMax}`);
   }
-  const perParent = countWhere(active, task => task.parentId === parentId);
-  if (perParent >= policy.perParentMax) {
+  if (mask & 2) {
     blocks.push({dimension: 'perParent', limit: policy.perParentMax, active: perParent, key: parentId});
     reasons.push(`父会话并发已达上限 perParentMax=${policy.perParentMax}`);
   }
-  if (harness === 'pi') {
-    const parentPi = countWhere(active, task => task.parentId === parentId && (task.harness ?? harnessOfModel(task.model)) === 'pi');
-    if (parentPi >= PI_PER_PARENT_MAX) {
-      blocks.push({dimension: 'perParent', limit: PI_PER_PARENT_MAX, active: parentPi, key: parentId});
-      reasons.push(`父会话 Pi 并发已达上限 ${PI_PER_PARENT_MAX}`);
-    }
+  if (mask & 4) {
+    blocks.push({dimension: 'perParent', limit: PI_PER_PARENT_MAX, active: parentPi, key: parentId});
+    reasons.push(`父会话 Pi 并发已达上限 ${PI_PER_PARENT_MAX}`);
   }
-  const perHarnessLimit = policy.perHarness[harness] ?? policy.defaultPerHarness;
-  const perHarness = countWhere(active, task => (task.harness ?? harnessOfModel(task.model)) === harness);
-  if (perHarness >= perHarnessLimit) {
+  if (mask & 8) {
     blocks.push({dimension: 'perHarness', limit: perHarnessLimit, active: perHarness, key: harness});
     reasons.push(`Harness 并发已达上限 perHarness[${harness}]=${perHarnessLimit}`);
   }
@@ -364,7 +378,7 @@ export function evaluateConcurrency(
   const {blocks, reasons} = evaluateHarnessConcurrency(policy, active, candidate.parentId, harnessOfModel(candidate.model));
   for (const {key, limit} of perModelLimitsFor(policy, candidate.model)) {
     const perModel = countWhere(active, task => matchesModelKey(key, task.model));
-    if (perModel >= limit) {
+    if (gatewayPolicy.concurrency_model_gate(perModel, limit) !== 0) {
       blocks.push({dimension: 'perModel', limit, active: perModel, key});
       reasons.push(`模型并发已达上限 perModel[${key}]=${limit}`);
     }
@@ -372,7 +386,7 @@ export function evaluateConcurrency(
   const groups = sharedGroupsFor(policy, candidate.model);
   for (const group of groups) {
     const inGroup = countWhere(active, task => matchesSharedGroup(group, task.harness ?? harnessOfModel(task.model), task.model));
-    if (inGroup >= group.max) {
+    if (gatewayPolicy.concurrency_shared_group_gate(inGroup, group.max) !== 0) {
       blocks.push({dimension: 'sharedGroup', limit: group.max, active: inGroup, group: group.name});
       reasons.push(`共享配额组 ${group.name} 已达上限 max=${group.max}`);
     }

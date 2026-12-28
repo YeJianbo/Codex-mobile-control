@@ -4,3 +4,4 @@ version = "0.1.0"
 contract = "1.15"
 description = "CMC 会话、审批和提问"
 entry = "init.js"
+capabilities = ["servers"]

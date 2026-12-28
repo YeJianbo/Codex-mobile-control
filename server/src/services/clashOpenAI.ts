@@ -19,10 +19,10 @@ async function controllerCandidates():Promise<Controller[]>{
   const secret=typeof config.secret==='string'?config.secret:'';
   const pipe=config['external-controller-pipe'];
   if(typeof pipe==='string'&&/^\\\\\.\\pipe\\[^\\]+$/i.test(pipe)){
-   result.push({pipe,secret});
    // Verge writes the sidecar name to YAML while its service uses production.
-   // Preserve the installation suffix and credentials when trying that alias.
+   // Probe production first so cold reads do not stall on the absent sidecar.
    if(pipe.includes('\\verge-mihomo-sidecar-release-'))result.push({pipe:pipe.replace('\\verge-mihomo-sidecar-release-','\\verge-mihomo-production-'),secret});
+   result.push({pipe,secret});
   }
   const address=config['external-controller'];
   if(typeof address==='string'&&address){
@@ -53,11 +53,31 @@ function request<T>(controller:Controller,route:string,method='GET',body?:unknow
   call.end(content);
  });
 }
-async function readController(){
- for(const controller of await controllerCandidates()){
-  try{const data=await request<{proxies:Record<string,Proxy>}>(controller,'/proxies');if(data.proxies)return {controller,proxies:data.proxies};}catch{}
- }
- throw Error('未连接电脑端 Clash。请运行 Clash Verge，并启用外部控制器或命名管道。');
+let cachedController:Controller|null=null;
+let cachedProxies:{at:number;controller:Controller;proxies:Record<string,Proxy>}|null=null;
+let inflightProxies:Promise<{controller:Controller;proxies:Record<string,Proxy>}>|null=null;
+const PROXIES_TTL_MS=10000;
+async function readController({fresh=false}={}){
+ if(!fresh&&cachedProxies&&Date.now()-cachedProxies.at<PROXIES_TTL_MS)return {controller:cachedProxies.controller,proxies:cachedProxies.proxies};
+ if(!fresh&&inflightProxies)return inflightProxies;
+ const job=(async()=>{
+  const candidates=await controllerCandidates();
+  const ordered=cachedController?[cachedController,...candidates.filter(c=>c.pipe!==cachedController!.pipe||c.url?.href!==cachedController!.url?.href)]:candidates;
+  for(const controller of ordered){
+   try{
+    const data=await request<{proxies:Record<string,Proxy>}>(controller,'/proxies');
+    if(data.proxies){
+     cachedController=controller;
+     cachedProxies={at:Date.now(),controller,proxies:data.proxies};
+     return {controller,proxies:data.proxies};
+    }
+   }catch{}
+  }
+  cachedController=null;cachedProxies=null;
+  throw Error('未连接电脑端 Clash。请运行 Clash Verge，并启用外部控制器或命名管道。');
+ })();
+ if(!fresh){inflightProxies=job;job.finally(()=>{if(inflightProxies===job)inflightProxies=null;}).catch(()=>{});}
+ return job;
 }
 type ClashProvider='openai'|'google';
 const providerLabel=(provider:ClashProvider)=>provider==='google'?'Google':'OpenAI';
@@ -69,12 +89,13 @@ function snapshot(proxies:Record<string,Proxy>,provider:ClashProvider){
 }
 export async function readClashProvider(provider:ClashProvider){const {proxies}=await readController();return snapshot(proxies,provider);}
 export async function selectClashProvider(provider:ClashProvider,groupName:string,node:string){
- const {controller,proxies}=await readController();
+ const {controller,proxies}=await readController({fresh:true});
  const group=providerGroups(proxies,provider).find(group=>group.name===groupName);
  if(!group?.all?.includes(node))throw Error(`请选择 ${providerLabel(provider)} 分组内的节点`);
  await request(controller,'/proxies/'+encodeURIComponent(group.name),'PUT',{name:node});
  const current=await request<Proxy>(controller,'/proxies/'+encodeURIComponent(group.name));
  if(current.now!==node)throw Error('Clash 尚未确认节点切换，请刷新后检查');
+ cachedProxies=null;
  return readClashProvider(provider);
 }
 export async function testClashProvider(provider:ClashProvider,groupName:string,node:string){

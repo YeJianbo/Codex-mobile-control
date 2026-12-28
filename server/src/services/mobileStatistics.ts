@@ -5,6 +5,7 @@ import {LocalConsoleClient, consoleStatistics, mergeUsagePartsAsync, usageModelK
 import {appHome} from './paths.js';
 import {creditBalance} from './usage.js';
 import {rustYesterdaySnapshot,warmStatisticsReader} from './rustRead.js';
+import {gatewayPolicy} from './gatewayPolicy.js';
 
 type Data=Record<string,any>;
 const sourceIds=['codex','agy','claude','zcode','grok','hermes','deepseek','opencode','pi','research'] as const;
@@ -94,9 +95,27 @@ const referenceRates:[RegExp,[number,number,number|null,number,('USD'|'CNY')?]][
 ];
 function referenceQuote(row:Data,folded:boolean){
   const rate=referenceRates.find(([pattern])=>pattern.test(String(row.id||'').toLowerCase()))?.[1];
-  if(!rate||rate[2]===null&&count(row.cacheWrite)>0)return null;
-  const fresh=Math.max(0,count(row.input)-count(row.cached)-(folded?count(row.cacheWrite):0));
-  return {currency:rate[4]??'USD',value:(fresh*rate[0]+count(row.cached)*rate[1]+count(row.cacheWrite)*(rate[2]??0)+count(row.output)*rate[3])/1e6};
+  if(!rate)return null;
+  const value=gatewayPolicy.reference_token_cost(count(row.input),count(row.cached),count(row.cacheWrite),
+    count(row.output),+folded,rate[0],rate[1],rate[2]??NaN,rate[3]);
+  return Number.isNaN(value)?null:{currency:rate[4]??'USD',value};
+}
+
+function referenceTotals(models:{usd:number|null;cny:number|null;records:number}[]){
+  const size=gatewayPolicy.cost_page_len();
+  const page=new Float64Array(gatewayPolicy.memory.buffer,gatewayPolicy.cost_page_ptr(),(size+1)*3);
+  page.set([NaN,NaN,0]);
+  for(let start=0;start<models.length;start+=size){
+    const length=Math.min(size,models.length-start);
+    for(let i=0;i<length;i++){
+      const row=models[start+i],at=(i+1)*3;
+      page[at]=row.usd??NaN;
+      page[at+1]=row.cny??NaN;
+      page[at+2]=row.records;
+    }
+    gatewayPolicy.cost_accumulate(length);
+  }
+  return {usd:Number.isNaN(page[0])?null:page[0],cny:Number.isNaN(page[1])?null:page[1],unpricedRecords:page[2]};
 }
 
 function tokenResult(raw:Data,source:Source,query:z.infer<typeof tokenQuery>){
@@ -117,11 +136,11 @@ function tokenResult(raw:Data,source:Source,query:z.infer<typeof tokenQuery>){
     const quote=row.usd===null&&row.cny===null&&!['codex','hermes','deepseek','opencode','pi','research'].includes(source)?referenceQuote(row,source==='agy'||source==='claude'):null;
     return {...row,usd:row.usd??(quote?.currency==='USD'?quote.value:null),cny:row.cny??(quote?.currency==='CNY'?quote.value:null)};
   });
-  const reference=!['codex','agy','hermes','deepseek','opencode','pi','research'].includes(source),usd=models.filter(row=>row.usd!==null),cny=models.filter(row=>row.cny!==null);
+  const reference=!['codex','agy','hermes','deepseek','opencode','pi','research'].includes(source);
   // ECNU bills its own credits, not dollars: keep the source's own figure and
   // windows instead of folding it into a USD subtotal.
   const nativeCost=object(result.cost),credits=count(nativeCost.credits),peakCredits=count(nativeCost.peakCredits),offPeakCredits=count(nativeCost.offPeakCredits),creditRecords=count(nativeCost.creditRecords);
-  const cost=reference?{...result.cost,usd:usd.length?usd.reduce((sum,row)=>sum+count(row.usd),0):null,cny:cny.length?cny.reduce((sum,row)=>sum+count(row.cny),0):null,basis:'api-reference',priceDate:models.some(row=>/glm-5[.]3/i.test(row.id))?'2026-10-24':result.cost.priceDate||'2026-09-24',unpricedRecords:models.filter(row=>row.usd===null&&row.cny===null).reduce((sum,row)=>sum+row.records,0),
+  const cost=reference?{...result.cost,...referenceTotals(models),basis:'api-reference',priceDate:models.some(row=>/glm-5[.]3/i.test(row.id))?'2026-10-24':result.cost.priceDate||'2026-09-24',
     ...(creditRecords?{credits,peakCredits,offPeakCredits,creditRecords,currency:nativeCost.currency||'credits'}:{})}:result.cost;
   return {...result,
     models,cost,

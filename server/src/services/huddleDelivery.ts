@@ -24,12 +24,14 @@ type Host={
   hosted?:{
     matches:(id:string)=>boolean;
     completed:(id:string)=>boolean;
+    confirmIdle?:(id:string)=>Promise<boolean>;
     wake:(id:string,claim:string,text:string)=>Promise<void>;
   };
 };
-type Job={timer?:NodeJS.Timeout;running:boolean;again:boolean;revision:number;epoch:number;failures:number;tool:boolean;fresh:boolean;started?:boolean;remindAt?:number};
+type Job={timer?:NodeJS.Timeout;running:boolean;again:boolean;revision:number;epoch:number;failures:number;tool:boolean;fresh:boolean;started?:boolean;remindAt?:number;receiptEpoch?:number};
 type NativeStatus={thread:{path?:string;status:{type:string;activeFlags?:string[]}}};
 type NativeTurns={data:Array<{id:string;status:string}>};
+type ReceiptCheck={path:string;ids:Set<string>;timer?:NodeJS.Timeout;running:boolean;again:boolean;finished:boolean;retriedFinal?:boolean};
 
 // One job per nonempty mailbox. No per-tool RPC, timer or database access
 // for threads without mail. Only the existing loaded executor may take it.
@@ -37,6 +39,7 @@ export class HuddleDelivery {
   private readonly jobs=new Map<string,Job>();
   private readonly contactChecks=new Map<string,Promise<string|undefined>>();
   private readonly piOffers=new Map<string,()=>Promise<string|undefined>>();
+  private readonly receiptChecks=new Map<string,ReceiptCheck>();
   private closed=false;
   constructor(private readonly mail:CrossHarnessTasks,private readonly host:Host){}
   close(){
@@ -44,6 +47,56 @@ export class HuddleDelivery {
     for(const job of this.jobs.values())clearTimeout(job.timer);
     this.jobs.clear();
     this.piOffers.clear();
+    for(const receipt of this.receiptChecks.values())clearTimeout(receipt.timer);
+    this.receiptChecks.clear();
+  }
+  cancelCodexReceipts(id:string){
+    const job=this.jobs.get(id);
+    if(job)job.receiptEpoch=(job.receiptEpoch??0)+1;
+    clearTimeout(this.receiptChecks.get(id)?.timer);
+    this.receiptChecks.delete(id);
+  }
+  codexProgress(id:string,finished=false){
+    const check=this.receiptChecks.get(id);
+    if(!check)return;
+    check.finished||=finished;
+    if(check.running){check.again=true;return;}
+    if(check.timer)return;
+    // Notifications can precede the rollout writer's flush.
+    check.timer=setTimeout(()=>void this.confirmCodexReceipts(id,check),100).unref();
+  }
+  private async confirmCodexReceipts(id:string,check:ReceiptCheck){
+    check.timer=undefined;
+    if(this.closed||this.receiptChecks.get(id)!==check)return;
+    check.running=true;
+    const snapshot=[...check.ids];
+    try{
+      if(!this.mail.huddleSettings.autoRead){this.receiptChecks.delete(id);return;}
+      const result=await rustRead<{receipts?:Array<{ids:string[];at:string}>}>('huddle_delivery',{
+        action:'codex_consumed',path:check.path,threadId:id,ids:snapshot,
+      });
+      for(const receipt of result?.receipts??[]){
+        if(this.closed||this.receiptChecks.get(id)!==check)return;
+        const ids=[...new Set(receipt.ids)].filter(mid=>snapshot.includes(mid)&&check.ids.has(mid));
+        const at=Date.parse(receipt.at);
+        if(!ids.length||!Number.isFinite(at))continue;
+        await this.mail.confirmNativePeerConsumption(id,ids,new Date(at).toISOString());
+        for(const mid of ids)check.ids.delete(mid);
+      }
+    }catch(error){if(!this.closed)this.host.warn(id,error);}
+    finally{
+      check.running=false;
+      if(this.receiptChecks.get(id)===check){
+        if(!check.ids.size)this.receiptChecks.delete(id);
+        else if(check.again){check.again=false;this.codexProgress(id);}
+        else if(check.finished&&!check.retriedFinal){
+          // The final usage record can hit disk after the completion event.
+          // Recheck once without injecting mail or starting another turn.
+          check.retriedFinal=true;
+          check.timer=setTimeout(()=>void this.confirmCodexReceipts(id,check),500).unref();
+        }else if(check.finished)this.receiptChecks.delete(id);
+      }
+    }
   }
   async recover(){
     if(this.closed)return;
@@ -74,6 +127,7 @@ export class HuddleDelivery {
     this.schedule(id,job,this.mail.huddleSettings.mergeDelayMs);
   }
   event(id:string,tool=false,started=false){
+    if(started)this.cancelCodexReceipts(id);
     const job=this.jobs.get(id);
     if(!job)return;
     // Pi's plugin owns busy delivery for tool events; a stale ask gets one
@@ -132,6 +186,20 @@ export class HuddleDelivery {
   }
   private async thread(threadId:string){
     return (await this.host.request('thread/read',{threadId,includeTurns:false}) as NativeStatus).thread;
+  }
+  private inject(threadId:string,text:string){
+    return this.host.request('thread/inject_items',{threadId,items:[{retention:'default',item:{
+      type:'agent_message',author:'/root/huddle',recipient:'/root',
+      content:[{type:'input_text',text}]
+    }}]});
+  }
+  async offerParentQuestion(threadId:string,id:string,text:string){
+    if(this.closed)return false;
+    const {status}=await this.thread(threadId);
+    if(status.type!=='active'||status.activeFlags?.length)return false;
+    if(!await this.mail.shouldDeliverNotification(id)||this.closed)return false;
+    await this.inject(threadId,text);
+    return true;
   }
   // Only after a lost native receipt: look for our exact envelope, never
   // mentions in ordinary messages or tool logs. Do not hydrate thread history.
@@ -237,7 +305,7 @@ export class HuddleDelivery {
       await this.mail.finishPeerMail(id,batch.claim,outcome);
     }
   }
-  private async deliverHosted(id:string,changed:()=>boolean){
+  private async deliverHosted(id:string,changed:()=>boolean,onTransientBusy?:()=>void){
     const hosted=this.host.hosted!;
     if(changed()||!hosted.completed(id)||this.host.busy(id))return;
     const batch=await this.mail.claimPeerMail(id,true,true);
@@ -247,6 +315,8 @@ export class HuddleDelivery {
     try{
       // Never replay an uncertain wake or re-deliver without fresh body text.
       if(batch.uncertain.length>0||!batch.text||changed()||!hosted.completed(id)||this.host.busy(id))return;
+      if(hosted.confirmIdle&&!await hosted.confirmIdle(id))return;
+      if(changed()||!hosted.completed(id)||this.host.busy(id))return;
       const reserved=await this.mail.reservePeerWake(id,batch.claim,'hosted:'+batch.claim,batch.ids.length);
       if(!reserved)return;
       // 确定未调用 hosted.wake：释放本次占用的 hosted wakeTurn，后续空闲仍可投递。
@@ -255,7 +325,13 @@ export class HuddleDelivery {
         await hosted.wake(id,batch.claim,batch.text);
       }catch(error){
         const kind=submissionFailureKind(error);
-        if(kind==='not_started'||kind==='writer_occupied'){clearWake=true;throw error;}
+        if(kind==='writer_occupied'){
+          // 瞬态锁冲突：释放占位 wakeTurn 并标记重排，不计入硬失败熔断额度。
+          clearWake=true;
+          onTransientBusy?.();
+          return;
+        }
+        if(kind==='not_started'){clearWake=true;throw error;}
         // 其他异常可能已触发模型 turn，保留 wakeTurn 并计为 retry 去重，绝不重放。
         outcome='retry';
         throw error;
@@ -312,7 +388,7 @@ export class HuddleDelivery {
     // here never loses that mail.
     if(changed())return;
     if(this.host.pi?.matches(threadId))return this.deliverPi(threadId,changed);
-    if(this.host.hosted?.matches(threadId))return this.deliverHosted(threadId,changed);
+    if(this.host.hosted?.matches(threadId))return this.deliverHosted(threadId,changed,()=>{job.again=true;});
     // A native Goal can continue without a gateway command. Check the live
     // goal at the completed boundary; a paused Goal must stay asleep. The
     // policy gate decides abort/proceed from the fetched scalars, asking
@@ -362,13 +438,21 @@ export class HuddleDelivery {
             action=next(action,await this.mail.reservePeerWake(threadId,batch.claim,
               action===Mail.ReserveStart?null:turn??null,batch.ids.length));
             break;
-          case Mail.Inject:
-            await this.host.request('thread/inject_items',{threadId,items:[{retention:'default',item:{
-              type:'agent_message',author:'/root/huddle',recipient:'/root',
-              content:[{type:'input_text',text:batch.text}]
-            }}]});
-            action=next(action,await this.mail.confirmPeerMail(threadId,batch.claim,idle));
+          case Mail.Inject:{
+            const receiptEpoch=job.receiptEpoch;
+            await this.inject(threadId,batch.text);
+            const confirmed=await this.mail.confirmPeerMail(threadId,batch.claim,idle);
+            if(confirmed&&!this.closed&&job.receiptEpoch===receiptEpoch&&!idle&&!resume&&path&&batch.receiptIds?.length&&this.mail.huddleSettings.autoRead){
+              const previous=this.receiptChecks.get(threadId);
+              if(previous?.finished)clearTimeout(previous.timer);
+              const check=previous&&!previous.finished?previous:{path,ids:new Set<string>(),running:false,again:false,finished:false};
+              for(const mid of batch.receiptIds)check.ids.add(mid);
+              this.receiptChecks.set(threadId,check);
+              this.codexProgress(threadId);
+            }
+            action=next(action,confirmed);
             break;
+          }
           case Mail.CheckTurn:
             action=next(action,(await this.idleTurn(threadId))===turn);
             break;

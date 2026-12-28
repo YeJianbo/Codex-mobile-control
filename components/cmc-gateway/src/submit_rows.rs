@@ -145,6 +145,12 @@ pub fn insert(
             execution,
             label
         ])?;
+        if let Some(workstream) = optional(row, "workstream")? {
+            db.execute(
+                "UPDATE tasks SET workstream=? WHERE id=?",
+                params![workstream, task_id],
+            )?;
+        }
     }
 
     let (queue_state, queue_reason, queue_position, queue_queued_at) = match queue {

@@ -9,6 +9,9 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::time::Duration;
 
+#[path = "huddle_hive_read.rs"]
+mod huddle_hive_read;
+
 fn table_exists(db: &Connection, name: &str) -> Result<bool, String> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -311,17 +314,52 @@ fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 // Address a handoff without walking the bounded recent-traffic pages.
-// The caller still checks live group membership and workflow generation.
+// Blind-round answers remain hidden from other agents until revealed unless the
+// caller is the trusted admin view (`includeUnrevealed: true`).
 fn read_handoff(db: &Connection, input: &Value) -> Result<Value, String> {
     let id = input["id"].as_str().ok_or("missing handoff id")?;
-    let stored = db.query_row(
-        "SELECT id,groupId,kind,fromAgentId,toAgentId,text,generation,createdAt
-         FROM huddle_events WHERE id=?1",
-        [id],
-        map_event_row,
-    ).optional().map_err(|e| e.to_string())?;
-    if stored.is_some() {
-        return Ok(json!({"stored":stored}));
+    let include_unrevealed = input["includeUnrevealed"] == true;
+    let caller_agent_id = input["callerAgentId"].as_str().filter(|s| !s.is_empty());
+    let has_blind = has_event_column(db, "blindRoundId")?;
+    let has_blind_table = has_blind && table_exists(db, "huddle_blind_rounds")?;
+    let blind_select = if has_blind { ", blindRoundId" } else { ", NULL" };
+    let sql = format!(
+        "SELECT id,groupId,kind,fromAgentId,toAgentId,text,generation,createdAt{blind_select}
+         FROM huddle_events WHERE id=?1"
+    );
+    let stored = db
+        .query_row(&sql, [id], |r| {
+            Ok((
+                map_event_row(r)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((mut row, blind_round_id)) = stored {
+        if let Some(round_id) = blind_round_id.as_deref().filter(|s| !s.is_empty()) {
+            let is_revealed = if has_blind_table {
+                db.query_row(
+                    "SELECT status FROM huddle_blind_rounds WHERE roundId=?1",
+                    [round_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|_| "blind round lookup failed".to_string())?
+                .is_some_and(|st| st == "revealed")
+            } else {
+                false
+            };
+            let author = row["fromAgentId"].as_str().filter(|s| !s.is_empty());
+            let is_author = caller_agent_id.is_some() && caller_agent_id == author;
+            if !is_revealed && !include_unrevealed && !is_author {
+                return Ok(json!({ "stored": Value::Null, "hidden": true }));
+            }
+            if let Some(map) = row.as_object_mut() {
+                map.insert("blindRoundId".into(), Value::String(round_id.to_owned()));
+            }
+        }
+        return Ok(json!({ "stored": row }));
     }
     let Some(run) = input["runId"].as_str() else {
         return Ok(json!({"stored":null}));
@@ -347,40 +385,148 @@ fn read_handoff(db: &Connection, input: &Value) -> Result<Value, String> {
     Ok(json!({"stored":null,"message":message}))
 }
 
+fn has_event_column(db: &Connection, col: &str) -> Result<bool, String> {
+    let mut stmt = db
+        .prepare("PRAGMA table_info(huddle_events)")
+        .map_err(|_| "events pragma failed")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|_| "events pragma failed")?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "events pragma read failed")?;
+    Ok(cols.iter().any(|name| name == col))
+}
+
 fn read_stored_events(
     db: &Connection,
     group_id: &str,
     boundary: Option<&(String, String)>,
     fetch_limit: i64,
+    caller_agent_id: Option<&str>,
+    include_unrevealed: bool,
 ) -> Result<Vec<Value>, String> {
     if !table_exists(db, "huddle_events")? {
         return Ok(Vec::new());
     }
+    let has_mentions = has_event_column(db, "mentionsJson")?;
+    let has_blind = has_event_column(db, "blindRoundId")?;
+    let has_blind_table = has_blind && table_exists(db, "huddle_blind_rounds")?;
+    let extra_select = format!(
+        "{},{}",
+        if has_mentions { "e.mentionsJson" } else { "NULL" },
+        if has_blind { "e.blindRoundId" } else { "NULL" }
+    );
+    // Blind-round isolation (fail-closed): only an explicit admin view
+    // (`include_unrevealed == true`) sees open blind-round answers from other
+    // authors. Missing `caller_agent_id` never falls open.
+    let blind_filter = if has_blind_table && !include_unrevealed {
+        if caller_agent_id.is_some() {
+            " AND (e.blindRoundId IS NULL OR e.fromAgentId=?caller OR EXISTS(SELECT 1 FROM huddle_blind_rounds r WHERE r.roundId=e.blindRoundId AND r.status='revealed'))"
+        } else {
+            " AND (e.blindRoundId IS NULL OR EXISTS(SELECT 1 FROM huddle_blind_rounds r WHERE r.roundId=e.blindRoundId AND r.status='revealed'))"
+        }
+    } else if has_blind && !include_unrevealed {
+        " AND e.blindRoundId IS NULL"
+    } else {
+        ""
+    };
+    let uses_caller_param = blind_filter.contains("?caller");
+    let mapper = |r: &rusqlite::Row<'_>| {
+        let mut obj = json!({
+            "id": r.get::<_, String>(0)?,
+            "groupId": r.get::<_, String>(1)?,
+            "kind": r.get::<_, String>(2)?,
+            "fromAgentId": r.get::<_, Option<String>>(3)?,
+            "toAgentId": r.get::<_, Option<String>>(4)?,
+            "text": r.get::<_, String>(5)?,
+            "generation": r.get::<_, i64>(6)?,
+            "createdAt": r.get::<_, String>(7)?,
+        });
+        if let Some(raw) = r.get::<_, Option<String>>(8)? {
+            let parsed = parse_json_array(Some(raw));
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("mentions".into(), parsed);
+            }
+        }
+        if let Some(round_id) = r.get::<_, Option<String>>(9)? {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("blindRoundId".into(), Value::String(round_id));
+            }
+        }
+        Ok(obj)
+    };
     if let Some((created_at, id)) = boundary {
-        let mut stmt = db
-            .prepare(
-                "SELECT id,groupId,kind,fromAgentId,toAgentId,text,generation,createdAt
-                 FROM huddle_events
-                 WHERE groupId=?1 AND (createdAt<?2 OR (createdAt=?2 AND id<?3))
-                 ORDER BY createdAt DESC, id DESC LIMIT ?4",
+        let (sql, args): (String, Vec<SqlValue>) = if uses_caller_param {
+            (
+                format!(
+                    "SELECT e.id,e.groupId,e.kind,e.fromAgentId,e.toAgentId,e.text,e.generation,e.createdAt,{extra_select}
+                     FROM huddle_events e
+                     WHERE e.groupId=?1 AND (e.createdAt<?2 OR (e.createdAt=?2 AND e.id<?3)){}
+                     ORDER BY e.createdAt DESC, e.id DESC LIMIT ?4",
+                    blind_filter.replace("?caller", "?5")
+                ),
+                vec![
+                    SqlValue::Text(group_id.into()),
+                    SqlValue::Text(created_at.into()),
+                    SqlValue::Text(id.into()),
+                    SqlValue::Integer(fetch_limit),
+                    SqlValue::Text(caller_agent_id.unwrap_or_default().into()),
+                ],
             )
-            .map_err(|_| "events query failed")?;
+        } else {
+            (
+                format!(
+                    "SELECT e.id,e.groupId,e.kind,e.fromAgentId,e.toAgentId,e.text,e.generation,e.createdAt,{extra_select}
+                     FROM huddle_events e
+                     WHERE e.groupId=?1 AND (e.createdAt<?2 OR (e.createdAt=?2 AND e.id<?3)){blind_filter}
+                     ORDER BY e.createdAt DESC, e.id DESC LIMIT ?4"
+                ),
+                vec![
+                    SqlValue::Text(group_id.into()),
+                    SqlValue::Text(created_at.into()),
+                    SqlValue::Text(id.into()),
+                    SqlValue::Integer(fetch_limit),
+                ],
+            )
+        };
+        let mut stmt = db.prepare(&sql).map_err(|_| "events query failed")?;
         let rows = stmt
-            .query_map(params![group_id, created_at, id, fetch_limit], map_event_row)
+            .query_map(params_from_iter(args.iter()), mapper)
             .map_err(|_| "events query failed")?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "events read failed")?;
         Ok(rows)
     } else {
-        let mut stmt = db
-            .prepare(
-                "SELECT id,groupId,kind,fromAgentId,toAgentId,text,generation,createdAt
-                 FROM huddle_events WHERE groupId=?1
-                 ORDER BY createdAt DESC, id DESC LIMIT ?2",
+        let (sql, args): (String, Vec<SqlValue>) = if uses_caller_param {
+            (
+                format!(
+                    "SELECT e.id,e.groupId,e.kind,e.fromAgentId,e.toAgentId,e.text,e.generation,e.createdAt,{extra_select}
+                     FROM huddle_events e WHERE e.groupId=?1{}
+                     ORDER BY e.createdAt DESC, e.id DESC LIMIT ?2",
+                    blind_filter.replace("?caller", "?3")
+                ),
+                vec![
+                    SqlValue::Text(group_id.into()),
+                    SqlValue::Integer(fetch_limit),
+                    SqlValue::Text(caller_agent_id.unwrap_or_default().into()),
+                ],
             )
-            .map_err(|_| "events query failed")?;
+        } else {
+            (
+                format!(
+                    "SELECT e.id,e.groupId,e.kind,e.fromAgentId,e.toAgentId,e.text,e.generation,e.createdAt,{extra_select}
+                     FROM huddle_events e WHERE e.groupId=?1{blind_filter}
+                     ORDER BY e.createdAt DESC, e.id DESC LIMIT ?2"
+                ),
+                vec![
+                    SqlValue::Text(group_id.into()),
+                    SqlValue::Integer(fetch_limit),
+                ],
+            )
+        };
+        let mut stmt = db.prepare(&sql).map_err(|_| "events query failed")?;
         let rows = stmt
-            .query_map(params![group_id, fetch_limit], map_event_row)
+            .query_map(params_from_iter(args.iter()), mapper)
             .map_err(|_| "events query failed")?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "events read failed")?;
@@ -545,6 +691,123 @@ fn read_peer_group_rows(
     }
 }
 
+/// Forward incremental cursor query for Phase 4 cross-host federation.
+/// Orders strictly by `(createdAt ASC, id ASC)` so disconnected hosts never
+/// miss events beyond a single recent page. Never exposes unrevealed blind answers.
+fn read_federation_events(db: &Connection, input: &Value) -> Result<Value, String> {
+    let group_id = input["groupId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing groupId")?;
+    let limit = input["limit"].as_i64().unwrap_or(100).clamp(1, 200);
+    let fetch_limit = limit + 1;
+    let after_id = input["afterEventId"].as_str().filter(|s| !s.is_empty());
+    if !table_exists(db, "huddle_events")? {
+        return Ok(json!({ "events": [], "lastEventId": after_id, "hasMore": false }));
+    }
+    let has_mentions = has_event_column(db, "mentionsJson")?;
+    let has_blind = has_event_column(db, "blindRoundId")?;
+    let has_blind_table = has_blind && table_exists(db, "huddle_blind_rounds")?;
+    let extra_select = format!(
+        "{},{}",
+        if has_mentions { "e.mentionsJson" } else { "NULL" },
+        if has_blind { "e.blindRoundId" } else { "NULL" }
+    );
+    let blind_filter = if has_blind_table {
+        " AND (e.blindRoundId IS NULL OR EXISTS(SELECT 1 FROM huddle_blind_rounds r WHERE r.roundId=e.blindRoundId AND r.status='revealed'))"
+    } else if has_blind {
+        " AND e.blindRoundId IS NULL"
+    } else {
+        ""
+    };
+    let boundary = if let Some(cid) = after_id {
+        let hit: Option<(String, String)> = db
+            .query_row(
+                "SELECT createdAt, id FROM huddle_events WHERE groupId=?1 AND id=?2",
+                params![group_id, cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| "cursor lookup failed")?;
+        if hit.is_none() {
+            return Ok(json!({ "events": [], "lastEventId": cid, "cursorMissing": true, "hasMore": false }));
+        }
+        hit
+    } else {
+        None
+    };
+    let (sql, args): (String, Vec<SqlValue>) = if let Some((created_at, cid)) = boundary {
+        (
+            format!(
+                "SELECT e.id,e.groupId,e.kind,e.fromAgentId,e.toAgentId,e.text,e.generation,e.createdAt,{extra_select}
+                 FROM huddle_events e
+                 WHERE e.groupId=?1 AND (e.createdAt>?2 OR (e.createdAt=?2 AND e.id>?3)){blind_filter}
+                 ORDER BY e.createdAt ASC, e.id ASC LIMIT ?4"
+            ),
+            vec![
+                SqlValue::Text(group_id.into()),
+                SqlValue::Text(created_at),
+                SqlValue::Text(cid),
+                SqlValue::Integer(fetch_limit),
+            ],
+        )
+    } else {
+        (
+            format!(
+                "SELECT e.id,e.groupId,e.kind,e.fromAgentId,e.toAgentId,e.text,e.generation,e.createdAt,{extra_select}
+                 FROM huddle_events e
+                 WHERE e.groupId=?1{blind_filter}
+                 ORDER BY e.createdAt ASC, e.id ASC LIMIT ?2"
+            ),
+            vec![
+                SqlValue::Text(group_id.into()),
+                SqlValue::Integer(fetch_limit),
+            ],
+        )
+    };
+    let mut stmt = db.prepare(&sql).map_err(|_| "federation events query failed")?;
+    let mut rows = stmt
+        .query_map(params_from_iter(args.iter()), |r| {
+            let mut obj = json!({
+                "id": r.get::<_, String>(0)?,
+                "groupId": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "fromAgentId": r.get::<_, Option<String>>(3)?,
+                "toAgentId": r.get::<_, Option<String>>(4)?,
+                "text": r.get::<_, String>(5)?,
+                "generation": r.get::<_, i64>(6)?,
+                "createdAt": r.get::<_, String>(7)?,
+            });
+            if let Some(raw) = r.get::<_, Option<String>>(8)? {
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("mentions".into(), parse_json_array(Some(raw)));
+                }
+            }
+            if let Some(round_id) = r.get::<_, Option<String>>(9)? {
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("blindRoundId".into(), Value::String(round_id));
+                }
+            }
+            Ok(obj)
+        })
+        .map_err(|_| "federation events query failed")?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "federation events read failed")?;
+    let has_more = rows.len() > limit as usize;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    let last_event_id = rows
+        .last()
+        .and_then(|row| row["id"].as_str())
+        .or(after_id);
+    Ok(json!({
+        "events": rows,
+        "lastEventId": last_event_id,
+        "hasMore": has_more,
+    }))
+}
+
 fn run_group_events(db: &Connection, input: &Value) -> Result<Value, String> {
     let group_id = input["groupId"]
         .as_str()
@@ -569,7 +832,16 @@ fn run_group_events(db: &Connection, input: &Value) -> Result<Value, String> {
             "stored": [],
         }));
     }
-    let stored = read_stored_events(db, group_id, boundary.as_ref(), fetch_limit)?;
+    let caller_agent_id = input["callerAgentId"].as_str().filter(|s| !s.is_empty());
+    let include_unrevealed = input["includeUnrevealed"] == true;
+    let stored = read_stored_events(
+        db,
+        group_id,
+        boundary.as_ref(),
+        fetch_limit,
+        caller_agent_id,
+        include_unrevealed,
+    )?;
     if group_id.starts_with("workflow:") {
         let mirrored = read_mirrored_peer_ids(db, group_id)?;
         return Ok(json!({
@@ -972,7 +1244,20 @@ pub fn run_with_conn(db: &Connection, input: &Value) -> Result<Value, String> {
         "snapshot" => run_snapshot(db),
         "groups" => run_groups(db, input),
         "group_events" => run_group_events(db, input),
+        "federation_events" => read_federation_events(db, input),
         "read_handoff" => read_handoff(db, input),
+        "room_tasks" => {
+            let group_id = input["groupId"].as_str().ok_or("missing groupId")?;
+            huddle_hive_read::read_room_tasks(db, group_id)
+        }
+        "blind_rounds" => {
+            let group_id = input["groupId"].as_str().ok_or("missing groupId")?;
+            huddle_hive_read::read_blind_rounds(db, group_id, input["includeUnrevealed"] == true)
+        }
+        "seat_policies" => huddle_hive_read::read_seat_policies(db, input["groupId"].as_str()),
+        "room_proposals" => huddle_hive_read::read_room_proposals(db, input["status"].as_str()),
+        "approval_rules" => huddle_hive_read::read_approval_rules(db, input["groupId"].as_str()),
+        "match_approval_rule" => huddle_hive_read::match_approval_rule(db, input),
         "me" => {
             let keys: Vec<String> = input["keys"]
                 .as_array()

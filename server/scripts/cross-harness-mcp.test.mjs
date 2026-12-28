@@ -16,6 +16,7 @@ const taskId=randomUUID();
 const calls=[];
 let task={id:taskId,parentId:'parent-a',projectPath:'C:/private/project',model:'zcode::demo/model',effort:'high',state:'running',result:'',createdAt:new Date().toISOString(),rounds:[]};
 let approvals=[];
+let questions=[];
 let fakeWaitGuidance=null;
 let batchTasks={};
 const batchSecondId=randomUUID();
@@ -43,7 +44,10 @@ const api=async(method,pathname,body,timeoutMs,_signal,headers)=>{
       allowedFields:['readOnly','writablePaths'],pool:{max:4,busy:1,idle:2,queued:0},maxWaitMs:300000,peer:{canReceive:'mailbox'}},
   ],allowedFields:['readOnly','writablePaths','approval','effort','model'],maxWaitMs:300000,schemaVersion:2,concurrency:{policy:{globalMax:8,perParentMax:4},activeCount:1,queuedCount:0,active:{total:1},queued:{total:0}}};
   if(url.pathname==='/api/cross-harness/tasks'&&method==='GET')return {tasks:[task]};
-  if(url.pathname==='/api/cross-harness/tasks/progress')return {lines:task.state==='completed'?['[子任务 1/1·完成] unit']:[]};
+  if(url.pathname==='/api/cross-harness/tasks/progress')return {
+    lines:task.state==='completed'?['[子任务 1/1·完成] unit']:[],
+    ...(body.parentId==='parent-a'&&questions.length?{questions}:{}),
+  };
   if(url.pathname==='/api/cross-harness/tasks'&&method==='POST'){
     // Mirror the gateway route: display name prefers the free-form label
     // over the preset role name (name: body.label ?? role?.name).
@@ -284,6 +288,15 @@ try{
   assert(calls.slice(beforeList).some(row=>row.pathname==='/api/cross-harness/tasks/progress'&&row.body.parentId==='parent-a'),'progress uses the bound parent');
   const listCalls=calls.slice(beforeList).filter(row=>row.method==='GET'&&row.pathname.startsWith('/api/cross-harness/tasks?'));
   assert(listCalls.length>0&&listCalls.every(row=>row.pathname.includes('consume=0')),'list reads never consume');
+  const questionNotice={id:'cross-question-fixture:round-unread-1',text:JSON.stringify({
+    taskId,roundId:'round-unread-1',approvalId:'question-fixture',question:'Which scope should I use?',
+  })};
+  questions=[questionNotice];
+  const withQuestion=await call('cross_harness_list',{},'parent-a');
+  assert.equal(withQuestion.content[0].text,JSON.stringify(withQuestion.structuredContent));
+  assert.equal(withQuestion.content.at(-1).text,questionNotice.text,'a pending work question includes the identifiers needed to answer it');
+  assert(!(await call('cross_harness_list',{},'parent-a')).content.some(item=>item.text===questionNotice.text),'a pending question is appended only once');
+  questions=[];
   task={...task,state:'completed'};
   const listed=await call('cross_harness_list',{},'parent-a');
   assert.equal(listed.content[0].text,JSON.stringify(listed.structuredContent));
@@ -489,7 +502,7 @@ try{
   await Promise.all([peerServer.connect(ps),peerClient.connect(pt)]);
   try{
     const peerTools=await peerClient.listTools();
-    assert.deepEqual(peerTools.tools.map(row=>row.name).sort(),['cross_harness_peer_history','cross_harness_peer_send','cross_harness_peers','declare_role','discover_agents','huddle_me','publish_event','read_handoff','send_peer_message'],'peer-only entry exposes peer tools and no parent task tools');
+    assert.deepEqual(peerTools.tools.map(row=>row.name).sort(),['cross_harness_peer_history','cross_harness_peer_send','cross_harness_peers','declare_role','discover_agents','hive_blind_answer','hive_broadcast','hive_group_events','hive_room_tasks','huddle_me','propose_huddle_room','publish_event','read_handoff','send_peer_message'],'peer-only entry exposes peer tools and no parent task tools');
     const sendTool=peerTools.tools.find(row=>row.name==='cross_harness_peer_send');
     assert.equal(sendTool.inputSchema.properties.childId,undefined,'the peer schema never accepts a sender identity');
     assert.deepEqual(sendTool.inputSchema.required.includes('childId'),false);
@@ -541,6 +554,24 @@ try{
     assert.match(unbound.content[0].text,/没有网关注入的子会话绑定/);
     assert.equal((await unboundClient.callTool({name:'cross_harness_peers',arguments:{},_meta:{threadId:'child-a'}})).isError,true,'SDK metadata alone is not a trusted sender binding');
   }finally{await Promise.all([unboundClient.close(),unboundPeer.close()]);}
+
+  // Claude Desktop launches its own user-level peer-only entry: the desktop
+  // host id is the binding and the local proof store mints the session proof.
+  const desktopProofHome=mkdtempSync(path.join(tmpdir(),'cmc-mcp-desktop-proof-'));
+  const desktopPeer=createCrossHarnessMcpServer({api,env:{CLAUDE_CODE_HOST_SESSION_ID:'local_11111111-2222-4333-8444-555555555555'},peerOnly:true,desktopHost:true,peerProofFile:path.join(desktopProofHome,'cross-harness.sqlite')});
+  const desktopClient=new Client({name:'peer-desktop',version:'1'}),[dt,ds]=InMemoryTransport.createLinkedPair();
+  await Promise.all([desktopPeer.connect(ds),desktopClient.connect(dt)]);
+  try{
+    read(await desktopClient.callTool({name:'cross_harness_peers',arguments:{}}));
+    const target=calls.findLast(row=>row.pathname.startsWith('/api/cross-harness/peer/targets?'));
+    assert.equal(target.pathname,'/api/cross-harness/peer/targets?childId=claude-desktop-11111111-2222-4333-8444-555555555555');
+    const proof=target.headers?.['x-peer-session-proof'];
+    assert.equal(typeof proof,'string');
+    const {PeerProofStore}=await import('../dist/services/peerProofStore.js');
+    const verifier=new PeerProofStore(path.join(desktopProofHome,'cross-harness.sqlite'));
+    try{assert.equal(verifier.verify('claude-desktop-11111111-2222-4333-8444-555555555555',proof),true);}finally{verifier.close();}
+    assert.equal((await desktopClient.callTool({name:'cross_harness_peers',arguments:{},_meta:{threadId:'claude-other'}})).isError,true,'SDK metadata that disagrees with the desktop binding fails closed');
+  }finally{await Promise.all([desktopClient.close(),desktopPeer.close()]);rmSync(desktopProofHome,{recursive:true,force:true});}
 
   // Full-server main/ordinary session (no injected child env): the sender is
   // the host-attested boundParent session, and this MCP process mints its

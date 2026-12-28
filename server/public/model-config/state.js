@@ -79,13 +79,10 @@ export function createModelConfigStore({ api }) {
       snapshot = opencode;
       state.opencode = opencode;
     } else if (harness === 'claude') {
-      const [harnesses, claude] = await Promise.all([
-        get('/api/console-management/harnesses', null),
-        get('/api/console-management/claude-accounts', null),
-      ]);
+      const harnesses = await get('/api/console-management/harnesses', null);
       if (seq !== state.loadSeq) return;
-      snapshot = { harnesses, claude };
-      state.harnesses = harnesses; state.claude = claude;
+      snapshot = { harnesses };
+      state.harnesses = harnesses; state.claude = null;
     } else {
       snapshot = {};
     }

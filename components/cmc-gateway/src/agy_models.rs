@@ -1,6 +1,6 @@
 //! Read the two model strings without materializing the conversation carried
 //! inside the same generation blob. SQLite stays in one read snapshot.
-use rusqlite::{blob::Blob, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{blob::Blob, Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::{ops::Range, time::Duration};
 
@@ -69,44 +69,39 @@ pub(super) fn read(file: &str) -> Option<Value> {
     // The model id follows the message list. SQLite must walk the overflow
     // pages even for a tiny positional blob read near the end of a long chat.
     db.execute_batch("PRAGMA mmap_size=268435456; BEGIN").ok()?;
-    let row: Option<i64> = db
-        .query_row(
-            "SELECT rowid FROM gen_metadata ORDER BY idx DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()?;
-    let Some(row) = row else {
-        return Some(json!({}));
-    };
-    let blob = db
-        .blob_open("main", "gen_metadata", "data", row, true)
-        .ok()?;
-    let [chat] = fields(&blob, 0..blob.len(), [1])?;
-    // A well-formed latest generation without a chat message has no model;
-    // that is a legitimate empty result, unlike a failed read.
-    let Some(chat) = chat else {
-        return Some(json!({}));
-    };
-    let [id, alt, label] = fields(&blob, chat, [19, 22, 21])?;
-    let string = |span: Option<Range<usize>>| -> Option<String> {
-        let Some(span) = span else {
-            return Some(String::new());
-        };
-        if span.len() > 4096 {
-            return None;
+    let mut statement = db.prepare("SELECT rowid FROM gen_metadata ORDER BY idx DESC").ok()?;
+    let mut rows = statement.query([]).ok()?;
+    while let Some(row) = rows.next().ok()? {
+        let blob = db.blob_open("main", "gen_metadata", "data", row.get(0).ok()?, true).ok()?;
+        let [chat, error] = fields(&blob, 0..blob.len(), [1, 5])?;
+        // A canceled generation can carry a requested label without ever
+        // running that model. Use the last generation with model metadata.
+        if error.is_some_and(|span| !span.is_empty()) {
+            continue;
         }
-        let mut bytes = vec![0; span.len()];
-        blob.read_at_exact(&mut bytes, span.start).ok()?;
-        Some(String::from_utf8_lossy(&bytes).trim().to_owned())
-    };
-    let label = string(label)?;
-    let model = [string(id)?, string(alt)?]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| label.clone());
-    Some(json!({"model":model,"label":label}))
+        let Some(chat) = chat else { continue };
+        let [id, alt, label] = fields(&blob, chat, [19, 22, 21])?;
+        let string = |span: Option<Range<usize>>| -> Option<String> {
+            let Some(span) = span else {
+                return Some(String::new());
+            };
+            if span.len() > 4096 {
+                return None;
+            }
+            let mut bytes = vec![0; span.len()];
+            blob.read_at_exact(&mut bytes, span.start).ok()?;
+            Some(String::from_utf8_lossy(&bytes).trim().to_owned())
+        };
+        let label = string(label)?;
+        let model = [string(id)?, string(alt)?]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| label.clone());
+        if !model.is_empty() {
+            return Some(json!({"model":model,"label":label}));
+        }
+    }
+    Some(json!({}))
 }
 
 // Only reuse a main-file snapshot when no journal can supersede it.

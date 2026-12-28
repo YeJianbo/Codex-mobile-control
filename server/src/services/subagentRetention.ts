@@ -15,7 +15,7 @@ import {threadAgent} from './agentProtocol.js';
 import type {StateStore} from './stateStore.js';
 import type {CrossHarnessTasks} from './crossHarnessTasks.js';
 import type {LocalConsoleClient} from './localConsole.js';
-import {requireAdmin} from '../routes/roleAuth.js';
+import {requireAdminOrPairedDevice} from '../routes/roleAuth.js';
 
 type NativeChild={id:string;parent:string;file:string;archived:boolean;size:number;mtime:number};
 // The metadata worker owns its own pipe. Long pruning slices never queue
@@ -43,9 +43,19 @@ type RetentionPort={
 };
 export async function sweepSubagents(port:RetentionPort,now=Date.now()){
   const {store,tasks,client,closing,busy}=port,ledger=store.sessionUsage!;
-  const days=store.retentionDays(),cutoff=now-days*86400000,until=new Date(cutoff).toISOString();
-  const ready=(id:string,parent:string)=>!busy(id)&&!busy(parent)&&store.retentionDays()===days;
-  const eligible=async(id:string,parent:string)=>ready(id,parent)&&await store.canRetireChild(id,parent,until)&&ready(id,parent);
+  // Retention days are re-read around every mutation so a concurrent change
+  // stops the sweep; both reads stay on the resident reader instead of
+  // spawning a process per candidate.
+  const days=await store.retentionDaysAsync(),cutoff=now-days*86400000,until=new Date(cutoff).toISOString();
+  // Host idleness and the retention setting are both checked again on the far
+  // side of the await: the session can start while retentionDaysAsync is read.
+  const idle=(id:string,parent:string)=>!busy(id)&&!busy(parent);
+  const ready=async(id:string,parent:string)=>{
+    if(!idle(id,parent))return false;
+    if(await store.retentionDaysAsync()!==days)return false;
+    return idle(id,parent);
+  };
+  const eligible=async(id:string,parent:string)=>await ready(id,parent)&&await store.canRetireChild(id,parent,until)&&await ready(id,parent);
   let delegated=0,native=0;
   await store.pruneRetiredChildren();
   const candidates=await tasks.retentionCandidates(until);
@@ -53,7 +63,9 @@ export async function sweepSubagents(port:RetentionPort,now=Date.now()){
     if(delegated>=16)break;
     const {childId:id,parentId:parent}=task;
     if(threadAgent(id)==='codex'||busy(id)||busy(parent)||closing.has(id))continue;
-    const stored=store.findStoredThread(id);
+    const stored=await store.findStoredThreadAsync(id);
+    // The read above is asynchronous: a session that started meanwhile is not a candidate.
+    if(!idle(id,parent)||closing.has(id))continue;
     if(!stored||stored.status==='running'||stored.readOnly||stored.ephemeral)continue;
     if(stored.updatedAt>=until&&(!id.startsWith('zcode-')||!await eligible(id,parent)))continue;
     const meta=store.readAgentMeta(id);
@@ -64,7 +76,7 @@ export async function sweepSubagents(port:RetentionPort,now=Date.now()){
         id.startsWith('antigravity-')?await agyWorkerCall<AgyTokens>('readAgyThreadTokens',[id]):null;
       if(snapshot?.total!=null)await ledger.combineAsync(id,snapshot);
       else await ledger.syncDelegated([id]);
-      if(closing.has(id)||!ready(id,parent))continue;
+      if(!(await ready(id,parent))||closing.has(id))continue;
       closing.add(id);
       try{if(await tasks.retireTask(task,until,days,store.retentionFile()))delegated++;}
       finally{closing.delete(id);}
@@ -109,9 +121,9 @@ export async function sweepSubagents(port:RetentionPort,now=Date.now()){
 
 export function registerSubagentRetention(app:FastifyInstance,port:RetentionPort){
   const route='/api/mobile-management/statistics/subagent-retention';
-  app.get(route,async()=>({days:port.store.retentionDays()}));
+  app.get(route,async()=>({days:await port.store.retentionDaysAsync()}));
   app.post(route,async(request,reply)=>{
-    if(!await requireAdmin(request,reply,{message:'需要管理员权限才能修改子代理保留天数'}))return;
+    if(!await requireAdminOrPairedDevice(request,reply,{message:'需要管理员权限才能修改子代理保留天数'}))return;
     const body=z.object({days:z.number().int().min(1).max(3650)}).strict().safeParse(request.body);
     if(!body.success)return reply.code(400).send({error:'请输入 1 到 3650 之间的整数天数'});
     await port.store.setRetentionDays(body.data.days);

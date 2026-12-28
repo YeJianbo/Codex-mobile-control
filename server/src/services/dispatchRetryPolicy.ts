@@ -227,10 +227,10 @@ export function exponentialBackoffMs(
   attempt: number,
   options?: {baseMs?: number; maxMs?: number},
 ): number {
-  const retries = Math.max(0, Math.floor(attemptOf({attempt})));
+  const retries = attemptOf({attempt});
   const base = options?.baseMs ?? BASE_BACKOFF_MS;
   const cap = options?.maxMs ?? MAX_BACKOFF_MS;
-  return Math.min(cap, base * 2 ** retries);
+  return gatewayPolicy.dispatch_backoff(retries, base, cap);
 }
 
 /**
@@ -243,16 +243,16 @@ export function parseRetryAfterMs(input: DispatchFailureContext | unknown): numb
     ? (input as DispatchFailureContext)
     : {error: input};
   const explicit = finiteNonNegative(ctx.retryAfterMs);
-  if (explicit !== undefined) return Math.min(MAX_RETRY_AFTER_MS, explicit);
+  if (explicit !== undefined) return gatewayPolicy.dispatch_retry_after(explicit, 0, MAX_RETRY_AFTER_MS);
   if (isRecord(ctx.error)) {
     const fromError = finiteNonNegative(ctx.error.retryAfterMs);
-    if (fromError !== undefined) return Math.min(MAX_RETRY_AFTER_MS, fromError);
+    if (fromError !== undefined) return gatewayPolicy.dispatch_retry_after(fromError, 0, MAX_RETRY_AFTER_MS);
   }
 
   const rawRetryAfter = ctx.retryAfter;
   if (typeof rawRetryAfter === 'number' && Number.isFinite(rawRetryAfter) && rawRetryAfter >= 0) {
     // A bare HTTP Retry-After value is in seconds; values >= 1000 read as ms.
-    return Math.min(MAX_RETRY_AFTER_MS, rawRetryAfter >= 1000 ? rawRetryAfter : rawRetryAfter * 1000);
+    return gatewayPolicy.dispatch_retry_after(rawRetryAfter, 1, MAX_RETRY_AFTER_MS);
   }
   const headerValue = ((): string | undefined => {
     if (typeof rawRetryAfter === 'string' && rawRetryAfter.trim()) return rawRetryAfter;
@@ -265,10 +265,10 @@ export function parseRetryAfterMs(input: DispatchFailureContext | unknown): numb
   if (headerValue) {
     const numeric = Number(headerValue);
     if (Number.isFinite(numeric) && numeric >= 0) {
-      return Math.min(MAX_RETRY_AFTER_MS, numeric >= 1000 ? numeric : numeric * 1000);
+      return gatewayPolicy.dispatch_retry_after(numeric, 1, MAX_RETRY_AFTER_MS);
     }
     const date = Date.parse(headerValue);
-    if (Number.isFinite(date)) return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, date - Date.now()));
+    if (Number.isFinite(date)) return gatewayPolicy.dispatch_retry_after(date - Date.now(), 0, MAX_RETRY_AFTER_MS);
   }
 
   const message = collectMessage(ctx);
@@ -310,7 +310,7 @@ export function parseRetryAfterMs(input: DispatchFailureContext | unknown): numb
   ];
   for (const {re, parse} of patterns) {
     const match = re.exec(message);
-    if (match) return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, parse(match)));
+    if (match) return gatewayPolicy.dispatch_retry_after(parse(match), 0, MAX_RETRY_AFTER_MS);
   }
   return undefined;
 }

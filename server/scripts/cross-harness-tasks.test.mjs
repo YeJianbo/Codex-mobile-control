@@ -2116,6 +2116,27 @@ try{
     assert.equal((compactBody.match(/\[未报验证\]/g)||[]).length,4);
     assert.ok(compactBody.split('\n').every(line=>line.length>=200&&line.length<=250),'a missing check gets a bounded evidence excerpt');
 
+    // A workstream identifies the same owner across otherwise independent batches.
+    const ownerProject=path.join(home,'owner-project');
+    const ownerBatch={parentId:'parent-owner',projectPath:ownerProject};
+    const createOwner={...ownerBatch,id:'batch-owner-1',tasks:[{workstream:'desktop/rune',model:'opencode::test',text:'完成 Rune 的定位、实现和自验'}]};
+    const original=(await tasks.batchStart(createOwner)).members[0];
+    const ownerChild=(await tasks.inspect(original.taskId)).childId;
+    const resumeOwner={...ownerBatch,id:'batch-owner-2',tasks:[{workstream:'desktop/rune',text:'修复验收发现的问题'}]};
+    await assert.rejects(tasks.batchStart(resumeOwner),/仍在运行|状态未确认/);
+    finish(ownerChild,'completed','first milestone');
+    await tasks.inspect(original.taskId);
+    const resumed=(await tasks.batchStart(resumeOwner)).members[0];
+    assert.equal(resumed.taskId,original.taskId);
+    assert.notEqual(resumed.roundId,original.roundId);
+    assert.equal((await tasks.inspect(resumed.taskId)).childId,ownerChild);
+    assert.equal((await tasks.batchStart(resumeOwner)).duplicate,true);
+    assert.equal((await tasks.batchStart(createOwner)).duplicate,true);
+    await assert.rejects(tasks.batchStart({...ownerBatch,id:'batch-owner-duplicate',tasks:[resumeOwner.tasks[0],resumeOwner.tasks[0]]}),/合并到一个成员/);
+    const otherOwner=(await tasks.batchStart({...createOwner,id:'batch-owner-other',parentId:'parent-owner-other'})).members[0];
+    assert.notEqual(otherOwner.taskId,original.taskId,'another parent does not inherit the owner');
+    await releaseAll();
+
     // Batch capacity (Batch D): members are admitted one by one against the
     // live pool; the member that no longer fits is durably queued while the
     // admitted member of the same batch runs.

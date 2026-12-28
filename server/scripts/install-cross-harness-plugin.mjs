@@ -14,6 +14,10 @@ async function installStdioHost(root){
   const filename=process.platform==='win32'?'cmc-mcp-stdio.exe':'cmc-mcp-stdio';
   const binary=fileURLToPath(new URL('../dist/services/'+filename,import.meta.url));
   const files=[binary,path.join(root,'server.mjs'),path.join(root,'panel.mjs')];
+  // The bundled PeerProofStore resolves its helpers beside server.mjs.
+  for(const name of ['cmc-read','cmc-write-v2']){
+    files.push(path.join(path.dirname(binary),name+(process.platform==='win32'?'.exe':'')));
+  }
   const hash=createHash('sha256');
   for(const file of files)hash.update(await fs.readFile(file));
   // A running EXE is locked on Windows. Keep the exact SDK bundle that

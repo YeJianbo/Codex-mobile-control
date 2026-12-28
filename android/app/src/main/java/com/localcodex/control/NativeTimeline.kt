@@ -663,6 +663,37 @@ internal fun foldNativeCompactionSummaries(events:List<ChatEvent>):List<ChatEven
     }
     return if(hidden.isEmpty())events else events.filterIndexed{index,_->index !in hidden}
 }
+// AGY 桌面端会话摘要会交替给出目录 id 与内部 id 的拼写（gemini-4-hydrogen
+// 与 gemini-hydrogen），网关轮询据此连续发出同一模型的 model.changed。只折叠
+// 同一 turn 内连续的桌面记录：同一模型之间、思考等级也没变化的记录丢弃；
+// 同一模型只改思考等级时保留一条；真实模型变化保留首尾模型。其他渠道和
+// 不同 turn 的切换原样保留。
+internal fun foldNativeModelChanges(events:List<ChatEvent>):List<ChatEvent>{
+    fun desktopEvent(event:ChatEvent)=event.type=="model.changed"&&(event.fromModel.startsWith("antigravity::desktop/")||event.toModel.startsWith("antigravity::desktop/"))
+    if(events.none(::desktopEvent))return events
+    val result=mutableListOf<ChatEvent>()
+    var index=0
+    while(index<events.size){
+        val first=events[index]
+        if(!desktopEvent(first)){result.add(first);index++;continue}
+        var last=first
+        var end=index+1
+        while(end<events.size&&desktopEvent(events[end])&&events[end].threadId==first.threadId&&events[end].turnId==first.turnId){last=events[end];end++}
+        val fromModel=first.fromModel
+        val toModel=last.toModel
+        val fromEffort=first.fromEffort.ifBlank{first.thinkingLevel}
+        val toEffort=last.toEffort.ifBlank{last.thinkingLevel}
+        val sameModel=fromModel.isNotBlank()&&toModel.isNotBlank()&&nativeSameModelId(fromModel,toModel)
+        if(sameModel){
+            if(fromEffort.isNotBlank()&&toEffort.isNotBlank()&&fromEffort!=toEffort)
+                result.add(last.copy(fromModel=toModel,toModel=toModel,fromEffort=fromEffort,toEffort=toEffort,text=""))
+            index=end;continue
+        }
+        result.add(if(end-index==1)last else last.copy(fromModel=fromModel,toModel=toModel,fromEffort=fromEffort,toEffort=toEffort,text=""))
+        index=end
+    }
+    return result
+}
 internal fun orderNativeTurnEvents(events:List<ChatEvent>):List<ChatEvent>{
     val activityTypes=TimelineTypes.activity
     val starts=mutableMapOf<String,Int>();val ends=mutableMapOf<String,Int>()
@@ -865,7 +896,7 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
         mergedItemStart=0
         mergedLastEnded=false
     }
-    nativeReconnectEvents(orderNativeTurnEvents(foldNativeMessageSnapshots(threadEvents))).forEachIndexed { index,incoming ->
+    nativeReconnectEvents(orderNativeTurnEvents(foldNativeModelChanges(foldNativeMessageSnapshots(threadEvents)))).forEachIndexed { index,incoming ->
         val internalNotification=isInternalSubagentNotification(incoming)
         val rawText=if(!internalNotification&&incoming.type=="user.message"&&EventIdSemantics.isHistory(incoming.eventId))nativeVisibleHistoryText(incoming.text) else incoming.text
         if(!internalNotification&&rawText.isBlank()&&incoming.type=="user.message"&&incoming.images.isEmpty()&&incoming.uploads.isEmpty()&&incoming.attachments.isEmpty())return@forEachIndexed
@@ -938,7 +969,8 @@ fun nativeTimeline(events:List<ChatEvent>, threadId:String, warnings:Boolean=fal
         // 不算空。
         if(event.type in setOf("thinking.level","queue.updated","model.changed","warning")&&
             event.title.isBlank()&&event.text.isBlank()&&event.detail.isBlank()&&
-            event.steering.isEmpty()&&event.followUp.isEmpty()&&event.thinkingLevel.isBlank())return@forEachIndexed
+            event.steering.isEmpty()&&event.followUp.isEmpty()&&event.thinkingLevel.isBlank()&&
+            (event.type!="model.changed"||(event.fromModel.isBlank()&&event.toModel.isBlank()&&event.fromEffort.isBlank()&&event.toEffort.isBlank())))return@forEachIndexed
         if(event.type !in TimelineTypes.visible){if(event.type in TimelineTypes.turnBoundary)boundary=true;return@forEachIndexed}
         if(!boundary&&previous!=null&&sameNativeCompaction(previous.event,event)) {
             result[result.lastIndex]=previous.copy(event=event)

@@ -2,8 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {execa} from 'execa';
-import {DatabaseSync} from 'node:sqlite';
 import {existsSync} from 'node:fs';
+import {rustRead} from './rustRead.js';
 import {findAgentExecutable} from './agentExecutable.js';
 import type {AgentExecutable} from './agentExecutable.js';
 import {zcodeHome,zcodeEnvironment} from './zcodeAccount.js';
@@ -12,35 +12,23 @@ import {automationRule,zcodeSchedule,nextAutomationAt,type AutomationSchedule} f
 export type ZcodeFailedDispatch={automationId:string;runId:string;prompt:string;workspacePath:string;modelSelection:{providerId:string;modelId:string;options:{reasoningLevel:string}};mode:'yolo'|'edit'|'build'|'plan'};
 
 /** Only recover a terminal pre-dispatch selection failure, never an uncertain send. */
-export function zcodeFailedDispatches(now=Date.now()):ZcodeFailedDispatch[]{
+function zcodeFailedDispatchRows(rows:any[]|undefined):ZcodeFailedDispatch[]{
+  return (rows??[]).flatMap(row=>{
+    let selection:any;try{selection=JSON.parse(row.model_selection);}catch{return [];}
+    // No implicit model, effort or access-mode fallback at this boundary.
+    if(![selection?.providerId,selection?.modelId,selection?.options?.reasoningLevel,row.prompt,row.workspace_path].every(value=>typeof value==='string'&&value.trim())||!['yolo','edit','build','plan'].includes(row.mode))return [];
+    return [{automationId:row.automation_id,runId:row.run_id,prompt:row.prompt,workspacePath:row.workspace_path,modelSelection:selection,mode:row.mode}];
+  });
+}
+
+/** Resident-reader variant: the 30s recovery scan must not spawn a process. */
+export async function zcodeFailedDispatchesAsync(now=Date.now()):Promise<ZcodeFailedDispatch[]>{
   const file=path.join(zcodeHome(),'v2','tasks-index.sqlite');
   if(!existsSync(file))return [];
-  const db=new DatabaseSync(file,{readOnly:true});
   const sessionFile=path.join(process.env.ZCODE_STORAGE_DIR||path.join(zcodeHome(),'cli'),'db','db.sqlite');
-  let sessions:DatabaseSync|undefined;
-  try{
-    if(existsSync(sessionFile))sessions=new DatabaseSync(sessionFile,{readOnly:true});
-    const rows=db.prepare(`SELECT a.automation_id,a.prompt,a.workspace_path,a.model_selection,a.mode,r.run_id,r.created_at
-      FROM automation_runs r JOIN automations a ON a.automation_id=r.automation_id
-      WHERE r.dispatch_status='failed_to_dispatch' AND r.session_id IS NULL AND r.outcome IS NULL
-        AND r.model_selection IS NULL
-        AND r.error='Automation 模型选择不可用，请重新选择模型与思考档位'
-        AND r.updated_at>=? AND r.updated_at<=? AND a.running=0 AND a.enabled=0
-        AND a.target_task_id IS NULL
-        AND a.location_kind='local' AND (a.host_id IS NULL OR a.host_id='local')
-        AND a.bot_delivery_target IS NULL AND (a.additional_directories IS NULL OR a.additional_directories='[]')
-        AND a.lifecycle_status='failed' AND a.updated_at<=r.updated_at
-        AND NOT EXISTS(SELECT 1 FROM automation_runs newer WHERE newer.automation_id=r.automation_id AND newer.created_at>r.created_at)
-      ORDER BY r.updated_at DESC LIMIT 20`).all(now-20*60*1000,now) as any[];
-    return rows.flatMap(row=>{
-      let selection:any;try{selection=JSON.parse(row.model_selection);}catch{return [];}
-      // No implicit model, effort or access-mode fallback at this boundary.
-      if(![selection?.providerId,selection?.modelId,selection?.options?.reasoningLevel,row.prompt,row.workspace_path].every(value=>typeof value==='string'&&value.trim())||!['yolo','edit','build','plan'].includes(row.mode))return [];
-      // A manual alternate-channel submission may exist despite the failed native run.
-      if(sessions?.prepare('SELECT 1 FROM input_history h JOIN session s ON s.id=h.session_id WHERE h.time_created>=? AND s.directory=? AND instr(h.text,?)>0 LIMIT 1').get(row.created_at,row.workspace_path,row.prompt))return [];
-      return [{automationId:row.automation_id,runId:row.run_id,prompt:row.prompt,workspacePath:row.workspace_path,modelSelection:selection,mode:row.mode}];
-    });
-  }finally{sessions?.close();db.close();}
+  const res=await rustRead<{rows?:any[]}>('zcode_sqlite',{mode:'failed_dispatches',runsFile:file,sessionFile,now});
+  if(!res)throw Error('读取 ZCode 失败记录未得到结果');
+  return zcodeFailedDispatchRows(res.rows);
 }
 
 export async function zcodeAutomationModels(){

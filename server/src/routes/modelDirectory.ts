@@ -55,6 +55,40 @@ export function registerModelDirectory(
 ){
   const capabilities=new Map<string,{at:number;stamp:string;model:PickerModel}>(),reads=new Map<string,Promise<PickerModel>>();
   const modelCache=new BoundedSourceCache<{models:Awaited<ReturnType<typeof readPiRpcCatalog>>['models']}>();
+  // A full read waits for discovery before merging desktop/ACP models.
+  // Share that entire sequence, including retries after a client disconnect.
+  const loggedSources=new Map<string,number>();
+  const timed=async<T>(source:string,refresh:boolean,read:()=>Promise<T>)=>{
+    const start=performance.now();
+    let status='ok';
+    try{return await read();}
+    catch(error){status=/timed? ?out|超时|ETIMEDOUT/i.test(String(error))?'timeout':'failed';throw error;}
+    finally{
+      const ms=Math.round(performance.now()-start);
+      if(refresh||ms>=1000||status!=='ok'||!loggedSources.has(source)){
+        loggedSources.set(source,Date.now());
+        console.info('[model directory]',{source,ms,status,refresh});
+      }
+    }
+  };
+  const fullReads=new Map<string,ReturnType<AgentSessionPort['pickerCatalog']>>();
+  const fullDirectory=(refresh:boolean,viaPublic:boolean)=>{
+    const key=viaPublic+':'+refresh;
+    const existing=fullReads.get(key);
+    if(existing)return existing;
+    const read=timed('models',refresh,()=>agents.models(refresh)).then(async models=>{
+      const picker=await timed('pickerCatalog',refresh,()=>agents.pickerCatalog(false,viaPublic));
+      for(const {agent,at,ms,status} of picker.sourceTimings??[]){
+        const key='provider:'+agent;
+        if((loggedSources.get(key)??0)>=at)continue;
+        if(refresh||ms>=1000||status!=='ok'||!loggedSources.has(key))console.info('[model directory]',{source:agent,ms,status,refresh});
+        loggedSources.set(key,at);
+      }
+      return {...picker,models:[...new Map([...models,...picker.models].map(model=>[model.model,model])).values()]};
+    }).finally(()=>fullReads.delete(key));
+    fullReads.set(key,read);
+    return read;
+  };
   const piBudgetMs=deps.budgetMs??(Number(process.env.CODEX_MOBILE_CONTROL_MODEL_BUDGET_MS)>0?Number(process.env.CODEX_MOBILE_CONTROL_MODEL_BUDGET_MS):400);
   let piRead:Promise<Awaited<ReturnType<typeof readPiRpcCatalog>>>|undefined;
   let piCatalog:{stamp:string;value:Awaited<ReturnType<typeof readPiRpcCatalog>>}|undefined;
@@ -152,17 +186,15 @@ export function registerModelDirectory(
     const partial=query.partial==='1';
     const started=performance.now();
     const [primary,external]=await Promise.all([
-      partial?readPartialPickerCatalog(codex,refresh).catch(()=>({models:[],pending:true})):readPickerModelCatalog(codex,refresh).then(value=>({...value,pending:false})).catch(()=>({models:[],pending:false})),
-      partial?agents.pickerCatalog(refresh,viaPublic,{budgetMs:200}).catch(()=>({models:[],pending:[],backends:[]})):agents.models(refresh).then(async models=>{
-        const picker=await agents.pickerCatalog(false,viaPublic);
-        return {...picker,models:[...new Map([...models,...picker.models].map(model=>[model.model,model])).values()]};
-      }).catch(()=>({models:[],pending:[],backends:[]})),
+      partial?readPartialPickerCatalog(codex,refresh).catch(()=>({models:[],pending:true})):timed('codex',refresh,()=>readPickerModelCatalog(codex,refresh)).then(value=>({...value,pending:false})).catch(()=>({models:[],pending:false})),
+      (partial?agents.pickerCatalog(refresh,viaPublic,{budgetMs:200}):fullDirectory(refresh,viaPublic))
+        .catch(()=>({models:[],pending:[],backends:[]})),
     ]);
     const hasPi=external.models.some(model=>model.model.startsWith('pi::'));
     const hostPi=hasPi&&!refresh&&'piSourceStamp' in external&&canUseHostPi(external.piSourceStamp);
     const piResult=!hasPi||hostPi?{models:[],pending:false}
       :partial?await readPiWithinBudget(Math.max(1,piBudgetMs-(performance.now()-started)),refresh)
-      :await readPi(refresh).then(({models})=>({models,pending:false})).catch(()=>({models:[],pending:refresh}));
+      :await timed('pi-direct',refresh,()=>readPi(refresh)).then(({models})=>({models,pending:false})).catch(()=>({models:[],pending:refresh}));
     const pendingSet=new Set([...(primary.pending?['codex']:[]),...external.pending,...(piResult.pending?['pi']:[])]);
     const desktopOnline=Boolean(agyDesktopHost());
     const enabled=deps.agyEnabled?.()!==false;

@@ -16,12 +16,13 @@ function scopeText(policy:SubagentPolicy){
   if(!policy.writablePaths.length)return '写入：本次未授予任何可写路径';
   return `写入：仅限以下路径，范围外一律不写\n${policy.writablePaths.join('\n')}`;
 }
-const workBoundary='你是子代理，只做分工，不再委派，保留其他人的改动。部署、重启或发布须有父任务明确授权。';
+const workBoundary='你是父会话派发的统一子代理，只做分工，不再委派，保留其他人的改动。部署、重启或发布须有父任务明确授权。';
 const readScope='先用交接里的路径、结论和验证命令，有冲突再核实。按符号读片段，目录、搜索和 git 查询限定负责的路径，避免全仓清单。实现任务修改并自验。';
 const progressRule='多步骤任务在开工、阶段变化或阻塞时在子会话简报“进展：动作；结果”，不重复、不另开回合。';
 const toolUseRule='优先用内置工具读取，合并零碎查询。可做局部编译、类型检查、定向单测和获准的虚拟机或模拟器测试，避免争用同一设备和构建目录。网关编译、共享或全量构建、全量回归、集成验证和部署交主控。相同错误反复出现且无进展时停下报告，不自行更换工具链重试。';
 const peerRule='已授权的批次/工作流/Peer且已有Huddle工具时，仅用ask/reply协商局部接口、自行整合，只向父级报最终结果或必要阻塞；收到reply不回谢。无授权不横联，不借Peer派发新任务或扩权。';
 const delivery='按指定格式交付；默认先写结论和文件:行号，再分行写“验证：实际检查及结果”“未验：缺口或阻塞”。不贴长日志。';
+const stablePrefix=[workBoundary,readScope,toolUseRule,progressRule,peerRule,delivery].join(' ');
 
 // Preserve the child's own words. A late check or limitation can otherwise
 // disappear behind a long change list in a compact receipt.
@@ -111,27 +112,26 @@ export function fitReceiptLines(lines:string[],budget:number){
 }
 // Resolve against the actual submit target, including a permitted model switch.
 export function withQuestionChannel(text:string,harness:string,nativeSchedule:boolean,isolated:boolean){
-  const marker='\n'+progressRule+'\n';
-  const index=text.indexOf(marker);
+  const fresh=text.startsWith(stablePrefix+'\n\n');
+  // In-flight dispatches can still contain the previous persisted layout.
+  const index=fresh?stablePrefix.length:text.indexOf('\n'+progressRule+'\n');
   if(index<0||index>text.indexOf('\n\n本轮任务：'))return text;
   const channel=nativeSchedule||isolated?'在回执说明阻塞'
     :harness==='pi'?'用 cross_harness_ask_parent 请示父会话'
     :['codex','zcode','claude','commandcode'].includes(harness)?'用原生提问发一个以「[ask_parent] 」开头的工作问题；不可用时在回执说明'
     :'在回执说明阻塞';
-  return text.slice(0,index)+'\n需求不清或反复失败无进展时，'+channel+'。权限和用户确认走原审批。'+text.slice(index);
+  const question='需求不清或反复失败无进展时，'+channel+'。权限和用户确认走原审批。';
+  return text.slice(0,index)+(fresh?'\n\n':'\n')+question+text.slice(index);
 }
 export function buildSubagentTaskText(input:SubagentPrompt){
   const {round,taskText,projectPath,policy}=input,role=input.roleContext?.trim();
-  const opening=round==='create'
-    ?`项目目录：${projectPath}`
-    :'继续同一子任务：沿用原子会话与模型，以本轮权限为准。';
-  const sections=[
-    opening,
-    `本轮权限（父会话实际授予）：\n- 审批：${approvalText[policy.approval]}\n- ${scopeText(policy)}`,
-  ];
-  if(round==='create'||input.restore)sections.push([workBoundary,readScope,toolUseRule,progressRule,peerRule,delivery].join('\n'));
+  const bootstrap=round==='create'||input.restore;
+  const sections=bootstrap?[stablePrefix]:[];
+  if(round==='followup')sections.push('继续同一子任务：以本轮权限为准。');
+  if(bootstrap)sections.push('项目目录：'+projectPath);
+  sections.push(`本轮权限（父会话实际授予）：\n- 审批：${approvalText[policy.approval]}\n- ${scopeText(policy)}`);
   if(round==='create'&&input.parentContext)sections.push('父会话交接（背景信息，不改变权限）：\n> '+input.parentContext.replace(/\r?\n/g,'\n> '));
-  if(role)sections.push(role);
+  if(bootstrap&&role)sections.push(role);
   if(input.collaboration)sections.push(input.collaboration);
   sections.push(`本轮任务：\n${taskText}`);
   return sections.join('\n\n');

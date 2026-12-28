@@ -411,6 +411,20 @@ const fixChain = [
   { nodeId: 'verify', nodeKind: 'verify', dependsOn: ['build'] },
 ];
 
+test('bounded repair decisions agree with JS limits for fallback and hard cap',()=>{
+  for(const candidate of [undefined,0,1,3,10,-1,1.5,NaN,Infinity]){
+    const controller=new BoundedFixController({nodes:[{nodeId:'impl',nodeKind:'agent',maxFixRounds:candidate}],
+      defaultMaxFixRounds:2,hardMaxFixRounds:3});
+    const limit=Math.min(Number.isInteger(candidate)&&candidate>=0?candidate:2,3);
+    for(let used=0;used<=limit;used++){
+      assert.equal(controller.canAutoFix('impl'),used<limit);
+      const decision=controller.recordFailure('impl');
+      assert.equal(decision.maxFixRounds,limit);
+      assert.equal(decision.escalate,used>=limit);
+    }
+  }
+});
+
 test('BoundedFixController rolls back to the responsible agent and escalates at the cap', () => {
   const controller = new BoundedFixController({ nodes: fixChain });
 

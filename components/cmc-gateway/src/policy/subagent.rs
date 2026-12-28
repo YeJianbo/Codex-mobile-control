@@ -205,6 +205,30 @@ pub extern "C" fn subagent_native_access(read_only: i32, approval_code: i32) -> 
     result
 }
 
+/// Five-tier Hive seat permission mapping.
+/// `tier_code`: 0=ask, 1=plan, 2=readonly, 3=auto_edit, 4=full.
+/// Returns -1 for unknown tier; otherwise bit-packed descriptor:
+///   bits 0..1: approval (0=ask, 1=auto, 2=full)
+///   bit 2 (4): readOnly
+///   bit 3 (8): planOnly
+///   bit 4 (16): scopedWorkspaceWrite
+#[no_mangle]
+pub extern "C" fn huddle_seat_tier_policy(tier_code: i32) -> i32 {
+    match tier_code {
+        // ask: interactive approval, workspace write allowed after confirm
+        0 => APPROVAL_ASK | 16,
+        // plan: read-only planning mode, no writes
+        1 => APPROVAL_ASK | 4 | 8,
+        // readonly: strictly read-only, no writes
+        2 => APPROVAL_AUTO | 4,
+        // auto_edit: auto-approve scoped workspace edits
+        3 => APPROVAL_AUTO | 16,
+        // full: unrestricted full access
+        4 => APPROVAL_FULL,
+        _ => -1,
+    }
+}
+
 // Single-round wake protocol. The host owns the claim token and message body.
 // A round can move from active to idle during the pending write, and back to
 // active during claim. Never reuse a pre-await decision to authorize enqueue.

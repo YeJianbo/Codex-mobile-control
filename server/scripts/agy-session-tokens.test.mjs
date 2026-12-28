@@ -320,3 +320,12 @@ test('AGY desktop usage falls back to the estimated window when no native snapsh
     assert.ok(usage.contextWindow>1700);assert.equal(usage.contextBreakdown,undefined);
   }finally{await host.close();}
 });
+
+test('AGY gemini-helium uses the 512K baseline context window even without observations',async()=>{
+  const emptyDir=mkdtempSync(path.join(os.tmpdir(),'agy-helium-win-'));
+  try{
+    assert.equal(await agyContextWindowAsync('antigravity::gemini-helium',{directory:emptyDir}),512_000);
+    assert.equal(await agyContextWindowAsync('antigravity::gemini-helium (high)',{observedContext:243_000,directory:emptyDir}),512_000);
+    assert.equal(await agyContextWindowAsync('antigravity::gemini-3.8-flash',{directory:emptyDir}),300_000);
+  }finally{rmSync(emptyDir,{recursive:true,force:true});}
+});

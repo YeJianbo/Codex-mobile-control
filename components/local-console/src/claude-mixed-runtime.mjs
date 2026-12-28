@@ -8,7 +8,7 @@ import {StringDecoder} from 'node:string_decoder';
 import {setTimeout as delay} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import {HarnessProfiles} from './harness-profiles.mjs';
-import {desktopStatus,DESKTOP_PROFILE_ID} from './claude-desktop.mjs';
+import {desktopStatus,DESKTOP_PROFILE_ID,applyOpencodeSessionHeader} from './claude-desktop.mjs';
 import {upstreamResponseHeaders} from './passthrough.mjs';
 import {MIXED_ID,MIXED_PORT,MIXED_ROLES,MIXED_MODELS,readDesktopMixedRoute} from './claude-desktop-mixed-route.mjs';
 import {isHotBridgeActive} from './claude-mixed-hot-bridge.mjs';
@@ -28,12 +28,12 @@ export function applyDesktopMixed({localAppData,dir}={}){
   const snapshots=Object.fromEntries(Object.entries(p).map(([key,file])=>[key,fs.existsSync(file)?fs.readFileSync(file):null]));
   try{
     for(const file of [p.regular,p.threep])write(file,{...json(file),deploymentMode:'3p'});
-    write(p.profile,{inferenceProvider:'gateway',inferenceGatewayBaseUrl:`http://127.0.0.1:${MIXED_PORT}/claude-desktop`,inferenceGatewayAuthScheme:'bearer',inferenceGatewayApiKey:auth,inferenceModels:MIXED_ROLES.map(role=>({name:MIXED_MODELS[role],labelOverride:mixed.routes[role].label}))});
+    write(p.profile,{inferenceProvider:'gateway',inferenceGatewayAutoModeServerChecks:false,inferenceGatewayBaseUrl:`http://127.0.0.1:${MIXED_PORT}/claude-desktop`,inferenceGatewayAuthScheme:'bearer',inferenceGatewayApiKey:auth,inferenceModels:MIXED_ROLES.map(role=>({name:MIXED_MODELS[role],labelOverride:mixed.routes[role].label}))});
     const meta=json(p.meta),entries=Array.isArray(meta.entries)?meta.entries.filter(e=>e.id!==DESKTOP_PROFILE_ID):[];entries.push({id:DESKTOP_PROFILE_ID,name:'Local Console - 混合供应商'});write(p.meta,{...meta,entries,appliedId:DESKTOP_PROFILE_ID});
     return mixedDesktopStatus({localAppData,dir});
   }catch(error){for(const [key,file] of Object.entries(p)){try{if(snapshots[key]===null)fs.rmSync(file,{force:true});else fs.writeFileSync(file,snapshots[key]);}catch{}}throw error;}
 }
-export function updateDesktopMixedLabels({localAppData,dir}={}){if(!desktopMixedActive({localAppData,dir}))return false;const p=paths(localAppData),profile=json(p.profile),mixed=readDesktopMixedRoute(dir);profile.inferenceModels=(profile.inferenceModels||[]).map(model=>{const role=/^(?:anthropic\/)?claude-(opus|sonnet|haiku)-/i.exec(model.name||'')?.[1]?.toLowerCase();return role&&mixed.routes[role]?{...model,labelOverride:mixed.routes[role].label}:model;});write(p.profile,profile);return true;}
+export function updateDesktopMixedLabels({localAppData,dir}={}){if(!desktopMixedActive({localAppData,dir}))return false;const p=paths(localAppData),profile=json(p.profile),mixed=readDesktopMixedRoute(dir);profile.inferenceModels=(profile.inferenceModels||[]).map(model=>{const role=/^(?:anthropic\/)?claude-(opus|sonnet|haiku)-/i.exec(model.name||'')?.[1]?.toLowerCase();return role&&mixed.routes[role]?{...model,labelOverride:mixed.routes[role].label}:model;});write(p.profile,profile);const meta=json(p.meta);if(Array.isArray(meta.entries)){meta.entries=meta.entries.map(entry=>entry.id===DESKTOP_PROFILE_ID?{...entry,name:'Local Console - 混合供应商'}:entry);write(p.meta,meta);}return true;}
 
 // Buffer only until the first real output so a failed stream can be retried without replaying delivered text.
 async function streamResponse(upstream,res){
@@ -52,7 +52,14 @@ export async function relayMixed(req,res,{dir,userHome,localAppData,dbPath,fetch
   const resource=new URL(req.url,'http://localhost').pathname.slice('/claude-desktop'.length);
   if(req.method==='GET'&&resource==='/v1/models'){res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({data:MIXED_ROLES.map(role=>({type:'model',id:MIXED_MODELS[role],created_at:'2024-01-01T00:00:00Z'})),has_more:false}));return;}
   if(req.method!=='POST'||!['/v1/messages','/v1/messages/count_tokens'].includes(resource)){res.writeHead(404);res.end();return;}
-  let bytes=0,body='';for await(const chunk of req){bytes+=chunk.length;if(bytes>16*1024*1024)throw Error('Claude Desktop 请求过大');body+=chunk.toString();}
+  // A UTF-8 character can straddle two chunks. Preserve it before parsing
+  // so TCP framing cannot alter the model's prompt or its cached prefix.
+  const decoder=new StringDecoder('utf8');let bytes=0,body='';
+  for await(const chunk of req){
+    bytes+=chunk.length;if(bytes>16*1024*1024)throw Error('Claude Desktop 请求过大');
+    body+=decoder.write(chunk);
+  }
+  body+=decoder.end();
   const payload=JSON.parse(body),match=/^(?:anthropic\/)?claude-(opus|sonnet|haiku)-[a-z0-9][a-z0-9-]*$/i.exec(String(payload.model||''));if(!match)throw Error('不支持的 Claude Desktop 模型');
   const route=readDesktopMixedRoute(dir).routes[match[1].toLowerCase()];if(!route)throw Error('混合供应商模型未配置');payload.model=route.model;
   let base,credential,authScheme='bearer';
@@ -66,8 +73,9 @@ export async function relayMixed(req,res,{dir,userHome,localAppData,dbPath,fetch
     let u;try{u=new URL(base);}catch{}if(!u||u.username||u.password||u.search||u.hash||!(u.protocol==='https:'||(profile.source==='Local Console'&&u.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(u.hostname)))||(Number(u.port)===MIXED_PORT&&['127.0.0.1','localhost','[::1]'].includes(u.hostname)))throw Error('供应商地址无效');
   }
   if(!credential)throw Error('供应商认证不可用');const headers=new Headers({'content-type':'application/json'});headers.set(authScheme==='x-api-key'?'x-api-key':'authorization',authScheme==='x-api-key'?credential:'Bearer '+credential);
-  for(const key of ['anthropic-version','anthropic-beta','accept','x-claude-code-session-id','x-claude-code-agent-id'])if(req.headers[key])headers.set(key,Array.isArray(req.headers[key])?req.headers[key].join(','):req.headers[key]);if(route.app==='ecnu'&&!headers.has('anthropic-version'))headers.set('anthropic-version','2023-06-01');
+  for(const key of ['anthropic-version','anthropic-beta','accept','x-claude-code-session-id','x-claude-code-agent-id','x-opencode-session'])if(req.headers[key])headers.set(key,Array.isArray(req.headers[key])?req.headers[key].join(','):req.headers[key]);if(route.app==='ecnu'&&!headers.has('anthropic-version'))headers.set('anthropic-version','2023-06-01');
   const controller=new AbortController();res.on('close',()=>{if(!res.writableEnded)controller.abort();});const target=base.replace(/\/$/,'')+resource,bodyJson=JSON.stringify(payload);
+  applyOpencodeSessionHeader(headers,req.headers,target,payload);
   for(let attempt=1;attempt<=5;attempt++){let timer;try{const headerController=new AbortController();timer=setTimeout(()=>headerController.abort(),120000);const upstream=await fetchImpl(target,{method:'POST',headers,body:bodyJson,signal:AbortSignal.any([controller.signal,headerController.signal]),redirect:'error'});clearTimeout(timer);timer=undefined;
       if([429,500,502,503,504,529].includes(upstream.status)&&attempt<5){const retryAfter=Number(upstream.headers.get('retry-after'));await upstream.body?.cancel();await retryDelay(Number.isFinite(retryAfter)&&retryAfter>0?Math.min(retryAfter*1000,30000):Math.min(500*2**(attempt-1),8000),controller.signal);continue;}
       if(upstream.ok&&payload.stream===true&&upstream.body&&upstream.headers.get('content-type')?.includes('text/event-stream'))await streamResponse(upstream,res);else{res.writeHead(upstream.status,upstreamResponseHeaders(upstream.headers));if(upstream.body)await pipeline(Readable.fromWeb(upstream.body),res);else res.end();}return;

@@ -21,17 +21,56 @@ import { liveEventAt, liveStepsFromEvent, mergeLiveSteps, tailEntries, tailEntry
 
 /**
  * 分屏面板的真实会话尾部：打开时只读最后一小段（turns=1 现有事件接口），
- * 之后优先吃 transport 的被动 tap 实时增量（hostBus().sessionTail，
- * 与单聊共用同一连接、互不干扰）；无实时事件的会话保留 4s 低频拉取兜底。
- * 卸载、移除面板、切组（sessionId 变化）与文档隐藏都立即释放订阅。
+ * 之后优先吃 transport 的被动 tap 实时增量（hostBus().sessionTail），
+ * 未在单聊打开的边车会话不再走 4s 轮询兜底，而是按当前可见 sessionId
+ * 按需订阅网关 EventSource 增量流（最多 4 路分屏，卸载/切组/隐藏即释放）。
  */
+const activeTailStreams = new Map<string, { refs: number; es: EventSource | null; listeners: Set<(ev: unknown) => void> }>();
+const MAX_ACTIVE_TAIL_STREAMS = 4;
+
+function subscribeOnDemandTail(sessionId: string, onEvent: (ev: unknown) => void): () => void {
+  if (typeof EventSource !== 'function') return () => {};
+  let entry = activeTailStreams.get(sessionId);
+  if (!entry) {
+    if (activeTailStreams.size >= MAX_ACTIVE_TAIL_STREAMS) return () => {};
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(`/api/threads/${encodeURIComponent(sessionId)}/stream`);
+    } catch {
+      es = null;
+    }
+    entry = { refs: 0, es, listeners: new Set() };
+    if (es) {
+      es.onmessage = (msg) => {
+        try {
+          const parsed = JSON.parse(msg.data) as unknown;
+          for (const listener of entry!.listeners) listener(parsed);
+        } catch { /* ignore malformed frame */ }
+      };
+    }
+    activeTailStreams.set(sessionId, entry);
+  }
+  entry.refs += 1;
+  entry.listeners.add(onEvent);
+  return () => {
+    const current = activeTailStreams.get(sessionId);
+    if (!current) return;
+    current.listeners.delete(onEvent);
+    current.refs -= 1;
+    if (current.refs <= 0) {
+      current.es?.close();
+      activeTailStreams.delete(sessionId);
+    }
+  };
+}
+
 export function PanelTail({ sessionId }: { sessionId: string }) {
   const [entries, setEntries] = React.useState<Array<{ id: string; text: string }>>([]);
   const [failed, setFailed] = React.useState(false);
   React.useEffect(() => {
     let cancelled = false;
-    let unsubscribe: (() => void) | undefined;
-    let lastLiveAt = 0;
+    let unsubscribeTap: (() => void) | undefined;
+    let unsubscribeStream: (() => void) | undefined;
     const merge = (incoming: Array<{ id: string; text: string }>) => {
       if (cancelled || !incoming.length) return;
       setEntries((prev) => {
@@ -54,40 +93,46 @@ export function PanelTail({ sessionId }: { sessionId: string }) {
       }
     };
     const tail = hostBus().sessionTail;
-    const subscribeTap = () => {
-      if (unsubscribe || !tail || typeof tail.subscribe !== 'function') return;
-      try {
-        unsubscribe = tail.subscribe(sessionId, (ev) => {
+    const subscribe = () => {
+      if (!unsubscribeTap && tail && typeof tail.subscribe === 'function') {
+        try {
+          unsubscribeTap = tail.subscribe(sessionId, (ev) => {
+            if (cancelled) return;
+            const entry = tailEntryForEvent(ev);
+            if (entry) merge([entry]);
+            setFailed(false);
+          });
+          if (typeof tail.snapshot === 'function') {
+            merge(tailEntries(tail.snapshot(sessionId)));
+          }
+        } catch { unsubscribeTap = undefined; }
+      }
+      if (!unsubscribeStream && !document.hidden) {
+        unsubscribeStream = subscribeOnDemandTail(sessionId, (ev) => {
           if (cancelled) return;
-          lastLiveAt = Date.now();
           const entry = tailEntryForEvent(ev);
           if (entry) merge([entry]);
           setFailed(false);
         });
-        if (typeof tail.snapshot === 'function') {
-          merge(tailEntries(tail.snapshot(sessionId)));
-        }
-      } catch { unsubscribe = undefined; }
+      }
     };
-    const releaseTap = () => { unsubscribe?.(); unsubscribe = undefined; };
+    const release = () => {
+      unsubscribeTap?.();
+      unsubscribeTap = undefined;
+      unsubscribeStream?.();
+      unsubscribeStream = undefined;
+    };
     void load();
-    subscribeTap();
-    const timer = setInterval(() => {
-      if (document.hidden) return;
-      // 刚收到实时事件时不重复拉取；无 tap/无事件的会话走低频兜底。
-      if (lastLiveAt && Date.now() - lastLiveAt < 12000) return;
-      void load();
-    }, 4000);
+    subscribe();
     const onVisibility = () => {
-      if (document.hidden) releaseTap();
-      else { lastLiveAt = 0; void load(); subscribeTap(); }
+      if (document.hidden) release();
+      else { void load(); subscribe(); }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVisibility);
-      clearInterval(timer);
-      releaseTap();
+      release();
     };
   }, [sessionId]);
   const lines = Array.isArray(entries) ? entries : [];

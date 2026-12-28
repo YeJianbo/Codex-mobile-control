@@ -9,7 +9,7 @@ import {readRemoteAutoApproval,writeRemoteAutoApproval} from '../services/remote
 import {readCustomAcp,saveCustomAcp} from '../services/customAcp.js';
 import {constantTimeEquals} from '../services/constantTimeEquals.js';
 import {bearerToken,hasPublicProxyMarker} from './auth.js';
-import {isLoopbackIp,requireAdmin} from './roleAuth.js';
+import {isLoopbackIp,requireAdmin,requireAdminOrPairedDevice} from './roleAuth.js';
 
 export function registerGatewaySettings(app:FastifyInstance,config:ServerConfig,codex:CodexAppServerClient,sessions:SessionManager):void {
   app.get('/api/settings/remote-approval',async()=>({desktopAutoApprove:await readRemoteAutoApproval(),...await codex.readDesktopApprovalStatus()}));
@@ -27,7 +27,7 @@ export function registerGatewaySettings(app:FastifyInstance,config:ServerConfig,
   app.put('/api/settings/custom-acp',async(request,reply)=>{if(!localAdmin(request))return reply.code(403).send({error:'请在电脑本机管理 ACP 助手'});const body=z.object({agents:z.unknown()}).strict().parse(request.body);return {agents:await saveCustomAcp(body.agents)};});
   app.get('/api/settings/capacity-retry',async()=>({enabled:config.capacityAutoRetry===true,maxAttempts:null,...sessions.capacityRetryStatus()}));
   app.put('/api/settings/capacity-retry',async(request,reply)=>{
-    if(!await requireAdmin(request,reply,{message:'需要管理员权限才能修改容量自动重试'}))return;
+    if(!await requireAdminOrPairedDevice(request,reply,{message:'需要管理员权限才能修改容量自动重试'}))return;
     const {enabled}=z.object({enabled:z.boolean()}).parse(request.body);
     await updateServerConfig(config,draft=>{draft.capacityAutoRetry=enabled;});
     sessions.setCapacityAutoRetry(config.capacityAutoRetry===true);

@@ -70,7 +70,7 @@ import androidx.compose.ui.unit.sp
                     SettingsRow("子代理会话保留天数","",R.drawable.ic_lucide_clock_3,"subagent-retention",onNavigate,true)
                     SettingsRow("MCP 与技能","",R.drawable.ic_lucide_puzzle,"extensions",onNavigate,true)
                     SettingsRow("QQ 与微信","",R.drawable.ic_lucide_share_2,"channels",onNavigate,true)
-                    SettingsRow("Huddle","",R.drawable.ic_lucide_messages_square,"huddle",onNavigate,true)
+                    SettingsRow("会话协作","",R.drawable.ic_lucide_messages_square,"huddle",onNavigate,true)
                 }
             }
             NativeSettingsSection("额度与用量"){

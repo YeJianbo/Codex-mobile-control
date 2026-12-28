@@ -87,7 +87,7 @@ const service = new CrossHandoffContinue(file, {
 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-test.after(() => { service.close(); tasks.close(); rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); });
+test.after(async () => { service.close(); await tasks.close(); rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); });
 
 test('extraction keeps conversation and outcomes, drops reasoning, tool output, diffs and partials', () => {
   const items = extractHandoffItems(sourceEvents);

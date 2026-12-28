@@ -236,6 +236,17 @@ export const RIGHT_PANEL_CSS = `
 @media (pointer: coarse) {
   .cmc-huddle-tabs > button { padding-right: 10px; padding-left: 10px; min-height: 44px; }
 }
+.cmc-huddle-right button:not(:disabled):active { opacity: 0.78; transition: opacity 100ms ease-out; }
+@media (hover: hover) and (pointer: fine) {
+  .cmc-huddle-right button:not(:disabled):hover { filter: brightness(0.96); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cmc-huddle-right *, .cmc-huddle-right *::before, .cmc-huddle-right *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 @media (forced-colors: active) {
   .cmc-huddle-work-card, .cmc-huddle-tag, .cmc-huddle-chip, .cmc-huddle-state { border: 1px solid CanvasText; }
   .cmc-huddle-tabs > button[aria-selected="true"] { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; }

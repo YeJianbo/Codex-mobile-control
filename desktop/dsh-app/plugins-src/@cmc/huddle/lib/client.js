@@ -619,6 +619,17 @@ var RIGHT_PANEL_CSS = `
 @media (pointer: coarse) {
   .cmc-huddle-tabs > button { padding-right: 10px; padding-left: 10px; min-height: 44px; }
 }
+.cmc-huddle-right button:not(:disabled):active { opacity: 0.78; transition: opacity 100ms ease-out; }
+@media (hover: hover) and (pointer: fine) {
+  .cmc-huddle-right button:not(:disabled):hover { filter: brightness(0.96); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cmc-huddle-right *, .cmc-huddle-right *::before, .cmc-huddle-right *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 @media (forced-colors: active) {
   .cmc-huddle-work-card, .cmc-huddle-tag, .cmc-huddle-chip, .cmc-huddle-state { border: 1px solid CanvasText; }
   .cmc-huddle-tabs > button[aria-selected="true"] { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; }
@@ -2137,13 +2148,53 @@ function hostBus() {
 // plugins-src/@cmc/huddle/src/live-progress-view.tsx
 var React = __toESM(require("react"), 1);
 var import_jsx_runtime = require("react/jsx-runtime");
+var activeTailStreams = /* @__PURE__ */ new Map();
+var MAX_ACTIVE_TAIL_STREAMS = 4;
+function subscribeOnDemandTail(sessionId, onEvent) {
+  if (typeof EventSource !== "function") return () => {
+  };
+  let entry = activeTailStreams.get(sessionId);
+  if (!entry) {
+    if (activeTailStreams.size >= MAX_ACTIVE_TAIL_STREAMS) return () => {
+    };
+    let es = null;
+    try {
+      es = new EventSource(`/api/threads/${encodeURIComponent(sessionId)}/stream`);
+    } catch {
+      es = null;
+    }
+    entry = { refs: 0, es, listeners: /* @__PURE__ */ new Set() };
+    if (es) {
+      es.onmessage = (msg) => {
+        try {
+          const parsed = JSON.parse(msg.data);
+          for (const listener of entry.listeners) listener(parsed);
+        } catch {
+        }
+      };
+    }
+    activeTailStreams.set(sessionId, entry);
+  }
+  entry.refs += 1;
+  entry.listeners.add(onEvent);
+  return () => {
+    const current = activeTailStreams.get(sessionId);
+    if (!current) return;
+    current.listeners.delete(onEvent);
+    current.refs -= 1;
+    if (current.refs <= 0) {
+      current.es?.close();
+      activeTailStreams.delete(sessionId);
+    }
+  };
+}
 function PanelTail({ sessionId }) {
   const [entries, setEntries] = React.useState([]);
   const [failed, setFailed] = React.useState(false);
   React.useEffect(() => {
     let cancelled = false;
-    let unsubscribe;
-    let lastLiveAt = 0;
+    let unsubscribeTap;
+    let unsubscribeStream;
     const merge = (incoming) => {
       if (cancelled || !incoming.length) return;
       setEntries((prev) => {
@@ -2170,48 +2221,51 @@ function PanelTail({ sessionId }) {
       }
     };
     const tail = hostBus().sessionTail;
-    const subscribeTap = () => {
-      if (unsubscribe || !tail || typeof tail.subscribe !== "function") return;
-      try {
-        unsubscribe = tail.subscribe(sessionId, (ev) => {
+    const subscribe = () => {
+      if (!unsubscribeTap && tail && typeof tail.subscribe === "function") {
+        try {
+          unsubscribeTap = tail.subscribe(sessionId, (ev) => {
+            if (cancelled) return;
+            const entry = tailEntryForEvent(ev);
+            if (entry) merge([entry]);
+            setFailed(false);
+          });
+          if (typeof tail.snapshot === "function") {
+            merge(tailEntries(tail.snapshot(sessionId)));
+          }
+        } catch {
+          unsubscribeTap = void 0;
+        }
+      }
+      if (!unsubscribeStream && !document.hidden) {
+        unsubscribeStream = subscribeOnDemandTail(sessionId, (ev) => {
           if (cancelled) return;
-          lastLiveAt = Date.now();
           const entry = tailEntryForEvent(ev);
           if (entry) merge([entry]);
           setFailed(false);
         });
-        if (typeof tail.snapshot === "function") {
-          merge(tailEntries(tail.snapshot(sessionId)));
-        }
-      } catch {
-        unsubscribe = void 0;
       }
     };
-    const releaseTap = () => {
-      unsubscribe?.();
-      unsubscribe = void 0;
+    const release = () => {
+      unsubscribeTap?.();
+      unsubscribeTap = void 0;
+      unsubscribeStream?.();
+      unsubscribeStream = void 0;
     };
     void load();
-    subscribeTap();
-    const timer = setInterval(() => {
-      if (document.hidden) return;
-      if (lastLiveAt && Date.now() - lastLiveAt < 12e3) return;
-      void load();
-    }, 4e3);
+    subscribe();
     const onVisibility = () => {
-      if (document.hidden) releaseTap();
+      if (document.hidden) release();
       else {
-        lastLiveAt = 0;
         void load();
-        subscribeTap();
+        subscribe();
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisibility);
-      clearInterval(timer);
-      releaseTap();
+      release();
     };
   }, [sessionId]);
   const lines = Array.isArray(entries) ? entries : [];
@@ -3399,9 +3453,11 @@ function ApprovalCard({ item, disabled, busy, onRespond }) {
         ] }, qid);
       }),
       /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("button", { type: "submit", style: styles.smallButton, disabled: disabled || busy, children: "\u63D0\u4EA4\u56DE\u7B54" })
-    ] }) : isQuestion ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("p", { style: styles.note, children: "\u8BE5\u95EE\u9898\u7F3A\u5C11\u7ED3\u6784\u5316\u9898\u76EE\uFF0C\u6682\u65F6\u65E0\u6CD5\u5728\u6B64\u63D0\u4EA4\u56DE\u7B54\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { style: { display: "flex", gap: "6px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => onRespond(item, { decision: "accept" }), children: "\u5141\u8BB8" }),
-      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => onRespond(item, { decision: "decline" }), children: "\u62D2\u7EDD" })
+    ] }) : isQuestion ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("p", { style: styles.note, children: "\u8BE5\u95EE\u9898\u7F3A\u5C11\u7ED3\u6784\u5316\u9898\u76EE\uFF0C\u6682\u65F6\u65E0\u6CD5\u5728\u6B64\u63D0\u4EA4\u56DE\u7B54\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => onRespond(item, { decision: "accept", scope: "once" }), children: "\u5141\u8BB8" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => onRespond(item, { decision: "accept", scope: "turn" }), children: "\u6279\u51C6\u672C\u8F6E" }),
+      item.groupId ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => onRespond(item, { decision: "accept", scope: "group" }), children: "\u6279\u51C6\u672C\u623F" }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => onRespond(item, { decision: "decline", scope: "once" }), children: "\u62D2\u7EDD" })
     ] })
   ] });
 }
@@ -3637,22 +3693,312 @@ function HuddleMessageSettings() {
 }
 
 // plugins-src/@cmc/huddle/src/console.tsx
-var React7 = __toESM(require("react"), 1);
+var React8 = __toESM(require("react"), 1);
 
-// plugins-src/@cmc/huddle/src/remote-mcp-view.tsx
+// plugins-src/@cmc/huddle/src/hive-room-panel.tsx
 var React4 = __toESM(require("react"), 1);
 var import_jsx_runtime4 = require("react/jsx-runtime");
+var SEAT_TIERS = [
+  { id: "ask", label: "\u8BE2\u95EE" },
+  { id: "plan", label: "\u89C4\u5212" },
+  { id: "readonly", label: "\u53EA\u8BFB" },
+  { id: "auto_edit", label: "\u81EA\u52A8\u7F16\u8F91" },
+  { id: "full", label: "\u5B8C\u5168" }
+];
+function HiveRoomPanel({ groupId, members, events, disabled }) {
+  const [tab, setTab] = React4.useState("board");
+  const [tasks, setTasks] = React4.useState([]);
+  const [rounds, setRounds] = React4.useState([]);
+  const [policies, setPolicies] = React4.useState({});
+  const [proposals, setProposals] = React4.useState([]);
+  const [rules, setRules] = React4.useState([]);
+  const [newTaskTitle, setNewTaskTitle] = React4.useState("");
+  const [newTaskFiles, setNewTaskFiles] = React4.useState("");
+  const [blindPrompt, setBlindPrompt] = React4.useState("");
+  const [error, setError] = React4.useState("");
+  const [busy, setBusy] = React4.useState(false);
+  const loadSeqRef = React4.useRef(0);
+  const loadAll = React4.useCallback(async () => {
+    if (!groupId) return;
+    const seq = ++loadSeqRef.current;
+    try {
+      const [tRes, bRes, pRes, prRes, rRes] = await Promise.all([
+        withTimeout(huddleApi("GET", `/api/console-management/huddle/groups/${encodeURIComponent(groupId)}/tasks`), REQUEST_TIMEOUT_MS),
+        withTimeout(huddleApi("GET", `/api/console-management/huddle/groups/${encodeURIComponent(groupId)}/blind-rounds`), REQUEST_TIMEOUT_MS),
+        withTimeout(huddleApi("GET", `/api/console-management/huddle/groups/${encodeURIComponent(groupId)}/policies`), REQUEST_TIMEOUT_MS),
+        withTimeout(huddleApi("GET", `/api/console-management/huddle/proposals?status=pending`), REQUEST_TIMEOUT_MS),
+        withTimeout(huddleApi("GET", `/api/console-management/huddle/approval-rules?groupId=${encodeURIComponent(groupId)}`), REQUEST_TIMEOUT_MS)
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      setTasks(tRes?.tasks ?? []);
+      setRounds(bRes?.rounds ?? []);
+      const pMap = {};
+      for (const row of pRes?.seatPolicies ?? []) {
+        pMap[row.agentId] = row.tier;
+      }
+      setPolicies(pMap);
+      setProposals(prRes?.proposals ?? []);
+      setRules(rRes?.rules ?? []);
+      setError("");
+    } catch (e) {
+      if (seq !== loadSeqRef.current) return;
+      setError(errorText(e));
+    }
+  }, [groupId]);
+  React4.useEffect(() => {
+    loadSeqRef.current += 1;
+    setTasks([]);
+    setRounds([]);
+    setPolicies({});
+    setProposals([]);
+    setRules([]);
+    setNewTaskTitle("");
+    setNewTaskFiles("");
+    setBlindPrompt("");
+    setError("");
+    setBusy(false);
+    void loadAll();
+  }, [groupId, loadAll]);
+  const addTask = async (e) => {
+    e.preventDefault();
+    const title = newTaskTitle.trim();
+    if (!title || busy) return;
+    const seq = loadSeqRef.current;
+    setBusy(true);
+    try {
+      const files = newTaskFiles.split(",").map((s) => s.trim()).filter(Boolean);
+      await withTimeout(huddleApi("POST", `/api/console-management/huddle/groups/${encodeURIComponent(groupId)}/tasks`, {
+        tasks: [{ title, files }]
+      }), REQUEST_TIMEOUT_MS);
+      if (seq !== loadSeqRef.current) return;
+      setNewTaskTitle("");
+      setNewTaskFiles("");
+      await loadAll();
+    } catch (err) {
+      if (seq === loadSeqRef.current) setError(errorText(err));
+    } finally {
+      if (seq === loadSeqRef.current) setBusy(false);
+    }
+  };
+  const completeTask = async (task, nextStatus = "done") => {
+    if (busy) return;
+    const seq = loadSeqRef.current;
+    setBusy(true);
+    try {
+      await withTimeout(huddleApi("POST", `/api/console-management/huddle/groups/${encodeURIComponent(groupId)}/tasks/${encodeURIComponent(task.taskId)}/complete`, {
+        expectedRevision: task.revision,
+        status: nextStatus
+      }), REQUEST_TIMEOUT_MS);
+      if (seq === loadSeqRef.current) await loadAll();
+    } catch (err) {
+      if (seq === loadSeqRef.current) setError(errorText(err));
+    } finally {
+      if (seq === loadSeqRef.current) setBusy(false);
+    }
+  };
+  const startBlind = async (e) => {
+    e.preventDefault();
+    const prompt = blindPrompt.trim();
+    if (!prompt || busy) return;
+    const seq = loadSeqRef.current;
+    setBusy(true);
+    try {
+      await withTimeout(huddleApi("POST", `/api/console-management/huddle/groups/${encodeURIComponent(groupId)}/blind-rounds`, {
+        prompt
+      }), REQUEST_TIMEOUT_MS);
+      if (seq !== loadSeqRef.current) return;
+      setBlindPrompt("");
+      await loadAll();
+    } catch (err) {
+      if (seq === loadSeqRef.current) setError(errorText(err));
+    } finally {
+      if (seq === loadSeqRef.current) setBusy(false);
+    }
+  };
+  const setTier = async (agentId, tier) => {
+    if (busy) return;
+    const seq = loadSeqRef.current;
+    setBusy(true);
+    try {
+      await withTimeout(huddleApi("PATCH", `/api/console-management/huddle/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(agentId)}/policy`, {
+        tier
+      }), REQUEST_TIMEOUT_MS);
+      if (seq !== loadSeqRef.current) return;
+      setPolicies((prev) => ({ ...prev, [agentId]: tier }));
+      setError("");
+    } catch (err) {
+      if (seq === loadSeqRef.current) setError(errorText(err));
+    } finally {
+      if (seq === loadSeqRef.current) setBusy(false);
+    }
+  };
+  const decideProposal = async (proposalId, decision) => {
+    if (busy) return;
+    const seq = loadSeqRef.current;
+    setBusy(true);
+    try {
+      await withTimeout(huddleApi("POST", `/api/console-management/huddle/proposals/${encodeURIComponent(proposalId)}/decide`, {
+        decision
+      }), REQUEST_TIMEOUT_MS);
+      if (seq === loadSeqRef.current) await loadAll();
+    } catch (err) {
+      if (seq === loadSeqRef.current) setError(errorText(err));
+    } finally {
+      if (seq === loadSeqRef.current) setBusy(false);
+    }
+  };
+  const revokeRule = async (ruleId) => {
+    if (busy) return;
+    const seq = loadSeqRef.current;
+    setBusy(true);
+    try {
+      await withTimeout(huddleApi("DELETE", `/api/console-management/huddle/approval-rules/${encodeURIComponent(ruleId)}`), REQUEST_TIMEOUT_MS);
+      if (seq === loadSeqRef.current) await loadAll();
+    } catch (err) {
+      if (seq === loadSeqRef.current) setError(errorText(err));
+    } finally {
+      if (seq === loadSeqRef.current) setBusy(false);
+    }
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { display: "flex", flexDirection: "column", gap: "8px", padding: "6px 0" }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("button", { type: "button", style: styles.smallButton, disabled: tab === "board", onClick: () => setTab("board"), children: [
+        "\u5206\u5DE5\u770B\u677F (",
+        tasks.length,
+        ")"
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("button", { type: "button", style: styles.smallButton, disabled: tab === "blind", onClick: () => setTab("blind"), children: [
+        "\u76F2\u7B54\u5BF9\u6BD4 (",
+        rounds.length,
+        ")"
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: tab === "seats", onClick: () => setTab("seats"), children: "\u5E2D\u4F4D\u6743\u9650" }),
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("button", { type: "button", style: styles.smallButton, disabled: tab === "rules", onClick: () => setTab("rules"), children: [
+        "\u5BA1\u6279\u89C4\u5219 (",
+        rules.length,
+        ")"
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: busy, onClick: () => void loadAll(), children: "\u5237\u65B0" })
+    ] }),
+    error ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { style: styles.error, role: "alert", children: error }) : null,
+    proposals.length ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: styles.card, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("b", { children: "\u5F85\u5BA1\u6279\u5EFA\u623F\u63D0\u6848" }),
+      proposals.map((p) => /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px", marginTop: "4px" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { style: styles.rowMeta, children: [
+          p.title,
+          "\uFF08",
+          p.mode,
+          " \xB7 ",
+          p.memberAgentIds.length,
+          " \u4EBA\uFF09"
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { style: { display: "flex", gap: "4px" }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => void decideProposal(p.proposalId, "approved"), children: "\u5EFA\u623F" }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => void decideProposal(p.proposalId, "rejected"), children: "\u9A73\u56DE" })
+        ] })
+      ] }, p.proposalId))
+    ] }) : null,
+    tab === "board" ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { display: "flex", flexDirection: "column", gap: "6px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("form", { onSubmit: addTask, style: { display: "flex", gap: "6px", flexWrap: "wrap" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("input", { style: { ...styles.input, margin: 0, flex: "1 1 160px" }, placeholder: "\u65B0\u4EFB\u52A1\u6807\u9898", value: newTaskTitle, onChange: (e) => setNewTaskTitle(e.target.value) }),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("input", { style: { ...styles.input, margin: 0, flex: "1 1 140px" }, placeholder: "\u8D1F\u8D23\u6587\u4EF6\uFF08\u9017\u53F7\u5206\u9694\uFF09", value: newTaskFiles, onChange: (e) => setNewTaskFiles(e.target.value) }),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "submit", style: styles.smallButton, disabled: disabled || busy || !newTaskTitle.trim(), children: "\u6DFB\u52A0\u4EFB\u52A1" })
+      ] }),
+      tasks.map((t) => /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { ...styles.card, display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("b", { children: t.title }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: styles.rowMeta, children: [
+            t.status,
+            " \xB7 v",
+            t.revision,
+            t.assigneeAgentId ? ` \xB7 ${t.assigneeAgentId}` : "",
+            t.files.length ? ` \xB7 ${t.files.join(", ")}` : ""
+          ] })
+        ] }),
+        t.status === "reviewing" ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { style: { display: "flex", gap: "4px" }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => void completeTask(t, "closed"), children: "\u901A\u8FC7\u7ED3\u9879" }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => void completeTask(t, "open"), children: "\u6253\u56DE\u91CD\u505A" })
+        ] }) : t.status !== "done" && t.status !== "closed" ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => void completeTask(t, "done"), children: "\u6807\u4E3A\u5B8C\u6210" }) : null
+      ] }, t.taskId))
+    ] }) : null,
+    tab === "blind" ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { display: "flex", flexDirection: "column", gap: "6px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("form", { onSubmit: startBlind, style: { display: "flex", gap: "6px" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("input", { style: { ...styles.input, margin: 0, flex: "1 1 auto" }, placeholder: "\u53D1\u8D77\u72EC\u7ACB\u76F2\u7B54\u9898\u76EE", value: blindPrompt, onChange: (e) => setBlindPrompt(e.target.value) }),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "submit", style: styles.smallButton, disabled: disabled || busy || !blindPrompt.trim(), children: "\u53D1\u8D77\u76F2\u7B54" })
+      ] }),
+      rounds.map((r) => {
+        const answers = Array.isArray(r.answers) && r.answers.length ? r.answers : events.filter((ev) => ev.blindRoundId === r.roundId);
+        return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: styles.card, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("b", { children: [
+            "\u8F6E\u6B21 ",
+            r.roundId,
+            " \xB7 ",
+            r.status === "revealed" ? "\u5DF2\u63ED\u6653" : "\u76F2\u7B54\u4E2D \xB7 \u4EC5\u4EBA\u7C7B\u53EF\u89C1"
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: styles.rowMeta, children: [
+            "\u5DF2\u63D0\u4EA4 ",
+            r.submittedIds.length,
+            "/",
+            r.participantIds.length
+          ] }),
+          answers.length ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "6px", marginTop: "6px" }, children: answers.map((ans) => /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { padding: "6px", borderRadius: "6px", background: "rgba(128,128,128,.08)" }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: styles.rowMeta, children: ans.fromAgentId || "\u672A\u77E5\u6210\u5458" }),
+            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: { whiteSpace: "pre-wrap" }, children: ans.text })
+          ] }, ans.id)) }) : null
+        ] }, r.roundId);
+      })
+    ] }) : null,
+    tab === "seats" ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: { display: "flex", flexDirection: "column", gap: "6px" }, children: members.map((m) => /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { ...styles.card, display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("b", { children: agentLabel(m) }),
+        " ",
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { style: styles.rowMeta, children: [
+          "(",
+          m.harness,
+          ")"
+        ] })
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+        "select",
+        {
+          "aria-label": `\u5E2D\u4F4D\u6743\u9650 ${agentLabel(m)}`,
+          style: { ...styles.input, margin: 0, width: "auto" },
+          value: policies[m.agentId] ?? "ask",
+          disabled: disabled || busy,
+          onChange: (e) => void setTier(m.agentId, e.target.value),
+          children: SEAT_TIERS.map((tier) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("option", { value: tier.id, children: tier.label }, tier.id))
+        }
+      )
+    ] }, m.agentId)) }) : null,
+    tab === "rules" ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: { display: "flex", flexDirection: "column", gap: "6px" }, children: rules.length ? rules.map((r) => /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { ...styles.card, display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("b", { children: r.pattern || r.approvalType }),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: styles.rowMeta, children: [
+          r.scope === "group" ? "\u672C\u623F" : "\u672C\u8F6E",
+          " \xB7 ",
+          r.decision === "accept" ? "\u5141\u8BB8" : "\u62D2\u7EDD",
+          r.agentId ? ` \xB7 ${r.agentId}` : ""
+        ] })
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: disabled || busy, onClick: () => void revokeRule(r.id), children: "\u64A4\u9500" })
+    ] }, r.id)) : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { style: styles.note, children: "\u5F53\u524D\u623F\u95F4\u6682\u65E0\u6279\u91CF\u5BA1\u6279\u89C4\u5219\u3002" }) }) : null
+  ] });
+}
+
+// plugins-src/@cmc/huddle/src/remote-mcp-view.tsx
+var React5 = __toESM(require("react"), 1);
+var import_jsx_runtime5 = require("react/jsx-runtime");
 function useRemoteMcpState(open, view, onOpenedSession) {
-  const [remoteTasks, setRemoteTasks] = React4.useState([]);
-  const [remoteCursor, setRemoteCursor] = React4.useState(null);
-  const [remoteHasMore, setRemoteHasMore] = React4.useState(false);
-  const [remoteBusy, setRemoteBusy] = React4.useState("");
-  const [remoteError, setRemoteError] = React4.useState("");
-  const [remoteNotice, setRemoteNotice] = React4.useState("");
-  const [remoteOpeningId, setRemoteOpeningId] = React4.useState("");
-  const [selectedRemoteId, setSelectedRemoteId] = React4.useState("");
-  const remoteTicketRef = React4.useRef(0);
-  const loadRemoteTasks = React4.useCallback(async (cursor, append) => {
+  const [remoteTasks, setRemoteTasks] = React5.useState([]);
+  const [remoteCursor, setRemoteCursor] = React5.useState(null);
+  const [remoteHasMore, setRemoteHasMore] = React5.useState(false);
+  const [remoteBusy, setRemoteBusy] = React5.useState("");
+  const [remoteError, setRemoteError] = React5.useState("");
+  const [remoteNotice, setRemoteNotice] = React5.useState("");
+  const [remoteOpeningId, setRemoteOpeningId] = React5.useState("");
+  const [selectedRemoteId, setSelectedRemoteId] = React5.useState("");
+  const remoteTicketRef = React5.useRef(0);
+  const loadRemoteTasks = React5.useCallback(async (cursor, append) => {
     const ticket = ++remoteTicketRef.current;
     setRemoteBusy(append ? "more" : "first");
     if (!append) setRemoteError("");
@@ -3679,7 +4025,7 @@ function useRemoteMcpState(open, view, onOpenedSession) {
       if (ticket === remoteTicketRef.current) setRemoteBusy("");
     }
   }, []);
-  React4.useEffect(() => {
+  React5.useEffect(() => {
     if (!open || view !== "remote") return;
     void loadRemoteTasks(null, false);
     return () => {
@@ -3719,13 +4065,13 @@ function useRemoteMcpState(open, view, onOpenedSession) {
 }
 function renderRemoteMcpList(state, onSelect) {
   const { remoteTasks, remoteCursor, remoteHasMore, remoteBusy, remoteError, selectedRemoteTask, setSelectedRemoteId, loadRemoteTasks } = state;
-  return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(import_jsx_runtime4.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "center" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: styles.sectionTitle, children: "\u8FDC\u7A0B MCP \u4EFB\u52A1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { style: { flex: "1" } }),
-      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: remoteBusy === "first", onClick: () => void loadRemoteTasks(null, false), children: "\u5237\u65B0" })
+  return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "center" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: styles.sectionTitle, children: "\u8FDC\u7A0B MCP \u4EFB\u52A1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: { flex: "1" } }),
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, disabled: remoteBusy === "first", onClick: () => void loadRemoteTasks(null, false), children: "\u5237\u65B0" })
     ] }),
-    remoteTasks.map((t) => /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(
+    remoteTasks.map((t) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
       "button",
       {
         type: "button",
@@ -3736,50 +4082,59 @@ function renderRemoteMcpList(state, onSelect) {
           onSelect();
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { style: styles.rowTitle, title: t.title, children: extractTaskTitle(t.title) || "\u8FDC\u7A0B\u59D4\u6D3E\u4EFB\u52A1" }),
-            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: statusLabel(t.status) })
+          /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: styles.rowTitle, title: t.title, children: extractTaskTitle(t.title) || "\u8FDC\u7A0B\u59D4\u6D3E\u4EFB\u52A1" }),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { children: statusLabel(t.status) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { style: styles.rowMetaLine, children: [t.harness, displayModelName(t.model), t.effort ? `\u601D\u8003\u5F3A\u5EA6 ${t.effort}` : "", timeText(t.updatedAt)].filter(Boolean).join(" \xB7 ") })
+          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: styles.rowMetaLine, children: [t.harness, displayModelName(t.model), t.effort ? `\u601D\u8003\u5F3A\u5EA6 ${t.effort}` : "", timeText(t.updatedAt)].filter(Boolean).join(" \xB7 ") })
         ]
       },
       t.taskId
     )),
-    remoteBusy === "first" && !remoteTasks.length ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { style: styles.note, children: "\u6B63\u5728\u8BFB\u53D6\u8FDC\u7A0B MCP \u4EFB\u52A1\u2026" }) : null,
-    !remoteBusy && !remoteTasks.length && !remoteError ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u8FDC\u7A0B MCP \u4EFB\u52A1\u3002" }) : null,
-    remoteHasMore ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: remoteBusy === "more", onClick: () => void loadRemoteTasks(remoteCursor, true), children: remoteBusy === "more" ? "\u52A0\u8F7D\u4E2D\u2026" : "\u52A0\u8F7D\u66F4\u591A" }) : null
+    remoteBusy === "first" && !remoteTasks.length ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, children: "\u6B63\u5728\u8BFB\u53D6\u8FDC\u7A0B MCP \u4EFB\u52A1\u2026" }) : null,
+    !remoteBusy && !remoteTasks.length && !remoteError ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u8FDC\u7A0B MCP \u4EFB\u52A1\u3002" }) : null,
+    remoteHasMore ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, disabled: remoteBusy === "more", onClick: () => void loadRemoteTasks(remoteCursor, true), children: remoteBusy === "more" ? "\u52A0\u8F7D\u4E2D\u2026" : "\u52A0\u8F7D\u66F4\u591A" }) : null
   ] });
 }
 function renderRemoteMcpDetail(state) {
   const { remoteNotice, remoteError, remoteBusy, selectedRemoteTask, remoteOpeningId, loadRemoteTasks, openRemoteTask } = state;
-  return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(import_jsx_runtime4.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: styles.sectionTitle, children: "\u8FDC\u7A0B MCP \u4EFB\u52A1" }),
-    remoteNotice ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { style: styles.note, role: "status", children: remoteNotice }) : null,
-    remoteError ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { style: styles.error, role: "alert", children: remoteError }),
-      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: remoteBusy === "first", onClick: () => void loadRemoteTasks(null, false), children: "\u91CD\u8BD5" })
+  return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: styles.sectionTitle, children: "\u8FDC\u7A0B MCP \u4EFB\u52A1" }),
+    remoteNotice ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, role: "status", children: remoteNotice }) : null,
+    remoteError ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.error, role: "alert", children: remoteError }),
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, disabled: remoteBusy === "first", onClick: () => void loadRemoteTasks(null, false), children: "\u91CD\u8BD5" })
     ] }) : null,
-    selectedRemoteTask ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: styles.card, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("b", { style: styles.rowTitle, title: selectedRemoteTask.title, children: extractTaskTitle(selectedRemoteTask.title) || "\u8FDC\u7A0B\u59D4\u6D3E\u4EFB\u52A1" }),
-        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: statusLabel(selectedRemoteTask.status) })
+    selectedRemoteTask ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: styles.card, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("b", { style: styles.rowTitle, title: selectedRemoteTask.title, children: extractTaskTitle(selectedRemoteTask.title) || "\u8FDC\u7A0B\u59D4\u6D3E\u4EFB\u52A1" }),
+        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { children: statusLabel(selectedRemoteTask.status) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: styles.rowMeta, children: [selectedRemoteTask.harness, displayModelName(selectedRemoteTask.model), selectedRemoteTask.effort ? `\u601D\u8003\u5F3A\u5EA6 ${selectedRemoteTask.effort}` : "", timeText(selectedRemoteTask.updatedAt)].filter(Boolean).join(" \xB7 ") }),
-      selectedRemoteTask.sessionId ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: { marginTop: "6px" }, children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", style: styles.smallButton, disabled: Boolean(remoteOpeningId), onClick: () => openRemoteTask(selectedRemoteTask), children: remoteOpeningId === selectedRemoteTask.taskId ? "\u6253\u5F00\u4E2D\u2026" : "\u6253\u5F00\u4F1A\u8BDD" }) }) : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { style: { ...styles.rowMeta, marginTop: "6px" }, children: "\u5C1A\u65E0\u4F1A\u8BDD\u7F16\u53F7" })
-    ] }) : !remoteBusy ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u8FDC\u7A0B MCP \u4EFB\u52A1\u3002" }) : null
+      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: styles.rowMeta, children: [selectedRemoteTask.harness, displayModelName(selectedRemoteTask.model), selectedRemoteTask.effort ? `\u601D\u8003\u5F3A\u5EA6 ${selectedRemoteTask.effort}` : "", timeText(selectedRemoteTask.updatedAt)].filter(Boolean).join(" \xB7 ") }),
+      selectedRemoteTask.sessionId ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: { marginTop: "6px" }, children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, disabled: Boolean(remoteOpeningId), onClick: () => openRemoteTask(selectedRemoteTask), children: remoteOpeningId === selectedRemoteTask.taskId ? "\u6253\u5F00\u4E2D\u2026" : "\u6253\u5F00\u4F1A\u8BDD" }) }) : /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: { ...styles.rowMeta, marginTop: "6px" }, children: "\u5C1A\u65E0\u4F1A\u8BDD\u7F16\u53F7" })
+    ] }) : !remoteBusy ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u8FDC\u7A0B MCP \u4EFB\u52A1\u3002" }) : null
   ] });
 }
 
 // plugins-src/@cmc/huddle/src/conversation-view.tsx
-var React5 = __toESM(require("react"), 1);
-var import_jsx_runtime5 = require("react/jsx-runtime");
+var React6 = __toESM(require("react"), 1);
+var import_jsx_runtime6 = require("react/jsx-runtime");
+var BROADCAST_TARGET = "__broadcast__";
+function extractBroadcastMentions(text, memberIds) {
+  const found = [];
+  for (const match of text.matchAll(/@([^\s@,，。；;!?！？:：]+)/g)) {
+    const token = match[1];
+    if (memberIds.includes(token) && !found.includes(token)) found.push(token);
+  }
+  return found;
+}
 function ContactHistory({ sessionId, name, peer, selectedId, onSelect, preview }) {
-  const [contacts, setContacts] = React5.useState([]);
-  const [messages, setMessages] = React5.useState([]);
-  const [cursor, setCursor] = React5.useState("");
-  const [error, setError] = React5.useState("");
-  const [busy, setBusy] = React5.useState(true);
-  const ticket = React5.useRef(0);
+  const [contacts, setContacts] = React6.useState([]);
+  const [messages, setMessages] = React6.useState([]);
+  const [cursor, setCursor] = React6.useState("");
+  const [error, setError] = React6.useState("");
+  const [busy, setBusy] = React6.useState(true);
+  const ticket = React6.useRef(0);
   const load = async (before = "") => {
     const current = ++ticket.current;
     setBusy(true);
@@ -3805,50 +4160,50 @@ function ContactHistory({ sessionId, name, peer, selectedId, onSelect, preview }
       if (ticket.current === current) setBusy(false);
     }
   };
-  React5.useEffect(() => {
+  React6.useEffect(() => {
     void load();
     return () => {
       ++ticket.current;
     };
   }, [sessionId, peer?.peerId]);
-  const more = cursor && !preview ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, disabled: busy, onClick: () => void load(cursor), children: peer ? "\u66F4\u65E9\u7684\u6D88\u606F" : "\u66F4\u591A\u8054\u7CFB\u4EBA" }) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("section", { className: "cmc-huddle-contacts", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: { display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("b", { style: styles.rowTitle, children: peer ? name + " \u2194 " + peer.name : "\u6700\u8FD1\u8054\u7CFB" }),
-      !preview || error ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, disabled: busy, onClick: () => void load(), children: busy ? "\u52A0\u8F7D\u4E2D\u2026" : error ? "\u91CD\u8BD5" : "\u5237\u65B0" }) : null
+  const more = cursor && !preview ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: busy, onClick: () => void load(cursor), children: peer ? "\u66F4\u65E9\u7684\u6D88\u606F" : "\u66F4\u591A\u8054\u7CFB\u4EBA" }) : null;
+  return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("section", { className: "cmc-huddle-contacts", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { style: { display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("b", { style: styles.rowTitle, children: peer ? name + " \u2194 " + peer.name : "\u6700\u8FD1\u8054\u7CFB" }),
+      !preview || error ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: busy, onClick: () => void load(), children: busy ? "\u52A0\u8F7D\u4E2D\u2026" : error ? "\u91CD\u8BD5" : "\u5237\u65B0" }) : null
     ] }),
-    error && /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { role: "alert", style: styles.error, children: error }),
-    !busy && !error && !(peer ? messages.length : contacts.length) && /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: styles.note, children: "\u6682\u65E0\u5F80\u6765\u6D88\u606F" }),
-    contacts.map((contact) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+    error && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { role: "alert", style: styles.error, children: error }),
+    !busy && !error && !(peer ? messages.length : contacts.length) && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.note, children: "\u6682\u65E0\u5F80\u6765\u6D88\u606F" }),
+    contacts.map((contact) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
       "button",
       {
         type: "button",
         className: "cmc-huddle-work-card" + (contact.peerId === selectedId ? " is-selected" : ""),
         onClick: () => onSelect?.(contact),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { className: "cmc-huddle-contact-title", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("strong", { children: contact.name }),
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { className: "cmc-huddle-contact-title", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("strong", { children: contact.name }),
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { children: [
               contact.count,
               " \u6761"
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("time", { children: timeText(contact.createdAt) })
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("time", { children: timeText(contact.createdAt) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "cmc-huddle-work-note", children: contact.preview })
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "cmc-huddle-work-note", children: contact.preview })
         ]
       },
       contact.peerId
     )),
     peer && messages.map((msg) => {
       const outbound = msg.direction === "outgoing";
-      const status = msg.deliveryState === "processed" ? "\u5DF2\u5904\u7406" : msg.deliveryState === "replied" ? msg.processedAt ? "\u5DF2\u56DE\u590D \xB7 \u5DF2\u5904\u7406" : "\u5DF2\u56DE\u590D" : msg.deliveryState === "read" ? "\u5DF2\u8BFB" : msg.deliveryState === "injected" ? "\u5DF2\u6CE8\u5165" : msg.deliveryState === "failed" ? "\u5931\u8D25" : msg.deliveryState === "expired" ? "\u5DF2\u8FC7\u671F" : msg.state === "read" ? "\u5DF2\u8BFB" : "";
-      return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("article", { title: timeTextSec(msg.createdAt), className: "cmc-huddle-message" + (outbound ? " is-out" : ""), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "cmc-huddle-contact-title", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("strong", { children: outbound ? name : peer.name }),
-          status ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { children: status }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "cmc-huddle-kind", children: msg.kind === "ask" ? "\u8BE2\u95EE" : msg.kind === "reply" ? "\u56DE\u590D" : msg.kind === "tell" ? "\u544A\u77E5" : "\u6D88\u606F" })
+      const status = msg.deliveryState === "processed" ? "\u5DF2\u5904\u7406" : msg.deliveryState === "replied" ? msg.processedAt ? "\u5DF2\u56DE\u590D \xB7 \u5DF2\u5904\u7406" : "\u5DF2\u56DE\u590D" : msg.deliveryState === "read" ? "\u5DF2\u8BFB" : msg.deliveryState === "injected" ? "\u5DF2\u6CE8\u5165" : msg.deliveryState === "replaced" ? "\u5DF2\u66FF\u6362" : msg.deliveryState === "failed" ? "\u5931\u8D25" : msg.deliveryState === "expired" ? "\u5DF2\u8FC7\u671F" : msg.state === "read" ? "\u5DF2\u8BFB" : "";
+      return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("article", { title: timeTextSec(msg.createdAt), className: "cmc-huddle-message" + (outbound ? " is-out" : ""), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "cmc-huddle-contact-title", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("strong", { children: outbound ? name : peer.name }),
+          status ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { children: status }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "cmc-huddle-kind", children: msg.kind === "ask" ? "\u8BE2\u95EE" : msg.kind === "reply" ? "\u56DE\u590D" : msg.kind === "tell" ? "\u544A\u77E5" : "\u6D88\u606F" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere" }, children: msg.text })
+        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere" }, children: msg.text })
       ] }, msg.id);
     }),
     more
@@ -3856,17 +4211,17 @@ function ContactHistory({ sessionId, name, peer, selectedId, onSelect, preview }
 }
 function renderComposerCards(composerCardList, onDismiss) {
   if (!composerCardList.length) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("section", { "aria-label": "\u547D\u4EE4\u56DE\u6267", style: { padding: "0 16px", flex: "none", minWidth: "0" }, children: composerCardList.map((c) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: { borderTop: "1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.25))", padding: "6px 0", minWidth: "0" }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: { display: "flex", gap: "8px", alignItems: "baseline", minWidth: "0" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { style: { ...styles.rowTitle, fontWeight: 600 }, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("section", { "aria-label": "\u547D\u4EE4\u56DE\u6267", style: { padding: "0 16px", flex: "none", minWidth: "0" }, children: composerCardList.map((c) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { style: { borderTop: "1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.25))", padding: "6px 0", minWidth: "0" }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { style: { display: "flex", gap: "8px", alignItems: "baseline", minWidth: "0" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { style: { ...styles.rowTitle, fontWeight: 600 }, children: [
         c.kind,
         " \xB7 ",
         c.title
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: { ...styles.rowMeta, flex: "none" }, children: c.status === "ok" ? "\u5DF2\u786E\u8BA4" : c.status === "pending" ? "\u53D1\u9001\u4E2D\u2026" : "\u5931\u8D25" }),
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, "aria-label": "\u5173\u95ED\u56DE\u6267", onClick: () => onDismiss(c.id), children: "\u5173\u95ED" })
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: { ...styles.rowMeta, flex: "none" }, children: c.status === "ok" ? "\u5DF2\u786E\u8BA4" : c.status === "pending" ? "\u53D1\u9001\u4E2D\u2026" : "\u5931\u8D25" }),
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, "aria-label": "\u5173\u95ED\u56DE\u6267", onClick: () => onDismiss(c.id), children: "\u5173\u95ED" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: c.body })
+    /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: c.body })
   ] }, c.id)) });
 }
 function renderCommList(opts) {
@@ -3887,28 +4242,28 @@ function renderCommList(opts) {
     selectedGroupId,
     selectGroupManually
   } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "cmc-huddle-agents-segments", role: "group", "aria-label": "\u901A\u4FE1\u8303\u56F4", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", className: "cmc-huddle-agents-segment", "aria-pressed": !commGroups, onClick: () => {
+  return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(import_jsx_runtime6.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "cmc-huddle-agents-segments", role: "group", "aria-label": "\u901A\u4FE1\u8303\u56F4", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", className: "cmc-huddle-agents-segment", "aria-pressed": !commGroups, onClick: () => {
         setCommGroups(false);
         setDetailOpen(false);
       }, children: "\u4F1A\u8BDD" }),
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", className: "cmc-huddle-agents-segment", "aria-pressed": commGroups, onClick: () => {
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", className: "cmc-huddle-agents-segment", "aria-pressed": commGroups, onClick: () => {
         setCommGroups(true);
         setDetailOpen(false);
       }, children: "\u534F\u4F5C\u7EC4" })
     ] }),
-    !commGroups ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("select", { "aria-label": "\u67E5\u770B\u4F1A\u8BDD", style: { ...styles.input, width: "100%", margin: "8px 0" }, value: commId, onChange: (e) => pickSession(e.target.value), children: [
-        commId && !snapshot?.agents.some((a) => a.sessionId === commId) && /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("option", { value: commId, children: commName }),
-        [...commSessions.values()].map((a) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("option", { value: a.sessionId, children: [
+    !commGroups ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(import_jsx_runtime6.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("select", { "aria-label": "\u67E5\u770B\u4F1A\u8BDD", style: { ...styles.input, width: "100%", margin: "8px 0" }, value: commId, onChange: (e) => pickSession(e.target.value), children: [
+        commId && !snapshot?.agents.some((a) => a.sessionId === commId) && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("option", { value: commId, children: commName }),
+        [...commSessions.values()].map((a) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("option", { value: a.sessionId, children: [
           commLabel(a),
           a.sessionId === gitMountedSessionId ? " \xB7 \u5F53\u524D" : ""
         ] }, a.sessionId))
       ] }),
-      open && commId ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(ContactHistory, { sessionId: commId, name: commName, selectedId: commPeer?.peerId, onSelect: (peer) => pickSession(commId, peer) }, commId) : /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, children: "\u9009\u62E9\u4F1A\u8BDD" })
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
-      contactGroups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+      open && commId ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(ContactHistory, { sessionId: commId, name: commName, selectedId: commPeer?.peerId, onSelect: (peer) => pickSession(commId, peer) }, commId) : /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.note, children: "\u9009\u62E9\u4F1A\u8BDD" })
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(import_jsx_runtime6.Fragment, { children: [
+      contactGroups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
         "button",
         {
           type: "button",
@@ -3919,12 +4274,12 @@ function renderCommList(opts) {
             setDetailOpen(true);
           },
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: styles.badge, children: kindLabel(group.kind) }),
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: styles.rowTitle, title: group.title, children: extractTaskTitle(group.title) || group.title }),
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { children: statusLabel(group.status) })
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.badge, children: kindLabel(group.kind) }),
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.rowTitle, title: group.title, children: extractTaskTitle(group.title) || group.title }),
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { children: statusLabel(group.status) })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { style: styles.rowMetaLine, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { style: styles.rowMetaLine, children: [
               activeMembers(group).length,
               " \u4E2A\u6210\u5458"
             ] })
@@ -3932,7 +4287,7 @@ function renderCommList(opts) {
         },
         group.groupId
       )),
-      snapshot && !contactGroups.length ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u534F\u4F5C\u7EC4\u3002" }) : null
+      snapshot && !contactGroups.length ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u534F\u4F5C\u7EC4\u3002" }) : null
     ] })
   ] });
 }
@@ -3963,27 +4318,32 @@ function renderCommDetail(opts) {
     cards,
     retryCard
   } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
-    !commGroups ? open && view === "comm" && commPeer && commId ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(ContactHistory, { sessionId: commId, name: commName, peer: commPeer }, JSON.stringify([commId, commPeer.peerId])) : /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, children: "\u9009\u62E9\u8054\u7CFB\u4EBA" }) : /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: styles.sectionTitle, children: hasContactGroup && selectedGroup ? `\u901A\u4FE1 \xB7 ${extractTaskTitle(selectedGroup.title) || selectedGroup.title}` : "\u901A\u4FE1" }),
-      !hasContactGroup || !selectedGroup ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, children: "\u9009\u62E9\u534F\u4F5C\u7EC4" }) : /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
-        eventsError ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.error, role: "alert", children: eventsError }) : null,
-        !events.length && !eventsBusy ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u6D88\u606F\u3002" }) : null,
-        events.map((e) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("p", { style: { margin: "6px 0" }, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("b", { children: e.fromAgentId === focusedAgentId ? "\u6211\u65B9" : e.fromAgentId ? agentNameById(e.fromAgentId) : "\u7CFB\u7EDF" }),
-          e.toAgentId ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(import_jsx_runtime6.Fragment, { children: [
+    !commGroups ? open && view === "comm" && commPeer && commId ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(ContactHistory, { sessionId: commId, name: commName, peer: commPeer }, JSON.stringify([commId, commPeer.peerId])) : /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.note, children: "\u9009\u62E9\u8054\u7CFB\u4EBA" }) : /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(import_jsx_runtime6.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { style: styles.sectionTitle, children: hasContactGroup && selectedGroup ? `\u901A\u4FE1 \xB7 ${extractTaskTitle(selectedGroup.title) || selectedGroup.title}` : "\u901A\u4FE1" }),
+      !hasContactGroup || !selectedGroup ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.note, children: "\u9009\u62E9\u534F\u4F5C\u7EC4" }) : /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(import_jsx_runtime6.Fragment, { children: [
+        eventsError ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.error, role: "alert", children: eventsError }) : null,
+        !events.length && !eventsBusy ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u6D88\u606F\u3002" }) : null,
+        events.map((e) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: { margin: "6px 0" }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("b", { children: e.fromAgentId === focusedAgentId ? "\u6211\u65B9" : e.fromAgentId ? agentNameById(e.fromAgentId) : "\u7CFB\u7EDF" }),
+          e.toAgentId ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { children: [
             " \u2192 ",
             agentNameById(e.toAgentId)
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: styles.badge, children: eventKindLabel(e.kind) }),
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { style: styles.rowMeta, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.badge, children: eventKindLabel(e.kind) }),
+          e.blindRoundId ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.badge, title: e.blindRoundId, children: "\u76F2\u7B54" }) : null,
+          e.mentions && e.mentions.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { style: styles.badge, title: e.mentions.map(agentNameById).join("\u3001"), children: [
+            "@",
+            e.mentions.length
+          ] }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("span", { style: styles.rowMeta, children: [
             " ",
             timeText(e.createdAt)
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { style: { display: "block", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }, children: e.text })
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: { display: "block", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }, children: e.text })
         ] }, e.id)),
-        eventsCursor ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, disabled: eventsBusy, onClick: () => void loadEvents(selectedGroup.groupId, eventsCursor, true), children: "\u66F4\u65E9\u7684\u6D88\u606F" }) : null,
-        selectedGroup.memberAgentIds.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+        eventsCursor ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: eventsBusy, onClick: () => void loadEvents(selectedGroup.groupId, eventsCursor, true), children: "\u66F4\u65E9\u7684\u6D88\u606F" }) : null,
+        selectedGroup.memberAgentIds.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
           "form",
           {
             style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap", marginTop: "10px", borderTop: "1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.3))", paddingTop: "10px" },
@@ -3992,79 +4352,100 @@ function renderCommDetail(opts) {
               submitComposer();
             },
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
                 "select",
                 {
                   "aria-label": "\u6D88\u606F\u76EE\u6807",
                   style: { ...styles.input, margin: 0 },
                   value: composerTarget,
                   onChange: (e) => setComposerTarget(e.target.value),
-                  children: selectedGroup.memberAgentIds.map((id) => /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("option", { value: id, children: agentNameById(id) }, id))
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("option", { value: BROADCAST_TARGET, children: "\u7FA4\u64AD\uFF08\u4EC5\u5524\u9192 @\u63D0\u53CA\uFF09" }),
+                    selectedGroup.memberAgentIds.map((id) => /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("option", { value: id, children: agentNameById(id) }, id))
+                  ]
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
                 "input",
                 {
                   ref: commandRef,
                   "aria-label": "\u8054\u8C03\u547D\u4EE4\u8F93\u5165",
                   style: { ...styles.input, margin: 0, flex: "1 1 160px", minWidth: "0" },
-                  placeholder: "/huddle @\u76EE\u6807 \u6D88\u606F\uFF0C\u6216 /delegate harness/model \u4EFB\u52A1\uFF0C\u6216\u7ED9\u6240\u9009\u76EE\u6807\u53D1\u6D88\u606F",
+                  placeholder: composerTarget === BROADCAST_TARGET ? "\u7FA4\u64AD\u6D88\u606F\uFF1A\u8F93\u5165 @\u6210\u5458ID \u4EC5\u5524\u9192\u88AB\u70B9\u540D\u8005\uFF0C\u5426\u5219\u4EC5\u8BB0\u5F55\u4E0D\u5524\u9192" : "/huddle @\u76EE\u6807 \u6D88\u606F\uFF0C\u6216 /delegate harness/model \u4EFB\u52A1\uFF0C\u6216\u7ED9\u6240\u9009\u76EE\u6807\u53D1\u6D88\u606F",
                   value: composerText,
                   onChange: (e) => setComposerText(e.target.value)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "submit", style: styles.smallButton, disabled: unavailable || !composerText.trim(), children: "\u53D1\u9001" })
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "submit", style: styles.smallButton, disabled: unavailable || !composerText.trim(), children: "\u53D1\u9001" }),
+              composerTarget === BROADCAST_TARGET && selectedGroup.memberAgentIds.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { style: { display: "flex", gap: "4px", flexWrap: "wrap", flexBasis: "100%" }, "aria-label": "\u5FEB\u6377\u70B9\u540D", children: selectedGroup.memberAgentIds.map((id) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
+                "button",
+                {
+                  type: "button",
+                  style: styles.smallButton,
+                  onClick: () => {
+                    const token = "@" + id;
+                    if (!composerText.includes(token)) {
+                      setComposerText((composerText ? composerText.trimEnd() + " " : "") + token + " ");
+                    }
+                  },
+                  children: [
+                    "@",
+                    agentNameById(id)
+                  ]
+                },
+                id
+              )) }) : null
             ]
           }
         )
       ] })
     ] }),
-    cards.length ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { style: { marginTop: "10px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { style: styles.sectionTitle, children: "\u547D\u4EE4\u56DE\u6267" }),
-      cards.map((c) => /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("details", { style: { ...styles.card, marginBottom: "6px" }, open: c.status !== "ok", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("summary", { children: [
+    cards.length ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { style: { marginTop: "10px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { style: styles.sectionTitle, children: "\u547D\u4EE4\u56DE\u6267" }),
+      cards.map((c) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("details", { style: { ...styles.card, marginBottom: "6px" }, open: c.status !== "ok", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("summary", { children: [
           c.kind,
           " \xB7 ",
           c.title,
           " \xB7 ",
           c.status === "ok" ? "\u5DF2\u786E\u8BA4" : c.status === "pending" ? "\u53D1\u9001\u4E2D\u2026" : "\u5931\u8D25"
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { style: styles.pre, children: c.body }),
-        c.status === "error" && c.retryBody ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => retryCard(c), children: "\u7528\u540C\u4E00\u8BF7\u6C42\u91CD\u8BD5" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.pre, children: c.body }),
+        c.status === "error" && c.retryBody ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => retryCard(c), children: "\u7528\u540C\u4E00\u8BF7\u6C42\u91CD\u8BD5" }) : null
       ] }, c.id))
     ] }) : null
   ] });
 }
 
 // plugins-src/@cmc/huddle/src/handoff-view.tsx
-var React6 = __toESM(require("react"), 1);
-var import_jsx_runtime6 = require("react/jsx-runtime");
+var React7 = __toESM(require("react"), 1);
+var import_jsx_runtime7 = require("react/jsx-runtime");
 function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopConsole, onClosePanel }) {
-  const [handoffTarget, setHandoffTarget] = React6.useState("");
-  const [handoffText, setHandoffText] = React6.useState("");
-  const [handoffPreview, setHandoffPreview] = React6.useState(null);
-  const [sourceOptions, setSourceOptions] = React6.useState([]);
-  const [handoffSourceId, setHandoffSourceId] = React6.useState("");
-  const [sourceBusy, setSourceBusy] = React6.useState(false);
-  const [sourceError, setSourceError] = React6.useState("");
-  const [previewData, setPreviewData] = React6.useState(null);
-  const [previewBusy, setPreviewBusy] = React6.useState(false);
-  const [navBusy, setNavBusy] = React6.useState(false);
-  const [navError, setNavError] = React6.useState("");
-  const sourcesAttemptedRef = React6.useRef(false);
-  const [modelOptions, setModelOptions] = React6.useState([]);
-  const [catalogError, setCatalogError] = React6.useState("");
-  const [catalogBusy, setCatalogBusy] = React6.useState(false);
-  const [handoffRecord, setHandoffRecord] = React6.useState(null);
-  const catalogAttemptedRef = React6.useRef(false);
-  const [handoffResult, setHandoffResult] = React6.useState("");
-  const [handoffBusy, setHandoffBusy] = React6.useState(false);
-  const [submittedRequestId, setSubmittedRequestId] = React6.useState("");
-  const [handoffUnknownLock, setHandoffUnknownLock] = React6.useState(false);
-  const [handoffConflict, setHandoffConflict] = React6.useState(false);
-  const previewTokenRef = React6.useRef(0);
-  const handoffRequestRef = React6.useRef("");
-  React6.useEffect(() => {
+  const [handoffTarget, setHandoffTarget] = React7.useState("");
+  const [handoffText, setHandoffText] = React7.useState("");
+  const [handoffPreview, setHandoffPreview] = React7.useState(null);
+  const [sourceOptions, setSourceOptions] = React7.useState([]);
+  const [handoffSourceId, setHandoffSourceId] = React7.useState("");
+  const [sourceBusy, setSourceBusy] = React7.useState(false);
+  const [sourceError, setSourceError] = React7.useState("");
+  const [previewData, setPreviewData] = React7.useState(null);
+  const [previewBusy, setPreviewBusy] = React7.useState(false);
+  const [navBusy, setNavBusy] = React7.useState(false);
+  const [navError, setNavError] = React7.useState("");
+  const sourcesAttemptedRef = React7.useRef(false);
+  const [modelOptions, setModelOptions] = React7.useState([]);
+  const [catalogError, setCatalogError] = React7.useState("");
+  const [catalogBusy, setCatalogBusy] = React7.useState(false);
+  const [handoffRecord, setHandoffRecord] = React7.useState(null);
+  const catalogAttemptedRef = React7.useRef(false);
+  const [handoffResult, setHandoffResult] = React7.useState("");
+  const [handoffBusy, setHandoffBusy] = React7.useState(false);
+  const [submittedRequestId, setSubmittedRequestId] = React7.useState("");
+  const [handoffUnknownLock, setHandoffUnknownLock] = React7.useState(false);
+  const [handoffConflict, setHandoffConflict] = React7.useState(false);
+  const previewTokenRef = React7.useRef(0);
+  const handoffRequestRef = React7.useRef("");
+  React7.useEffect(() => {
     setHandoffPreview(null);
     setHandoffResult("");
     setHandoffRecord(null);
@@ -4078,7 +4459,7 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
     modelOptions,
     sourceOptions.find((o) => o.id === handoffSourceId)?.harness || snapshot?.agents.find((a) => a.sessionId === handoffSourceId || a.agentId === handoffSourceId)?.harness || ""
   );
-  const loadCatalog = React6.useCallback(async (force) => {
+  const loadCatalog = React7.useCallback(async (force) => {
     if (catalogBusy) return;
     setCatalogBusy(true);
     setCatalogError("");
@@ -4095,7 +4476,7 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
     }
     void force;
   }, [snapshot, catalogBusy]);
-  React6.useEffect(() => {
+  React7.useEffect(() => {
     if (!open || catalogAttemptedRef.current) return;
     catalogAttemptedRef.current = true;
     void loadCatalog(false);
@@ -4121,7 +4502,7 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
       setSourceBusy(false);
     }
   };
-  React6.useEffect(() => {
+  React7.useEffect(() => {
     if (!open || sourcesAttemptedRef.current) return;
     sourcesAttemptedRef.current = true;
     void loadSources();
@@ -4264,7 +4645,7 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
       setHandoffBusy(false);
     })();
   };
-  React6.useEffect(() => {
+  React7.useEffect(() => {
     const requestId = handoffRecord?.requestId || submittedRequestId;
     if (!open || !requestId) return;
     if (handoffRecord && handoffStateLabel(handoffRecord.state).terminal) return;
@@ -4287,11 +4668,11 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
     }, 3e3);
     return () => clearInterval(timer);
   }, [open, handoffRecord?.requestId, handoffRecord?.state, submittedRequestId, handoffUnknownLock, handoffConflict, desktopConsole]);
-  return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("details", { style: styles.detailSection, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("summary", { style: styles.summary, children: "\u8DE8 Harness \u63A5\u7EED" }),
-    /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("label", { style: { display: "block", marginTop: "6px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.rowMeta, children: "\u6E90\u4F1A\u8BDD" }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("details", { style: styles.detailSection, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("summary", { style: styles.summary, children: "\u8DE8 Harness \u63A5\u7EED" }),
+    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("label", { style: { display: "block", marginTop: "6px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.rowMeta, children: "\u6E90\u4F1A\u8BDD" }),
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
         "select",
         {
           style: { ...styles.input, width: "100%" },
@@ -4303,8 +4684,8 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
             invalidateHandoffPreview();
           },
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("option", { value: "", children: sourceBusy ? "\u6B63\u5728\u8BFB\u53D6\u8FD1\u671F\u4F1A\u8BDD\u2026" : sourceOptions.length ? "\u8BF7\u9009\u62E9\u6E90\u4F1A\u8BDD" : "\u6682\u65E0\u53EF\u7528\u6E90\u4F1A\u8BDD" }),
-            sourceOptions.map((o) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("option", { value: o.id, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("option", { value: "", children: sourceBusy ? "\u6B63\u5728\u8BFB\u53D6\u8FD1\u671F\u4F1A\u8BDD\u2026" : sourceOptions.length ? "\u8BF7\u9009\u62E9\u6E90\u4F1A\u8BDD" : "\u6682\u65E0\u53EF\u7528\u6E90\u4F1A\u8BDD" }),
+            sourceOptions.map((o) => /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("option", { value: o.id, children: [
               o.title,
               o.harness ? " \xB7 " + o.harness : "",
               o.projectName ? " \xB7 " + o.projectName : "",
@@ -4314,20 +4695,20 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
         }
       )
     ] }),
-    sourceError ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.error, role: "alert", children: [
+    sourceError ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.error, role: "alert", children: [
         "\u6E90\u4F1A\u8BDD\u8BFB\u53D6\u5931\u8D25\uFF1A",
         sourceError
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: sourceBusy, onClick: () => {
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: sourceBusy, onClick: () => {
         sourcesAttemptedRef.current = false;
         void loadSources();
       }, children: "\u91CD\u65B0\u8BFB\u53D6\u6E90\u4F1A\u8BDD" })
     ] }) : null,
-    !sourceBusy && !sourceOptions.length && !sourceError ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5DF2\u7ED3\u675F\u7684\u5E26\u9879\u76EE\u4F1A\u8BDD\uFF1B\u5355\u804A\u5B8C\u6210\u4E00\u8F6E\u5BF9\u8BDD\u540E\u8FD9\u91CC\u4F1A\u81EA\u52A8\u5217\u51FA\u3002" }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("label", { style: { display: "block" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.rowMeta, children: "\u76EE\u6807\u6A21\u578B" }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
+    !sourceBusy && !sourceOptions.length && !sourceError ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5DF2\u7ED3\u675F\u7684\u5E26\u9879\u76EE\u4F1A\u8BDD\uFF1B\u5355\u804A\u5B8C\u6210\u4E00\u8F6E\u5BF9\u8BDD\u540E\u8FD9\u91CC\u4F1A\u81EA\u52A8\u5217\u51FA\u3002" }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("label", { style: { display: "block" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.rowMeta, children: "\u76EE\u6807\u6A21\u578B" }),
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
         "select",
         {
           style: { ...styles.input, width: "100%" },
@@ -4339,8 +4720,8 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
             invalidateHandoffPreview();
           },
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("option", { value: "", children: catalogBusy ? "\u6B63\u5728\u8BFB\u53D6\u6A21\u578B\u76EE\u5F55\u2026" : handoffOptions.length ? "\u8BF7\u9009\u62E9\u76EE\u6807" : "\u6682\u65E0\u53EF\u7528\u76EE\u6807\u6A21\u578B" }),
-            handoffOptions.map((t) => /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("option", { value: t.model, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("option", { value: "", children: catalogBusy ? "\u6B63\u5728\u8BFB\u53D6\u6A21\u578B\u76EE\u5F55\u2026" : handoffOptions.length ? "\u8BF7\u9009\u62E9\u76EE\u6807" : "\u6682\u65E0\u53EF\u7528\u76EE\u6807\u6A21\u578B" }),
+            handoffOptions.map((t) => /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("option", { value: t.model, children: [
               t.harness ? t.harness + " \xB7 " : "",
               t.label,
               t.activeLabel ? `\uFF08\u6D3B\u52A8\u76EE\u6807\uFF1A${t.activeLabel}\uFF09` : ""
@@ -4349,19 +4730,19 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
         }
       )
     ] }),
-    catalogError ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.error, role: "alert", children: [
+    catalogError ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.error, role: "alert", children: [
         "\u6A21\u578B\u76EE\u5F55\u8BFB\u53D6\u5931\u8D25\uFF1A",
         catalogError
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: catalogBusy, onClick: () => {
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: catalogBusy, onClick: () => {
         catalogAttemptedRef.current = false;
         void loadCatalog(true);
       }, children: "\u91CD\u65B0\u8BFB\u53D6\u76EE\u5F55" })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("label", { style: { display: "block" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.rowMeta, children: "\u63A5\u7EED\u8BF4\u660E\uFF08\u53EF\u9009\uFF09" }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("label", { style: { display: "block" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.rowMeta, children: "\u63A5\u7EED\u8BF4\u660E\uFF08\u53EF\u9009\uFF09" }),
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
         "input",
         {
           style: { ...styles.input, width: "100%" },
@@ -4376,19 +4757,19 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
         }
       )
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: !selectedSource || !handoffTarget || previewBusy || handoffBusy || handoffUnknownLock, onClick: previewHandoff, children: previewBusy ? "\u8BFB\u53D6\u9884\u89C8\u4E2D\u2026" : "\u9884\u89C8\u4EA4\u63A5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: !handoffPreview || handoffBusy || !desktopConsole || handoffUnknownLock, title: !desktopConsole ? "\u63A5\u7EED\u63A5\u53E3\u4EC5\u5141\u8BB8\u672C\u673A\u8C03\u7528\uFF0C\u8BF7\u5728\u684C\u9762\u7AEF\u53D1\u9001" : handoffUnknownLock ? "\u7ED3\u679C\u672A\u77E5\uFF1A\u8BF7\u5148\u67E5\u8BE2\u72B6\u6001\u6838\u5BF9" : void 0, onClick: submitHandoff, children: handoffBusy ? "\u63D0\u4EA4\u4E2D\u2026" : "\u53D1\u9001\u4EA4\u63A5" }),
-      canQueryHandoff(handoffRecord, submittedRequestId) ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: handoffBusy || !desktopConsole, onClick: queryHandoffStatus, children: "\u67E5\u8BE2\u72B6\u6001" }) : null
+    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: !selectedSource || !handoffTarget || previewBusy || handoffBusy || handoffUnknownLock, onClick: previewHandoff, children: previewBusy ? "\u8BFB\u53D6\u9884\u89C8\u4E2D\u2026" : "\u9884\u89C8\u4EA4\u63A5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: !handoffPreview || handoffBusy || !desktopConsole || handoffUnknownLock, title: !desktopConsole ? "\u63A5\u7EED\u63A5\u53E3\u4EC5\u5141\u8BB8\u672C\u673A\u8C03\u7528\uFF0C\u8BF7\u5728\u684C\u9762\u7AEF\u53D1\u9001" : handoffUnknownLock ? "\u7ED3\u679C\u672A\u77E5\uFF1A\u8BF7\u5148\u67E5\u8BE2\u72B6\u6001\u6838\u5BF9" : void 0, onClick: submitHandoff, children: handoffBusy ? "\u63D0\u4EA4\u4E2D\u2026" : "\u53D1\u9001\u4EA4\u63A5" }),
+      canQueryHandoff(handoffRecord, submittedRequestId) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: handoffBusy || !desktopConsole, onClick: queryHandoffStatus, children: "\u67E5\u8BE2\u72B6\u6001" }) : null
     ] }),
-    !desktopConsole ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.note, children: "\u63A5\u7EED\u4E0E\u9884\u89C8\u63A5\u53E3\u4EC5\u5141\u8BB8\u672C\u673A\u8C03\u7528\uFF1A\u8BF7\u5728\u684C\u9762\u7AEF\u8FDB\u884C\u9884\u89C8\u3001\u53D1\u9001\u4E0E\u72B6\u6001\u67E5\u8BE2\u3002" }) : null,
-    submittedRequestId && !handoffRecord ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.rowMeta, role: "status", children: [
+    !desktopConsole ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.note, children: "\u63A5\u7EED\u4E0E\u9884\u89C8\u63A5\u53E3\u4EC5\u5141\u8BB8\u672C\u673A\u8C03\u7528\uFF1A\u8BF7\u5728\u684C\u9762\u7AEF\u8FDB\u884C\u9884\u89C8\u3001\u53D1\u9001\u4E0E\u72B6\u6001\u67E5\u8BE2\u3002" }) : null,
+    submittedRequestId && !handoffRecord ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.rowMeta, role: "status", children: [
       "\u5DF2\u63D0\u4EA4\u8BF7\u6C42\u53F7\uFF1A",
       submittedRequestId,
       handoffUnknownLock ? "\uFF08\u7ED3\u679C\u672A\u77E5\uFF0C\u8F93\u5165\u5DF2\u9501\u5B9A\uFF0C\u8BF7\u5148\u67E5\u8BE2\u72B6\u6001\u6838\u5BF9\uFF09" : handoffConflict ? "\uFF08\u9884\u89C8\u5DF2\u8FC7\u671F\uFF0C\u53EF\u91CD\u65B0\u9884\u89C8\u5E76\u7528\u540C\u4E00\u8BF7\u6C42\u53F7\u63D0\u4EA4\uFF09" : ""
     ] }) : null,
-    handoffPreview && previewData ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { style: { ...styles.card, marginTop: "8px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.pre, children: [
+    handoffPreview && previewData ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { ...styles.card, marginTop: "8px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.pre, children: [
         "\u6E90\uFF1A",
         selectedSource?.title || selectedSource?.id,
         " \u2192 \u76EE\u6807\uFF1A",
@@ -4397,15 +4778,15 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
         handoffPreview.target.model,
         "\uFF09"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.pre, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.pre, children: [
         "\u63A5\u7EED\u8BF4\u660E\uFF1A",
         handoffPreview.content || "\uFF08\u672A\u586B\uFF0C\u670D\u52A1\u7AEF\u4F7F\u7528\u9ED8\u8BA4\u63A5\u7EED\u8BF4\u660E\uFF09"
       ] }),
-      handoffPreview.target.effort ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.rowMeta, children: [
+      handoffPreview.target.effort ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.rowMeta, children: [
         "\u63A8\u7406\u5F3A\u5EA6\uFF1A\u76EE\u5F55\u9ED8\u8BA4 ",
         handoffPreview.target.effort
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.rowMeta, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.rowMeta, children: [
         "\u4EE5\u4E0B\u4E3A\u670D\u52A1\u7AEF\u5B9E\u9645\u5C06\u4EA4\u63A5\u7684\u6587\u672C\uFF08\u53EA\u8BFB\u9884\u89C8\uFF0C\u672A\u6D3E\u53D1\uFF09\uFF1A\u5DF2\u9009 ",
         previewData.selectedItemIds.length,
         " \u6761 \xB7 \u7701\u7565 ",
@@ -4418,22 +4799,22 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
         previewData.coveredFrom ? ` \xB7 \u8986\u76D6 ${previewData.coveredFrom} \u2026 ${previewData.coveredTo}` : "",
         "\u3002"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("pre", { style: { ...styles.pre, maxHeight: "240px", overflow: "auto", margin: "6px 0" }, children: previewData.context }),
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.rowMeta, children: "\u5C1A\u672A\u53D1\u9001\u3002\u70B9\u300C\u53D1\u9001\u4EA4\u63A5\u300D\u624D\u4F1A\u6309\u6B64\u9884\u89C8\u63D0\u4EA4\uFF08\u6E90\u6709\u65B0\u53D8\u5316\u65F6\u670D\u52A1\u7AEF\u4F1A\u62D2\u7EDD\u8FC7\u671F\u9884\u89C8\uFF09\u3002" })
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("pre", { style: { ...styles.pre, maxHeight: "240px", overflow: "auto", margin: "6px 0" }, children: previewData.context }),
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.rowMeta, children: "\u5C1A\u672A\u53D1\u9001\u3002\u70B9\u300C\u53D1\u9001\u4EA4\u63A5\u300D\u624D\u4F1A\u6309\u6B64\u9884\u89C8\u63D0\u4EA4\uFF08\u6E90\u6709\u65B0\u53D8\u5316\u65F6\u670D\u52A1\u7AEF\u4F1A\u62D2\u7EDD\u8FC7\u671F\u9884\u89C8\uFF09\u3002" })
     ] }) : null,
-    handoffRecord ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { style: { ...styles.card, marginTop: "8px" }, role: "status", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.pre, children: [
+    handoffRecord ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { ...styles.card, marginTop: "8px" }, role: "status", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.pre, children: [
         "\u670D\u52A1\u7AEF\u56DE\u6267\u72B6\u6001\uFF1A",
         handoffStateLabel(handoffRecord.state).label,
         "\uFF08\u539F\u59CB\u72B6\u6001\uFF1A",
         handoffRecord.state,
         "\uFF09"
       ] }),
-      handoffRecord.taskId ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.rowMeta, children: [
+      handoffRecord.taskId ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.rowMeta, children: [
         "\u4EFB\u52A1\uFF1A",
         handoffRecord.taskId
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.rowMeta, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.rowMeta, children: [
         "\u5386\u53F2\u8986\u76D6\uFF1A\u5DF2\u9009 ",
         handoffRecord.selectedCount,
         " \u6761 \xB7 \u7701\u7565 ",
@@ -4444,24 +4825,24 @@ function HandoffSection({ open, focusedAgent, focusedAgentId, snapshot, desktopC
         handoffRecord.budgetBytes,
         "B"
       ] }),
-      handoffRecord.error ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.error, role: "alert", children: handoffRecord.error }) : null,
-      handoffRecord.childId ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("button", { type: "button", style: styles.smallButton, disabled: navBusy, onClick: openTargetSession, children: navBusy ? "\u6253\u5F00\u4E2D\u2026" : "\u6253\u5F00\u76EE\u6807\u4F1A\u8BDD" }),
-          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { style: styles.rowMeta, children: handoffRecord.childId })
+      handoffRecord.error ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.error, role: "alert", children: handoffRecord.error }) : null,
+      handoffRecord.childId ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: navBusy, onClick: openTargetSession, children: navBusy ? "\u6253\u5F00\u4E2D\u2026" : "\u6253\u5F00\u76EE\u6807\u4F1A\u8BDD" }),
+          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.rowMeta, children: handoffRecord.childId })
         ] }),
-        navError ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("p", { style: styles.error, role: "alert", children: [
+        navError ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: styles.error, role: "alert", children: [
           "\u76EE\u6807\u4F1A\u8BDD\u672A\u6253\u5F00\uFF1A",
           navError
         ] }) : null
-      ] }) : /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.rowMeta, children: "\u5C1A\u65E0\u76EE\u6807\u4F1A\u8BDD\u7F16\u53F7\uFF08\u4EFB\u52A1\u672A\u8FD4\u56DE\u5B50\u4F1A\u8BDD\u65F6\u4E0D\u663E\u793A\u5165\u53E3\uFF09\u3002" })
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.rowMeta, children: "\u5C1A\u65E0\u76EE\u6807\u4F1A\u8BDD\u7F16\u53F7\uFF08\u4EFB\u52A1\u672A\u8FD4\u56DE\u5B50\u4F1A\u8BDD\u65F6\u4E0D\u663E\u793A\u5165\u53E3\uFF09\u3002" })
     ] }) : null,
-    handoffResult ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { style: styles.error, role: "alert", children: handoffResult }) : null
+    handoffResult ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.error, role: "alert", children: handoffResult }) : null
   ] });
 }
 
 // plugins-src/@cmc/huddle/src/agents-view.tsx
-var import_jsx_runtime7 = require("react/jsx-runtime");
+var import_jsx_runtime8 = require("react/jsx-runtime");
 function renderAgentsListPane(opts) {
   const {
     snapshot,
@@ -4518,7 +4899,7 @@ function renderAgentsListPane(opts) {
     if (initiator) metaParts.push(initiator);
     if (filesLine) metaParts.push(`\u6587\u4EF6 ${filesLine}`);
     const metaLine = metaParts.join(" \xB7 ");
-    return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
       "button",
       {
         type: "button",
@@ -4527,13 +4908,13 @@ function renderAgentsListPane(opts) {
         "aria-label": `${primary}\uFF0C${agentCurrentActionLine(agent)}`,
         onClick: () => onSelectAgent(agent, group),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-work-title", children: primary }),
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { className: "cmc-huddle-work-meta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-state", "data-state": stateKey, children: agentStatusText(agent) }),
-            actionText ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-work-progress", children: actionText }) : null,
-            actionTime ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-work-time", children: actionTime }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-work-title", children: primary }),
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { className: "cmc-huddle-work-meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-state", "data-state": stateKey, children: agentStatusText(agent) }),
+            actionText ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-work-progress", children: actionText }) : null,
+            actionTime ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-work-time", children: actionTime }) : null
           ] }),
-          metaLine ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-work-note", title: metaLine, children: metaLine }) : null
+          metaLine ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-work-note", title: metaLine, children: metaLine }) : null
         ]
       },
       agent.agentId
@@ -4554,7 +4935,7 @@ function renderAgentsListPane(opts) {
     if (agent.projectName) metaParts.push(agent.projectName);
     if (filesLine) metaParts.push(`\u6587\u4EF6 ${filesLine}`);
     const metaLine = metaParts.join(" \xB7 ");
-    return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
       "button",
       {
         type: "button",
@@ -4563,14 +4944,14 @@ function renderAgentsListPane(opts) {
         "aria-label": `${agentLabel(agent)}\uFF0C${item.text}${stamp ? `\uFF0C${stamp}` : ""}`,
         onClick: () => onSelectAgent(agent, group),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-work-title", children: agentLabel(agent) }),
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { className: "cmc-huddle-work-meta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-state", "data-state": stateKey, children: agentStatusText(agent) }),
-            item.receipt ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-chip", children: "\u56DE\u6267" }) : null,
-            stamp ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-work-time", children: stamp }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-work-title", children: agentLabel(agent) }),
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { className: "cmc-huddle-work-meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-state", "data-state": stateKey, children: agentStatusText(agent) }),
+            item.receipt ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-chip", children: "\u56DE\u6267" }) : null,
+            stamp ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-work-time", children: stamp }) : null
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-activity-text", children: item.text }),
-          metaLine ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-work-note", title: metaLine, children: metaLine }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-activity-text", children: item.text }),
+          metaLine ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-work-note", title: metaLine, children: metaLine }) : null
         ]
       },
       `${agent.agentId}-${item.receipt ? "receipt" : "activity"}-${index}`
@@ -4582,8 +4963,8 @@ function renderAgentsListPane(opts) {
     if (!group.members.length) return null;
     if (!activeVisible.length && !terminalVisible.length) return null;
     const groupSelected = selectedGroupId === group.groupId;
-    return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { className: "cmc-huddle-group-members", style: { marginTop: "12px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "cmc-huddle-group-members", style: { marginTop: "12px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
         "button",
         {
           type: "button",
@@ -4591,12 +4972,12 @@ function renderAgentsListPane(opts) {
           "aria-pressed": groupSelected ? "true" : "false",
           onClick: () => onSelectGroupHeader(group.groupId),
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { className: "cmc-huddle-group-tags", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-chip", children: kindLabel(group.kind) }),
-              /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.rowTitle, title: group.title, children: extractTaskTitle(group.title) || group.title }),
-              /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "cmc-huddle-tag", children: statusLabel(group.status) })
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { className: "cmc-huddle-group-tags", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-chip", children: kindLabel(group.kind) }),
+              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowTitle, title: group.title, children: extractTaskTitle(group.title) || group.title }),
+              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "cmc-huddle-tag", children: statusLabel(group.status) })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { className: "cmc-huddle-work-note", style: { marginTop: "2px" }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { className: "cmc-huddle-work-note", style: { marginTop: "2px" }, children: [
               activeMembers(group).length,
               " \u4E2A\u6210\u5458",
               terminalMembers(group).length ? ` \xB7 ${terminalMembers(group).length} \u5DF2\u7ED3\u675F` : "",
@@ -4605,22 +4986,22 @@ function renderAgentsListPane(opts) {
           ]
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { className: "cmc-huddle-work-list", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "cmc-huddle-work-list", children: [
         activeVisible.map((m) => agentRow(m, group)),
         directTerminal ? terminalVisible.map((m) => agentRow(m, group)) : null
       ] }),
-      !directTerminal && terminalVisible.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("details", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("summary", { className: "cmc-huddle-ended-summary", children: [
+      !directTerminal && terminalVisible.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("details", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("summary", { className: "cmc-huddle-ended-summary", children: [
           terminalVisible.length,
           " \u4E2A\u5DF2\u7ED3\u675F\u6210\u5458"
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "cmc-huddle-work-list", children: terminalVisible.map((m) => agentRow(m, group)) })
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { className: "cmc-huddle-work-list", children: terminalVisible.map((m) => agentRow(m, group)) })
       ] }) : null
     ] }, group.groupId);
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(import_jsx_runtime7.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { className: "cmc-huddle-toolbar", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "cmc-huddle-toolbar", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
         "select",
         {
           "aria-label": "\u72B6\u6001\u7B5B\u9009",
@@ -4628,14 +5009,14 @@ function renderAgentsListPane(opts) {
           value: statusFilter,
           onChange: (e) => setStatusFilter(e.target.value),
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("option", { value: "all", children: "\u5168\u90E8\u72B6\u6001" }),
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("option", { value: "running", children: "\u6267\u884C\u4E2D" }),
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("option", { value: "waiting", children: "\u7B49\u5F85\u4E2D" }),
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("option", { value: "ended", children: "\u5DF2\u7ED3\u675F" })
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "all", children: "\u5168\u90E8\u72B6\u6001" }),
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "running", children: "\u6267\u884C\u4E2D" }),
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "waiting", children: "\u7B49\u5F85\u4E2D" }),
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "ended", children: "\u5DF2\u7ED3\u675F" })
           ]
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
         "input",
         {
           type: "text",
@@ -4646,10 +5027,10 @@ function renderAgentsListPane(opts) {
           onChange: (e) => setAgentQuery(e.target.value)
         }
       ),
-      agentQuery ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, "aria-label": "\u6E05\u9664\u641C\u7D22", onClick: () => setAgentQuery(""), children: "\u6E05\u9664" }) : null
+      agentQuery ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, "aria-label": "\u6E05\u9664\u641C\u7D22", onClick: () => setAgentQuery(""), children: "\u6E05\u9664" }) : null
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { className: "cmc-huddle-agents-segments", role: "group", "aria-label": "\u6210\u5458\u89C6\u56FE", children: [
-      [["list", "\u5217\u8868"], ["board", "\u770B\u677F"], ["activity", "\u52A8\u6001"]].map(([m, label]) => /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "cmc-huddle-agents-segments", role: "group", "aria-label": "\u6210\u5458\u89C6\u56FE", children: [
+      [["list", "\u5217\u8868"], ["board", "\u770B\u677F"], ["activity", "\u52A8\u6001"]].map(([m, label]) => /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
         "button",
         {
           type: "button",
@@ -4660,14 +5041,14 @@ function renderAgentsListPane(opts) {
         },
         m
       )),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: { ...styles.smallButton, marginLeft: "auto" }, "aria-expanded": createOpen ? "true" : "false", disabled: unavailable, onClick: () => setCreateOpen(!createOpen), children: "\u65B0\u5EFA\u623F\u95F4" }),
-      snapshot && (agentQuery.trim() || statusFilter !== "all") ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { style: styles.rowMeta, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: { ...styles.smallButton, marginLeft: "auto" }, "aria-expanded": createOpen ? "true" : "false", disabled: unavailable, onClick: () => setCreateOpen(!createOpen), children: "\u65B0\u5EFA\u623F\u95F4" }),
+      snapshot && (agentQuery.trim() || statusFilter !== "all") ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { style: styles.rowMeta, children: [
         "\u663E\u793A ",
         scopedAgentsForAgentsView.length,
         " \u4EBA"
       ] }) : null
     ] }),
-    createOpen ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+    createOpen ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
       "form",
       {
         style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center", marginBottom: "8px" },
@@ -4676,7 +5057,7 @@ function renderAgentsListPane(opts) {
           createRoom();
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
             "input",
             {
               style: { ...styles.input, margin: 0, flex: "1 1 140px", minWidth: "0" },
@@ -4686,55 +5067,55 @@ function renderAgentsListPane(opts) {
               onChange: (e) => setCreateTitle(e.target.value)
             }
           ),
-          (snapshot?.agents || []).map((a) => /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("label", { style: styles.rowMeta, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("input", { type: "checkbox", checked: createMembers.includes(a.agentId), onChange: () => toggleCreateMember(a.agentId) }),
+          (snapshot?.agents || []).map((a) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("label", { style: styles.rowMeta, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("input", { type: "checkbox", checked: createMembers.includes(a.agentId), onChange: () => toggleCreateMember(a.agentId) }),
             " ",
             agentLabel(a)
           ] }, a.agentId)),
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "submit", style: styles.smallButton, disabled: unavailable || busyKey === "create", children: "\u521B\u5EFA" })
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "submit", style: styles.smallButton, disabled: unavailable || busyKey === "create", children: "\u521B\u5EFA" })
         ]
       }
     ) : null,
-    !snapshot ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.note, children: stateError ? "\u7F51\u5173\u79BB\u7EBF\u65F6\u534F\u4F5C\u53F0\u4E0D\u53EF\u7528\uFF0CDSH \u5355\u804A\u4E0E\u4F1A\u8BDD\u5217\u8868\u4E0D\u53D7\u5F71\u54CD\u3002" : "\u6B63\u5728\u8BFB\u53D6\u534F\u4F5C\u53F0\u2026" }) : null,
-    agentsDisplay === "list" ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(import_jsx_runtime7.Fragment, { children: [
+    !snapshot ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: stateError ? "\u7F51\u5173\u79BB\u7EBF\u65F6\u534F\u4F5C\u53F0\u4E0D\u53EF\u7528\uFF0CDSH \u5355\u804A\u4E0E\u4F1A\u8BDD\u5217\u8868\u4E0D\u53D7\u5F71\u54CD\u3002" : "\u6B63\u5728\u8BFB\u53D6\u534F\u4F5C\u53F0\u2026" }) : null,
+    agentsDisplay === "list" ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
       activeGroupsNow.map((group) => groupWorkBlock(group, false)),
-      snapshot && !scopedAgentsForAgentsView.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { className: "cmc-huddle-empty", children: agentQuery.trim() || statusFilter !== "all" ? "\u6CA1\u6709\u7B26\u5408\u5F53\u524D\u7B5B\u9009\u7684\u6210\u5458\u3002" : "\u6682\u65E0\u6210\u5458\u5FEB\u7167\u3002" }) : null,
-      soloVisibleForAgentsView.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(import_jsx_runtime7.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { style: styles.sectionTitle, children: "\u72EC\u7ACB\u8FD0\u884C" }),
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "cmc-huddle-work-list", children: soloVisibleForAgentsView.map((a) => agentRow(a, null)) })
+      snapshot && !scopedAgentsForAgentsView.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { className: "cmc-huddle-empty", children: agentQuery.trim() || statusFilter !== "all" ? "\u6CA1\u6709\u7B26\u5408\u5F53\u524D\u7B5B\u9009\u7684\u6210\u5458\u3002" : "\u6682\u65E0\u6210\u5458\u5FEB\u7167\u3002" }) : null,
+      soloVisibleForAgentsView.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u72EC\u7ACB\u8FD0\u884C" }),
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { className: "cmc-huddle-work-list", children: soloVisibleForAgentsView.map((a) => agentRow(a, null)) })
       ] }) : null,
-      endedGroupsNow.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("details", { open: historyOpen, style: { marginTop: "16px" }, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("summary", { className: "cmc-huddle-ended-summary", style: { fontWeight: 600 }, children: [
+      endedGroupsNow.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("details", { open: historyOpen, style: { marginTop: "16px" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("summary", { className: "cmc-huddle-ended-summary", style: { fontWeight: 600 }, children: [
           endedGroupsNow.length,
           " \u4E2A\u5DF2\u7ED3\u675F\u7EC4 \xB7 \u5386\u53F2"
         ] }),
         endedGroupsNow.map((group) => groupWorkBlock(group, true))
       ] }) : null
     ] }) : null,
-    agentsDisplay === "board" && snapshot ? !scopedAgentsForAgentsView.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { className: "cmc-huddle-empty", children: "\u6CA1\u6709\u7B26\u5408\u5F53\u524D\u7B5B\u9009\u7684\u6210\u5458\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "cmc-huddle-board", children: /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { className: "cmc-huddle-board-grid", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("section", { className: "cmc-huddle-board-col", "aria-label": `\u6267\u884C\u4E2D ${boardPartitions.running.length} \u4EBA`, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { className: "cmc-huddle-board-col-title", children: [
+    agentsDisplay === "board" && snapshot ? !scopedAgentsForAgentsView.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { className: "cmc-huddle-empty", children: "\u6CA1\u6709\u7B26\u5408\u5F53\u524D\u7B5B\u9009\u7684\u6210\u5458\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { className: "cmc-huddle-board", children: /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "cmc-huddle-board-grid", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("section", { className: "cmc-huddle-board-col", "aria-label": `\u6267\u884C\u4E2D ${boardPartitions.running.length} \u4EBA`, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { className: "cmc-huddle-board-col-title", children: [
           "\u6267\u884C\u4E2D \xB7 ",
           boardPartitions.running.length
         ] }),
-        boardPartitions.running.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "cmc-huddle-board-cards", children: boardPartitions.running.map((a) => agentRow(a, groupOfAgent(a))) }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.rowMeta, children: "\u6682\u65E0\u6267\u884C\u4E2D\u6210\u5458\u3002" })
+        boardPartitions.running.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { className: "cmc-huddle-board-cards", children: boardPartitions.running.map((a) => agentRow(a, groupOfAgent(a))) }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.rowMeta, children: "\u6682\u65E0\u6267\u884C\u4E2D\u6210\u5458\u3002" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("section", { className: "cmc-huddle-board-col", "aria-label": `\u7B49\u5F85\u4E2D ${boardPartitions.waiting.length} \u4EBA`, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { className: "cmc-huddle-board-col-title", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("section", { className: "cmc-huddle-board-col", "aria-label": `\u7B49\u5F85\u4E2D ${boardPartitions.waiting.length} \u4EBA`, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { className: "cmc-huddle-board-col-title", children: [
           "\u7B49\u5F85\u4E2D \xB7 ",
           boardPartitions.waiting.length
         ] }),
-        boardPartitions.waiting.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "cmc-huddle-board-cards", children: boardPartitions.waiting.map((a) => agentRow(a, groupOfAgent(a))) }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.rowMeta, children: "\u6682\u65E0\u7B49\u5F85\u4E2D\u6210\u5458\u3002" })
+        boardPartitions.waiting.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { className: "cmc-huddle-board-cards", children: boardPartitions.waiting.map((a) => agentRow(a, groupOfAgent(a))) }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.rowMeta, children: "\u6682\u65E0\u7B49\u5F85\u4E2D\u6210\u5458\u3002" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("section", { className: "cmc-huddle-board-col", "aria-label": `\u5DF2\u7ED3\u675F ${boardPartitions.ended.length} \u4EBA`, children: /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("details", { open: boardEndedOpenEffective, onToggle: (e) => setBoardEndedOpen(e.currentTarget.open), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("summary", { className: "cmc-huddle-board-col-title", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("section", { className: "cmc-huddle-board-col", "aria-label": `\u5DF2\u7ED3\u675F ${boardPartitions.ended.length} \u4EBA`, children: /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("details", { open: boardEndedOpenEffective, onToggle: (e) => setBoardEndedOpen(e.currentTarget.open), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("summary", { className: "cmc-huddle-board-col-title", children: [
           "\u5DF2\u7ED3\u675F \xB7 ",
           boardPartitions.ended.length
         ] }),
-        boardPartitions.ended.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "cmc-huddle-board-cards", children: boardPartitions.ended.map((a) => agentRow(a, groupOfAgent(a))) }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.rowMeta, children: "\u6682\u65E0\u5DF2\u7ED3\u675F\u6210\u5458\u3002" })
+        boardPartitions.ended.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { className: "cmc-huddle-board-cards", children: boardPartitions.ended.map((a) => agentRow(a, groupOfAgent(a))) }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.rowMeta, children: "\u6682\u65E0\u5DF2\u7ED3\u675F\u6210\u5458\u3002" })
       ] }) })
     ] }) }) : null,
-    agentsDisplay === "activity" && snapshot ? !scopedAgentsForAgentsView.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { className: "cmc-huddle-empty", children: "\u6CA1\u6709\u7B26\u5408\u5F53\u524D\u7B5B\u9009\u7684\u6210\u5458\u3002" }) : !activityFeed.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u6700\u8FD1\u52A8\u6001\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "cmc-huddle-activity-feed", children: activityFeed.map((item, i) => activityFeedCard(item, i)) }) : null
+    agentsDisplay === "activity" && snapshot ? !scopedAgentsForAgentsView.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { className: "cmc-huddle-empty", children: "\u6CA1\u6709\u7B26\u5408\u5F53\u524D\u7B5B\u9009\u7684\u6210\u5458\u3002" }) : !activityFeed.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u6700\u8FD1\u52A8\u6001\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { className: "cmc-huddle-activity-feed", children: activityFeed.map((item, i) => activityFeedCard(item, i)) }) : null
   ] });
 }
 function renderAgentDetail(opts) {
@@ -4784,21 +5165,21 @@ function renderAgentDetail(opts) {
   const displayName = agentDisplayName(agent);
   const titleIsTask = Boolean(taskTitle) && !agent.name && Boolean(displayName) && (taskTitle === displayName || taskTitle.startsWith(displayName));
   const headerTitle = titleIsTask ? taskTitle : agentLabel(agent);
-  return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { display: "flex", gap: "8px", alignItems: "flex-start", minWidth: "0" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: { ...styles.statusDot, background: agentStatusDotColor(agent) }, "aria-hidden": "true" }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("b", { style: { ...styles.rowTitle, fontSize: "14px" }, title: agent.agentId, children: headerTitle }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: { flex: "none" }, children: agentStatusText(agent) })
+  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "8px", alignItems: "flex-start", minWidth: "0" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: { ...styles.statusDot, background: agentStatusDotColor(agent) }, "aria-hidden": "true" }),
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("b", { style: { ...styles.rowTitle, fontSize: "14px" }, title: agent.agentId, children: headerTitle }),
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: { flex: "none" }, children: agentStatusText(agent) })
     ] }),
-    charterText && charterText !== headerTitle ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: { ...styles.taskTitle, fontSize: "13px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.rowMeta, children: "\u804C\u8D23\uFF1A" }),
+    charterText && charterText !== headerTitle ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.taskTitle, fontSize: "13px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowMeta, children: "\u804C\u8D23\uFF1A" }),
       charterText
-    ] }) : taskTitle && !charterText && !titleIsTask && taskTitle !== displayName && taskTitle !== headerTitle ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: { ...styles.taskTitle, fontSize: "13px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.rowMeta, children: "\u4EFB\u52A1\u76EE\u6807\uFF1A" }),
+    ] }) : taskTitle && !charterText && !titleIsTask && taskTitle !== displayName && taskTitle !== headerTitle ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.taskTitle, fontSize: "13px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowMeta, children: "\u4EFB\u52A1\u76EE\u6807\uFF1A" }),
       taskTitle
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(DetailLiveProgress, { agent }, agent.sessionId || agent.agentId),
-    open && view === "agents" && detailOpen && isRealSession(agent) && /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(DetailLiveProgress, { agent }, agent.sessionId || agent.agentId),
+    open && view === "agents" && detailOpen && isRealSession(agent) && /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
       ContactHistory,
       {
         sessionId: agent.sessionId,
@@ -4808,63 +5189,63 @@ function renderAgentDetail(opts) {
       },
       agent.sessionId
     ),
-    agent.externalMail?.map((line, index) => /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "4px 0", overflowWrap: "anywhere" }, children: line }, index)),
-    !taskTitle && !doing ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: agentTaskInfoText(agent) }) : null,
-    agentMetaLine(agent) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: agentMetaLine(agent) }) : null,
-    parentId ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("button", { type: "button", style: styles.inlineButton, title: agent.initiator?.label || "\u7236\u4F1A\u8BDD", onClick: () => openSession(parentId), children: [
+    agent.externalMail?.map((line, index) => /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "4px 0", overflowWrap: "anywhere" }, children: line }, index)),
+    !taskTitle && !doing ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: agentTaskInfoText(agent) }) : null,
+    agentMetaLine(agent) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: agentMetaLine(agent) }) : null,
+    parentId ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("button", { type: "button", style: styles.inlineButton, title: agent.initiator?.label || "\u7236\u4F1A\u8BDD", onClick: () => openSession(parentId), children: [
       "\u7531 ",
       agent.initiator?.label || "\u7236\u4F1A\u8BDD",
       " \u53D1\u8D77"
-    ] }) : agent.initiator && initiatorText(agent) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: initiatorText(agent) }) : null,
-    blockingText(agent) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: blockingText(agent) }) : null,
-    dependencyText(agent) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: dependencyText(agent) }) : null,
-    agent.terminalState ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [agent.resultSummary || "\u5DF2\u7ED3\u675F\uFF08\u65E0\u7ED3\u679C\u6458\u8981\uFF09", formatDurationMs(agent.durationMs) ? `\u8017\u65F6 ${formatDurationMs(agent.durationMs)}` : "", agent.endedAt ? `\u7ED3\u675F ${timeText(agent.endedAt)}` : ""].filter(Boolean).join(" \xB7 ") }) : null,
-    agentTimeText(agent) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: agentTimeText(agent) }) : null,
-    usageText ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
+    ] }) : agent.initiator && initiatorText(agent) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: initiatorText(agent) }) : null,
+    blockingText(agent) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: blockingText(agent) }) : null,
+    dependencyText(agent) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: dependencyText(agent) }) : null,
+    agent.terminalState ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [agent.resultSummary || "\u5DF2\u7ED3\u675F\uFF08\u65E0\u7ED3\u679C\u6458\u8981\uFF09", formatDurationMs(agent.durationMs) ? `\u8017\u65F6 ${formatDurationMs(agent.durationMs)}` : "", agent.endedAt ? `\u7ED3\u675F ${timeText(agent.endedAt)}` : ""].filter(Boolean).join(" \xB7 ") }) : null,
+    agentTimeText(agent) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: agentTimeText(agent) }) : null,
+    usageText ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
       "\u7528\u91CF ",
       usageText
     ] }) : null,
-    changed.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { marginTop: "4px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: "\u6D89\u53CA\u6587\u4EF6" }),
-      changed.map((f) => /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: { ...styles.rowMetaLine, paddingLeft: "2px" }, title: f, children: f }, f))
+    changed.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { marginTop: "4px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: "\u6D89\u53CA\u6587\u4EF6" }),
+      changed.map((f) => /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: { ...styles.rowMetaLine, paddingLeft: "2px" }, title: f, children: f }, f))
     ] }) : null,
-    agent.workspace ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMetaLine, marginTop: "4px" }, title: agent.workspace, children: agent.workspace }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center", marginTop: "6px" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(AgentActionControls, { agent, disabled: unavailable, busyAction: agentActionBusy, onAction: runAgentAction }, agent.agentId),
-      isRealSession(agent) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => openSession(agent.sessionId), children: "\u6253\u5F00\u4F1A\u8BDD" }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => togglePanel(agent.agentId), children: inPanel ? "\u79FB\u9664\u76D1\u770B" : "\u52A0\u5165\u76D1\u770B" })
+    agent.workspace ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMetaLine, marginTop: "4px" }, title: agent.workspace, children: agent.workspace }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center", marginTop: "6px" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(AgentActionControls, { agent, disabled: unavailable, busyAction: agentActionBusy, onAction: runAgentAction }, agent.agentId),
+      isRealSession(agent) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => openSession(agent.sessionId), children: "\u6253\u5F00\u4F1A\u8BDD" }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => togglePanel(agent.agentId), children: inPanel ? "\u79FB\u9664\u76D1\u770B" : "\u52A0\u5165\u76D1\u770B" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("details", { style: styles.detailSection, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("summary", { style: styles.summary, children: "\u64CD\u4F5C" }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("label", { style: { display: "block", marginTop: "6px" }, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.rowMeta, children: "\u89D2\u8272\u58F0\u660E" }),
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("input", { style: { ...styles.input, width: "100%" }, "aria-label": "\u89D2\u8272\u58F0\u660E", value: roleDraft, onChange: (e) => setRoleDraft(e.target.value), placeholder: "\u5982\uFF1A\u5B9E\u73B0\u8005" })
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("details", { style: styles.detailSection, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("summary", { style: styles.summary, children: "\u64CD\u4F5C" }),
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("label", { style: { display: "block", marginTop: "6px" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowMeta, children: "\u89D2\u8272\u58F0\u660E" }),
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("input", { style: { ...styles.input, width: "100%" }, "aria-label": "\u89D2\u8272\u58F0\u660E", value: roleDraft, onChange: (e) => setRoleDraft(e.target.value), placeholder: "\u5982\uFF1A\u5B9E\u73B0\u8005" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable || busyKey === "role" || !roleDraft.trim() || roleDraft.trim() === focusedAgent?.role, onClick: saveRole, children: "\u4FDD\u5B58\u89D2\u8272" }),
-        selectedGroup?.kind === "huddle" && !selectedGroup.memberAgentIds.includes(agent.agentId) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable || busyKey === "members", onClick: () => patchMembers([agent.agentId], []), children: "\u52A0\u5165\u5F53\u524D\u7EC4" }) : null,
-        selectedGroup?.kind === "huddle" && selectedGroup.memberAgentIds.includes(agent.agentId) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable || busyKey === "members", onClick: () => patchMembers([], [agent.agentId]), children: "\u79FB\u51FA\u5F53\u524D\u7EC4" }) : null,
-        selectedGroup?.kind === "huddle" ? confirmDissolve ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { style: { display: "flex", gap: "6px" }, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: busyKey === "dissolve", onClick: dissolveGroup, children: "\u786E\u8BA4\u89E3\u6563" }),
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => setConfirmDissolve(false), children: "\u53D6\u6D88" })
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable, onClick: () => setConfirmDissolve(true), children: "\u89E3\u6563\u623F\u95F4" }) : null
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable || busyKey === "role" || !roleDraft.trim() || roleDraft.trim() === focusedAgent?.role, onClick: saveRole, children: "\u4FDD\u5B58\u89D2\u8272" }),
+        selectedGroup?.kind === "huddle" && !selectedGroup.memberAgentIds.includes(agent.agentId) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable || busyKey === "members", onClick: () => patchMembers([agent.agentId], []), children: "\u52A0\u5165\u5F53\u524D\u7EC4" }) : null,
+        selectedGroup?.kind === "huddle" && selectedGroup.memberAgentIds.includes(agent.agentId) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable || busyKey === "members", onClick: () => patchMembers([], [agent.agentId]), children: "\u79FB\u51FA\u5F53\u524D\u7EC4" }) : null,
+        selectedGroup?.kind === "huddle" ? confirmDissolve ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { style: { display: "flex", gap: "6px" }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, disabled: busyKey === "dissolve", onClick: dissolveGroup, children: "\u786E\u8BA4\u89E3\u6563" }),
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => setConfirmDissolve(false), children: "\u53D6\u6D88" })
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable, onClick: () => setConfirmDissolve(true), children: "\u89E3\u6563\u623F\u95F4" }) : null
       ] }),
-      selectedGroup?.kind === "workflow" || selectedGroup?.kind === "batch" ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.note, children: "\u5DE5\u4F5C\u6D41/\u6279\u6B21\u6210\u5458\u7531\u8FD0\u884C\u51B3\u5B9A\uFF0C\u4E0D\u80FD\u624B\u52A8\u52A0\u5165\u6216\u79FB\u51FA\u3002" }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { style: styles.sectionTitle, children: "\u5DE5\u4F5C\u533A\u6539\u52A8" }),
-      focusedAgent && isRealSession(focusedAgent) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: changesBusy || busyKey === "changes", onClick: loadChanges, children: changesBusy ? "\u8BFB\u53D6\u4E2D\u2026" : "\u52A0\u8F7D\u6539\u52A8" }),
-        changesError ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.error, role: "alert", children: changesError }) : null,
-        !changesBusy && !changes.length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.note, children: "\u5C1A\u672A\u52A0\u8F7D\uFF0C\u6216\u6700\u8FD1\u4E09\u8F6E\u6CA1\u6709\u6587\u4EF6\u6539\u52A8\u3002" }) : null,
-        changes.map((c) => /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { margin: "4px 0" }, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("button", { type: "button", style: { ...styles.smallButton, border: "0", padding: "1px 2px" }, "aria-expanded": expandedPaths[c.path] ? "true" : "false", onClick: () => loadChangeDiff(c), children: [
+      selectedGroup?.kind === "workflow" || selectedGroup?.kind === "batch" ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u5DE5\u4F5C\u6D41/\u6279\u6B21\u6210\u5458\u7531\u8FD0\u884C\u51B3\u5B9A\uFF0C\u4E0D\u80FD\u624B\u52A8\u52A0\u5165\u6216\u79FB\u51FA\u3002" }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u5DE5\u4F5C\u533A\u6539\u52A8" }),
+      focusedAgent && isRealSession(focusedAgent) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, disabled: changesBusy || busyKey === "changes", onClick: loadChanges, children: changesBusy ? "\u8BFB\u53D6\u4E2D\u2026" : "\u52A0\u8F7D\u6539\u52A8" }),
+        changesError ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.error, role: "alert", children: changesError }) : null,
+        !changesBusy && !changes.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u5C1A\u672A\u52A0\u8F7D\uFF0C\u6216\u6700\u8FD1\u4E09\u8F6E\u6CA1\u6709\u6587\u4EF6\u6539\u52A8\u3002" }) : null,
+        changes.map((c) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { margin: "4px 0" }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("button", { type: "button", style: { ...styles.smallButton, border: "0", padding: "1px 2px" }, "aria-expanded": expandedPaths[c.path] ? "true" : "false", onClick: () => loadChangeDiff(c), children: [
             expandedPaths[c.path] ? "\u25BE " : "\u25B8 ",
             c.path
           ] }),
-          expandedPaths[c.path] ? diffBusyPath === c.path ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.rowMeta, children: "\u6B63\u5728\u8BFB\u53D6 diff\u2026" }) : c.diff ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("pre", { style: { ...styles.pre, maxHeight: "220px", overflow: "auto", margin: "4px 0" }, children: c.diff }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.rowMeta, children: "\u8BE5\u6587\u4EF6\u6682\u65E0 diff \u6587\u672C\u3002" }) : null
+          expandedPaths[c.path] ? diffBusyPath === c.path ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.rowMeta, children: "\u6B63\u5728\u8BFB\u53D6 diff\u2026" }) : c.diff ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { style: { ...styles.pre, maxHeight: "220px", overflow: "auto", margin: "4px 0" }, children: c.diff }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.rowMeta, children: "\u8BE5\u6587\u4EF6\u6682\u65E0 diff \u6587\u672C\u3002" }) : null
         ] }, c.path))
-      ] }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: styles.note, children: "\u5F53\u524D Agent \u6CA1\u6709\u771F\u5B9E\u4F1A\u8BDD\u65F6\u65E0\u6CD5\u8BFB\u53D6\u6539\u52A8\u3002" })
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u5F53\u524D Agent \u6CA1\u6709\u771F\u5B9E\u4F1A\u8BDD\u65F6\u65E0\u6CD5\u8BFB\u53D6\u6539\u52A8\u3002" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
       HandoffSection,
       {
         open,
@@ -4879,44 +5260,44 @@ function renderAgentDetail(opts) {
 }
 function renderGroupDetail(opts) {
   const { group, unavailable, busyKey, confirmDissolve, setConfirmDissolve, dissolveGroup } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { style: styles.badge, children: kindLabel(group.kind) }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("b", { style: styles.rowTitle, title: group.title, children: extractTaskTitle(group.title) || group.title }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { children: statusLabel(group.status) })
+  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.badge, children: kindLabel(group.kind) }),
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("b", { style: styles.rowTitle, title: group.title, children: extractTaskTitle(group.title) || group.title }),
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: statusLabel(group.status) })
     ] }),
     stepsBar(group),
-    stepsQuotaText(group) ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: stepsQuotaText(group) }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
+    stepsQuotaText(group) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: stepsQuotaText(group) }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
       activeMembers(group).length,
       " \u4E2A\u6210\u5458",
       terminalMembers(group).length ? ` \xB7 ${terminalMembers(group).length} \u5DF2\u7ED3\u675F` : ""
     ] }),
-    (group.artifacts || []).length ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(import_jsx_runtime7.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { style: styles.sectionTitle, children: "\u5171\u4EAB\u5DE5\u4EF6" }),
-      (group.artifacts || []).map((a) => /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [
+    (group.artifacts || []).length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u5171\u4EAB\u5DE5\u4EF6" }),
+      (group.artifacts || []).map((a) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [
         artifactSummaryText(a),
         a.files.length ? ` \xB7 ${filesSummary(a.files)}` : "",
         a.updatedAt ? ` \xB7 ${timeText(a.updatedAt)}` : ""
       ] }, a.artifactId))
     ] }) : null,
-    group.kind === "huddle" ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("details", { style: styles.detailSection, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("summary", { style: styles.summary, children: "\u64CD\u4F5C" }),
-      confirmDissolve ? /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("span", { style: { display: "flex", gap: "6px", marginTop: "6px" }, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: busyKey === "dissolve", onClick: dissolveGroup, children: "\u786E\u8BA4\u89E3\u6563" }),
-        /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => setConfirmDissolve(false), children: "\u53D6\u6D88" })
-      ] }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable, onClick: () => setConfirmDissolve(true), children: "\u89E3\u6563\u623F\u95F4" })
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { style: { ...styles.rowMeta, marginTop: "6px" }, children: "\u5DE5\u4F5C\u6D41/\u6279\u6B21\u6210\u5458\u7531\u8FD0\u884C\u51B3\u5B9A" })
+    group.kind === "huddle" ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("details", { style: styles.detailSection, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("summary", { style: styles.summary, children: "\u64CD\u4F5C" }),
+      confirmDissolve ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { style: { display: "flex", gap: "6px", marginTop: "6px" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, disabled: busyKey === "dissolve", onClick: dissolveGroup, children: "\u786E\u8BA4\u89E3\u6563" }),
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => setConfirmDissolve(false), children: "\u53D6\u6D88" })
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, disabled: unavailable, onClick: () => setConfirmDissolve(true), children: "\u89E3\u6563\u623F\u95F4" })
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, marginTop: "6px" }, children: "\u5DE5\u4F5C\u6D41/\u6279\u6B21\u6210\u5458\u7531\u8FD0\u884C\u51B3\u5B9A" })
   ] }, group.groupId);
 }
 
 // plugins-src/@cmc/huddle/src/task-views.tsx
-var import_jsx_runtime8 = require("react/jsx-runtime");
+var import_jsx_runtime9 = require("react/jsx-runtime");
 function renderWorkflowList(opts) {
   const { snapshot, workflowGroupsNow, selectedWorkflowGroup, onSelectGroup } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u5DE5\u4F5C\u6D41/\u6279\u6B21" }),
-    workflowGroupsNow.map((group) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u5DE5\u4F5C\u6D41/\u6279\u6B21" }),
+    workflowGroupsNow.map((group) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
       "button",
       {
         type: "button",
@@ -4924,66 +5305,66 @@ function renderWorkflowList(opts) {
         "aria-pressed": selectedWorkflowGroup?.groupId === group.groupId ? "true" : "false",
         onClick: () => onSelectGroup(group.groupId),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("span", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.badge, children: kindLabel(group.kind) }),
-            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowTitle, title: group.title, children: extractTaskTitle(group.title) || group.title }),
-            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: statusLabel(group.status) })
+          /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("span", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.badge, children: kindLabel(group.kind) }),
+            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowTitle, title: group.title, children: extractTaskTitle(group.title) || group.title }),
+            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { children: statusLabel(group.status) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowMetaLine, children: group.steps ? `${group.steps.done}/${group.steps.total} \u6B65` : `${activeMembers(group).length} \u4E2A\u6210\u5458` })
+          /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowMetaLine, children: group.steps ? `${group.steps.done}/${group.steps.total} \u6B65` : `${activeMembers(group).length} \u4E2A\u6210\u5458` })
         ]
       },
       group.groupId
     )),
-    snapshot && !workflowGroupsNow.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5DE5\u4F5C\u6D41\u6216\u6279\u6B21\u7EC4\u3002" }) : null
+    snapshot && !workflowGroupsNow.length ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5DE5\u4F5C\u6D41\u6216\u6279\u6B21\u7EC4\u3002" }) : null
   ] });
 }
 function renderWorkflowDetail(selectedWorkflowGroup) {
-  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u5DE5\u4F5C\u6D41\u89C6\u56FE" }),
-    !selectedWorkflowGroup ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5DE5\u4F5C\u6D41\u6216\u6279\u6B21\u7EC4\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.badge, children: kindLabel(selectedWorkflowGroup.kind) }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("b", { style: styles.rowTitle, title: selectedWorkflowGroup.title, children: extractTaskTitle(selectedWorkflowGroup.title) || selectedWorkflowGroup.title }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: statusLabel(selectedWorkflowGroup.status) })
+  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u5DE5\u4F5C\u6D41\u89C6\u56FE" }),
+    !selectedWorkflowGroup ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5DE5\u4F5C\u6D41\u6216\u6279\u6B21\u7EC4\u3002" }) : /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.badge, children: kindLabel(selectedWorkflowGroup.kind) }),
+        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("b", { style: styles.rowTitle, title: selectedWorkflowGroup.title, children: extractTaskTitle(selectedWorkflowGroup.title) || selectedWorkflowGroup.title }),
+        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { children: statusLabel(selectedWorkflowGroup.status) })
       ] }),
       stepsBar(selectedWorkflowGroup),
-      stepsQuotaText(selectedWorkflowGroup) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.rowMeta, children: stepsQuotaText(selectedWorkflowGroup) }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u8BE5\u7EC4\u6682\u65E0\u5FEB\u7167\u6B65\u6570\u6570\u636E\u3002" }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u4F9D\u8D56\u62D3\u6251" }),
-      selectedWorkflowGroup.members.map(dependencyText).filter(Boolean).length ? selectedWorkflowGroup.members.map(dependencyText).filter(Boolean).map((d) => /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: d }, d)) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5FEB\u7167\u4F9D\u8D56\u6570\u636E\u3002" }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u963B\u585E\u539F\u56E0" }),
-      selectedWorkflowGroup.members.filter((m) => !m.terminalState && blockingText(m)).length ? selectedWorkflowGroup.members.filter((m) => !m.terminalState && blockingText(m)).map((m) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [
+      stepsQuotaText(selectedWorkflowGroup) ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.rowMeta, children: stepsQuotaText(selectedWorkflowGroup) }) : /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.note, children: "\u8BE5\u7EC4\u6682\u65E0\u5FEB\u7167\u6B65\u6570\u6570\u636E\u3002" }),
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u4F9D\u8D56\u62D3\u6251" }),
+      selectedWorkflowGroup.members.map(dependencyText).filter(Boolean).length ? selectedWorkflowGroup.members.map(dependencyText).filter(Boolean).map((d) => /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: d }, d)) : /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5FEB\u7167\u4F9D\u8D56\u6570\u636E\u3002" }),
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u963B\u585E\u539F\u56E0" }),
+      selectedWorkflowGroup.members.filter((m) => !m.terminalState && blockingText(m)).length ? selectedWorkflowGroup.members.filter((m) => !m.terminalState && blockingText(m)).map((m) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [
         agentLabel(m),
         "\uFF1A",
         blockingText(m)
-      ] }, m.agentId)) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u963B\u585E\u6210\u5458\u3002" }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u5171\u4EAB\u5DE5\u4EF6" }),
-      (selectedWorkflowGroup.artifacts || []).length ? (selectedWorkflowGroup.artifacts || []).map((a) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [
+      ] }, m.agentId)) : /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u963B\u585E\u6210\u5458\u3002" }),
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u5171\u4EAB\u5DE5\u4EF6" }),
+      (selectedWorkflowGroup.artifacts || []).length ? (selectedWorkflowGroup.artifacts || []).map((a) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [
         artifactSummaryText(a),
         a.files.length ? ` \xB7 ${filesSummary(a.files)}` : "",
         a.updatedAt ? ` \xB7 ${timeText(a.updatedAt)}` : ""
-      ] }, a.artifactId)) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5171\u4EAB\u5DE5\u4EF6\u3002" })
+      ] }, a.artifactId)) : /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.note, children: "\u6682\u65E0\u5171\u4EAB\u5DE5\u4EF6\u3002" })
     ] })
   ] });
 }
 function renderResourcesList(opts) {
   const { snapshot, writeLeasesCount, leaseConflictsCount, queuedCount } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u6982\u89C8" }),
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u6982\u89C8" }),
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
       "\u8FD0\u884C ",
       snapshot?.counts.running ?? "\u2014",
       " \xB7 \u5F85\u5BA1\u6279 ",
       snapshot?.counts.pendingInteractions ?? "\u2014"
     ] }),
-    writeLeasesCount ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
+    writeLeasesCount ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
       "\u6D3B\u8DC3\u5199\u5165\u79DF\u7EA6 ",
       writeLeasesCount
     ] }) : null,
-    leaseConflictsCount ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
+    leaseConflictsCount ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
       "\u79DF\u7EA6\u51B2\u7A81 ",
       leaseConflictsCount
     ] }) : null,
-    queuedCount ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
+    queuedCount ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
       "\u6392\u961F\u6210\u5458 ",
       queuedCount
     ] }) : null
@@ -4991,13 +5372,13 @@ function renderResourcesList(opts) {
 }
 function renderResourcesDetail(opts) {
   const { writeLeasesNow, leaseConflictsNow, queuedNow, durationsNow } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u8D44\u6E90\u89C6\u56FE" }),
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(HuddleMessageSettings, {}),
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(ConcurrencySettings, {}),
-    writeLeasesNow.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u6D3B\u8DC3\u5199\u5165\u79DF\u7EA6" }),
-      writeLeasesNow.map(({ lease, groupId, holderLabel }) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMetaLine, margin: "2px 0" }, title: lease.path, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u8D44\u6E90\u89C6\u56FE" }),
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(HuddleMessageSettings, {}),
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(ConcurrencySettings, {}),
+    writeLeasesNow.length ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u6D3B\u8DC3\u5199\u5165\u79DF\u7EA6" }),
+      writeLeasesNow.map(({ lease, groupId, holderLabel }) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMetaLine, margin: "2px 0" }, title: lease.path, children: [
         lease.path,
         holderLabel ? ` \xB7 ${holderLabel}` : "",
         lease.kind ? ` \xB7 ${lease.kind}` : "",
@@ -5005,9 +5386,9 @@ function renderResourcesDetail(opts) {
         groupId ? ` \xB7 ${groupId}` : ""
       ] }, lease.leaseId || lease.path))
     ] }) : null,
-    leaseConflictsNow.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u79DF\u7EA6\u51B2\u7A81" }),
-      leaseConflictsNow.map(({ agent, conflict }) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { margin: "2px 0", overflowWrap: "anywhere" }, role: "alert", children: [
+    leaseConflictsNow.length ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u79DF\u7EA6\u51B2\u7A81" }),
+      leaseConflictsNow.map(({ agent, conflict }) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { margin: "2px 0", overflowWrap: "anywhere" }, role: "alert", children: [
         agentLabel(agent),
         " \u7B49\u5F85\u79DF\u7EA6\uFF1A",
         conflict.path,
@@ -5015,17 +5396,17 @@ function renderResourcesDetail(opts) {
         conflict.expiresAt ? ` \xB7 \u5230\u671F ${timeText(conflict.expiresAt)}` : ""
       ] }, agent.agentId))
     ] }) : null,
-    queuedNow.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u6392\u961F\u6210\u5458" }),
-      queuedNow.map((a) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [
+    queuedNow.length ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u6392\u961F\u6210\u5458" }),
+      queuedNow.map((a) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0", overflowWrap: "anywhere" }, children: [
         agentLabel(a),
         queueText(a) ? ` \xB7 ${queueText(a)}` : "",
         a.groupId ? ` \xB7 ${a.groupId}` : ""
       ] }, a.agentId))
     ] }) : null,
-    durationsNow.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u8017\u65F6\uFF08\u5FEB\u7167\u5B9E\u6D4B\uFF09" }),
-      durationsNow.map((a) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
+    durationsNow.length ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u8017\u65F6\uFF08\u5FEB\u7167\u5B9E\u6D4B\uFF09" }),
+      durationsNow.map((a) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: { ...styles.rowMeta, margin: "2px 0" }, children: [
         agentLabel(a),
         " \xB7 \u8017\u65F6 ",
         formatDurationMs(a.durationMs),
@@ -5036,8 +5417,8 @@ function renderResourcesDetail(opts) {
 }
 function renderSplitList(opts) {
   const { snapshot, panelsCount, panelIds, onFocusAgent, togglePanel } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: styles.sectionTitle, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: styles.sectionTitle, children: [
       "\u76D1\u770B\uFF08",
       panelsCount,
       "/",
@@ -5047,55 +5428,55 @@ function renderSplitList(opts) {
     (snapshot?.agents || []).map((a) => {
       const inPanel = panelIds.includes(a.agentId);
       const panelFull = !inPanel && panelIds.length >= MAX_PANELS;
-      return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "4px", alignItems: "flex-start" }, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: { display: "flex", gap: "4px", alignItems: "flex-start" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
           "button",
           {
             type: "button",
             style: { ...styles.row, flex: "1", minWidth: "0" },
             onClick: () => onFocusAgent(a.agentId),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowTitle, title: a.agentId, children: agentTaskTitle(a) || agentLabel(a) }),
-              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowMetaLine, children: agentCurrentActionLine(a) })
+              /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowTitle, title: a.agentId, children: agentTaskTitle(a) || agentLabel(a) }),
+              /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowMetaLine, children: agentCurrentActionLine(a) })
             ]
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("label", { style: { ...styles.rowMeta, display: "flex", gap: "2px", alignItems: "center", paddingTop: "8px" }, title: panelFull ? `\u76D1\u770B\u9762\u677F\u6700\u591A ${MAX_PANELS} \u8DEF` : "\u52A0\u5165\u76D1\u770B", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("input", { type: "checkbox", checked: inPanel, disabled: panelFull, onChange: () => togglePanel(a.agentId) }),
+        /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("label", { style: { ...styles.rowMeta, display: "flex", gap: "2px", alignItems: "center", paddingTop: "8px" }, title: panelFull ? `\u76D1\u770B\u9762\u677F\u6700\u591A ${MAX_PANELS} \u8DEF` : "\u52A0\u5165\u76D1\u770B", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("input", { type: "checkbox", checked: inPanel, disabled: panelFull, onChange: () => togglePanel(a.agentId) }),
           "\u76D1\u770B"
         ] })
       ] }, a.agentId);
     }),
-    snapshot && !(snapshot.agents || []).length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.note, children: "\u6682\u65E0 Agent\u3002" }) : null
+    snapshot && !(snapshot.agents || []).length ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.note, children: "\u6682\u65E0 Agent\u3002" }) : null
   ] });
 }
 function renderSplitDetail(opts) {
   const { view, panels, openSession, togglePanel } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: styles.sectionTitle, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: styles.sectionTitle, children: [
       "\u76D1\u770B\u9762\u677F\uFF08",
       panels.length,
       "/",
       MAX_PANELS,
       "\uFF09"
     ] }),
-    panels.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.panelGrid, children: panels.map((a) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: styles.card, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("b", { style: styles.rowTitle, title: a.agentId, children: agentLabel(a) }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: agentStatusText(a) })
+    panels.length ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.panelGrid, children: panels.map((a) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: styles.card, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "baseline" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("b", { style: styles.rowTitle, title: a.agentId, children: agentLabel(a) }),
+        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { children: agentStatusText(a) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.rowMetaLine, children: agentMetaLine(a) }),
-      agentDoingText(a) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { style: styles.pre, children: agentDoingText(a) }) : null,
-      a.waitingSince ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: styles.rowMeta, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.rowMetaLine, children: agentMetaLine(a) }),
+      agentDoingText(a) ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.pre, children: agentDoingText(a) }) : null,
+      a.waitingSince ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: styles.rowMeta, children: [
         "\u7B49\u5F85\u81EA ",
         timeText(a.waitingSince)
       ] }) : null,
-      view === "split" && isRealSession(a) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(PanelTail, { sessionId: a.sessionId }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap" }, children: [
-        isRealSession(a) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => openSession(a.sessionId), children: "\u6253\u5F00\u5355\u804A" }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowMeta, title: "\u8BE5\u8282\u70B9\u5C1A\u65E0\u771F\u5B9E\u4F1A\u8BDD", children: "\u65E0\u771F\u5B9E\u4F1A\u8BDD" }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => togglePanel(a.agentId), children: "\u79FB\u9664\u9762\u677F" })
+      view === "split" && isRealSession(a) ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(PanelTail, { sessionId: a.sessionId }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap" }, children: [
+        isRealSession(a) ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => openSession(a.sessionId), children: "\u6253\u5F00\u5355\u804A" }) : /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowMeta, title: "\u8BE5\u8282\u70B9\u5C1A\u65E0\u771F\u5B9E\u4F1A\u8BDD", children: "\u65E0\u771F\u5B9E\u4F1A\u8BDD" }),
+        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => togglePanel(a.agentId), children: "\u79FB\u9664\u9762\u677F" })
       ] })
-    ] }, a.agentId)) }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: styles.note, children: [
+    ] }, a.agentId)) }) : /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: styles.note, children: [
       "\u5728\u5217\u8868\u52FE\u9009\u300C\u76D1\u770B\u300D\u628A\u6210\u5458\u653E\u8FDB\u5206\u5C4F\uFF08\u6700\u591A ",
       MAX_PANELS,
       " \u8DEF\uFF09\u3002"
@@ -5112,14 +5493,14 @@ function renderPendingList(opts) {
     agentNameById,
     onSelectPending
   } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "center" }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u5F85\u5BA1\u6279" }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: { flex: "1" } }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: { ...styles.tab, ...inspectorScope === "global" ? styles.tabActive : null }, "aria-pressed": inspectorScope === "global" ? "true" : "false", onClick: () => setInspectorScope("global"), children: "\u5168\u5C40" }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", style: { ...styles.tab, ...inspectorScope === "group" ? styles.tabActive : null }, "aria-pressed": inspectorScope === "group" ? "true" : "false", onClick: () => setInspectorScope("group"), children: "\u4EC5\u5F53\u524D\u7EC4" })
+  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: { display: "flex", gap: "6px", alignItems: "center" }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u5F85\u5BA1\u6279" }),
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: { flex: "1" } }),
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: { ...styles.tab, ...inspectorScope === "global" ? styles.tabActive : null }, "aria-pressed": inspectorScope === "global" ? "true" : "false", onClick: () => setInspectorScope("global"), children: "\u5168\u5C40" }),
+      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: { ...styles.tab, ...inspectorScope === "group" ? styles.tabActive : null }, "aria-pressed": inspectorScope === "group" ? "true" : "false", onClick: () => setInspectorScope("group"), children: "\u4EC5\u5F53\u524D\u7EC4" })
     ] }),
-    pendingVisible.map((item) => /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
+    pendingVisible.map((item) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
       "button",
       {
         type: "button",
@@ -5127,13 +5508,13 @@ function renderPendingList(opts) {
         "aria-pressed": selectedPendingItem?.requestId === item.requestId ? "true" : "false",
         onClick: () => onSelectPending(item.requestId),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowTitle, title: item.summary, children: item.summary }),
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { style: styles.rowMetaLine, children: [agentNameById(item.agentId), item.projectName, timeText(item.createdAt)].filter(Boolean).join(" \xB7 ") })
+          /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowTitle, title: item.summary, children: item.summary }),
+          /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowMetaLine, children: [agentNameById(item.agentId), item.projectName, timeText(item.createdAt)].filter(Boolean).join(" \xB7 ") })
         ]
       },
       item.requestId
     )),
-    snapshot && !pendingVisible.length ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: styles.note, children: [
+    snapshot && !pendingVisible.length ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: styles.note, children: [
       "\u6CA1\u6709",
       inspectorScope === "group" ? "\u5F53\u524D\u7EC4\u7684" : "",
       "\u5F85\u5BA1\u6279\u3002"
@@ -5142,9 +5523,9 @@ function renderPendingList(opts) {
 }
 function renderPendingDetail(opts) {
   const { selectedPendingItem, inspectorScope, unavailable, busyKey, respond } = opts;
-  return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(import_jsx_runtime8.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { style: styles.sectionTitle, children: "\u5F85\u5BA1\u6279" }),
-    selectedPendingItem ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(import_jsx_runtime9.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { style: styles.sectionTitle, children: "\u5F85\u5BA1\u6279" }),
+    selectedPendingItem ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
       ApprovalCard,
       {
         item: selectedPendingItem,
@@ -5153,7 +5534,7 @@ function renderPendingDetail(opts) {
         onRespond: respond
       },
       selectedPendingItem.requestId
-    ) : /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("p", { style: styles.note, children: [
+    ) : /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("p", { style: styles.note, children: [
       "\u6CA1\u6709",
       inspectorScope === "group" ? "\u5F53\u524D\u7EC4\u7684" : "",
       "\u5F85\u5BA1\u6279\u3002"
@@ -5162,30 +5543,30 @@ function renderPendingDetail(opts) {
 }
 
 // plugins-src/@cmc/huddle/src/console.tsx
-var import_jsx_runtime9 = require("react/jsx-runtime");
+var import_jsx_runtime10 = require("react/jsx-runtime");
 function HuddleRightPanelBody(props) {
   const tabInfo = typeof props?.useTabInfo === "function" ? props.useTabInfo() : void 0;
   const tabActive = tabInfo?.tab?.visible !== false;
-  const [mountedId, setMountedId] = React7.useState(() => currentMountedSessionId());
-  const [directedTarget, setDirectedTarget] = React7.useState(() => getRightDirectedTarget());
-  React7.useEffect(() => {
+  const [mountedId, setMountedId] = React8.useState(() => currentMountedSessionId());
+  const [directedTarget, setDirectedTarget] = React8.useState(() => getRightDirectedTarget());
+  React8.useEffect(() => {
     const timer = setInterval(() => setMountedId(currentMountedSessionId()), 3e3);
     return () => clearInterval(timer);
   }, []);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     const onOpenRight = () => {
       setDirectedTarget(getRightDirectedTarget());
     };
     window.addEventListener(HUDDLE_OPEN_RIGHT_EVENT, onOpenRight);
     return () => window.removeEventListener(HUDDLE_OPEN_RIGHT_EVENT, onOpenRight);
   }, []);
-  const clearDirected = React7.useCallback(() => {
+  const clearDirected = React8.useCallback(() => {
     setRightDirectedTarget(null);
     setDirectedTarget(null);
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "cmc-huddle-right", style: styles.rightShell, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("style", { children: RIGHT_PANEL_CSS }),
-    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "cmc-huddle-right", style: styles.rightShell, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("style", { children: RIGHT_PANEL_CSS }),
+    /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
       HuddleConsole,
       {
         active: tabActive,
@@ -5197,78 +5578,78 @@ function HuddleRightPanelBody(props) {
   ] });
 }
 function HuddleRightTabTitle() {
-  return /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { children: HUDDLE_TAB_TITLE });
+  return /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { children: HUDDLE_TAB_TITLE });
 }
 function HuddleConsole(props) {
   const active = props?.active !== false;
   const open = active;
   const setOpen = (_next) => {
   };
-  const [snapshot, setSnapshot] = React7.useState(null);
-  const [stateError, setStateError] = React7.useState("");
-  const [selectedGroupId, setSelectedGroupId] = React7.useState("");
-  const [focusedAgentId, setFocusedAgentId] = React7.useState("");
-  const [commGroups, setCommGroups] = React7.useState(false);
-  const [commSession, setCommSession] = React7.useState("");
-  const [commPeer, setCommPeer] = React7.useState(void 0);
-  const [panelIds, setPanelIds] = React7.useState([]);
-  const [view, setView] = React7.useState("agents");
-  const [agentActionBusy, setAgentActionBusy] = React7.useState("");
-  const [inspectorScope, setInspectorScope] = React7.useState("global");
-  const [events, setEvents] = React7.useState([]);
-  const [eventsCursor, setEventsCursor] = React7.useState(null);
-  const [eventsError, setEventsError] = React7.useState("");
-  const [eventsBusy, setEventsBusy] = React7.useState(false);
-  const [composerText, setComposerText] = React7.useState("");
-  const [composerTarget, setComposerTarget] = React7.useState("");
-  const [cards, setCards] = React7.useState([]);
-  const [composerCards, setComposerCards] = React7.useState(() => composerCardStore.slice());
-  const [actionError, setActionError] = React7.useState("");
-  const [actionNotice, setActionNotice] = React7.useState("");
-  const [busyKey, setBusyKey] = React7.useState("");
-  const [detailOpen, setDetailOpen] = React7.useState(false);
-  const [moreOpen, setMoreOpen] = React7.useState(false);
-  const [statusFilter, setStatusFilter] = React7.useState("all");
-  const [agentsDisplay, setAgentsDisplay] = React7.useState(() => loadAgentsDisplayMode());
-  const [agentQuery, setAgentQuery] = React7.useState("");
-  const [boardEndedOpen, setBoardEndedOpen] = React7.useState(false);
+  const [snapshot, setSnapshot] = React8.useState(null);
+  const [stateError, setStateError] = React8.useState("");
+  const [selectedGroupId, setSelectedGroupId] = React8.useState("");
+  const [focusedAgentId, setFocusedAgentId] = React8.useState("");
+  const [commGroups, setCommGroups] = React8.useState(false);
+  const [commSession, setCommSession] = React8.useState("");
+  const [commPeer, setCommPeer] = React8.useState(void 0);
+  const [panelIds, setPanelIds] = React8.useState([]);
+  const [view, setView] = React8.useState("agents");
+  const [agentActionBusy, setAgentActionBusy] = React8.useState("");
+  const [inspectorScope, setInspectorScope] = React8.useState("global");
+  const [events, setEvents] = React8.useState([]);
+  const [eventsCursor, setEventsCursor] = React8.useState(null);
+  const [eventsError, setEventsError] = React8.useState("");
+  const [eventsBusy, setEventsBusy] = React8.useState(false);
+  const [composerText, setComposerText] = React8.useState("");
+  const [composerTarget, setComposerTarget] = React8.useState("");
+  const [cards, setCards] = React8.useState([]);
+  const [composerCards, setComposerCards] = React8.useState(() => composerCardStore.slice());
+  const [actionError, setActionError] = React8.useState("");
+  const [actionNotice, setActionNotice] = React8.useState("");
+  const [busyKey, setBusyKey] = React8.useState("");
+  const [detailOpen, setDetailOpen] = React8.useState(false);
+  const [moreOpen, setMoreOpen] = React8.useState(false);
+  const [statusFilter, setStatusFilter] = React8.useState("all");
+  const [agentsDisplay, setAgentsDisplay] = React8.useState(() => loadAgentsDisplayMode());
+  const [agentQuery, setAgentQuery] = React8.useState("");
+  const [boardEndedOpen, setBoardEndedOpen] = React8.useState(false);
   const changeAgentsDisplay = (mode) => {
     setAgentsDisplay(mode);
     saveAgentsDisplayMode(mode);
   };
-  const [selectedPendingId, setSelectedPendingId] = React7.useState("");
-  const [usageState, setUsageState] = React7.useState(null);
-  const manualSelectRef = React7.useRef(false);
-  const [createOpen, setCreateOpen] = React7.useState(false);
-  const [createTitle, setCreateTitle] = React7.useState("\u65B0\u7684 Huddle");
-  const [createMembers, setCreateMembers] = React7.useState([]);
-  const [confirmDissolve, setConfirmDissolve] = React7.useState(false);
-  const [roleDraft, setRoleDraft] = React7.useState("");
-  const [streamLive, setStreamLive] = React7.useState(false);
-  const [changes, setChanges] = React7.useState([]);
-  const [changesError, setChangesError] = React7.useState("");
-  const [changesBusy, setChangesBusy] = React7.useState(false);
-  const [diffBusyPath, setDiffBusyPath] = React7.useState("");
-  const [expandedPaths, setExpandedPaths] = React7.useState({});
-  const commandRef = React7.useRef(null);
-  const stateTicketRef = React7.useRef(0);
-  const eventsTicketRef = React7.useRef(0);
-  const [pendingTarget, setPendingTarget] = React7.useState(null);
-  const [missingTarget, setMissingTarget] = React7.useState(null);
-  const pendingTargetRef = React7.useRef(null);
-  const pendingSinceRef = React7.useRef(0);
-  const snapshotRef = React7.useRef(null);
-  const openRef = React7.useRef(false);
-  const arrivedTargetRef = React7.useRef(null);
-  const arrivedRevisionRef = React7.useRef(0);
-  const selectedGroupRef = React7.useRef("");
+  const [selectedPendingId, setSelectedPendingId] = React8.useState("");
+  const [usageState, setUsageState] = React8.useState(null);
+  const manualSelectRef = React8.useRef(false);
+  const [createOpen, setCreateOpen] = React8.useState(false);
+  const [createTitle, setCreateTitle] = React8.useState("\u65B0\u7684 Huddle");
+  const [createMembers, setCreateMembers] = React8.useState([]);
+  const [confirmDissolve, setConfirmDissolve] = React8.useState(false);
+  const [roleDraft, setRoleDraft] = React8.useState("");
+  const [streamLive, setStreamLive] = React8.useState(false);
+  const [changes, setChanges] = React8.useState([]);
+  const [changesError, setChangesError] = React8.useState("");
+  const [changesBusy, setChangesBusy] = React8.useState(false);
+  const [diffBusyPath, setDiffBusyPath] = React8.useState("");
+  const [expandedPaths, setExpandedPaths] = React8.useState({});
+  const commandRef = React8.useRef(null);
+  const stateTicketRef = React8.useRef(0);
+  const eventsTicketRef = React8.useRef(0);
+  const [pendingTarget, setPendingTarget] = React8.useState(null);
+  const [missingTarget, setMissingTarget] = React8.useState(null);
+  const pendingTargetRef = React8.useRef(null);
+  const pendingSinceRef = React8.useRef(0);
+  const snapshotRef = React8.useRef(null);
+  const openRef = React8.useRef(false);
+  const arrivedTargetRef = React8.useRef(null);
+  const arrivedRevisionRef = React8.useRef(0);
+  const selectedGroupRef = React8.useRef("");
   const remoteState = useRemoteMcpState(open, view, () => setOpen(false));
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     const onCard = () => setComposerCards(composerCardStore.slice());
     window.addEventListener("cmc-huddle:card", onCard);
     return () => window.removeEventListener("cmc-huddle:card", onCard);
   }, []);
-  const applySnapshot = React7.useCallback((next) => {
+  const applySnapshot = React8.useCallback((next) => {
     snapshotRef.current = next;
     setSnapshot(next);
     setStateError("");
@@ -5316,7 +5697,7 @@ function HuddleConsole(props) {
     setFocusedAgentId((prev) => resolveFocusedAgentId(next, effectiveSelectedGroupId, prev, pendingGroupId));
     setPanelIds((prev) => prev.filter((id) => next.agents.some((a) => a.agentId === id)).slice(0, MAX_PANELS));
   }, []);
-  const loadState = React7.useCallback(async (keep) => {
+  const loadState = React8.useCallback(async (keep) => {
     const ticket = ++stateTicketRef.current;
     try {
       const payload = await withTimeout(huddleApi("GET", "state"), REQUEST_TIMEOUT_MS);
@@ -5351,7 +5732,7 @@ function HuddleConsole(props) {
     if (target.workflowId) detail.workflowId = target.workflowId;
     hostBus().emit("cmc:open-panel", detail);
   };
-  const loadEvents = React7.useCallback(async (groupId, cursor, append) => {
+  const loadEvents = React8.useCallback(async (groupId, cursor, append) => {
     const ticket = ++eventsTicketRef.current;
     setEventsBusy(true);
     try {
@@ -5369,10 +5750,10 @@ function HuddleConsole(props) {
       if (ticket === eventsTicketRef.current) setEventsBusy(false);
     }
   }, []);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     void loadState(false);
   }, [loadState]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     const target = props?.directedTarget || null;
     if (!target) return;
     if (pendingTargetRef.current?.groupId === target.groupId) return;
@@ -5381,7 +5762,7 @@ function HuddleConsole(props) {
     setPendingTarget(target);
     setMissingTarget(null);
   }, [props?.directedTarget?.groupId]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     if (!active || !snapshot || manualSelectRef.current) return;
     if (pendingTargetRef.current || selectedGroupId) return;
     const scope = resolveRightScope(snapshot, props?.mountedSessionId || currentMountedSessionId(), "");
@@ -5391,11 +5772,11 @@ function HuddleConsole(props) {
     }
     if (scope.currentAgent && !focusedAgentId) setFocusedAgentId(scope.currentAgent.agentId);
   }, [active, snapshot, props?.mountedSessionId, selectedGroupId, focusedAgentId]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     if (!open) return;
     void loadState(true);
   }, [open, loadState]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     if (!open) return;
     let cancelled = false;
     let unsubscribe;
@@ -5452,7 +5833,7 @@ function HuddleConsole(props) {
       setStreamLive(false);
     };
   }, [open, applySnapshot]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     if (!pendingTarget) return;
     const timer = setTimeout(() => {
       if (pendingTargetRef.current?.groupId !== pendingTarget.groupId) return;
@@ -5463,12 +5844,12 @@ function HuddleConsole(props) {
     }, PENDING_GROUP_WAIT_MS);
     return () => clearTimeout(timer);
   }, [pendingTarget]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     openRef.current = open;
     selectedGroupRef.current = selectedGroupId;
     if (!open) cancelDirectedTarget();
   }, [open, selectedGroupId]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     if (!open || streamLive) return;
     const timer = setInterval(() => {
       if (!document.hidden) void loadState(true);
@@ -5479,7 +5860,7 @@ function HuddleConsole(props) {
   const contactGroups = (snapshot?.groups || []).filter((group) => group.members.length || group.kind === "huddle");
   const hasContactGroup = !!selectedGroup && contactGroups.includes(selectedGroup);
   const focusedAgent = snapshot?.agents.find((a) => a.agentId === focusedAgentId) || null;
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     setConfirmDissolve(false);
     setActionError("");
     if (selectedGroup) {
@@ -5488,7 +5869,7 @@ function HuddleConsole(props) {
       setComposerTarget(selectedGroup.memberAgentIds[0] || "");
     }
   }, [selectedGroupId]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     if (!open || view !== "comm" || !commGroups || !hasContactGroup) return;
     void loadEvents(selectedGroupId, null, false);
     const timer = setInterval(() => {
@@ -5499,7 +5880,7 @@ function HuddleConsole(props) {
       clearInterval(timer);
     };
   }, [open, view, commGroups, hasContactGroup, selectedGroupId, loadEvents]);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     setRoleDraft(focusedAgent?.role || "");
   }, [focusedAgentId]);
   const unavailable = !snapshot;
@@ -5683,7 +6064,7 @@ function HuddleConsole(props) {
     setCommGroups(false);
     setDetailOpen(Boolean(peer));
   };
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     setCommSession("");
     setCommPeer(void 0);
     setCommGroups(false);
@@ -5712,6 +6093,15 @@ function HuddleConsole(props) {
         model: parsed.model,
         text: parsed.text,
         clientRequestId: requestId
+      }), REQUEST_TIMEOUT_MS);
+    }
+    if (parsed.kind === "message" && composerTarget === BROADCAST_TARGET) {
+      if (!selectedGroup) throw new Error("\u7FA4\u64AD\u9700\u8981\u5148\u9009\u62E9\u4E00\u4E2A\u534F\u4F5C\u7EC4");
+      const mentions = extractBroadcastMentions(parsed.text, selectedGroup.memberAgentIds);
+      return withTimeout(huddleApi("POST", "groups/" + encodeURIComponent(selectedGroup.groupId) + "/message", {
+        text: parsed.text,
+        mentions,
+        requestId
       }), REQUEST_TIMEOUT_MS);
     }
     const toAgentId = parsed.kind === "huddle" ? parsed.toAgentId : composerTarget;
@@ -5760,7 +6150,8 @@ function HuddleConsole(props) {
     const isDelegate = parsed.kind === "delegate";
     const directHuddle = parsed.kind === "huddle" && !(selectedGroup && selectedGroup.memberAgentIds.includes(parsed.toAgentId));
     const retryPath = isDelegate ? "/api/cross-harness/tasks" : directHuddle ? "/api/console-management/huddle/direct-message" : selectedGroup ? "groups/" + encodeURIComponent(selectedGroup.groupId) + "/message" : "";
-    const parentForRetry = !isDelegate && (directHuddle || selectedGroup) ? { toAgentId: parsed.kind === "huddle" ? parsed.toAgentId : composerTarget, text: parsed.text, requestId } : null;
+    const isBroadcast = parsed.kind === "message" && composerTarget === BROADCAST_TARGET;
+    const parentForRetry = !isDelegate && (directHuddle || selectedGroup) ? isBroadcast && selectedGroup ? { text: parsed.text, mentions: extractBroadcastMentions(parsed.text, selectedGroup.memberAgentIds), requestId } : { toAgentId: parsed.kind === "huddle" ? parsed.toAgentId : composerTarget, text: parsed.text, requestId } : null;
     const cardId = addCard({
       kind: isDelegate ? "delegate" : "huddle",
       title: composerText.trim().slice(0, 80),
@@ -5813,7 +6204,7 @@ function HuddleConsole(props) {
     setDetailOpen(false);
     document.getElementById("cmc-huddle-view-tab-" + next)?.focus();
   };
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     setUsageState(null);
     if (!active) return;
     const sid = focusedAgent && isRealSession(focusedAgent) ? focusedAgent.sessionId : "";
@@ -5840,22 +6231,22 @@ function HuddleConsole(props) {
   const boardEndedOpenEffective = boardEndedOpen || statusFilter === "ended" || Boolean(focusedAgent?.terminalState);
   const running = snapshot?.counts.running || 0;
   const pendingCount = snapshot?.counts.pendingInteractions || 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "cmc-huddle-console", "data-cmc-huddle-detail-open": detailOpen ? "true" : "false", "data-cmc-huddle-agents-display": view === "agents" ? agentsDisplay : "list", style: styles.shell, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("header", { style: styles.topBar, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.headTitle, children: "\u534F\u4F5C\u53F0" }),
-      snapshot && running > 0 ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("span", { className: "cmc-huddle-running-count", style: { ...styles.rowMeta, flex: "none", whiteSpace: "nowrap" }, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "cmc-huddle-console", "data-cmc-huddle-detail-open": detailOpen ? "true" : "false", "data-cmc-huddle-agents-display": view === "agents" ? agentsDisplay : "list", style: styles.shell, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("header", { style: styles.topBar, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { style: styles.headTitle, children: "\u534F\u4F5C\u53F0" }),
+      snapshot && running > 0 ? /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("span", { className: "cmc-huddle-running-count", style: { ...styles.rowMeta, flex: "none", whiteSpace: "nowrap" }, children: [
         running,
         " \u4E2A\u5728\u8DD1"
       ] }) : null,
-      pendingCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("button", { type: "button", className: "cmc-huddle-topbar-pending", style: styles.smallButton, "aria-label": `${pendingCount} \u9879\u5F85\u5BA1\u6279`, onClick: () => {
+      pendingCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("button", { type: "button", className: "cmc-huddle-topbar-pending", style: styles.smallButton, "aria-label": `${pendingCount} \u9879\u5F85\u5BA1\u6279`, onClick: () => {
         setView("pending");
         setDetailOpen(false);
       }, children: [
         pendingCount,
         " \u5F85\u5BA1\u6279"
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: { flex: "1", minWidth: "0" } }),
-      /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+      /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { style: { flex: "1", minWidth: "0" } }),
+      /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
         "details",
         {
           style: { position: "relative", flex: "none" },
@@ -5865,17 +6256,17 @@ function HuddleConsole(props) {
             if (e.key === "Escape") setMoreOpen(false);
           },
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("summary", { style: { ...styles.iconButton, cursor: "pointer", listStyle: "none" }, "aria-label": "\u66F4\u591A\u5DE5\u5177", title: "\u66F4\u591A\u5DE5\u5177", children: /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(HuddleMoreIcon, {}) }),
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: styles.menu, className: "cmc-huddle-topbar-more-menu", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: styles.smallButton, title: "\u6253\u5F00\u6A21\u578B\u8D26\u6237", onClick: () => {
+            /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("summary", { style: { ...styles.iconButton, cursor: "pointer", listStyle: "none" }, "aria-label": "\u66F4\u591A\u5DE5\u5177", title: "\u66F4\u591A\u5DE5\u5177", children: /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(HuddleMoreIcon, {}) }),
+            /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { style: styles.menu, className: "cmc-huddle-topbar-more-menu", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("button", { type: "button", style: styles.smallButton, title: "\u6253\u5F00\u6A21\u578B\u8D26\u6237", onClick: () => {
                 setMoreOpen(false);
                 openPluginPanel("models");
               }, children: "\u8D26\u53F7/\u6A21\u578B" }),
-              /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: styles.smallButton, title: "\u6253\u5F00\u7528\u91CF\u7EDF\u8BA1\u7684\u989D\u5EA6\u9875", onClick: () => {
+              /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("button", { type: "button", style: styles.smallButton, title: "\u6253\u5F00\u7528\u91CF\u7EDF\u8BA1\u7684\u989D\u5EA6\u9875", onClick: () => {
                 setMoreOpen(false);
                 openPluginPanel("quota");
               }, children: "\u989D\u5EA6" }),
-              /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: styles.smallButton, title: "\u6253\u5F00\u7BA1\u7406\u603B\u89C8", onClick: () => {
+              /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("button", { type: "button", style: styles.smallButton, title: "\u6253\u5F00\u7BA1\u7406\u603B\u89C8", onClick: () => {
                 setMoreOpen(false);
                 openPluginPanel("manage");
               }, children: "\u603B\u89C8" })
@@ -5883,7 +6274,7 @@ function HuddleConsole(props) {
           ]
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
         "button",
         {
           type: "button",
@@ -5895,34 +6286,34 @@ function HuddleConsole(props) {
             if (view === "remote") void remoteState.loadRemoteTasks(null, false);
             if (view === "changes") void gitState.loadGitChanges(null, false);
           },
-          children: /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(HuddleRefreshIcon, {})
+          children: /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(HuddleRefreshIcon, {})
         }
       )
     ] }),
-    stateError ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: { ...styles.error, padding: "4px 16px 0", margin: 0 }, role: "alert", children: stateError }) : null,
-    actionError ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: { ...styles.error, padding: "4px 16px 0", margin: 0 }, role: "alert", children: actionError }) : null,
-    actionNotice ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: { ...styles.note, padding: "4px 16px 0", margin: 0 }, role: "status", children: actionNotice }) : null,
+    stateError ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("p", { style: { ...styles.error, padding: "4px 16px 0", margin: 0 }, role: "alert", children: stateError }) : null,
+    actionError ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("p", { style: { ...styles.error, padding: "4px 16px 0", margin: 0 }, role: "alert", children: actionError }) : null,
+    actionNotice ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("p", { style: { ...styles.note, padding: "4px 16px 0", margin: 0 }, role: "status", children: actionNotice }) : null,
     renderComposerCards(composerCardList, (id) => {
       dismissComposerCard(id);
       setComposerCards(composerCardStore.slice());
     }),
-    pendingTarget || missingTarget ? /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { style: { display: "flex", gap: "8px", alignItems: "center", padding: "4px 16px 0", flexWrap: "wrap" }, children: [
-      pendingTarget ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowMeta, role: "status", children: "\u6B63\u5728\u5B9A\u4F4D\u672C\u6B21\u8FD0\u884C\u7684\u534F\u4F5C\u7EC4\u2026" }) : null,
-      missingTarget ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.rowMeta, role: "alert", children: missingTarget.runId ? "\u672C\u6B21\u8FD0\u884C\u7684\u534F\u4F5C\u7EC4\u5DF2\u7ED3\u675F\u6216\u6682\u4E0D\u5B58\u5728\u3002" : "\u76EE\u6807\u534F\u4F5C\u7EC4\u5DF2\u7ED3\u675F\u6216\u6682\u4E0D\u5B58\u5728\u3002" }) : null,
-      pendingTarget?.runId || missingTarget?.runId ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => returnToRunDetail(missingTarget || pendingTarget), children: "\u8FD4\u56DE\u672C\u6B21\u8FD0\u884C\u8BE6\u60C5" }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => {
+    pendingTarget || missingTarget ? /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { style: { display: "flex", gap: "8px", alignItems: "center", padding: "4px 16px 0", flexWrap: "wrap" }, children: [
+      pendingTarget ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { style: styles.rowMeta, role: "status", children: "\u6B63\u5728\u5B9A\u4F4D\u672C\u6B21\u8FD0\u884C\u7684\u534F\u4F5C\u7EC4\u2026" }) : null,
+      missingTarget ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { style: styles.rowMeta, role: "alert", children: missingTarget.runId ? "\u672C\u6B21\u8FD0\u884C\u7684\u534F\u4F5C\u7EC4\u5DF2\u7ED3\u675F\u6216\u6682\u4E0D\u5B58\u5728\u3002" : "\u76EE\u6807\u534F\u4F5C\u7EC4\u5DF2\u7ED3\u675F\u6216\u6682\u4E0D\u5B58\u5728\u3002" }) : null,
+      pendingTarget?.runId || missingTarget?.runId ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => returnToRunDetail(missingTarget || pendingTarget), children: "\u8FD4\u56DE\u672C\u6B21\u8FD0\u884C\u8BE6\u60C5" }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("button", { type: "button", style: styles.smallButton, onClick: () => {
         cancelDirectedTarget();
         setDetailOpen(false);
         props?.onClearDirected?.();
       }, children: "\u8FD4\u56DE\u672C\u4F1A\u8BDD" })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tablist", "aria-label": "\u534F\u4F5C\u53F0\u89C6\u56FE", className: "cmc-huddle-tabs", onKeyDown: onViewTabKeyDown, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tablist", "aria-label": "\u534F\u4F5C\u53F0\u89C6\u56FE", className: "cmc-huddle-tabs", onKeyDown: onViewTabKeyDown, children: [
       ["agents", "\u4EE3\u7406"],
       ["changes", "\u53D8\u66F4"],
       ["comm", "\u901A\u4FE1"],
       ["workflow", "\u4EFB\u52A1"],
       ["pending", "\u5F85\u5BA1\u6279"]
-    ].map(([v, label]) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+    ].map(([v, label]) => /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
       "button",
       {
         type: "button",
@@ -5938,12 +6329,12 @@ function HuddleConsole(props) {
         },
         children: [
           label,
-          v === "pending" && pendingCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: { marginLeft: "4px" }, children: pendingCount }) : null
+          v === "pending" && pendingCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { style: { marginLeft: "4px" }, children: pendingCount }) : null
         ]
       },
       v
     )) }),
-    section === "workflow" && /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "group", "aria-label": "\u4EFB\u52A1\u7C7B\u578B", className: "cmc-huddle-agents-segments", style: { margin: "10px 16px 0" }, children: taskViews.map(([id, label]) => /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+    section === "workflow" && /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "group", "aria-label": "\u4EFB\u52A1\u7C7B\u578B", className: "cmc-huddle-agents-segments", style: { margin: "10px 16px 0" }, children: taskViews.map(([id, label]) => /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
       "button",
       {
         type: "button",
@@ -5957,8 +6348,8 @@ function HuddleConsole(props) {
       },
       id
     )) }),
-    /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "cmc-huddle-md", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "cmc-huddle-md-list", style: styles.listPane, "aria-label": "\u5217\u8868", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "cmc-huddle-md", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "cmc-huddle-md-list", style: styles.listPane, "aria-label": "\u5217\u8868", children: [
         view === "agents" ? renderAgentsListPane({
           snapshot,
           stateError,
@@ -6057,9 +6448,9 @@ function HuddleConsole(props) {
           }
         }) : null
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "cmc-huddle-md-detail", style: styles.detailPane, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("button", { type: "button", className: "cmc-huddle-detail-back", style: { ...styles.smallButton, marginBottom: "8px" }, onClick: () => setDetailOpen(false), children: "\u8FD4\u56DE\u5217\u8868" }),
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-agents", "aria-labelledby": "cmc-huddle-view-tab-agents", hidden: view !== "agents", children: focusedAgent ? renderAgentDetail({
+      /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "cmc-huddle-md-detail", style: styles.detailPane, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("button", { type: "button", className: "cmc-huddle-detail-back", style: { ...styles.smallButton, marginBottom: "8px" }, onClick: () => setDetailOpen(false), children: "\u8FD4\u56DE\u5217\u8868" }),
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-agents", "aria-labelledby": "cmc-huddle-view-tab-agents", hidden: view !== "agents", children: focusedAgent ? renderAgentDetail({
           agent: focusedAgent,
           open,
           view,
@@ -6097,16 +6488,19 @@ function HuddleConsole(props) {
             setView("comm");
           },
           onClosePanel: () => setOpen(false)
-        }) : selectedGroup ? renderGroupDetail({
-          group: selectedGroup,
-          unavailable,
-          busyKey,
-          confirmDissolve,
-          setConfirmDissolve,
-          dissolveGroup
-        }) : /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("p", { style: styles.note, children: "\u9009\u62E9\u6210\u5458\u67E5\u770B\u8BE6\u60C5\u3002" }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-changes", "aria-labelledby": "cmc-huddle-view-tab-changes", hidden: view !== "changes", children: renderWorkspaceChangesDetail(gitState, () => setDetailOpen(false)) }),
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-comm", "aria-labelledby": "cmc-huddle-view-tab-comm", hidden: view !== "comm", children: renderCommDetail({
+        }) : selectedGroup ? /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(import_jsx_runtime10.Fragment, { children: [
+          renderGroupDetail({
+            group: selectedGroup,
+            unavailable,
+            busyKey,
+            confirmDissolve,
+            setConfirmDissolve,
+            dissolveGroup
+          }),
+          /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(HiveRoomPanel, { groupId: selectedGroup.groupId, members: selectedGroup.members, events, disabled: unavailable })
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("p", { style: styles.note, children: "\u9009\u62E9\u6210\u5458\u67E5\u770B\u8BE6\u60C5\u3002" }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-changes", "aria-labelledby": "cmc-huddle-view-tab-changes", hidden: view !== "changes", children: renderWorkspaceChangesDetail(gitState, () => setDetailOpen(false)) }),
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-comm", "aria-labelledby": "cmc-huddle-view-tab-comm", hidden: view !== "comm", children: renderCommDetail({
           open,
           view,
           commGroups,
@@ -6132,19 +6526,19 @@ function HuddleConsole(props) {
           cards,
           retryCard
         }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-workflow", "aria-labelledby": "cmc-huddle-view-tab-workflow", hidden: view !== "workflow", children: renderWorkflowDetail(selectedWorkflowGroup) }),
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-resources", "aria-labelledby": "cmc-huddle-view-tab-workflow", hidden: view !== "resources", children: renderResourcesDetail({ writeLeasesNow, leaseConflictsNow, queuedNow, durationsNow }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-split", "aria-labelledby": "cmc-huddle-view-tab-workflow", hidden: view !== "split", children: renderSplitDetail({ view, panels, openSession, togglePanel }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-remote", "aria-labelledby": "cmc-huddle-view-tab-workflow", hidden: view !== "remote", children: renderRemoteMcpDetail(remoteState) }),
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-pending", "aria-labelledby": "cmc-huddle-view-tab-pending", hidden: view !== "pending", children: renderPendingDetail({ selectedPendingItem, inspectorScope, unavailable, busyKey, respond }) })
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-workflow", "aria-labelledby": "cmc-huddle-view-tab-workflow", hidden: view !== "workflow", children: renderWorkflowDetail(selectedWorkflowGroup) }),
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-resources", "aria-labelledby": "cmc-huddle-view-tab-workflow", hidden: view !== "resources", children: renderResourcesDetail({ writeLeasesNow, leaseConflictsNow, queuedNow, durationsNow }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-split", "aria-labelledby": "cmc-huddle-view-tab-workflow", hidden: view !== "split", children: renderSplitDetail({ view, panels, openSession, togglePanel }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-remote", "aria-labelledby": "cmc-huddle-view-tab-workflow", hidden: view !== "remote", children: renderRemoteMcpDetail(remoteState) }),
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { role: "tabpanel", id: "cmc-huddle-view-panel-pending", "aria-labelledby": "cmc-huddle-view-tab-pending", hidden: view !== "pending", children: renderPendingDetail({ selectedPendingItem, inspectorScope, unavailable, busyKey, respond }) })
       ] })
     ] })
   ] });
 }
 function HuddlePanel() {
-  const [running, setRunning] = React7.useState(0);
-  const [pendingCount, setPendingCount] = React7.useState(0);
-  React7.useEffect(() => {
+  const [running, setRunning] = React8.useState(0);
+  const [pendingCount, setPendingCount] = React8.useState(0);
+  React8.useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
@@ -6160,7 +6554,7 @@ function HuddlePanel() {
       cancelled = true;
     };
   }, []);
-  React7.useEffect(() => {
+  React8.useEffect(() => {
     const onKey = (event) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -6170,7 +6564,7 @@ function HuddlePanel() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
     "button",
     {
       type: "button",
@@ -6179,9 +6573,9 @@ function HuddlePanel() {
       "aria-label": "\u534F\u4F5C\u53F0",
       onClick: () => openHuddleRightPanel(),
       children: [
-        running > 0 ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.dot, "aria-hidden": "true" }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { children: "\u534F\u4F5C\u53F0" }),
-        pendingCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { style: styles.badge, children: pendingCount }) : null
+        running > 0 ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { style: styles.dot, "aria-hidden": "true" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { children: "\u534F\u4F5C\u53F0" }),
+        pendingCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { style: styles.badge, children: pendingCount }) : null
       ]
     }
   );

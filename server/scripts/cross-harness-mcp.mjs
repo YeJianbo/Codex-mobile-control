@@ -42,7 +42,13 @@ function parentThreadId(extra,env=process.env,agyPlugin=false){
   // Gateway-launched CLI turns already have an authoritative parent binding.
   // The standalone AGY plugin uses the calling conversation, not its root.
   const conversation=agyPlugin?extra?._meta?.['antigravity.google/conversation_id']:undefined;
-  const parent=metadata||environment||(z.string().uuid().safeParse(conversation).success?`antigravity-${conversation.toLowerCase()}`:'');
+  // Claude Desktop's local Claude Code sessions expose their desktop host
+  // session in the child environment; the gateway indexes that session as
+  // claude-desktop-<uuid> (local_ is the desktop's own prefix). It is only a
+  // fallback: a gateway-injected binding above always wins.
+  const desktopHost=typeof env.CLAUDE_CODE_HOST_SESSION_ID==='string'&&/^local_([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.exec(env.CLAUDE_CODE_HOST_SESSION_ID.trim());
+  const desktop=desktopHost?`claude-desktop-${desktopHost[1].toLowerCase()}`:'';
+  const parent=metadata||environment||desktop||(z.string().uuid().safeParse(conversation).success?`antigravity-${conversation.toLowerCase()}`:'');
   if(!parent||parent.length>256||/[\u0000-\u001f]/.test(parent))
     throw Error('当前 Harness 没有可信的父会话绑定；请从网关托管会话或 Codex 桌面会话调用');
   return parent;
@@ -138,14 +144,19 @@ const isProofFailure=error=>{
   return (status===undefined||status===403)&&/会话证明无效|缺少有效的会话证明/.test(message);
 };
 
-export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,consoleBase,panel=api===requestGateway?openSubagentPanel:false,dispatchTimeoutMs=20000,agyPlugin=false,peerOnly=false,peerProofFile,enableUiApproval=false}={}){
+export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,consoleBase,panel=api===requestGateway?openSubagentPanel:false,dispatchTimeoutMs=20000,agyPlugin=false,peerOnly=false,peerProofFile,enableUiApproval=false,desktopHost=false}={}){
   const server=new McpServer(
     {name:'codex-mobile-control-subagents',version:panelVersion},
-    {instructions:'看本轮 [CMC parentDelegation]：worker 禁止再派发；explicit 默认自己完成、不主动派发；auto 为 Astra 主控。复杂调查、代码实现、持续执行和独立复核默认主动委派，无需用户提醒。目标和验收条件清楚就派，定位本身可以是任务。需要跨文件追踪、多轮查证或试错时，把定位、实现和局部自验整块交给执行者，已有执行者优先续派。同一批同时有新建和同源续派时优先一次 cross_harness_batch_start 混合提交（成员带 taskId 续派、新线省略 taskId），合并回执并复用热会话；不同线才分别派发。每次继续目标或收到回执时，将已明确、互不阻塞的工作并行交出去，共享构建由主控串行安排。主控负责决策、协调和验收，按差异和证据定点核验，返工交原执行者。主控直接处理沟通、已知位置的简单操作、网关编译、集成验证、已授权部署及用户指定自行完成的工作。按独立交付目标拆分，不按文件、步骤或空闲名额拆任务，强依赖或需同时修改同一核心文件时合派；独立目标并行；同工作线或同源问题优先续派（单任务用 cross_harness_followup，混合批次用 batch_start 的 taskId 成员），只传变化和新增证据，不重灌背景；parentContext 仅给新建成员，续派禁传 need/role/execution，不填默认角色/权限/模型/执行方式，省略 model 不选新模型，仅本地 Pi 原任务可在用户点名时显式换型。运行中补充用 steer，只有新工作线才新建，不为凑批重开；同源返工保留原任务。可独立交接时，比较同范围空闲候选的最近模型活动，优先近期上下文；5 分钟仅为优先窗口，超时仍可能命中。不要只看旧任务名和历史命中率。按需提供背景与验收条件，不重复调查；缺证退原执行者；无有价值工作时结束回合等回调，不轮询。编排不要求 Ultra 或 max，不硬提档或改配置。无 [CMC parentDelegation] 注入且未确认身份时，准备评估主动委派或派发前先无参调用 cross_harness_models 读取 parentDelegation.mode（缺字段用 huddle_me）；普通问答和用户指定自己做可直接做。新任务按需填 need（检索、批量、实现、调试、复核、设计），默认共用 Pi/ZCode 的 DS、Muse、ECNU 通用池。仅指定 AGY 时选 AGY执行、AGY分析、AGY审查或 AGY编排。指定型号或角色优先。续派不填 need。各模型按约 5 分钟缓存窗口安排。把已知的同源工作一次派全；有明确后续、补证或返工，优先用原 taskId 立即续派，不等无关任务、整批构建或汇总。运行中用 steer，缺 ID 才用 cross_harness_list(detail="reuse")。超时仍按相关性复用，不空发保活。用户指定 AGY 时 Helium 可双开，Neon 单并发，只做复杂决策或审查，整体审查不拆单，转实施交回常规模型。'},
+    {instructions:'看本轮 [CMC parentDelegation]：worker 禁止再派发；explicit 默认自己完成、不主动派发；auto 为 Astra 主控。复杂调查、代码实现、持续执行和独立复核默认主动委派，无需用户提醒。先按工作区的模块或独立交付目标定长期分工。一次交给同一执行者完整目标、范围、验收条件及已知后续，允许它连续完成定位、实现和局部自验。收到回执先续派同一工作线，确有独立目标再新建，共享构建由主控串行安排。主控负责决策、协调和验收，按差异和证据定点核验，返工交原执行者。主控直接处理沟通、已知位置的简单操作、网关编译、集成验证、已授权部署及用户指定自行完成的工作。按工作线合并同源事项，独立目标才并行。同一批次成员填写稳定 workstream，后续同名自动沿用已结束的会话；也可直接用原 taskId。达到运行并发上限时优先续派有后续的原执行者，独立工作按依赖分波，只传变化和新增证据；parentContext 仅给新建成员，续派禁传 need/role/execution，不填默认角色/权限/模型/执行方式，省略 model 不选新模型，仅本地 Pi 原任务可在用户点名时显式换型。运行中补充用 steer，只有新工作线才新建，不为凑批重开；同源返工保留原任务。可独立交接时，比较同范围空闲候选的最近模型活动，优先近期上下文；5 分钟仅为优先窗口，超时仍可能命中。不要只看旧任务名和历史命中率。按需提供背景与验收条件，不重复调查；缺证退原执行者；无有价值工作时结束回合等回调，不轮询。编排不要求 Ultra 或 max，不硬提档或改配置。无 [CMC parentDelegation] 注入且未确认身份时，准备评估主动委派或派发前先无参调用 cross_harness_models 读取 parentDelegation.mode（缺字段用 huddle_me）；普通问答和用户指定自己做可直接做。新任务按需填 need（检索、批量、实现、调试、复核、设计），默认共用 Pi/ZCode 的 DS、Muse、ECNU 通用池。仅指定 AGY 时选 AGY执行、AGY分析、AGY审查或 AGY编排。指定型号或角色优先。续派不填 need。各模型按约 5 分钟缓存窗口安排。把已知的同源工作一次派全；有明确后续、补证或返工，优先用原 taskId 立即续派，不等无关任务、整批构建或汇总。运行中用 steer，缺 ID 才用 cross_harness_list(detail="reuse")。超时仍按相关性复用，不空发保活。用户指定 AGY 时 Helium 可双开，Neon 单并发，只做复杂决策或审查，整体审查不拆单，转实施交回常规模型。协作台名片：接手多步任务或长期职责变化时，开工主动调用 huddle_me 一次登记 name、charter（负责范围）和 doing（当前目标）；切换小目标时更新 doing（写当前要达成的小目标，不写运行命令等工具流水），收尾时更新为结果或传空字符串清除。'},
   );
   // Per-parent progress cursors: a hint batch is only confirmed by the next
   // successful request, so a 200 ms timeout repeats hints instead of losing them.
   const progressAcks=new Map();
+  const displayedQuestions=new Map();
+  // Claude Desktop launches this entry itself, so no gateway env proof exists;
+  // the desktop host id is the binding and the local store mints its proof.
+  const desktopHostMatch=desktopHost?/^local_([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.exec(String(env.CLAUDE_CODE_HOST_SESSION_ID||'').trim()):null;
+  const desktopBound=Boolean(desktopHostMatch);
   const tool=(name,description,inputSchema,handler,options={})=>server.registerTool(name,{description,inputSchema,annotations:{readOnlyHint:/_(models|roles|list|status|wait|view|peers|history)$/.test(name),openWorldHint:false},...options},async(args,extra)=>{
     let value;
     try{value=await handler(args,extra);}
@@ -154,7 +165,7 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
     // Only this MCP's model-facing tail is ours. Dispatch has its own
     // absolute deadline; a progress probe must never delay its receipt.
     if(value?.unchanged||/^cross_harness_(models|start|batch_start|followup|ack|peers|peer_history)$/.test(name))return output;
-    if(peerOnly&&(!env.CODEX_MOBILE_CONTROL_PEER_PROOF||
+    if(peerOnly&&(!env.CODEX_MOBILE_CONTROL_PEER_PROOF&&!desktopBound||
       ((name==='cross_harness_peer_send'||name==='send_peer_message')&&!value?.inboxSummary?.unread)))return output;
     try{
       const parentId=parentThreadId(extra,env,agyPlugin);
@@ -169,6 +180,15 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
       if(Array.isArray(progress?.lines)&&progress.lines.length&&progress.lines.every(line=>typeof line==='string')){
         output.content.push({type:'text',text:progress.lines.slice(0,3).join('\n')});
       }
+      const previousQuestions=displayedQuestions.get(parentId);
+      const questions=new Set();
+      for(const notice of Array.isArray(progress?.questions)?progress.questions:[]){
+        if(typeof notice?.id!=='string'||typeof notice?.text!=='string'||questions.has(notice.id))continue;
+        questions.add(notice.id);
+        if(!previousQuestions?.has(notice.id))output.content.push({type:'text',text:notice.text});
+      }
+      if(questions.size)displayedQuestions.set(parentId,questions);
+      else displayedQuestions.delete(parentId);
       const mail=progress?.mail;
       if(typeof mail?.text==='string'&&mail.text&&typeof mail.claim==='string'&&mail.claim){
         output.content.push({type:'text',text:mail.text});
@@ -237,6 +257,11 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
       const proof=typeof env.CODEX_MOBILE_CONTROL_PEER_PROOF==='string'?env.CODEX_MOBILE_CONTROL_PEER_PROOF.trim():'';
       return {childId,headers:proof?{'x-peer-session-proof':proof}:undefined,minted:false};
     }
+    if(desktopBound){
+      const childId=parentThreadId(extra,{...env,CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:`claude-desktop-${desktopHostMatch[1].toLowerCase()}`},agyPlugin);
+      const proof=await mintBoundProof(childId);
+      return {childId,headers:proof?{'x-peer-session-proof':proof}:undefined,minted:Boolean(proof)};
+    }
     if(peerOnly)throw Error('当前 Harness 没有网关注入的子会话绑定，不能使用 peer 消息');
     const childId=await boundParent(extra);
     const proof=await mintBoundProof(childId,{force:forceRemint});
@@ -286,10 +311,13 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
     replaceMessageId:z.string().min(1).max(256).optional().describe('替换自己发给同一收件人且尚未投递的消息。误发 tell 时传其 messageId 和 kind=ask。'),
     clientRequestId:z.string().min(1).max(160).optional(),
     expiresAt:z.string().min(1).max(64).optional().describe('ISO 过期时间（ask/tell，至多一周）；reply 不能单独设置，继承被回复消息的有效期，过期后引用会被拒。'),
+    rootAskId:z.string().min(1).max(256).optional().describe('派生转问的根提问 ID（服务端按提问树防环并折半预算）。'),
+    parentAskId:z.string().min(1).max(256).optional().describe('直接来源提问 ID（服务端查库校验 chainPath 并折半预算）。'),
+    budget:z.number().int().min(1).max(64).optional().describe('新根提问的初始转发额度（默认 16，转问时自动折半）。'),
   };
-  const sendPeerMessage=async({targetTaskId,text,kind,ackPolicy,ackStatus,replyTo,replaceMessageId,clientRequestId,expiresAt},extra)=>{
+  const sendPeerMessage=async({targetTaskId,text,kind,ackPolicy,ackStatus,replyTo,replaceMessageId,clientRequestId,expiresAt,rootAskId,parentAskId,budget},extra)=>{
     const {childId:child,headers:peerProofHeaders}=await peerSenderAndProof(extra);
-    return api('POST','/api/cross-harness/peer/send',{childId:child,targetTaskId,text,...(kind?{kind}:{}),...(ackPolicy?{ackPolicy}:{}),...(ackStatus?{ackStatus}:{}),replyTo,...(replaceMessageId?{replaceMessageId}:{}),clientRequestId,...(expiresAt?{expiresAt}:{})},45000,undefined,peerProofHeaders);
+    return api('POST','/api/cross-harness/peer/send',{childId:child,targetTaskId,text,...(kind?{kind}:{}),...(ackPolicy?{ackPolicy}:{}),...(ackStatus?{ackStatus}:{}),replyTo,...(replaceMessageId?{replaceMessageId}:{}),clientRequestId,...(expiresAt?{expiresAt}:{}),...(rootAskId?{rootAskId}:{}),...(parentAskId?{parentAskId}:{}),...(budget!==undefined?{budget}:{})},45000,undefined,peerProofHeaders);
   };
   const peerSendDescription='需要对方核对、接手或回复时显式传 kind=ask，空闲或运行状态未知也一样。确认收到用 ackPolicy=received，要求回报结果用 completed。仅供知悉用 tell。发送后看 deliveryState 和 autoWake；只入箱或 autoWake=false 时说明待对方读取，勿重复发送。targetTaskId 填任务或会话 ID。负责人不明时用 discover_agents，按 charter 选人、doing 避重。本机已连接项目可直接私聊，撤权后不重连。忙时随工具附带，不打断。Codex、Pi 主会话自然空闲时合并唤醒未处理的 ask 和有效回复，tell 达到设定条数后合并唤醒（默认 10 条）。autoWake=false 仅留言，原子任务需继续时用 followupTaskId 续派并引用 messageId。收到 ask 用 reply 和原消息 ID 回复。完成型交接需填 ackStatus=completed 或 blocked。reply 不回谢，不轮询。响应丢失用原 clientRequestId 重试。';
   tool('cross_harness_peer_send',peerSendDescription,peerSendSchema,sendPeerMessage,{title:'发送 peer 消息'});
@@ -309,7 +337,7 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
     const response=await api('POST','/api/cross-harness/huddle/declare-role',{childId:child,role},undefined,undefined,peerProofHeaders);
     return {agent:response?.agent};
   },{title:'声明协作角色',annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}});
-  tool('huddle_me','按需查看或更新协作名片。长期分工变更时更新 name 和 charter，本轮工作用 doing。只传变化，无参查看。开工、派发和发消息无需登记。返回 {agent}。',{
+  tool('huddle_me','查看或更新协作台名片（向人类展示当前会话负责什么和正在推进的小目标）。主会话接手多步工作时一次登记 name、charter（负责范围）和 doing（当前目标），分工变化更新 charter；切换小目标时更新 doing（写具体小目标，不写运行命令等工具流水），收尾时传空字符串清除；无参查看。返回 {agent}。',{
     name:z.string().trim().min(1).max(80).optional(),
     charter:z.string().trim().max(500).optional().describe('长期负责的模块和接口，分工变更时更新'),
     doing:z.string().trim().max(500).optional().describe('当前正在做的事；传空字符串清除'),
@@ -346,6 +374,55 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
     const response=await api('POST','/api/cross-harness/huddle/publish-event',{childId:child,type,...(summary?{summary}:{}),...(generation?{generation}:{})},undefined,undefined,peerProofHeaders);
     return {event:response?.event};
   },{title:'发布总线事件',annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}});
+  tool('hive_broadcast','向协作组内广播消息。全员可读群事件，仅 mentions[] 显式点名的成员会写入信箱并触发唤醒（未点名不唤醒）。转问可附 rootAskId/parentAskId 以启用服务端防环与额度折半。',{
+    groupId:z.string().trim().min(1).max(256),
+    text:z.string().trim().min(1).max(8000),
+    requestId:z.string().trim().min(1).max(160),
+    mentions:z.array(z.string().trim().min(1).max(512)).max(16).optional(),
+    rootAskId:z.string().trim().min(1).max(256).optional(),
+    parentAskId:z.string().trim().min(1).max(256).optional(),
+  },async({groupId,text,requestId,mentions,rootAskId,parentAskId},extra)=>{
+    const {childId:child,headers:peerProofHeaders}=await peerSenderAndProof(extra);
+    return api('POST','/api/cross-harness/huddle/broadcast',{childId:child,groupId,text,requestId,...(mentions?{mentions}:{}),...(rootAskId?{rootAskId}:{}),...(parentAskId?{parentAskId}:{})},45000,undefined,peerProofHeaders);
+  },{title:'群播 @ 唤醒',annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}});
+  tool('hive_group_events','读取协作组增量事件。盲答 open 轮次期间，服务端按宿主身份自动隔离他人尚未揭晓的答案。',{
+    groupId:z.string().trim().min(1).max(256),
+    cursor:z.string().max(256).optional(),
+    limit:z.number().int().min(1).max(100).optional(),
+  },async({groupId,cursor,limit},extra)=>callPeerRead(extra,async({childId:child,headers:peerProofHeaders})=>{
+    return api('POST','/api/cross-harness/huddle/group-events',{childId:child,groupId,...(cursor?{cursor}:{}),...(limit!==undefined?{limit}:{})},undefined,undefined,peerProofHeaders);
+  }),{title:'读取房间增量事件',annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}});
+  tool('hive_room_tasks','查看、认领或结项房间分工看板任务。claim 带 expectedRevision 乐观锁并做文件重叠冲突校验；complete 记录改动文件并释放租约，全组完成后自动唤起只读席位审查。',{
+    action:z.enum(['list','claim','complete']),
+    groupId:z.string().trim().min(1).max(256),
+    taskId:z.string().trim().min(1).max(128).optional(),
+    expectedRevision:z.number().int().min(1).optional(),
+    files:z.array(z.string().max(512)).max(64).optional(),
+  },async({action,groupId,taskId,expectedRevision,files},extra)=>{
+    const {childId:child,headers:peerProofHeaders}=await peerSenderAndProof(extra);
+    if(action==='list')return api('POST','/api/cross-harness/huddle/room-tasks',{childId:child,groupId},undefined,undefined,peerProofHeaders);
+    if(!taskId)throw Error(`hive_room_tasks action=${action} 需要提供 taskId`);
+    const endpoint=action==='claim'?'/api/cross-harness/huddle/claim-task':'/api/cross-harness/huddle/complete-task';
+    return api('POST',endpoint,{childId:child,groupId,taskId,...(expectedRevision!==undefined?{expectedRevision}:{}),...(files?{files}:{})},undefined,undefined,peerProofHeaders);
+  },{title:'房间分工看板',annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}});
+  tool('hive_blind_answer','向当前盲答轮次提交本人独立答案。全员交卷前服务端仅对本人和人类管理者可见，全员提交后原子揭晓。',{
+    groupId:z.string().trim().min(1).max(256),
+    roundId:z.string().trim().min(1).max(128),
+    text:z.string().trim().min(1).max(8000),
+  },async({groupId,roundId,text},extra)=>{
+    const {childId:child,headers:peerProofHeaders}=await peerSenderAndProof(extra);
+    return api('POST','/api/cross-harness/huddle/blind-answer',{childId:child,groupId,roundId,text},undefined,undefined,peerProofHeaders);
+  },{title:'提交盲答答案',annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}});
+  tool('propose_huddle_room','向人类管理者提议新建协作房间（模式、成员列表与初始五档席位权限），需经用户确认后才会实际创建。',{
+    title:z.string().trim().min(1).max(120),
+    mode:z.enum(['free','split_work','blind']),
+    memberAgentIds:z.array(z.string().trim().min(1).max(512)).min(1).max(16),
+    seatPolicies:z.record(z.string(),z.enum(['ask','plan','readonly','auto_edit','full'])).optional(),
+    requestId:z.string().trim().min(1).max(160).optional(),
+  },async({title,mode,memberAgentIds,seatPolicies,requestId},extra)=>{
+    const {childId:child,headers:peerProofHeaders}=await peerSenderAndProof(extra);
+    return api('POST','/api/cross-harness/huddle/propose-room',{childId:child,title,mode,memberAgentIds,...(seatPolicies?{seatPolicies}:{}),...(requestId?{requestId}:{})},undefined,undefined,peerProofHeaders);
+  },{title:'提议创建协作房间',annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}});
   if(peerOnly)return server;
   if(!agyPlugin){
     const geminiPath='/api/cross-harness/gemini-web';
@@ -498,7 +575,7 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
       ...(catalog.schemaVersion!==undefined?{schemaVersion:catalog.schemaVersion}:{})};
   });
 
-  tool('cross_harness_list','只读列出本父会话的子任务。需比较候选时用 detail=reuse，从最近 64 个任务取至多 8 个已结束会话，仅含名称、ID、型号、最近轮次和已有用量，省去结果正文。同源返工直接续派。idleSinceModelSec 为距最近模型活动的秒数。cacheRemainingSec 是 5 分钟优先窗口余量，0 仍可能命中，缺失表示未知。',{
+  tool('cross_harness_list','只读列出本父会话的子任务。需比较候选时用 detail=reuse，从最近 64 个任务取至多 8 个已结束会话，包含名称、ID、工作区、已登记的工作线、型号和已有用量。按工作线找原负责人，同源返工直接续派。idleSinceModelSec 为距最近模型活动的秒数。cacheAffinity 表示调度优先级（hot=前 5 分钟，recent=该路线的延伸窗口，unconfirmed=无近期证据）；cacheRemainingSec 是前 5 分钟的剩余秒数。都只用于排序。',{
     detail:z.enum(['compact','full','reuse']).optional().describe('compact=精简摘要，full=完整结果，reuse=找可续派会话。'),
     harness:z.enum(['pi','zcode','antigravity']).optional().describe('仅用于 reuse。查 Gemini 传 antigravity。'),
   },async({detail,harness},extra)=>{
@@ -507,7 +584,7 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
       const query=new URLSearchParams({parentId:parent,consume:'0',detail,...(harness?{harness}:{})});
       const {tasks=[]}=await api('GET','/api/cross-harness/tasks?'+query);
       return {tasks:tasks.filter(t=>t.parentId===parent&&(!harness||t.model.startsWith(harness+'::')))
-        .slice(0,8).map(t=>({taskId:t.id,name:t.name,model:t.model,modelMode:t.modelMode,effort:t.effort,state:t.state,reuse:t.reuse}))};
+        .slice(0,8).map(t=>({taskId:t.id,name:t.name,projectPath:t.projectPath,workstream:t.workstream,model:t.model,modelMode:t.modelMode,effort:t.effort,state:t.state,reuse:t.reuse}))};
     }
     return list(extra,detail||'compact');
   });
@@ -576,6 +653,7 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
   
     const batchMemberSchema=z.object({
       need:needSchema,
+      workstream:z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}$/).optional().describe('同一父会话和工作区内的长期分工标识，如 desktop/rune。首次创建，后续同名批次成员自动续派其已结束的原子会话。续派只写增量，省略 need/model/role/effort。每批同一工作线只填一次，不能和 taskId 同填。'),
       taskId:z.string().uuid().optional().describe('已有任务 ID：填写时在本批中对该原任务续派（沿用原会话与既有权限，缓存命中不保证），只写本轮增量 text；省略表示新建工作线。续派不可传 role/execution，未显式指定时不填默认角色/权限/模型/执行方式；省略 model 时不选新模型（固定任务沿用原模型，Pi Auto 继续自动选型），仅用户明确点名且为本地 Pi 原任务时可显式传 model/effort 换型（model 须 pi::提供方/型号 或 auto），其他通道不支持原任务换型。'),
       model:z.string().min(1).max(512).optional().describe('新建成员默认省略，由网关自动选型；续派成员省略时沿用原任务规则，不选新模型，仅本地 Pi 原任务可显式换型。'),effort:z.string().max(80).optional(),
       text:z.string().trim().min(1).max(200000).describe('新建成员写目标、负责范围和验收条件；续派成员只写本轮增量、变化和新增证据，不重灌背景。'),
@@ -596,12 +674,12 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
       state:member.state,...(member.resultVersion?{result:member.resultVersion}:{}),...(member.error?{error:member.error}:{}),
       ...(member.queueReason?{queueReason:member.queueReason}:{}),...(member.queuePosition!==undefined&&member.queuePosition!==null?{queuePosition:member.queuePosition}:{}),...(member.queuedAt?{queuedAt:member.queuedAt}:{}),
     });
-    tool('cross_harness_batch_start',dispatchTiming+'为多个独立交付目标一次创建并行子任务工作线，支持新建与同源续派混合提交；强依赖或需同时修改同一核心文件时合派同一人。成员传 taskId 表示对原任务续派（沿用原会话与既有权限，缓存命中不保证），只写本轮增量 text、不重灌背景；新工作线成员省略 taskId。同一工作线或同源续派也可用 cross_harness_followup，不为凑批重开。委派权限同 cross_harness_start（仅 auto 的 Astra 主控可主动派发，explicit 须用户明确要求，worker 禁止）。新建成员各填 need 自动匹配预设，未填时沿用 Auto；续派成员省略 model 时不选新模型，仅按原 followup 边界允许本地 Pi 显式换型，未经明确指定不换型；续派不可传 role/execution，其他不适用参数会被拒。已有共同背景时在顶层传一次 parentContext（只附带给新建成员），续派成员只在各自 text 写变化；用 key + dependsOn 排依赖，afterTaskId 引用已有任务；Huddle 仅供局部协商。任务对象返回的 reuse 摘要（最近活动、上下文、历史累计输入缓存占比 0-100）只作相关性参考，不是缓存仍有效承诺；同源或热会话优先续派，长闲置且无关再短交接新建。AGY 不自动选用，仅按用户指定的型号或角色派发，不自动换型或重派。默认 wakeOn=all、passive_then_barrier，忙时附带，整批只形成一份逻辑回执；有回调时等回调结束本轮，不轮询。重试复用 clientRequestId 和参数。',{
+    tool('cross_harness_batch_start',dispatchTiming+'一次提交当前有价值的独立工作线。定位、实现、自验及已知后续合给一个成员；同一工作线保持稳定 workstream，可自动续派已结束的负责人。运行并发不足时按依赖分波，单批最多 16 条独立工作线。成员传 taskId 表示对原任务续派（沿用原会话与既有权限，缓存命中不保证），只写本轮增量 text、不重灌背景；省略 taskId 时可传稳定 workstream，首次登记创建，之后沿用原会话。同一工作线或同源续派也可用 cross_harness_followup，不为凑批重开。委派权限同 cross_harness_start（仅 auto 的 Astra 主控可主动派发，explicit 须用户明确要求，worker 禁止）。新建成员各填 need 自动匹配预设，未填时沿用 Auto；续派成员省略 model 时不选新模型，仅按原 followup 边界允许本地 Pi 显式换型，未经明确指定不换型；续派不可传 role/execution，其他不适用参数会被拒。已有共同背景时在顶层传一次 parentContext（只附带给新建成员），续派成员只在各自 text 写变化；用 key + dependsOn 排依赖，afterTaskId 引用已有任务；Huddle 仅供局部协商。任务对象返回的 reuse 摘要（最近活动、上下文、历史累计输入缓存占比 0-100）只作相关性参考，不是缓存仍有效承诺；同源或热会话优先续派，长闲置且无关再短交接新建。AGY 不自动选用，仅按用户指定的型号或角色派发，不自动换型或重派。默认 wakeOn=all、passive_then_barrier，忙时附带，整批只形成一份逻辑回执；有回调时等回调结束本轮，不轮询。重试复用 clientRequestId 和参数。',{
       dispatchDeadlineMs:dispatchDeadlineSchema,
       wakeOn:z.enum(['each','all']).default('all').describe('all=整组全部终态后只唤醒一次；each=每个成员各自回调。'),
       delivery:z.enum(['wait','callback','passive','passive_then_barrier']).optional().describe('默认 passive_then_barrier：忙时工具末尾附进度，空闲齐活或致命失败只唤醒一次。passive 仅附带进度，不唤醒；wait 自行领取；callback 兼容原回调，wakeOn=each 默认使用它。'),
       parentContext:parentContextSchema,
-      tasks:z.array(batchMemberSchema).min(1).max(16).describe('新建成员默认省略 model、role、effort，按 need 选预设，省略 need 沿用 Auto；续派成员以 taskId 指定原任务，只传增量 text 和适用显式参数，不填默认角色/权限/模型/执行方式。每个成员可单独指定 model/effort/role/label/approval/readOnly/writablePaths/execution/fallbackModels/maxRetries/key/dependsOn/afterTaskId（role/execution 不可用于续派）。'),
+      tasks:z.array(batchMemberSchema).min(1).max(16).describe('新建成员默认省略 model、role、effort，按 need 选预设，省略 need 沿用 Auto；续派成员以 taskId 指定原任务，只传增量 text 和适用显式参数，不填默认角色/权限/模型/执行方式。每个成员可单独指定 workstream/model/effort/role/label/approval/readOnly/writablePaths/execution/fallbackModels/maxRetries/key/dependsOn/afterTaskId（role/execution 不可用于续派）。'),
       clientRequestId:z.string().min(1).max(160).optional(),
       fallbackModels:z.array(z.string().min(1).max(512)).max(8).optional().describe('批次顶层显式授权的备用模型，仅被新建成员继承；不传则新建成员禁止换模型；续派成员不继承批次顶层，须在成员上显式指定。'),
       maxRetries:z.number().int().min(0).max(5).optional().describe('批次顶层同通道最大重试次数，成员可单独覆盖，AGY 不重试。'),
@@ -611,6 +689,7 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
         const parent=await boundParent(extra,request);
         for(const [index,member] of tasks.entries()){
           if(!member.taskId)continue;
+          if(member.workstream!==undefined)throw Error('工作线标识不能与 taskId 同时指定');
           if(member.need!==undefined)throw Error(`批次成员 #${index+1}：续派沿用原任务，不接受 need`);
           if(member.role!==undefined)throw Error(`批次成员 #${index+1}：续派不能指定 role，原任务沿用既有角色和会话`);
           if(member.execution!==undefined)throw Error(`批次成员 #${index+1}：续派不能指定 execution，原任务沿用既有执行方式`);
@@ -662,13 +741,13 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
           assertNoFullOnlyNarrowing(selected,{approval:member.approval,readOnly:member.readOnly||(roleEntry?.readOnly===true),writablePaths:member.writablePaths!==undefined?member.writablePaths:roleEntry?.writablePaths},`批次成员 #${index+1}：`);
           if(member.execution==='native-schedule'&&selected.harness!=='zcode')throw Error('原生定时通道仅用于 ZCode 子代理');
         }
-        members.push({model,effort:member.effort,text:member.text,role:member.role,label:member.label,approval:member.approval,readOnly:member.readOnly,writablePaths:member.writablePaths,execution:member.execution,...(member.key!==undefined?{key:member.key}:{}),...(member.dependsOn!==undefined?{dependsOn:member.dependsOn}:{}),...(member.afterTaskId!==undefined?{afterTaskId:member.afterTaskId}:{}),...(member.fallbackModels!==undefined?{fallbackModels:member.fallbackModels}:{}),...(member.maxRetries!==undefined?{maxRetries:member.maxRetries}:{})});
+        members.push({workstream:member.workstream,model,effort:member.effort,text:member.text,role:member.role,label:member.label,approval:member.approval,readOnly:member.readOnly,writablePaths:member.writablePaths,execution:member.execution,...(member.key!==undefined?{key:member.key}:{}),...(member.dependsOn!==undefined?{dependsOn:member.dependsOn}:{}),...(member.afterTaskId!==undefined?{afterTaskId:member.afterTaskId}:{}),...(member.fallbackModels!==undefined?{fallbackModels:member.fallbackModels}:{}),...(member.maxRetries!==undefined?{maxRetries:member.maxRetries}:{})});
       }
       const response=await request('POST','/api/cross-harness/tasks/batch',{id,parentId:parent,wakeOn,delivery,parentContext,tasks:members,...(fallbackModels!==undefined?{fallbackModels}:{}),...(maxRetries!==undefined?{maxRetries}:{})});
       if(!response||response.parentId!==parent)throw Error('网关返回的批次没有绑定到当前会话');
       return {batchId:response.batchId,wakeOn:response.wakeOn,delivery:response.delivery,createdAt:response.createdAt,
         ...(response.duplicate?{duplicate:true}:{}),
-        tasks:(response.members||[]).map(batchMemberView),
+        tasks:(response.members||[]).map(member=>({...batchMemberView(member),...(tasks[member.ordinal]?.workstream?{workstream:tasks[member.ordinal].workstream}:{})})),
         ...(response.concurrency?{concurrency:response.concurrency}:{}),
         ...(response.orchestrationMetrics?{orchestrationMetrics:response.orchestrationMetrics}:{}),
         ...(response.receipt?{receipt:response.receipt}:{})};
@@ -758,7 +837,7 @@ export function createCrossHarnessMcpServer({api=requestGateway,env=process.env,
     return {tasks:presented,mode:response.mode||effectiveMode,...(response.waitGuidance?{waitGuidance:response.waitGuidance}:{}),...(response.unchanged?{unchanged:true,version:response.version}:{})};
   });
 
-  tool('cross_harness_followup',dispatchTiming+'同源返工尽早续派，只传增量。可独立交接时优先同范围空闲热会话，旧任务名和历史命中率不代表缓存仍热。固定任务续派会沿用原模型。尽量在约 5 分钟内复用当前上下文：单任务用本工具；同时有新工作线和同源续派时用一次 cross_harness_batch_start 混合提交（成员带 taskId）。保留原 taskId 和会话历史，只传变化和新增证据，不重灌背景；并行任务各自续派原任务，运行中补充用 cross_harness_steer，不为凑批重开；仅跨独立目标、确需隔离或原上下文明显失效/膨胀时才短交接另开。任务 reuse 摘要（最近活动、上下文、历史累计输入缓存占比 0-100）只作相关性参考，不代表缓存仍有效；同源或热会话优先续派，长闲置且无关再短交接新建。续派不把同型号当复用前提，不保证换模型缓存命中；省略 model 时固定任务沿用原模型，Pi 的 Auto 任务继续自动选型，显式型号仅覆盖本轮，传 auto 恢复自动选型。用户明确指定且通道支持时在原任务显式换模型或思考等级（本地 Pi 用 pi::提供方/型号，或 Auto 任务指定当轮型号），其他通道不支持原任务换型，不擅自换模型，失败不自动重派。同一目标可直接续派，Neon 审查转实施交给常规执行模型。续派不能传 role/execution，未显式指定时不填默认权限或执行方式。响应丢失时复用 clientRequestId 和参数。',{
+  tool('cross_harness_followup',dispatchTiming+'同源返工尽早续派，只传增量。可独立交接时优先同范围空闲热会话，旧任务名和历史命中率不代表缓存仍热。固定任务续派会沿用原模型。前 5 分钟优先续派，网关也会给有历史命中证据的路线延长优先窗口。同一工作线按相关性续派：单任务用本工具；同时有新工作线和同源续派时用一次 cross_harness_batch_start 混合提交（成员带 taskId）。保留原 taskId 和会话历史，只传变化和新增证据，不重灌背景；并行任务各自续派原任务，运行中补充用 cross_harness_steer，不为凑批重开；仅跨独立目标、确需隔离或原上下文明显失效/膨胀时才短交接另开。任务 reuse 摘要（最近活动、上下文、历史累计输入缓存占比 0-100）只作相关性参考，不代表缓存仍有效；同源或热会话优先续派，长闲置且无关再短交接新建。续派不把同型号当复用前提，不保证换模型缓存命中；省略 model 时固定任务沿用原模型，Pi 的 Auto 任务继续自动选型，显式型号仅覆盖本轮，传 auto 恢复自动选型。用户明确指定且通道支持时在原任务显式换模型或思考等级（本地 Pi 用 pi::提供方/型号，或 Auto 任务指定当轮型号），其他通道不支持原任务换型，不擅自换模型，失败不自动重派。同一目标可直接续派，Neon 审查转实施交给常规执行模型。续派不能传 role/execution，未显式指定时不填默认权限或执行方式。响应丢失时复用 clientRequestId 和参数。',{
     dispatchDeadlineMs:dispatchDeadlineSchema,
     model:z.string().trim().min(1).max(512).optional().describe('本地 Pi 续派保留原会话。Auto 任务指定型号仅覆盖本轮，下轮省略时重新选模。固定任务省略时保留型号。用户点名时传 pi::提供方/型号，传 auto 恢复自动选模。其他通道不支持原任务换型。'),
     effort:z.string().trim().min(1).max(80).optional().describe('本地 Pi 思考等级，默认沿用上轮。'),

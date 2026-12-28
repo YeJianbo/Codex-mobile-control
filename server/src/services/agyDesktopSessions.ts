@@ -19,16 +19,23 @@ const cliConversationDir=()=>path.join(process.env.USERPROFILE||os.homedir(),'.g
 const cliConversationFile=(session:string)=>path.join(cliConversationDir(),session+'.db');
 const idPattern=/^[a-f0-9][a-f0-9-]{9,80}$/i;
 const displayVariant=/\s*\((low|medium|high|xhigh|max)\)\s*$/i;
+// The native generator and picker use different IDs for these same models.
+const desktopModelAliases=new Map([
+  ['gemini-4-helium','gemini-helium'],
+  ['gemini-4-helium-tiered','gemini-helium'],
+  ['gemini-helium-tiered','gemini-helium'],
+  ['gemini-hydrogen','gemini-4-hydrogen'],
+  ['gemini-hydrogen-tiered','gemini-4-hydrogen'],
+  ['gemini-4-hydrogen-tiered','gemini-4-hydrogen'],
+]);
 export function agyDesktopModelSelection(raw?:string):{model:string;effort:string;base:string}{
   const value=String(raw||'').replace(/^antigravity::(?:desktop\/)?/,'').trim();
   const displayMatch=displayVariant.exec(value);
-  if(displayMatch){
-    const effort=displayMatch[1].toLowerCase();
-    const base=value.slice(0,displayMatch.index).trim().toLowerCase().replace(/\s+/g,'-');
-    return {model:base?`antigravity::desktop/${base}`:'',effort,base};
-  }
-  const effort=/-(low|medium|high|xhigh|max)$/i.exec(value)?.[1]?.toLowerCase()||'';
-  const base=value.replace(/-(?:low|medium|high|xhigh|max)$/i,'');
+  const named=displayMatch?value.slice(0,displayMatch.index):value;
+  const variant=/-(low|medium|high|xhigh|max)$/i.exec(named);
+  const effort=(displayMatch?.[1]??variant?.[1]??'').toLowerCase();
+  const modelName=(variant?named.slice(0,variant.index):named).trim().toLowerCase().replace(/\s+/g,'-');
+  const base=desktopModelAliases.get(modelName)??modelName;
   return {model:base?`antigravity::desktop/${base}`:'',effort,base};
 }
 
@@ -51,7 +58,11 @@ export function agyDesktopSummarySelection(summary?:{model?:string;modelLabel?:s
 export function agyDesktopPageSelection(desktop:{model?:string;modelLabel?:string;effort?:string},meta:{model?:string;effort?:string}){
   const picked=agyDesktopSummarySelection(desktop);
   const stored=meta.model?.startsWith('antigravity::desktop/')?agyDesktopModelSelection(meta.model):null;
-  return {model:picked.model,effort:picked.effort||(stored?.model===picked.model?stored.effort:'')||(meta.model===picked.model?meta.effort:'')||''};
+  // The watcher advances the stored choice on a new completed generation.
+  // The native read can still point to the previous model after a canceled turn.
+  return stored?.model
+    ?{model:stored.model,effort:stored.effort||meta.effort||(stored.model===picked.model?picked.effort:'')}
+    :{model:picked.model,effort:picked.effort};
 }
 
 // A reasoning level belongs to one model. When the next turn targets a
@@ -523,7 +534,6 @@ export function agyDesktopRunningTaskCount(session:AgyDesktopSession,status:stri
 // watcher does, so the sidebar gains them without duplicating CLI-owned ids.
 export function watchAgyDesktopSessions(store:StateStore,hub:EventHub,owned:(id:string)=>boolean,sessions:AgyDesktopSessions=agyDesktopSessions){
   let previous=new Map<string,AgyDesktopSession>(),models=new Map<string,{model:string;effort:string}>(),running=false,closed=false;
-  let primed=false;
   const synchronize=async()=>{
     if(running||closed)return;running=true;
     try{
@@ -555,9 +565,10 @@ export function watchAgyDesktopSessions(store:StateStore,hub:EventHub,owned:(id:
           if(closed)return;
         }
         if(ended)hub.publish({type:'turn.completed',threadId:id,status:next.status,createdAt:next.updatedAt},false);
-        if(!revised)continue;
-        changed.push(id);
-        hub.publish({type:'thread.history.changed',threadId:id},false);
+        if(revised)hub.publish({type:'thread.history.changed',threadId:id},false);
+        // Generation metadata is provisional while the desktop is running.
+        // Reconcile at the idle boundary even when only the status changed.
+        if(next.status==='idle')changed.push(id);
       }
       if(changed.length){
         const selections=sessions===agyDesktopSessions
@@ -574,24 +585,32 @@ export function watchAgyDesktopSessions(store:StateStore,hub:EventHub,owned:(id:
         const updates:{id:string;model:string;effort:string}[]=[];
         const changes:{id:string;fromModel:string;toModel:string;fromEffort:string;toEffort:string;effort:string}[]=[];
         for(const {id,selection} of active){
-          if(owned(id)||store.isThreadHidden(id))continue;
+          if(owned(id)||store.isThreadHidden(id)||lookupStoreThread(store,id)?.status==='running'||!selection.model)continue;
+          const observed=models.get(id);
+          const sameModel=observed?.model===selection.model;
+          const effort=selection.effort||(sameModel?observed?.effort||'':'');
+          // An unchanged native sample is not a new model selection, even if
+          // a more recent gateway request has already updated the preference.
+          if(!observed||sameModel&&observed.effort===effort){
+            if(!observed)models.set(id,{model:selection.model,effort});
+            continue;
+          }
           const meta=metas?.get(id);
           const priorMeta=meta?.model?agyDesktopModelSelection(meta.model):null;
           // meta stores the model and its level separately; a suffix-only read
           // would report a false level change on the next pass.
-          const prior=priorMeta?{model:priorMeta.model,effort:priorMeta.effort||meta?.effort||''}:models.get(id)||{model:'',effort:''};
-          const effort=selection.effort||prior.effort;
-          if(primed&&selection.model&&(selection.model!==prior.model||selection.effort&&selection.effort!==prior.effort)){
+          const prior=priorMeta?{model:priorMeta.model,effort:priorMeta.effort||meta?.effort||''}:observed;
+          if(selection.model!==prior.model||effort!==prior.effort){
             updates.push({id,model:selection.model,effort});
             changes.push({id,fromModel:prior.model,toModel:selection.model,fromEffort:prior.effort,toEffort:effort,effort});
-          }else if(selection.model&&!models.has(id))models.set(id,{model:selection.model,effort:selection.effort});
+          }else models.set(id,{model:selection.model,effort});
         }
         if(updates.length){
           await store.mergeAgentMetaBatch(updates);
           if(closed)return;
+          for(const {id,model,effort} of updates)models.set(id,{model,effort});
           for(const change of changes){
             hub.publish({type:'model.changed',threadId:change.id,fromModel:change.fromModel,toModel:change.toModel,fromEffort:change.fromEffort,toEffort:change.toEffort,thinkingLevel:change.effort,text:`${change.fromModel||'Antigravity'} → ${change.toModel}`},false);
-            models.set(change.id,{model:change.toModel,effort:change.toEffort});
           }
         }
       }
@@ -628,7 +647,6 @@ export function watchAgyDesktopSessions(store:StateStore,hub:EventHub,owned:(id:
         }
       }
       previous=current;
-      primed=true;
       for(const id of models.keys())if(!current.has(id))models.delete(id);
     }catch(error){console.warn('AGY Desktop 会话同步失败:',(error as Error).message);}
     finally{running=false;}

@@ -20,6 +20,7 @@ import {SubmissionNotStartedError} from './commandReceipts.js';
 import {SubmissionFailure} from './submissionErrors.js';
 import {agyProcess} from './agyProcess.js';
 import {agyCliIsolation} from './agyCliProfile.js';
+import {agyBaselineContextWindow} from './agySessionTokens.js';
 
 const agyEfforts=['low','medium','high','xhigh','max'];
 const agyVariant=/-(low|medium|high|xhigh|max)$/;
@@ -146,11 +147,13 @@ function buildCatalogModels(state:any):PickerModel[]{
       const defaultEffort=value===current&&typeof effortOption?.currentValue==='string'&&sorted.includes(effortOption.currentValue)
         ?effortOption.currentValue
         :sorted.includes('medium')?'medium':sorted[0];
+      const contextWindow=agyBaselineContextWindow(value);
       return {
         model:`antigravity::${value}`,
         displayName:`Antigravity · ${entry.name||value}`,
         supportedReasoningEfforts:sorted.map(reasoningEffort=>({reasoningEffort})),
         ...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{}),
+        ...(contextWindow?{contextWindow}:{}),
       };
     });
   }
@@ -165,11 +168,13 @@ function buildCatalogModels(state:any):PickerModel[]{
     const defaultEffort=base===currentBase&&currentMatch?.[1]&&sorted.includes(currentMatch[1])
       ?currentMatch[1]
       :sorted.includes('medium')?'medium':sorted[0];
+    const contextWindow=agyBaselineContextWindow(base);
     result.push({
       model:`antigravity::${base}`,
       displayName:`Antigravity · ${info.name||base}`,
       supportedReasoningEfforts:sorted.map(reasoningEffort=>({reasoningEffort})),
       ...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{}),
+      ...(contextWindow?{contextWindow}:{}),
     });
   }
   return result;
@@ -477,7 +482,11 @@ class AgyAcpConnection {
       const toolName=tool.title||tool.name||tool.kind||'工具';
       const prevName=previous?(previous.title||previous.name||previous.kind||'工具'):undefined;
       if(!previous||prevName!==toolName||previous.kind!==tool.kind||JSON.stringify(prevInput)!==JSON.stringify(toolInput)){
-        turn.emit({type:'assistant',message:{content:[{type:'tool_use',id,name:toolName,input:toolInput}]}});
+        // ACP may localize tool.title away from 'update_steps'; emit plan directly so doing updates stay accurate.
+        if(toolName!=='update_steps'&&Array.isArray(toolInput?.steps)&&toolInput.steps.some((s:any)=>s&&typeof s.title==='string'&&typeof s.status==='string')){
+          turn.emit({type:'plan',entries:toolInput.steps});
+        }
+        turn.emit({type:'assistant',message:{content:[{type:'tool_use',id,name:toolName,...(typeof tool.kind==='string'&&tool.kind?{kind:tool.kind}:{}),input:toolInput}]}});
       }
       if(['completed','failed'].includes(tool.status)&&!turn.completed.has(id)){
         turn.completed.add(id);

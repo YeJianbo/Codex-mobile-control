@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
 import {parse} from 'smol-toml';
 import {randomUUID} from 'node:crypto';
 import {resolveRollout} from './rollout-reader.mjs';
@@ -80,8 +81,10 @@ class NativeClient {
   close(){this.fail(new Error('会话连接已关闭'));this.child?.stdin.end();this.child?.kill();}
 }
 export class SessionService {
-  constructor(home,{clientFactory=async()=>new NativeClient(home).start(),idleMs=Number(process.env.LOCAL_CONSOLE_SESSION_IDLE_MS||600000),useStateDbOnly,listIndexFile}={}){
-    this.home=home;this.factory=clientFactory;this.idleMs=idleMs;this.mutating=false;this.queue=Promise.resolve();this.plans=new Map();this.closed=false;
+  constructor(home,options={}){
+    const {clientFactory,idleMs=Number(process.env.LOCAL_CONSOLE_SESSION_IDLE_MS||600000),useStateDbOnly,listIndexFile}=options;
+    this.hasCustomClient=typeof clientFactory==='function';
+    this.home=home;this.factory=clientFactory||(async()=>new NativeClient(home).start());this.idleMs=idleMs;this.mutating=false;this.queue=Promise.resolve();this.plans=new Map();this.closed=false;
     this.listCache=new Map();this.listPending=new Map();
     // Existing Desktop state is authoritative; fresh test/CLI homes still need initial log discovery.
     this.useStateDbOnly=useStateDbOnly??(fs.existsSync(home)&&fs.readdirSync(home).some(n=>/^state_\d+\.sqlite$/.test(n)));
@@ -101,6 +104,48 @@ export class SessionService {
     const file=sessionFile(this.home,thread),activity=await sessionActivity(this.home,thread,file);
     return {id:thread.id,title:threadTitle(thread),cwd:thread.cwd||'',createdAt:thread.createdAt,updatedAt:thread.updatedAt,status:archived?'archived':activity,activity,archived,pinned:!!thread.isPinned,isSubagent:isSubagent(thread),agentRole:thread.agentRole||null,logBytes:file?.bytes??null,selected};
   }
+  async listFromStateDb({archived=false,cursor=null,source='interactive',olderThanDays=0,minBytes=0,onlyIdle=false,cutoff=0}={}){
+    const name=fs.readdirSync(this.home).filter(n=>/^state_\d+\.sqlite$/.test(n)).sort((a,b)=>Number(b.match(/_(\d+)\.sqlite$/)[1])-Number(a.match(/_(\d+)\.sqlite$/)[1]))[0];
+    if(!name)return null;
+    const db=new DatabaseSync(path.join(this.home,name),{readOnly:true});
+    try{
+      db.exec('PRAGMA busy_timeout=250');
+      let lastTs=null,lastId=null;
+      if(cursor){
+        const m=/^db:(\d+):(.+)$/.exec(cursor);
+        if(!m)return null;
+        lastTs=Number(m[1]);lastId=m[2];
+      }
+      const wantSubagent=source==='subagent';
+      const stmtFirst=db.prepare('SELECT id,rollout_path,created_at,updated_at,source,thread_source,cwd,title,name,preview,first_user_message,archived,is_pinned,agent_nickname,agent_role,agent_path FROM threads WHERE archived=? ORDER BY updated_at DESC,id DESC LIMIT 120');
+      const stmtAfter=db.prepare('SELECT id,rollout_path,created_at,updated_at,source,thread_source,cwd,title,name,preview,first_user_message,archived,is_pinned,agent_nickname,agent_role,agent_path FROM threads WHERE archived=? AND (updated_at<? OR (updated_at=? AND id<?)) ORDER BY updated_at DESC,id DESC LIMIT 120');
+      const matched=[],projects=new Set();
+      let exhausted=false;
+      for(let round=0;round<20&&matched.length<50;round++){
+        const rows=lastTs===null?stmtFirst.all(archived?1:0):stmtAfter.all(archived?1:0,lastTs,lastTs,lastId);
+        if(rows.length<120)exhausted=true;
+        if(!rows.length)break;
+        for(const row of rows){
+          lastTs=row.updated_at;lastId=row.id;
+          let parsedSource=row.source;
+          if(typeof parsedSource==='string'&&parsedSource.startsWith('{')){try{parsedSource=JSON.parse(parsedSource);}catch{}}
+          const thread={id:row.id,path:row.rollout_path,createdAt:row.created_at,updatedAt:row.updated_at,source:parsedSource,threadSource:row.thread_source,cwd:row.cwd,title:row.title,name:row.name,preview:row.preview,first_user_message:row.first_user_message,archived:!!row.archived,isPinned:!!row.is_pinned,agentNickname:row.agent_nickname,agentRole:row.agent_role,agentPath:row.agent_path};
+          if(isSubagent(thread)!==wantSubagent)continue;
+          // Exclude non-interactive exec threads from interactive view to match app-server.
+          if(!wantSubagent&&row.source==='exec')continue;
+          if(thread.cwd)projects.add(thread.cwd);
+          const desc=await this.describe(thread,{archived});
+          if((!olderThanDays||Number.isFinite(desc.updatedAt)&&desc.updatedAt<=cutoff)&&(!minBytes||desc.logBytes!=null&&desc.logBytes>=minBytes)&&(!onlyIdle||desc.activity==='idle')){
+            matched.push(desc);
+            if(matched.length>=50)break;
+          }
+        }
+        if(exhausted)break;
+      }
+      const nextCursor=!exhausted&&lastTs!==null?`db:${lastTs}:${lastId}`:null;
+      return {threads:matched,nextCursor,projects:[...projects],pageLogBytes:matched.reduce((sum,t)=>sum+(t.logBytes||0),0),unknownSizes:matched.filter(t=>t.logBytes==null).length};
+    }finally{db.close();}
+  }
   async list({archived=false,cursor=null,search='',source='interactive',cwd='',olderThanDays=0,minBytes=0,onlyIdle=false}={}){
     if(typeof search!=='string'||search.length>200||cursor&&typeof cursor!=='string'||typeof cwd!=='string'||cwd.length>2000||typeof onlyIdle!=='boolean')throw new Error('会话查询参数无效');
     olderThanDays=numericFilter(olderThanDays,'保留天数',36500);minBytes=numericFilter(minBytes,'日志大小',1e12);const sources=sourceFilter(source),cutoff=Date.now()/1000-olderThanDays*86400;
@@ -116,6 +161,16 @@ export class SessionService {
     }
     const inflight=this.listPending.get(cacheKey);
     if(inflight)return inflight;
+    if(this.useStateDbOnly&&!this.hasCustomClient&&!search&&!cwd&&(!cursor||cursor.startsWith('db:'))){
+      try{
+        const fast=await this.listFromStateDb({archived,cursor,source,olderThanDays,minBytes,onlyIdle,cutoff});
+        if(fast){
+          if(fingerprint&&fingerprint===stateFingerprint(this.home))this.listIndex.put(cacheKey,fingerprint,fast);
+          this.rememberList(cacheKey,fast);
+          return fast;
+        }
+      }catch{}
+    }
     const promise=this.use(async c=>{
       const visited=new Set();let next=cursor;
       for(let page=0;page<100;page++){

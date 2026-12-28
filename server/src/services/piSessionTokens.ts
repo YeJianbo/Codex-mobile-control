@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {DatabaseSync} from 'node:sqlite';
 import {appHome,codexHome} from './paths.js';
 import {rustRead} from './rustRead.js';
 
@@ -106,11 +105,10 @@ export async function prunePiTranscript(session:string,cutoff:number,total:numbe
   const currentRoot=sessionsRoot();
   if(path.resolve(currentRoot)!==path.resolve(root)||fs.realpathSync(currentRoot)!==realRoot)return;
   if(!verifiableTranscript(file,realRoot,session,cutoff,signature))return;
-  const usage=new DatabaseSync(path.join(codexHome(),'codexmate','local-console','analytics','external-history.sqlite'),{readOnly:true});
-  try{
-    const saved=usage.prepare(`SELECT SUM(json_extract(data,'$.input')+json_extract(data,'$.output')) total
-      FROM usage WHERE source='pi' AND json_extract(data,'$.sessionId')=?`).get(session);
-    if(saved?.total!==total)return;
-  }finally{usage.close();}
+  const saved=await rustRead<{total?:number|null}>('pi_usage_total',{
+    file:path.join(codexHome(),'codexmate','local-console','analytics','external-history.sqlite'),
+    sessionId:session,
+  });
+  if(saved?.total!==total)return;
   if(fileSignature(file)===signature)fs.unlinkSync(file);
 }

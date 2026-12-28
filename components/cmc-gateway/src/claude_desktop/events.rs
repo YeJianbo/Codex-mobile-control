@@ -14,6 +14,24 @@ fn push_event(
     events.push(Value::Object(obj));
 }
 
+const MOBILE_PEER_NAME: &str = "Codex Mobile Control";
+const MOBILE_PEER_BANNER: &str = "[此消息来自用户本人在手机端（Codex Mobile Control）发送，请直接在本会话正常回复；不要调用 SendMessage 回发给发送方。]\n\n";
+
+// Mobile messages arrive as Claude Code peer messages: the transcript stores the
+// rendered wording as an isMeta user row whose origin carries the sender's body.
+// They still start a real user turn, so keep them (unlike hook/meta rows) and
+// show the body without the delivery banner the gateway added for the model.
+fn peer_user_text(row: &Value) -> Option<String> {
+    let origin = row.get("origin")?;
+    let body = origin.get("body").and_then(Value::as_str)?;
+    if origin.get("name").and_then(Value::as_str) == Some(MOBILE_PEER_NAME) {
+        if let Some(rest) = body.strip_prefix(MOBILE_PEER_BANNER) {
+            return Some(rest.to_owned());
+        }
+    }
+    Some(body.to_owned())
+}
+
 pub(super) fn parse_jsonl_line(
     raw_line: &[u8],
     thread_id: &str,
@@ -29,7 +47,12 @@ pub(super) fn parse_jsonl_line(
     let Ok(row) = serde_json::from_slice::<Value>(line) else {
         return;
     };
-    if js_truthy(row.get("isSidechain")) || js_truthy(row.get("isMeta")) {
+    let peer_origin = row
+        .get("origin")
+        .and_then(|origin| origin.get("kind"))
+        .and_then(Value::as_str)
+        == Some("peer");
+    if js_truthy(row.get("isSidechain")) || (js_truthy(row.get("isMeta")) && !peer_origin) {
         return;
     }
     let Some(kind) = row.get("type").and_then(Value::as_str) else {
@@ -54,7 +77,8 @@ pub(super) fn parse_jsonl_line(
         .and_then(Value::as_array);
 
     if kind == "user" {
-        let text_value = match message.and_then(|m| m.get("content")) {
+        let peer_text = if peer_origin { peer_user_text(&row) } else { None };
+        let text_value = peer_text.unwrap_or_else(|| match message.and_then(|m| m.get("content")) {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Array(items)) => items
                 .iter()
@@ -63,7 +87,7 @@ pub(super) fn parse_jsonl_line(
                 .collect::<Vec<_>>()
                 .join("\n"),
             _ => String::new(),
-        };
+        });
         if js_nonblank(&text_value) {
             *turn_id = format!("claude-turn:{uuid}");
             last_stop.clear();

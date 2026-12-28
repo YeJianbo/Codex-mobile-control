@@ -76,6 +76,19 @@ function applyFilter() {
   const active = select?.value;
   for (const pane of document.querySelectorAll('.harness-workspace-pane')) {
     const panels = [...pane.querySelectorAll('.panel')];
+    const paneOwner = pane.dataset.harnessPane;
+    if (paneOwner) {
+      // 以 pane 自身归属为准，避免 Claude Desktop 内的「混合供应商」「Codex 额度」
+      // 因标题正则命中 codex 而被误隐藏或泄漏到 Codex 页签。
+      const show = !active || paneOwner === active;
+      pane.hidden = !show;
+      pane.style.display = show ? '' : 'none';
+      for (const panel of panels) {
+        panel.hidden = false;
+        panel.classList.add('harness-panel');
+      }
+      continue;
+    }
     const owners = new Set(panels.map(sectionHarness).filter(Boolean));
     // 供应商 面板（没有 harness 归属）只在 Codex 下显示
     const show = owners.size ? (!active || owners.has(active)) : active === 'codex';

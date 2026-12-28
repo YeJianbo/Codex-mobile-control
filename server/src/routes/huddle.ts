@@ -1,7 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { createGzip, constants } from 'node:zlib';
 import { z } from 'zod';
 import { AgentBus, HuddleError, type HuddleSnapshot } from '../services/agentBus.js';
-import type { HuddleConversationsPage, RemoteMcpTaskPage } from '../services/crossHarnessTasks.js';
+import type { HuddleConversationsPage, HuddleThreadSendInput, HuddleThreadSendResult, RemoteMcpTaskPage } from '../services/crossHarnessTasks.js';
 import { getGatewayIdentity, requireAdmin } from './roleAuth.js';
 import type { WorkspaceHistory } from '../services/workspaceHistory.js';
 import type { ParentDelegation } from '../services/subagentThreads.js';
@@ -33,6 +34,11 @@ export interface HuddleRouteDeps {
   remoteMcpTasks?: (options: { limit: number; cursor?: string }) => Promise<RemoteMcpTaskPage>;
   visibleMembers?: (request: FastifyRequest) => Promise<(sessionId: string) => {title:string} | undefined>;
   authorizeThreadRead?: (request: FastifyRequest, reply: FastifyReply, threadId: string) => Promise<boolean>;
+  // User-initiated send in one already-authorized main session's own Huddle
+  // conversation. The route verifies admin + thread access; the service
+  // keeps the session's own mailbox and ordinary peer ACL, never an Agent proof.
+  huddleThreadSend?: (threadId: string, input: HuddleThreadSendInput) => Promise<HuddleThreadSendResult>;
+  huddleThreadTargets?: (threadId: string) => Promise<{peerId:string;name:string}[]>;
   // History reads never consume mail or change peer permissions.
   huddleConversations?: (options: {
     sessionId: string;
@@ -41,6 +47,8 @@ export interface HuddleRouteDeps {
     cursor?: string;
   }, request: FastifyRequest) => HuddleConversationsPage | Promise<HuddleConversationsPage>;
   assertCrossHarnessLocal: (request: FastifyRequest) => void;
+  /**本机宿主机标识，用于联邦事件拉取帧的来源 hostId；默认 'local'。*/
+  localHostId?: string;
   assertPeerSession: (
     request: FastifyRequest,
     reply: FastifyReply,
@@ -66,10 +74,13 @@ const patchMembersSchema = z
   .strict();
 const sendMessageSchema = z
   .object({
-    toAgentId: agentId,
+    toAgentId: agentId.optional(),
+    mentions: z.array(agentId).max(16).optional(),
     text: z.string().trim().min(1).max(8000),
     requestId,
     replyTo: z.string().trim().min(1).max(256).optional(),
+    rootAskId: z.string().trim().min(1).max(256).optional(),
+    parentAskId: z.string().trim().min(1).max(256).optional(),
   })
   .strict();
 const directMessageSchema = z.object({
@@ -77,6 +88,19 @@ const directMessageSchema = z.object({
   text: z.string().trim().min(1).max(8000),
   requestId: z.string().trim().min(1).max(160),
 }).strict();
+const threadMessageSchema = z
+  .object({
+    peerId: z.string().trim().min(1).max(512).refine((value) => !/[\u0000-\u001f\u007f]/.test(value), '目标编号无效'),
+    kind: z.enum(['tell', 'ask', 'reply']),
+    text: z.string().trim().min(1).max(20000),
+    replyTo: z.string().trim().min(1).max(256).refine((value) => !/[\u0000-\u001f\u007f]/.test(value), '回复引用无效').optional(),
+    clientRequestId: z.string().trim().min(1).max(160).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/, '请求编号无效'),
+  })
+  .strict()
+  .refine((body) => (body.kind === 'reply' ? Boolean(body.replyTo) : !body.replyTo), {
+    message: '回复必须且只有 reply 携带 replyTo',
+    path: ['replyTo'],
+  });
 const roleSchema = z.object({ role: z.string().trim().min(1).max(80).nullable() }).strict();
 const agentActionSchema = z
   .object({
@@ -84,8 +108,16 @@ const agentActionSchema = z
     text: z.string().trim().min(1).max(8000).optional(),
   })
   .strict();
+const seatTierEnum = z.enum(['ask', 'plan', 'readonly', 'auto_edit', 'full']);
 const respondSchema = z.union([
-  z.object({ decision: z.enum(['accept', 'decline']) }).strict(),
+  z.object({
+    decision: z.enum(['accept', 'decline']),
+    scope: z.enum(['once', 'turn', 'group']).optional(),
+    turnId: z.string().trim().min(1).max(256).optional(),
+    isDangerous: z.boolean().optional(),
+    isOutOfBounds: z.boolean().optional(),
+    pattern: z.string().max(200).optional(),
+  }).strict(),
   z
     .object({
       answers: z.record(z.string(), z.object({ answers: z.array(z.string().max(20000)).length(1) })),
@@ -114,6 +146,8 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
   // Live SSE cleanups, released together on app close so a hijacked stream
   // can never keep the server (or this registration) alive past shutdown.
   const streamCleanups = new Set<() => void>();
+  // Subscribers share a snapshot object, but revisions can repeat across rebuilds.
+  const streamFrames = new WeakMap<HuddleSnapshot, Buffer>();
   app.addHook('onClose', async () => {
     for (const cleanup of [...streamCleanups]) cleanup();
     streamCleanups.clear();
@@ -128,9 +162,9 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
       // initiator metadata, raw activities or non-visible group membership.
       const [snapshot, visible] = await Promise.all([bus.snapshot(), deps.visibleMembers(request)]);
       const members = (rows: HuddleSnapshot['soloAgents']) => rows.flatMap(row => {
-        const {agentId,sessionId,taskId,name,charter,doing,doingSource,status,terminalState,activity,files} = row;
+        const {agentId,sessionId,taskId,name,charter,doing,doingSource,status,terminalState,activity,files,currentTask} = row;
         if (!sessionId || !visible(sessionId)) return [];
-        return [{agentId,sessionId,taskId,name,charter,doing,doingSource,status,terminalState,
+        return [{agentId,sessionId,taskId,name,charter,doing,doingSource,status,terminalState,currentTask,
           activity:activity && {label:activity.label},files}];
       });
       const groups = snapshot.groups.map(group => ({members:members(group.members)})).filter(group => group.members.length);
@@ -140,8 +174,8 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
     const snapshot=await bus.snapshot();
     reply.header('Cache-Control', 'no-store');
     if ((request.query as {view?:string}).view==='members') {
-      const member=({agentId,sessionId,taskId,name,charter,doing,doingSource,status,terminalState,activity,files,initiator,externalMail}:HuddleSnapshot['soloAgents'][number])=>
-        ({agentId,sessionId,taskId,name,charter,doing,doingSource,status,terminalState,activity,files,initiator,externalMail});
+      const member=({agentId,sessionId,taskId,name,charter,doing,doingSource,status,terminalState,activity,recentActivities,files,initiator,externalMail,workspace,projectName,groupId,harness,role,currentTask}:HuddleSnapshot['soloAgents'][number])=>
+        ({agentId,sessionId,taskId,name,charter,doing,doingSource,status,terminalState,activity,recentActivities,files,initiator,externalMail,workspace,projectName,groupId,harness,role,currentTask});
       return reply.send({revision:snapshot.revision,soloAgents:snapshot.soloAgents.map(member),
         groups:snapshot.groups.map(group=>({members:group.members.map(member)}))});
     }
@@ -231,9 +265,65 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
     return readConversations({ ...page, sessionId: threadId }, reply);
   });
 
+  // Local authenticated user send inside one thread's Huddle conversation.
+  // Same authorization split as direct-message: the admin identity speaks for
+  // the fixed human operator, and the thread access check proves the user may
+  // manage this session. The sender stays the session's own mailbox, so the
+  // reply binding, workspace scope and real delivery receipt run through the
+  // ordinary peer queue without minting an Agent proof.
+  app.post('/api/threads/:threadId/huddle/messages', async (request, reply) => {
+    if (!deps.huddleThreadSend || !deps.authorizeThreadRead) {
+      return reply.code(404).send({ error: '未提供此会话发送' });
+    }
+    if (!(await requireAdmin(request, reply, { localOnly: true }))) return;
+    const { threadId } = request.params as { threadId: string };
+    if (!threadId || threadId.length > 512) return reply.code(400).send({ error: 'bad_request' });
+    if (!(await deps.authorizeThreadRead(request, reply, threadId))) return;
+    const body = parse(threadMessageSchema, request.body, reply);
+    if (!body) return;
+    try {
+      const result = await deps.huddleThreadSend(threadId, {
+        peerId: body.peerId,
+        kind: body.kind,
+        text: body.text,
+        ...(body.replyTo ? { replyTo: body.replyTo } : {}),
+        clientRequestId: body.clientRequestId,
+      });
+      const autoWake = typeof result.message.autoWake === 'boolean' ? result.message.autoWake : undefined;
+      return reply.code(result.duplicate ? 200 : 202).header('Cache-Control', 'no-store').send({
+        message: result.message,
+        duplicate: result.duplicate,
+        state: result.message.state,
+        deliveryState: result.message.deliveryState,
+        ...(autoWake === undefined ? {} : { autoWake }),
+      });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.get('/api/threads/:threadId/huddle/targets', async (request, reply) => {
+    if (!deps.huddleThreadTargets || !deps.authorizeThreadRead) return reply.code(404).send({ error: '未提供联系人发现' });
+    if (!(await requireAdmin(request, reply, { localOnly: true }))) return;
+    const { threadId } = request.params as { threadId: string };
+    if (!threadId || threadId.length > 512) return reply.code(400).send({ error: 'bad_request' });
+    if (!(await deps.authorizeThreadRead(request, reply, threadId))) return;
+    const peers = await deps.huddleThreadTargets(threadId);
+    return reply.header('Cache-Control', 'no-store').send({ peers });
+  });
+
   app.get(`${prefix}/stream`, async (request, reply) => {
     if (!(await requireAdmin(request, reply))) return;
+    if (reply.raw.destroyed || reply.raw.writableEnded) return;
+    const acceptsGzip=request.headers['accept-encoding']?.split(',').some(value=>
+      /^gzip(?:\s*;\s*q\s*=\s*(?:1(?:\.0{0,3})?|0\.\d{1,3}))?$/i.test(value.trim())&&!/;\s*q\s*=\s*0(?:\.0*)?\s*$/i.test(value));
+    // Flush each SSE record immediately and keep dictionaries independent.
+    const gzip=acceptsGzip?createGzip({level:1,flush:constants.Z_FULL_FLUSH}):undefined;
+    const output=gzip??reply.raw;
+    const blocked=()=>reply.raw.writableNeedDrain||output.writableNeedDrain;
     reply.raw.writeHead(200, {
+      Vary:'Accept-Encoding',
+      ...(gzip?{'Content-Encoding':'gzip'}:{}),
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-store',
       Connection: 'keep-alive',
@@ -243,38 +333,67 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
     let scheduled: NodeJS.Timeout | undefined;
     let lastRevision = -1;
     let lastSentAt = 0;
+    let sending = false;
+    let dirty = true;
+    let retryMs = 0;
     const send = async () => {
       scheduled = undefined;
       if (closed || reply.raw.writableEnded || reply.raw.destroyed) return;
+      if (blocked()) return;
+      dirty = false;
+      sending = true;
       try {
         // Shared snapshot: AgentBus coalesces concurrent builds and serves
         // the fresh cache, so N streams never recompute N times per burst.
         const snapshot: HuddleSnapshot = await bus.snapshot();
         if (closed || reply.raw.writableEnded || reply.raw.destroyed) return;
+        retryMs = 0;
         if (snapshot.revision === lastRevision) return;
+        if (blocked()) { dirty = true; return; }
+        let frame = streamFrames.get(snapshot);
+        if (!frame) {
+          frame = Buffer.from(`data: ${JSON.stringify(snapshot)}\n\n`);
+          streamFrames.set(snapshot, frame);
+        }
+        output.write(frame);
         lastRevision = snapshot.revision;
         lastSentAt = Date.now();
-        reply.raw.write(`data: ${JSON.stringify(snapshot)}\n\n`);
       } catch {
-        // A failed refresh keeps the stream open; the next invalidation retries.
+        // Initial and terminal snapshots may have no later invalidation.
+        dirty = true;
+        retryMs = Math.min(15000, retryMs ? retryMs * 2 : 1000);
+      } finally {
+        sending = false;
+        if (dirty) schedule();
       }
     };
     // At most one recompute per second per stream: hub invalidations arrive
     // on every streamed token, and a trailing call still delivers the final
     // state after the burst settles.
     const schedule = () => {
-      if (scheduled || closed) return;
-      const wait = Math.max(250, 1000 - (Date.now() - lastSentAt));
+      if (closed) return;
+      dirty = true;
+      if (scheduled || sending || blocked()) return;
+      const wait = Math.max(250, retryMs, 1000 - (Date.now() - lastSentAt));
       scheduled = setTimeout(() => void send(), wait);
       scheduled.unref?.();
     };
+    const drained = () => { if (dirty) schedule(); };
+    reply.raw.on('drain', drained);
+    gzip?.on('drain',drained);
     const unsubscribe = bus.subscribe(schedule);
     const heartbeat = setInterval(() => {
-      if (!closed && !reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.write(': heartbeat\n\n');
+      if (!closed && !sending && !blocked() && !reply.raw.writableEnded && !reply.raw.destroyed) output.write(': heartbeat\n\n');
     }, 25_000);
     heartbeat.unref?.();
     const cleanup = () => {
+      if (closed) return;
       closed = true;
+      gzip?.off('drain',drained);
+      gzip?.destroy();
+      reply.raw.off('drain', drained);
+      reply.raw.off('close', cleanup);
+      reply.raw.off('error', cleanup);
       unsubscribe();
       clearInterval(heartbeat);
       if (scheduled) clearTimeout(scheduled);
@@ -283,6 +402,8 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
     };
     streamCleanups.add(cleanup);
     reply.raw.once('close', cleanup);
+    reply.raw.once('error', cleanup);
+    if(gzip){gzip.once('error',cleanup);gzip.pipe(reply.raw,{end:false});}
     void send();
     // Returning the raw response keeps Fastify from trying to serialize the
     // (already sent) reply again; the socket lives until the client closes.
@@ -351,7 +472,27 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
     const body = parse(sendMessageSchema, request.body, reply);
     if (!params || !body) return;
     try {
-      const result = await bus.sendGroupMessage(params.groupId, { ...body, operator: 'human' });
+      // Broadcast mode when `toAgentId` is omitted or `mentions` are supplied.
+      if (!body.toAgentId || (body.mentions && body.mentions.length)) {
+        const mentions = body.mentions ?? (body.toAgentId ? [body.toAgentId] : []);
+        const result = await bus.postGroupBroadcast(params.groupId, {
+          text: body.text,
+          requestId: body.requestId,
+          mentions,
+          operator: 'human',
+          rootAskId: body.rootAskId,
+          parentAskId: body.parentAskId,
+        });
+        return reply.code(result.duplicate ? 200 : 202).header('Cache-Control', 'no-store').send({
+          event: result.event,
+          wakeTargets: result.wakeTargets,
+          receipts: result.receipts,
+          receipt: result.receipts[0] ?? null,
+          state: result.receipts[0]?.state ?? 'broadcast',
+          duplicate: result.duplicate,
+        });
+      }
+      const result = await bus.sendGroupMessage(params.groupId, { ...body, toAgentId: body.toAgentId, operator: 'human' });
       return reply.code(result.duplicate ? 200 : 202).header('Cache-Control', 'no-store').send({
         event: result.event,
         receipt: result.receipt,
@@ -361,6 +502,162 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
         state: result.receipt.state,
         duplicate: result.duplicate,
       });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  // ---- Agent Hive Phase 2 & 3 routes ----------------------------------------
+  app.get(`${prefix}/groups/:groupId/tasks`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(groupParams, request.params, reply);
+    if (!params) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send({ tasks: await bus.listRoomTasks(params.groupId) });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.post(`${prefix}/groups/:groupId/tasks`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(groupParams, request.params, reply);
+    const body = parse(z.object({
+      tasks: z.array(z.object({
+        taskId: z.string().trim().min(1).max(128).optional(),
+        title: z.string().trim().min(1).max(200),
+        files: z.array(z.string().max(512)).max(64).optional(),
+      }).strict()).min(1).max(64),
+    }).strict(), request.body, reply);
+    if (!params || !body) return;
+    try {
+      return reply.code(201).header('Cache-Control', 'no-store').send({ tasks: await bus.createRoomTasks(params.groupId, body.tasks) });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.post(`${prefix}/groups/:groupId/tasks/:taskId/claim`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(z.object({ groupId: z.string().min(1).max(256), taskId: z.string().min(1).max(128) }), request.params, reply);
+    const body = parse(z.object({
+      assigneeAgentId: agentId,
+      expectedRevision: z.number().int().min(1).optional(),
+      files: z.array(z.string().max(512)).max(64).optional(),
+    }).strict(), request.body, reply);
+    if (!params || !body) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send({ task: await bus.claimRoomTask(params.groupId, params.taskId, body) });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.post(`${prefix}/groups/:groupId/tasks/:taskId/complete`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(z.object({ groupId: z.string().min(1).max(256), taskId: z.string().min(1).max(128) }), request.params, reply);
+    const body = parse(z.object({
+      expectedRevision: z.number().int().min(1).optional(),
+      files: z.array(z.string().max(512)).max(64).optional(),
+      status: z.enum(['done', 'closed', 'open']).optional(),
+    }).strict(), request.body, reply);
+    if (!params || !body) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send(await bus.completeRoomTask(params.groupId, params.taskId, body));
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.get(`${prefix}/groups/:groupId/blind-rounds`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(groupParams, request.params, reply);
+    if (!params) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send({ rounds: await bus.listBlindRounds(params.groupId, true) });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.post(`${prefix}/groups/:groupId/blind-rounds`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(groupParams, request.params, reply);
+    const body = parse(z.object({
+      prompt: z.string().trim().min(1).max(8000),
+      participantIds: z.array(agentId).max(16).optional(),
+    }).strict(), request.body, reply);
+    if (!params || !body) return;
+    try {
+      return reply.code(201).header('Cache-Control', 'no-store').send(await bus.startBlindRound(params.groupId, { ...body, operator: 'human' }));
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.get(`${prefix}/groups/:groupId/policies`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(groupParams, request.params, reply);
+    if (!params) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send({ seatPolicies: await bus.listSeatPolicies(params.groupId) });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.patch(`${prefix}/groups/:groupId/members/:agentId/policy`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(z.object({ groupId: z.string().min(1).max(256), agentId }), request.params, reply);
+    const body = parse(z.object({ tier: seatTierEnum }).strict(), request.body, reply);
+    if (!params || !body) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send(await bus.setSeatPolicy(params.groupId, params.agentId, body.tier));
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.get(`${prefix}/proposals`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const query = parse(z.object({ status: z.enum(['pending', 'approved', 'rejected']).optional() }), request.query, reply);
+    if (!query) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send({ proposals: await bus.listRoomProposals(query.status) });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.post(`${prefix}/proposals/:proposalId/decide`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(z.object({ proposalId: z.string().min(1).max(160) }), request.params, reply);
+    const body = parse(z.object({ decision: z.enum(['approved', 'rejected']) }).strict(), request.body, reply);
+    if (!params || !body) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send(await bus.decideRoomProposal(params.proposalId, body.decision));
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.get(`${prefix}/approval-rules`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const query = parse(z.object({ groupId: z.string().max(256).optional() }), request.query, reply);
+    if (!query) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send({ rules: await bus.listApprovalRules(query.groupId) });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
+  app.delete(`${prefix}/approval-rules/:ruleId`, async (request, reply) => {
+    if (!(await requireAdmin(request, reply))) return;
+    const params = parse(z.object({ ruleId: z.string().regex(/^[A-Za-z0-9_-]{1,160}$/) }), request.params, reply);
+    if (!params) return;
+    try {
+      return reply.header('Cache-Control', 'no-store').send(await bus.revokeApprovalRule(params.ruleId));
     } catch (error) {
       return fail(error, reply);
     }
@@ -437,11 +734,46 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
     }
   });
 
+  // Phase 4 read-only federation incremental stream endpoint for paired hosts.
+  // Allows either a verified mTLS client certificate (`TLSSocket.authorized`)
+  // or a loopback SSH tunnel (`assertCrossHarnessLocal`). Never trusts bare headers.
+  app.get('/api/cross-harness/federation/events', async (request, reply) => {
+    const tlsSocket = request.raw.socket as { encrypted?: boolean; authorized?: boolean };
+    const verifiedMtls = Boolean(tlsSocket?.encrypted && tlsSocket?.authorized);
+    if (!verifiedMtls) {
+      deps.assertCrossHarnessLocal(request);
+    }
+    const query = parse(z.object({
+      groupId: z.string().trim().min(1).max(256),
+      afterEventId: z.string().trim().min(1).max(256).optional(),
+      limit: z.coerce.number().int().min(1).max(200).default(100),
+    }), request.query, reply);
+    if (!query) return;
+    try {
+      // 来源 hostId 必须来自本机配置，绝不能取调用方传入的 x-peer-host-id。
+      const hostId = deps.localHostId || 'local';
+      const page = await bus.federationEvents(query.groupId, { afterEventId: query.afterEventId, limit: query.limit });
+      const events = page.events.map((e) => ({ eventId: e.id, hostId, groupId: e.groupId, payload: e, createdAt: e.createdAt }));
+      return reply.header('Cache-Control', 'no-store').send({
+        events,
+        lastEventId: page.lastEventId,
+        hasMore: page.hasMore,
+        ...(page.cursorMissing ? { cursorMissing: true } : {}),
+        hostId,
+      });
+    } catch (error) {
+      return fail(error, reply);
+    }
+  });
+
   // Internal MCP surface for block B. Actions are closed; anything else is
   // a 404 rather than a guess.
   app.post('/api/cross-harness/huddle/:action', async (request, reply) => {
     const { action } = request.params as { action: string };
-    const knownActions = ['me', 'declare-role', 'discover-agents', 'read-handoff', 'agent-discover', 'publish-event', 'put-handoff'] as const;
+    const knownActions = [
+      'me', 'declare-role', 'discover-agents', 'read-handoff', 'agent-discover', 'publish-event', 'put-handoff',
+      'broadcast', 'group-events', 'room-tasks', 'claim-task', 'complete-task', 'blind-answer', 'propose-room',
+    ] as const;
     if (!(knownActions as readonly string[]).includes(action)) {
       return reply.code(404).send({ error: '未提供此 Huddle 操作' });
     }
@@ -477,6 +809,53 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
         groupId: z.string().trim().min(1).max(256).optional(),
         text: z.string().min(1).max(8000),
         generation: z.number().int().min(1).optional(),
+        requestId: z.string().trim().min(1).max(160).optional(),
+      }).strict(),
+      broadcast: z.object({
+        childId: z.string().min(1).max(256),
+        groupId: z.string().trim().min(1).max(256),
+        text: z.string().trim().min(1).max(8000),
+        requestId: z.string().trim().min(1).max(160),
+        mentions: z.array(agentId).max(16).optional(),
+        rootAskId: z.string().trim().min(1).max(256).optional(),
+        parentAskId: z.string().trim().min(1).max(256).optional(),
+      }).strict(),
+      'group-events': z.object({
+        childId: z.string().min(1).max(256),
+        groupId: z.string().trim().min(1).max(256),
+        cursor: z.string().max(256).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      }).strict(),
+      'room-tasks': z.object({
+        childId: z.string().min(1).max(256),
+        groupId: z.string().trim().min(1).max(256),
+      }).strict(),
+      'claim-task': z.object({
+        childId: z.string().min(1).max(256),
+        groupId: z.string().trim().min(1).max(256),
+        taskId: z.string().trim().min(1).max(128),
+        expectedRevision: z.number().int().min(1).optional(),
+        files: z.array(z.string().max(512)).max(64).optional(),
+      }).strict(),
+      'complete-task': z.object({
+        childId: z.string().min(1).max(256),
+        groupId: z.string().trim().min(1).max(256),
+        taskId: z.string().trim().min(1).max(128),
+        expectedRevision: z.number().int().min(1).optional(),
+        files: z.array(z.string().max(512)).max(64).optional(),
+      }).strict(),
+      'blind-answer': z.object({
+        childId: z.string().min(1).max(256),
+        groupId: z.string().trim().min(1).max(256),
+        roundId: z.string().trim().min(1).max(128),
+        text: z.string().trim().min(1).max(8000),
+      }).strict(),
+      'propose-room': z.object({
+        childId: z.string().min(1).max(256),
+        title: z.string().trim().min(1).max(120),
+        mode: z.enum(['free', 'split_work', 'blind']),
+        memberAgentIds: z.array(agentId).min(1).max(16),
+        seatPolicies: z.record(z.string(), seatTierEnum).optional(),
         requestId: z.string().trim().min(1).max(160).optional(),
       }).strict(),
     } as const;
@@ -525,6 +904,56 @@ export function registerHuddleRoutes(app: FastifyInstance, deps: HuddleRouteDeps
       if (action === 'put-handoff') {
         const data = body as { childId: string; toAgentId?: string; groupId?: string; text: string; generation?: number; requestId?: string };
         return { handoff: await bus.putHandoff(data.childId, data) };
+      }
+      if (action === 'broadcast') {
+        const data = body as z.infer<typeof schemas.broadcast>;
+        const caller = (await bus.huddleMe(data.childId, {}))?.agentId || data.childId;
+        return await bus.postGroupBroadcast(data.groupId, {
+          text: data.text,
+          requestId: data.requestId,
+          mentions: data.mentions,
+          fromAgentId: caller,
+          rootAskId: data.rootAskId,
+          parentAskId: data.parentAskId,
+        });
+      }
+      if (action === 'group-events') {
+        const data = body as z.infer<typeof schemas['group-events']>;
+        // Caller identity comes ONLY from the verified host binding, never client params.
+        const caller = (await bus.huddleMe(data.childId, {}))?.agentId || data.childId;
+        const snapshot = await bus.snapshot(true);
+        const group = snapshot.groups.find((g) => g.groupId === data.groupId);
+        if (!group) throw new HuddleError(404, '协作组不存在');
+        if (!group.memberAgentIds.includes(caller)) throw new HuddleError(403, '当前 Agent 不在该协作组中');
+        return await bus.groupEvents(data.groupId, { cursor: data.cursor, limit: data.limit, callerAgentId: caller, includeUnrevealed: false });
+      }
+      if (action === 'room-tasks') {
+        const data = body as z.infer<typeof schemas['room-tasks']>;
+        const caller = (await bus.huddleMe(data.childId, {}))?.agentId || data.childId;
+        const snapshot = await bus.snapshot(true);
+        const group = snapshot.groups.find((g) => g.groupId === data.groupId);
+        if (!group) throw new HuddleError(404, '协作组不存在');
+        if (!group.memberAgentIds.includes(caller)) throw new HuddleError(403, '当前 Agent 不在该协作组中');
+        return { tasks: await bus.listRoomTasks(data.groupId) };
+      }
+      if (action === 'claim-task') {
+        const data = body as z.infer<typeof schemas['claim-task']>;
+        const caller = (await bus.huddleMe(data.childId, {}))?.agentId || data.childId;
+        return { task: await bus.claimRoomTask(data.groupId, data.taskId, { assigneeAgentId: caller, expectedRevision: data.expectedRevision, files: data.files }) };
+      }
+      if (action === 'complete-task') {
+        const data = body as z.infer<typeof schemas['complete-task']>;
+        const caller = (await bus.huddleMe(data.childId, {}))?.agentId || data.childId;
+        return await bus.completeRoomTask(data.groupId, data.taskId, { actorAgentId: caller, expectedRevision: data.expectedRevision, files: data.files, status: 'done' });
+      }
+      if (action === 'blind-answer') {
+        const data = body as z.infer<typeof schemas['blind-answer']>;
+        const caller = (await bus.huddleMe(data.childId, {}))?.agentId || data.childId;
+        return await bus.submitBlindAnswer(data.groupId, data.roundId, { fromAgentId: caller, text: data.text });
+      }
+      if (action === 'propose-room') {
+        const data = body as z.infer<typeof schemas['propose-room']>;
+        return { proposal: await bus.proposeRoom(data.childId, data) };
       }
       const data = body as { childId: string; handoffId: string; expectedGeneration?: number };
       return { handoff: await bus.readHandoff(data.childId, data.handoffId, data.expectedGeneration) };

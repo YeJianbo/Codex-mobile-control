@@ -3,14 +3,21 @@
 //! boundary. Socket handles, message bytes and credentials stay in the host.
 mod access;
 mod commands;
+mod concurrency;
 mod dag;
 mod dispatch;
 mod followups;
+mod goals;
 mod host_ownership;
 mod host_replay;
 mod huddle;
+mod history;
+mod leases;
 mod peers;
 mod session_status;
+mod shell_lease;
+mod sqlite_retry;
+mod statistics;
 mod subagent;
 
 #[panic_handler]

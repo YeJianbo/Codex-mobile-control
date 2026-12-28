@@ -121,6 +121,12 @@ pub extern "C" fn dag_barrier(
     }
 }
 
+#[no_mangle]
+pub extern "C" fn dag_fix_limit(candidate: f64, fallback: f64, hard: f64) -> f64 {
+    let limit = if candidate >= 0.0 && candidate % 1.0 == 0.0 { candidate } else { fallback };
+    limit.min(hard)
+}
+
 // 0 blocked, 1 succeeded, 2 bounded repair, 3 exhausted.
 #[no_mangle]
 pub extern "C" fn dag_fix_action(blocked: i32, success: i32, consumed: f64, limit: f64) -> i32 {
@@ -133,6 +139,17 @@ pub extern "C" fn dag_fix_action(blocked: i32, success: i32, consumed: f64, limi
     } else {
         3
     }
+}
+
+// Each low bit denotes a supplied bound, including explicit NaN.
+#[no_mangle]
+pub extern "C" fn dag_numeric_condition(
+    value: f64, mask: i32, gt: f64, gte: f64, lt: f64, lte: f64,
+) -> i32 {
+    ((mask & 1 == 0 || value > gt)
+        && (mask & 2 == 0 || value >= gte)
+        && (mask & 4 == 0 || value < lt)
+        && (mask & 8 == 0 || value <= lte)) as i32
 }
 
 // A timeout wins even if a late exit reports success. A signal or spawn

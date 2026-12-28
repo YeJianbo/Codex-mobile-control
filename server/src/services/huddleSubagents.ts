@@ -209,7 +209,11 @@ export class HuddleSubagents {
 export class HostPeerProofIssuer {
   private readonly cache=new Map<string,string>();
   private readonly writer:FifoWorker;
-  constructor(file:string){this.writer=new FifoWorker('peer-proofs','会话证明',file);}
+  readonly hostId:string;
+  constructor(file:string,hostId='local'){
+    this.hostId=hostId;
+    this.writer=new FifoWorker('peer-proofs','会话证明',file);
+  }
   async issue(childId:string){
     if(!peerProofChildPattern.test(childId))throw Error('会话编号无效');
     const cached=this.cache.get(childId),fresh=randomBytes(32).toString('base64url');
@@ -219,6 +223,11 @@ export class HostPeerProofIssuer {
     if(reused!==false)throw Error('会话证明未写入');
     this.cache.set(childId,fresh);
     return fresh;
+  }
+  /** Issues a host-scoped federation token bound to the local proof for cross-host handoffs. */
+  async issueFederated(childId:string){
+    const proof=await this.issue(childId);
+    return {hostId:this.hostId,childId,proof};
   }
   close(){this.cache.clear();return this.writer.close();}
 }
@@ -246,7 +255,7 @@ export class HuddleMailWriter {
   private readonly outgoing:FifoWorker;
   async send<T>(input:{op:'send'|'sendVirtual';row:object;sender:object;[key:string]:unknown}|{op:'receiveVirtual';row:object;child:string;taskProject:string}){
     const result=await this.outgoing.request<
-      ({duplicate:true;row:T}|{duplicate:false;createdAt:string;depth:number;expiresAt:string|null;grantId:string|null;ackStatus?:'received'|'completed'|'blocked'|null})&
+      ({duplicate:true;row:T}|{duplicate:false;createdAt:string;depth:number;expiresAt:string|null;grantId:string|null;ackStatus?:'received'|'completed'|'blocked'|null;rootAskId?:string|null;chainPath?:string|null;budget?:number|null})&
       {error?:string;statusCode?:number}
     >(input);
     if(result.error){
@@ -274,6 +283,7 @@ export class HuddleMailWriter {
     |{op:'terminalRounds';childIds:string[]}
     |{op:'receiptReaders'}
     |{op:'consumed';childId:string;at:string;before:string}
+    |{op:'consumedNative';childId:string;at:string;ids:string[]}
     |{op:'listGrants';limit?:number}){
     // Long history responses must not queue ahead of short-lived tool hooks.
     // `claimScope` runs on the engine pipe so it stays ordered after claim/reserve.
@@ -340,7 +350,7 @@ export class HuddleMailWriter {
     }
     throw Error('邮件写入响应无效');
   }
-  async busWrite<T>(input:{op:'busWrite';action:'ensure'|'snapshot'|'groupEvents'|'setMe'|'setRole'|'createGroup'|'patchMembers'|'dissolveGroup'|'insertEvent'|'bumpRevision';[key:string]:unknown}):Promise<T>{
+  async busWrite<T>(input:{op:'busWrite';action:'ensure'|'snapshot'|'groupEvents'|'setMe'|'setRole'|'createGroup'|'patchMembers'|'dissolveGroup'|'insertEvent'|'bumpRevision'|'postGroupBroadcast'|'createRoomTasks'|'claimRoomTask'|'completeRoomTask'|'startBlindRound'|'submitBlindAnswer'|'setSeatPolicy'|'proposeRoom'|'decideRoomProposal'|'upsertApprovalRule'|'deleteApprovalRule'|'roomTasks'|'blindRounds'|'seatPolicies'|'roomProposals'|'approvalRules'|'matchApprovalRule';[key:string]:unknown}):Promise<T>{
     const out=await this.engine.request<T&{error?:unknown;statusCode?:unknown}>(input);
     if(out&&typeof out==='object'){
       if(typeof out.error==='string'){

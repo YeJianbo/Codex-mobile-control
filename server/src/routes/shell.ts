@@ -11,7 +11,7 @@ import type {EventHub} from '../services/eventHub.js';
 import type {GatewayAuthManager, AuthenticatedIdentity} from './auth.js';
 import {constantTimeEquals} from '../services/constantTimeEquals.js';
 import {bearerToken,hasPublicProxyMarker,isPublicProxyRequest} from './auth.js';
-import {getGatewayIdentity,requireAdmin} from './roleAuth.js';
+import {getGatewayIdentity,requireAdmin,requireAdminOrPairedDevice} from './roleAuth.js';
 import {verifyDeviceProof,deviceProofTarget} from '../services/deviceProof.js';
 import {pairAddresses} from '../services/pairAddresses.js';
 import {normalizePublicAccessUrl} from '../services/publicAccessUrl.js';
@@ -64,7 +64,7 @@ export function registerShellRoutes(app:FastifyInstance,options:ShellRoutesOptio
     }
 
     const guard=identity.access!.guard;
-    if(guard!=='authenticated'&&!await requireAdmin(request,reply,{localOnly:guard==='local'}))return;
+    if(guard!=='authenticated'&&!await requireAdminOrPairedDevice(request,reply,{localOnly:guard==='local'}))return;
   });
 
   app.get('/api/diagnostics/performance',async(_request,reply)=>reply.header('Cache-Control','no-store').send({

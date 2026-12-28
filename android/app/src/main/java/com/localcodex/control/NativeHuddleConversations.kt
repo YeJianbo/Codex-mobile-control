@@ -78,6 +78,131 @@ internal fun NativeHuddleConversationMessage.receiptLine():String{
     ).joinToString(" · ")
 }
 
+/** Shows what the open session is doing in Huddle, with an expandable list of other sessions in the same workspace. */
+@Composable internal fun NativeHuddleWorkspaceStatusCard(
+    vm:NativeViewModel,
+    threadId:String,
+    workspacePath:String,
+    onOpenThread:(String)->Unit,
+    modifier:Modifier=Modifier,
+){
+    val self=vm.huddleMemberFor(threadId)
+    val resolvedWorkspace=workspacePath.ifBlank{self?.workspace.orEmpty()}
+    val peers=remember(vm.huddleMembers,resolvedWorkspace,threadId){
+        vm.huddleMembersInWorkspace(resolvedWorkspace,excludeThreadId=threadId)
+    }
+    var expanded by remember(threadId,resolvedWorkspace){mutableStateOf(false)}
+    if(self==null && peers.isEmpty())return
+    Column(
+        modifier.fillMaxWidth().clip(Radius.Field).background(NativeInk.copy(alpha=.055f)).padding(horizontal=12.dp,vertical=10.dp).testTag("huddleWorkspaceStatusCard"),
+        verticalArrangement=Arrangement.spacedBy(6.dp),
+    ){
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+            Text("当前分工与进度",Modifier.weight(1f),fontSize=12.sp,fontWeight=FontWeight.SemiBold,color=NativeInk)
+            val statusText=self?.status?.takeIf{it.isNotBlank()}?.let(::nativeHuddleStatusLabel)?:"未加入活跃协作"
+            val statusTint=when(self?.status){
+                "running"->AppColor.StatusOk
+                "waiting_approval","waiting_lease"->NativeAccent
+                "error"->MaterialTheme.colors.error
+                else->NativeMuted
+            }
+            Text(statusText,Modifier.background(statusTint.copy(alpha=.12f),Radius.Chip).padding(horizontal=7.dp,vertical=2.dp),color=statusTint,fontSize=11.sp,fontWeight=FontWeight.Medium,maxLines=1)
+        }
+        if(self!=null){
+            val metaParts=listOfNotNull(
+                self.role.takeIf{it.isNotBlank()},
+                self.harness.takeIf{it.isNotBlank()},
+                self.groupId.takeIf{it.isNotBlank()}?.let{"组：$it"},
+            )
+            if(metaParts.isNotEmpty())Text(metaParts.joinToString(" · "),fontSize=11.sp,color=NativeMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+            val dispatchedTask=self.currentTask.ifBlank{self.name}.trim()
+            val responsibility=self.charter.ifBlank{dispatchedTask}
+            Text(
+                if(responsibility.isNotBlank())"负责：$responsibility" else "负责：未登记职责",
+                fontSize=12.sp,
+                color=if(responsibility.isNotBlank())NativeInk else NativeMuted,
+                maxLines=3,
+                overflow=TextOverflow.Ellipsis,
+            )
+            // Substantive progress only: manual/plan/commentary doing first, then the
+            // dispatched task when it is not already the responsibility fallback.
+            // Tool activity stays in the step list below, never as the progress line.
+            val progressText=self.currentWork ?: dispatchedTask.takeIf{self.charter.isNotBlank() && it.isNotBlank()}
+            val progressSource=when{
+                self.currentWork==null->""
+                self.doingSource=="plan"->"（计划）"
+                self.doingSource=="reported"->"（汇报）"
+                self.doingSource=="commentary"->"（实时）"
+                else->""
+            }
+            Text(
+                if(!progressText.isNullOrBlank())"进度$progressSource：$progressText" else "进度：暂无具体进展",
+                fontSize=12.sp,
+                color=if(!progressText.isNullOrBlank())NativeInk else NativeMuted,
+                maxLines=3,
+                overflow=TextOverflow.Ellipsis,
+            )
+            if(self.files.isNotEmpty())Text("涉及文件："+self.files.take(3).joinToString("、")+if(self.files.size>3)" 等${self.files.size}个" else "",fontSize=11.sp,color=NativeMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+            val recent=self.recentActivities.filter{it.label.isNotBlank()&&it.label!="处理中"&&it.label!="进行中"&&it.label!="运行中"}.take(3)
+            if(recent.isNotEmpty()){
+                Column(verticalArrangement=Arrangement.spacedBy(2.dp)){
+                    Text("最近步骤：",fontSize=11.sp,fontWeight=FontWeight.Medium,color=NativeMuted)
+                    recent.forEach{step->
+                        val mark=when(step.status){"running"->"…";"error","failed"->"×";"cancelled"->"–";else->"✓"}
+                        Text("$mark ${step.label}",fontSize=11.sp,color=NativeMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            self.externalMail.forEach{line->Text(line,fontSize=11.sp,color=NativeMuted,maxLines=2,overflow=TextOverflow.Ellipsis)}
+        }else{
+            Text("当前会话暂无分工信息，可展开查看同工作区其他会话。",fontSize=12.sp,color=NativeMuted)
+        }
+        if(peers.isNotEmpty()){
+            Row(
+                Modifier.fillMaxWidth().clip(Radius.Field).nativeChatTextClick{expanded=!expanded}.padding(vertical=4.dp).testTag("huddleWorkspaceOthersToggle"),
+                verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(6.dp),
+            ){
+                val activeCount=peers.count{it.isActive}
+                val label=if(activeCount>0)"本工作区其他会话（${peers.size} · ${activeCount} 活跃）" else "本工作区其他会话（${peers.size}）"
+                Text(label,Modifier.weight(1f),fontSize=12.sp,fontWeight=FontWeight.Medium,color=NativeAccent,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Text(if(expanded)"收起 ▴" else "展开 ▾",fontSize=11.sp,color=NativeMuted)
+            }
+            if(expanded){
+                Column(Modifier.fillMaxWidth().testTag("huddleWorkspaceOthersList"),verticalArrangement=Arrangement.spacedBy(6.dp)){
+                    peers.forEach{item->
+                        val targetId=item.sessionId.trim()
+                        val canOpen=targetId.isNotBlank()&&!targetId.startsWith("workflow:")&&!targetId.startsWith("host:")
+                        val displayName=nativeDisplayThreadTitle(item.name.ifBlank{item.currentTask}.ifBlank{targetId.ifBlank{item.agentId}},"会话")
+                        Column(
+                            Modifier.fillMaxWidth().clip(Radius.Field).background(NativeInk.copy(alpha=.045f)).nativeChatTextClick(enabled=canOpen){onOpenThread(targetId)}.padding(horizontal=10.dp,vertical=7.dp).testTag("huddleWorkspacePeer:${targetId.ifBlank{item.agentId}}"),
+                            verticalArrangement=Arrangement.spacedBy(2.dp),
+                        ){
+                            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                                Text(displayName,Modifier.weight(1f),fontSize=13.sp,fontWeight=FontWeight.Medium,color=if(canOpen)NativeAccent else NativeInk,maxLines=1,overflow=TextOverflow.Ellipsis)
+                                val st=item.status.takeIf{it.isNotBlank()}?.let(::nativeHuddleStatusLabel).orEmpty()
+                                if(st.isNotBlank())Text(st,fontSize=11.sp,color=NativeMuted,maxLines=1)
+                            }
+                            if(item.charter.isNotBlank()){
+                                Text("负责：${item.charter}",fontSize=11.sp,color=NativeMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
+                            }
+                            item.currentWork?.takeUnless{it==displayName}?.let{
+                                Text("进度：$it",fontSize=12.sp,color=NativeInk,maxLines=2,overflow=TextOverflow.Ellipsis)
+                            }
+                            val peerMeta=listOfNotNull(
+                                item.harness.takeIf{it.isNotBlank()},
+                                item.role.takeIf{it.isNotBlank()},
+                                item.files.takeIf{it.isNotEmpty()}?.let{files->files.take(2).joinToString("、")+if(files.size>2)" 等${files.size}个" else ""},
+                            )
+                            if(peerMeta.isNotEmpty())Text(peerMeta.joinToString(" · "),fontSize=11.sp,color=NativeMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Read-only Huddle history of the current session: peers first, then the two-way thread with one peer. */
 @Composable internal fun NativeHuddleConversationsSheet(vm:NativeViewModel,threadId:String,onClose:()->Unit){
     val connected=vm.state.connected
@@ -100,6 +225,12 @@ internal fun NativeHuddleConversationMessage.receiptLine():String{
     fun isCurrent(api:GatewayClient,peerId:String?,conn:Boolean,addr:String):Boolean=
         api===vm.client&&vm.state.threadId==threadId&&vm.state.connected==conn&&vm.state.address==addr&&(peerId==null||selected?.peerId==peerId)
 
+    LaunchedEffect(threadId,vm.uiForeground,connected,refreshTick){
+        if(vm.uiForeground && connected){
+            vm.loadHuddleState(force=refreshTick>0)
+            vm.watchHuddleWork()
+        }
+    }
     LaunchedEffect(threadId,connected,address,activeAddress,refreshTick){
         if(selected!=null)return@LaunchedEffect
         peers=null;peersNextCursor=null;peersError=""
@@ -178,26 +309,30 @@ internal fun NativeHuddleConversationMessage.receiptLine():String{
         }
     }
 
+    val currentThread=vm.state.threads.find{it.id==threadId}
+        ?:vm.state.projectThreads.values.firstNotNullOfOrNull{project->project.rows.find{it.id==threadId}}
+    val workspacePath=currentThread?.projectPath.orEmpty().ifBlank{vm.huddleMemberFor(threadId)?.workspace.orEmpty()}
     val contact=selected?.let{vm.huddleContact(it)}
-    val title=contact?.name?:"Huddle 往来"
+    val title=contact?.name?:"分工与往来消息"
     fun openContact(id:String){onClose();vm.openThreadById(id)}
     Sheet(title,onClose,stableHeight=true,bodyScrollState=null,contentHorizontalPadding=16.dp){
         Column(Modifier.fillMaxWidth().weight(1f)){
             val peer=selected
             if(peer==null){
+                NativeHuddleWorkspaceStatusCard(vm,threadId,workspacePath,::openContact,Modifier.padding(bottom=10.dp))
                 Row(Modifier.fillMaxWidth().padding(bottom=8.dp),verticalAlignment=Alignment.CenterVertically){
                     Text(if(peers==null)"正在读取…" else "${peers!!.size} 位联系人",Modifier.weight(1f),fontSize=12.sp,color=NativeMuted)
-                    ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新 Huddle 联系人",{refreshTick++},enabled=connected&&!peersLoadingMore,modifier=Modifier.testTag("huddleRefresh"))
+                    ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新联系人",{refreshTick++},enabled=connected&&!peersLoadingMore,modifier=Modifier.testTag("huddleRefresh"))
                 }
                 if(peersError.isNotBlank()){
                     Text(peersError,Modifier.fillMaxWidth().padding(vertical=10.dp),fontSize=13.sp,color=MaterialTheme.colors.error)
                     TextButton(onClick={refreshTick++},enabled=connected){Text("重试")}
                 }else if(peers==null){
                     Row(Modifier.fillMaxWidth().padding(vertical=18.dp),verticalAlignment=Alignment.CenterVertically){
-                        CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("正在读取 Huddle 联系人…",Modifier.padding(start=10.dp),fontSize=13.sp,color=NativeMuted)
+                        CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("正在读取联系人…",Modifier.padding(start=10.dp),fontSize=13.sp,color=NativeMuted)
                     }
                 }else if(peers!!.isEmpty()){
-                    Text("暂无 Huddle 联系人",Modifier.fillMaxWidth().padding(vertical=18.dp),fontSize=13.sp,color=NativeMuted)
+                    Text("暂无协作联系人",Modifier.fillMaxWidth().padding(vertical=18.dp),fontSize=13.sp,color=NativeMuted)
                 }else{
                     LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("huddlePeerList"),verticalArrangement=Arrangement.spacedBy(6.dp)){
                         items(peers!!,key={it.peerId}){item->
@@ -225,17 +360,17 @@ internal fun NativeHuddleConversationMessage.receiptLine():String{
                     TextButton(onClick={selected=null},modifier=Modifier.testTag("huddleBack")){Text("‹ 返回联系人")}
                     Text("${peer.count} 条",Modifier.weight(1f),fontSize=12.sp,color=NativeMuted)
                     if(contact!=null&&contact.threadId.isNotBlank())TextButton(onClick={openContact(contact.threadId)}){Text("打开会话")}
-                    ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新 Huddle 消息",{refreshTick++},enabled=connected&&!messagesLoadingMore,modifier=Modifier.testTag("huddleRefresh"))
+                    ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新消息",{refreshTick++},enabled=connected&&!messagesLoadingMore,modifier=Modifier.testTag("huddleRefresh"))
                 }
                 if(messagesError.isNotBlank()&&(messages==null||messages!!.isEmpty())){
                     Text(messagesError,Modifier.fillMaxWidth().padding(vertical=10.dp),fontSize=13.sp,color=MaterialTheme.colors.error)
                     TextButton(onClick={refreshTick++},enabled=connected){Text("重试")}
                 }else if(messages==null){
                     Row(Modifier.fillMaxWidth().padding(vertical=18.dp),verticalAlignment=Alignment.CenterVertically){
-                        CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("正在读取 Huddle 消息…",Modifier.padding(start=10.dp),fontSize=13.sp,color=NativeMuted)
+                        CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp);Text("正在读取消息…",Modifier.padding(start=10.dp),fontSize=13.sp,color=NativeMuted)
                     }
                 }else if(messages!!.isEmpty()){
-                    Text("暂无与该联系人的 Huddle 消息",Modifier.fillMaxWidth().padding(vertical=18.dp),fontSize=13.sp,color=NativeMuted)
+                    Text("暂无往来消息",Modifier.fillMaxWidth().padding(vertical=18.dp),fontSize=13.sp,color=NativeMuted)
                 }else{
                     LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("huddleMessageList"),reverseLayout=true,verticalArrangement=Arrangement.spacedBy(6.dp)){
                         items(messages!!.asReversed(),key={it.id}){message->

@@ -1024,6 +1024,11 @@ export async function watchZcodeSessions(store:StateStore,hub:EventHub,owned:(id
   const aliasProvider=sessionAliasProvider(store,'zcode-');
   zcodeNativeSessions.setAliasesAsync(aliasProvider);
   let previous=new Map<string,ZcodeNativeSession>(),lastSnapshot:ZcodeNativeSession[]|undefined,running=false,closed=false;
+  // A revision first seen while the gateway owned this thread must still be
+  // processed after ownership releases. The native store may not change again,
+  // and list() can keep returning the same snapshot object, so hold these ids
+  // until a synchronization actually handles them.
+  const ownedPending=new Set<string>();
   // Completion timestamps already reported for a thread. The DB heuristic can
   // read a live turn's quiet stretch as idle, which breaks the status flip
   // below for long turns and silently swallowed turn.completed — no unread on
@@ -1044,16 +1049,21 @@ export async function watchZcodeSessions(store:StateStore,hub:EventHub,owned:(id
     if(running||closed)return;running=true;
     try{
       const snapshot=await zcodeNativeSessions.list();
-      if(closed||snapshot===lastSnapshot)return;
+      if(closed)return;
+      if(snapshot===lastSnapshot&&![...ownedPending].some(key=>{
+        const row=previous.get(key);
+        return row&&!owned(row.thread.id)&&!store.isThreadHidden(row.thread.id);
+      }))return;
       const current=new Map(snapshot.map(session=>[session.sessionId,session]));
+      const processedOwned=new Set<string>();
       // Resolve persisted completion times for recovery in one native read.
       const recoveryIds:string[]=[];
       for(const [nativeId,session] of current){
         const old=previous.get(nativeId),id=session.thread.id;
-        if(owned(id)||store.isThreadHidden(id)||old?.revision===session.revision)continue;
-        if(old?.thread.status==='running'||session.thread.status!=='completed'||!(session.completedAt>0))continue;
+        if(owned(id)||store.isThreadHidden(id)||(!ownedPending.has(nativeId)&&old?.revision===session.revision))continue;
+        if(session.thread.status!=='completed'||!(session.completedAt>0))continue;
         if(reportedCompletion.has(id))continue;
-        if(!old){
+        if(!old&&!ownedPending.has(nativeId)){
           const saved=lookupStoreThread(store,id);
           if(saved?.status==='completed'&&Date.parse(saved.updatedAt)>=session.completedAt)continue;
         }
@@ -1071,7 +1081,7 @@ export async function watchZcodeSessions(store:StateStore,hub:EventHub,owned:(id
       const metaCandidates:{id:string;session:string;model?:string;effort?:string}[]=[];
       for(const [nativeId,session] of current){
         const old=previous.get(nativeId),id=session.thread.id;
-        if(owned(id)||store.isThreadHidden(id)||old?.revision===session.revision)continue;
+        if(owned(id)||store.isThreadHidden(id)||(!ownedPending.has(nativeId)&&old?.revision===session.revision))continue;
         metaCandidates.push({id,session:nativeId,...(session.model?{model:session.model}:{}),...(session.effort?{effort:session.effort}:{})});
       }
       const metaChangedIds=new Set<string>();
@@ -1100,8 +1110,14 @@ export async function watchZcodeSessions(store:StateStore,hub:EventHub,owned:(id
         const usageChanged=session.tokens&&(!old||old.thread.updatedAt!==session.thread.updatedAt||
           ['input','cached','output','reasoning','total'].some(key=>old.tokens?.[key]!==session.tokens?.[key]))
           &&store.sessionUsage?.record(id,session.tokens,session.thread.updatedAt);
-        if(owned(id)||store.isThreadHidden(id))continue;
-        if(old?.revision===session.revision){
+        if(owned(id)){
+          if(old?.revision!==session.revision)ownedPending.add(nativeId);
+          continue;
+        }
+        if(store.isThreadHidden(id))continue;
+        const pendingOwned=ownedPending.has(nativeId);
+        if(pendingOwned)processedOwned.add(nativeId);
+        if(old?.revision===session.revision&&!pendingOwned){
           if(usageChanged)hub.publish({type:'usage.updated',threadId:id},false);
           continue;
         }
@@ -1111,25 +1127,38 @@ export async function watchZcodeSessions(store:StateStore,hub:EventHub,owned:(id
         const saved=lookupStoreThread(store,id),next=session.thread,child=next.subagent;
         // upsertThread mutates saved in place. Capture the previous projection
         // first: an older read receipt does not mean this turn just ended.
-        const alreadyMirrored=!old&&saved?.status==='completed'&&Date.parse(saved.updatedAt)>=session.completedAt;
+        // A run that owned the thread already wrote its completed status; if
+        // that save covers the native completion, its own turn.completed is
+        // authoritative and a release-time replay must not publish it twice.
+        const mirroredByStore=!!saved&&saved.status==='completed'&&Date.parse(saved.updatedAt)>=session.completedAt;
+        const alreadyMirrored=!old&&mirroredByStore;
         const changed=!saved||saved.updatedAt<next.updatedAt||saved.status!==next.status||
           saved.title!==next.title||saved.projectPath!==next.projectPath||
           child&&(child.parentThreadId!==saved.subagent?.parentThreadId||child.role!==saved.subagent?.role);
         if(changed)await store.upsertThread(next,next);
         if(closed)return;
-        if(old||changed||metaChanged||next.status==='running'){
+        const revisionChanged=!old||old.revision!==session.revision;
+        if(revisionChanged||changed||metaChanged||next.status==='running'){
           hub.publish({type:'thread.history.changed',threadId:id},false);
           hub.publish({type:'usage.updated',threadId:id},false);
         }else if(usageChanged)hub.publish({type:'usage.updated',threadId:id},false);
         metaNotifyPending.delete(nativeId);
         const live=old?.thread.status==='running'&&['completed','interrupted','error'].includes(next.status);
+        if(pendingOwned&&next.status==='completed'&&session.completedAt>0&&mirroredByStore){
+          reportedCompletion.set(id,Math.max(reportedCompletion.get(id)??0,storedCompletions.get(id)?.completedAt??0,session.completedAt));
+          continue;
+        }
         if(!live){
           if(next.status!=='completed'||!(session.completedAt>0))continue;
           const last=reportedCompletion.get(id)??storedCompletions.get(id)?.completedAt??0;
-          if(!old&&!recovering.has(nativeId)&&(alreadyMirrored||(!last&&!saved))){
+          if(!old&&!pendingOwned&&!recovering.has(nativeId)&&(alreadyMirrored||(!last&&!saved))){
             reportedCompletion.set(id,Math.max(last,session.completedAt));
             continue;
           }
+          if(session.completedAt<=last){reportedCompletion.set(id,last);continue;}
+          recovering.add(nativeId);
+        }else if(session.completedAt>0){
+          const last=reportedCompletion.get(id)??storedCompletions.get(id)?.completedAt??0;
           if(session.completedAt<=last){reportedCompletion.set(id,last);continue;}
           recovering.add(nativeId);
         }
@@ -1156,6 +1185,9 @@ export async function watchZcodeSessions(store:StateStore,hub:EventHub,owned:(id
         failed??=outcomes.find((result):result is PromiseRejectedResult=>result.status==='rejected');
       }
       if(failed)throw failed.reason;
+      for(const nativeId of ownedPending){
+        if(!current.has(nativeId)||processedOwned.has(nativeId))ownedPending.delete(nativeId);
+      }
       for(const id of recovering)if(!current.has(id))recovering.delete(id);
       for(const nativeId of metaNotifyPending)if(!current.has(nativeId))metaNotifyPending.delete(nativeId);
       for(const [nativeId,session] of previous)if(!current.has(nativeId)&&!owned(session.thread.id))hub.publish({type:'thread.history.changed',threadId:session.thread.id},false);

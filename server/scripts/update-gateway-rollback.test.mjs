@@ -98,6 +98,8 @@ const requiredScriptFiles = [
   "cross-harness-panel-host.mjs",
   "dsh-bridge-client.mjs",
   "dsh-mobile-bridge.mjs",
+  "claude-peer-hook.mjs",
+  "claude-desktop-peer-mcp.mjs",
 ];
 
 async function populateTree(baseDir, { version, helperText = "v1-helper", consoleText = "console-v1", mode = "ok", omitHelper = false }) {

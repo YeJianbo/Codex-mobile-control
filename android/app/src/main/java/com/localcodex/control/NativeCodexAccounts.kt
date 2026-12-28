@@ -30,7 +30,7 @@ import java.util.Locale
 data class NativeSubagentCloseState(val thread:ThreadRecord?=null,val busy:Boolean=false,val confirmStop:Boolean=false,val message:String="",val error:String="")
 internal fun JSONObject.accountText(key:String)=if(isNull(key))"" else optString(key)
 internal fun JSONObject.accountRows(key:String):List<JSONObject>{val a=optJSONArray(key)?:return emptyList();return (0 until a.length()).mapNotNull{a.optJSONObject(it)}}
-private val accountServices=listOf("codex" to "Codex","agy" to "AGY / Antigravity","claude" to "Claude")
+private val accountServices=listOf("codex" to "Codex","agy" to "AGY / Antigravity","claude" to "Claude Code")
 
 internal data class AccountQuotaWindowData(val label:String,val remainingPercent:Double,val resetsAt:String="")
 
@@ -276,21 +276,44 @@ internal fun parseAccountQuotaWindows(account:JSONObject,service:String):List<Ac
 
 @Composable internal fun NativeAccountsRoute(vm:NativeViewModel,back:()->Unit){
     var service by rememberSaveable{mutableStateOf("")}
+    var codexTab by rememberSaveable{mutableStateOf("accounts")}
+    var claudeTab by rememberSaveable{mutableStateOf("accounts")}
     val active=LocalManagementPageActive.current
     val connected=vm.state.connected
-    DisposableEffect(service,connected,active){
-        val readingService=service
-        if(readingService.isNotBlank()&&readingService !in listOf("codex-relay","claude-profile","opencode","pi","profiles")&&connected&&active)vm.loadAccounts(readingService)
-        onDispose{vm.cancelAccountRead(readingService)}
+    val effectiveService=when(service){
+        "codex"->if(codexTab=="relay")"codex-relay" else "codex"
+        "claude"->if(claudeTab=="profile")"claude-profile" else "claude"
+        else->service
     }
-    when(service){
-        "codex-relay"->NativeRelayConfiguration(vm){service=""}
-        "claude-profile"->NativeClaudeConfiguration(vm){service=""}
+    DisposableEffect(effectiveService,connected,active){
+        if(effectiveService.isNotBlank()&&effectiveService !in listOf("codex-relay","claude-profile","opencode","pi","profiles")&&connected&&active)vm.loadAccounts(effectiveService)
+        onDispose{vm.cancelAccountRead(effectiveService)}
+    }
+    val resetOrBack={if(service.isBlank())back() else service=""}
+    val codexHeader:@Composable ()->Unit={
+        Box(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp)){
+            StatisticsTabStrip(listOf("accounts" to "账号","relay" to "中转与模型"),codexTab,{codexTab=it})
+        }
+    }
+    val claudeHeader:@Composable ()->Unit={
+        Box(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp)){
+            StatisticsTabStrip(listOf("accounts" to "账号","profile" to "中转配置"),claudeTab,{claudeTab=it})
+        }
+    }
+    when(effectiveService){
+        "codex-relay"->NativeRelayConfiguration(vm,back=resetOrBack,title="Codex",header=codexHeader)
+        "claude-profile"->NativeClaudeConfiguration(vm,back=resetOrBack,title="Claude Code",header=claudeHeader)
         "opencode"->NativeOpenCodeConfiguration(vm){service=""}
         "pi"->NativePiProviderManagement(vm){service=""}
         "profiles"->NativeHarnessManagement(vm){service=""}
-        else->NativeAccountsContent(vm.accountsState,service,connected,{service=it},{if(service.isBlank())back() else service=""},
-            {vm.loadAccounts(service)},{action,body->vm.accountAction(service,action,body)},{body,key->vm.quickSwitchAccount(service,body,key)},vm::dismissAccountConfirmation)
+        else->NativeAccountsContent(vm.accountsState,effectiveService,connected,{target->
+            when(target){
+                "codex"->{codexTab="accounts";service="codex"}
+                "claude"->{claudeTab="accounts";service="claude"}
+                else->service=target
+            }
+        },resetOrBack,{vm.loadAccounts(effectiveService)},{action,body->vm.accountAction(effectiveService,action,body)},{body,key->vm.quickSwitchAccount(effectiveService,body,key)},vm::dismissAccountConfirmation,
+            header=when(effectiveService){"codex"->codexHeader;"claude"->claudeHeader;else->null})
     }
 }
 
@@ -307,10 +330,14 @@ private fun harnessIdForService(service:String):String=when(service){
 }
 
 private fun accountServiceSummary(service:String):String=when(service){
-    "codex"->"登录、切换与额度"
-    "agy"->"CLI 与桌面双账号"
-    "claude"->"已保存账号与额度"
-    else->"账号、登录状态与切换"
+    "codex"->"账号、额度与中转模型"
+    "agy"->"CLI 与桌面双账号 · 额度与分流"
+    "claude"->"账号、额度与中转配置"
+    "pi"->"供应商、模型与授权"
+    "opencode"->"默认模型与配置"
+    "hermes"->"供应商、密钥与默认模型"
+    "deepseek"->"供应商、密钥与默认模型"
+    else->"配置与状态"
 }
 
 /** A quiet navigation row: one icon, a name, a one-line state, one chevron. */
@@ -336,6 +363,7 @@ private fun accountServiceSummary(service:String):String=when(service){
     action:(String,JSONObject)->Unit,
     quickSwitch:(JSONObject,String)->Unit={_,_->},
     dismissConfirmation:()->Unit,
+    header:(@Composable ()->Unit)?=null,
 ){
     val current=state.takeIf{it.service==service}
     val loading=connected&&service.isNotBlank()&&(current==null||current.loading)
@@ -348,26 +376,25 @@ private fun accountServiceSummary(service:String):String=when(service){
         }
     }){
         if(service.isBlank())NativeSettingsBody{
-            NativeSettingsSection("账号"){
+            NativeSettingsSection("常用助手"){
                 NativeSettingsGroup{
                     accountServices.forEachIndexed{index,(id,name)->
                         AccountServiceRow(id,name,accountServiceSummary(id),harnessIdForService(id),index>0){navigate(id)}
                     }
                 }
             }
-            NativeSettingsSection("模型与供应商"){
+            NativeSettingsSection("其他助手"){
                 NativeSettingsGroup{
-                    AccountServiceRow("codex-relay","Codex 中转与模型","接口地址、模型与转发","codex"){navigate("codex-relay")}
-                    AccountServiceRow("claude-profile","Claude 中转配置","中转地址与模型","claude",divider=true){navigate("claude-profile")}
-                    listOf("pi" to "Pi","opencode" to "OpenCode","hermes" to "Hermes","deepseek" to "DeepSeek Harness").forEach{(id,name)->
-                        AccountServiceRow(id,name,"",harnessIdForService(id),divider=true){navigate(id)}
+                    listOf("pi" to "Pi","opencode" to "OpenCode","hermes" to "Hermes","deepseek" to "DeepSeek Harness").forEachIndexed{index,(id,name)->
+                        AccountServiceRow(id,name,accountServiceSummary(id),harnessIdForService(id),divider=index>0){navigate(id)}
                     }
                 }
             }
             NativeSettingsGroup{
-                NativeNavigationRow("切换服务配置","Claude、Gemini、OpenCode",R.drawable.ic_lucide_terminal,{navigate("profiles")})
+                NativeNavigationRow("其他 CLI 与桌面配置","Gemini CLI、Claude Desktop、Grok Build 等",R.drawable.ic_lucide_terminal,{navigate("profiles")})
             }
         }else{
+            header?.invoke()
             Column(Modifier.weight(1f).fillMaxWidth().nativeManagementScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                 if(!connected)Text("连接电脑后管理账号")
                 current?.error?.takeIf{it.isNotBlank()}?.let{
@@ -643,7 +670,7 @@ private fun accountServiceSummary(service:String):String=when(service){
     val deepseek=data.accountText("app")=="deepseek"
     val protocols=if(deepseek)listOf("" to "自动判断","openai-responses" to "OpenAI Responses","openai-completions" to "OpenAI Chat Completions","anthropic-messages" to "Anthropic Messages") else listOf("" to "自动判断","codex_responses" to "OpenAI Responses","chat_completions" to "OpenAI Chat Completions","anthropic_messages" to "Anthropic Messages")
     val choices=data.accountRows("providerChoices").ifEmpty{if(data.accountText("app")=="hermes")listOf("openrouter","openai-api","openai-codex","deepseek","anthropic","custom").map{JSONObject().put("id",it).put("name",it).put("baseUrl",when(it){"openrouter"->"https://openrouter.ai/api/v1";"openai-api"->"https://api.openai.com/v1";"openai-codex"->"https://chatgpt.com/backend-api/codex";"deepseek"->"https://api.deepseek.com/v1";"anthropic"->"https://api.anthropic.com";else->""})}else emptyList()}
-    Text(if(data.optBoolean("configured"))"已配置" else "尚未配置",fontWeight=FontWeight.Medium)
+    Text(if(data.optBoolean("configured"))"已配置 · 供应商、协议与默认模型" else "尚未配置 · 请选择供应商并填写默认模型",fontWeight=FontWeight.Medium)
     data.accountText("error").takeIf{it.isNotBlank()}?.let{Text(it,color=MaterialTheme.colors.error)}
     Box{
         OutlinedButton(onClick={providerOpen=true},enabled=enabled){Text(choices.firstOrNull{it.accountText("id")==provider}?.accountText("name")?:provider.ifBlank{"选择供应商"})}

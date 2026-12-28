@@ -1,5 +1,7 @@
 // CM C panel routes. Every upstream request is built from a verified CMC
 // session's gateway thread id and a fixed internal route.
+import { ownsThread, sessionId } from './scope.mjs'
+
 const CHOICES = new Set(['inherit', 'ask', 'auto', 'full'])
 const RANGES = new Set(['today', 'week', 'month', 'year'])
 
@@ -99,16 +101,87 @@ function badRequest(json, message) {
   return json({ message }, 400)
 }
 
-async function resolveSession(api, index, rawId) {
+function parentThreadIdOfRow(row) {
+  if (!row || typeof row !== 'object') return ''
+  const direct = row.parentThreadId || row.subagent?.parentThreadId
+    || row.raw?.parentThreadId || row.raw?.subagent?.parentThreadId
+  return typeof direct === 'string' ? direct : ''
+}
+
+const HUDDLE_CHILD_REASON = '子会话不支持发起 Huddle，请回到父会话'
+
+function huddleChildSessionId(row) {
+  const parentThreadId = parentThreadIdOfRow(row)
+  return parentThreadId ? sessionId(parentThreadId) : null
+}
+
+// A cross-harness child may be opened from this window when its ancestry
+// leads back to a session of the window harness, or when the row itself is
+// already in this window's directory. Standalone foreign roots stay hidden.
+async function verifiedCrossChild(api, index, catalog, row, findRow) {
+  let cat = catalog
+  const loadCatalog = async () => {
+    if (!cat && index) {
+      try { cat = await index() } catch { cat = null }
+    }
+    return cat
+  }
+  const parentThreadId = parentThreadIdOfRow(row)
+  if (!parentThreadId) {
+    const loaded = await loadCatalog()
+    return Boolean(loaded?.rowsForThread?.get?.(row.thread) === row
+      || loaded?.sessions?.get?.(row.info?.id) === row)
+  }
+  const seen = new Set([row.thread])
+  let currentParentId = parentThreadId
+  for (let depth = 0; depth < 32 && currentParentId && !seen.has(currentParentId); depth++) {
+    seen.add(currentParentId)
+    let prow = null
+    try {
+      const loaded = await loadCatalog()
+      prow = loaded?.rowsForThread?.get?.(currentParentId) || null
+      if (!prow && findRow) prow = await findRow(sessionId(currentParentId))
+    } catch { prow = null }
+    if (!prow) {
+      if (typeof api?.threadById === 'function') {
+        try {
+          const raw = await api.threadById(currentParentId)
+          if (raw) {
+            const next = parentThreadIdOfRow(raw)
+            if (!next) return ownsThread(api.harness, raw)
+            currentParentId = next
+            continue
+          }
+        } catch { /* Fall through to the directory-membership check. */ }
+      }
+      // The verified directory row names this parent; the bridge only
+      // directories threads belonging to (or descended from) this window.
+      return true
+    }
+    const next = parentThreadIdOfRow(prow)
+    if (!next) return !prow.agent || prow.agent === api.harness
+      || ownsThread(api.harness, prow.raw || { id: prow.thread, harness: prow.agent })
+    currentParentId = next
+  }
+  return false
+}
+
+async function resolveSession(api, index, rawId, findRow) {
   const id = typeof rawId === 'string' ? rawId.trim() : ''
   if (!/^ses_cmc[0-9a-f]{1,64}$/.test(id)) return { status: 400, message: '缺少或无效的会话标识' }
-  let catalog
-  try { catalog = await index() } catch (error) { return { status: 502, message: '无法读取 CMC 会话列表' } }
-  const sessions = catalog && catalog.sessions
-  const row = sessions && typeof sessions.get === 'function' ? sessions.get(id) : undefined
+  let catalog, row
+  try {
+    if (findRow) row = await findRow(id)
+    else {
+      catalog = await index()
+      row = catalog?.sessions?.get(id)
+    }
+  } catch { return { status: 502, message: '无法读取会话列表' } }
   if (!row || typeof row.thread !== 'string' || !row.thread) return { status: 404, message: '会话不存在或已更新，请刷新' }
   if (api && typeof api.harness === 'string' && row.agent && row.agent !== api.harness) {
-    return { status: 404, message: '会话不存在或已更新，请刷新' }
+    if (!(await verifiedCrossChild(api, index, catalog, row, findRow))) {
+      return { status: 404, message: '会话不存在或已更新，请刷新' }
+    }
   }
   return { status: 200, row, thread: row.thread, harness: row.agent || api.harness, catalog }
 }
@@ -134,11 +207,22 @@ function normalizeTokens(raw) {
     tokens[field] = n
     if (n !== null) any = true
   }
+  const contextState = clean(value.contextState, 32) || null
+  const rawContext = Object.prototype.hasOwnProperty.call(value, 'context') ? value.context : value.last
+  const context = contextState === 'awaiting_usage' ? null : nonNeg(rawContext)
+  const contextWindow = nonNeg(value.contextWindow)
+  if (context !== null || contextWindow !== null || contextState !== null) any = true
   if (!any) return null
+  const directPercent = nonNeg(value.contextPercent)
   tokens.records = nonNeg(value.records)
-  tokens.context = nonNeg(value.context ?? value.last)
-  tokens.contextWindow = nonNeg(value.contextWindow)
-  tokens.contextPercent = nonNeg(value.contextPercent)
+  tokens.context = context
+  tokens.contextWindow = contextWindow
+  tokens.contextState = contextState
+  tokens.contextPercent = directPercent !== null
+    ? directPercent
+    : context !== null && contextWindow !== null && contextWindow > 0
+      ? (context / contextWindow) * 100
+      : null
   tokens.updatedAt = str(value.updatedAt, 64) || null
   return tokens
 }
@@ -268,6 +352,14 @@ function normalizeQuotaSource(raw) {
   const source = clean(row.sourceId ?? row.source, 64)
   if (!source) return null
   const accounts = Array.isArray(row.accounts) ? row.accounts.map(normalizeQuotaAccount).filter(Boolean).slice(0, 20) : []
+  if (source === 'opencode') {
+    for (const account of accounts) {
+      account.windows = account.windows
+        .filter(window => window.key?.split(':').includes('monthly'))
+        .map(window => ({ ...window, label: '月限额' }))
+      account.balance = null
+    }
+  }
   const status = clean(row.status, 24) ||
     (accounts.some(item => item.status === 'fresh') ? 'fresh'
       : accounts.some(item => item.status === 'stale') ? 'stale'
@@ -306,15 +398,16 @@ function mergeQuotaSources(target, rawList) {
 }
 
 function subagentFields(row) {
-  const sub = object(row && row.subagent) || {}
+  const thread = object(row) || {}
+  const sub = object(thread.subagent) || {}
   return {
-    parentThreadId: clean(sub.parentThreadId, 256) || null,
+    parentThreadId: clean(sub.parentThreadId ?? thread.parentThreadId, 256) || null,
     role: clean(sub.role, 80) || null,
     nickname: clean(sub.nickname, 120) || null,
     task: clean(sub.task, 500) || null,
-    model: clean(sub.model, 240) || null,
+    model: clean(sub.model ?? thread.model, 240) || null,
     effort: clean(sub.effort, 80) || null,
-    harness: clean(sub.harness, 40) || null,
+    harness: clean(sub.harness ?? thread.harness, 40) || null,
   }
 }
 
@@ -361,7 +454,10 @@ function normalizeSubagentRow(raw, sessionsByThread) {
 }
 
 function parentThreadOf(row) {
-  return row && row.subagent && typeof row.subagent.parentThreadId === 'string' ? row.subagent.parentThreadId : ''
+  if (!row || typeof row !== 'object') return ''
+  if (typeof row.parentThreadId === 'string' && row.parentThreadId) return row.parentThreadId
+  if (row.subagent && typeof row.subagent.parentThreadId === 'string') return row.subagent.parentThreadId
+  return ''
 }
 
 function collectDescendantRows(rows, rootThread) {
@@ -447,6 +543,10 @@ async function handleHuddleSettings({ api, method, req, json, bodyOf }) {
 async function handleHuddleContacts({ api, query, json, index }) {
   const resolved = await resolveSession(api, index, qText(query, 'session', 200))
   if (resolved.status !== 200) return json({ message: resolved.message }, resolved.status)
+  const childParentSessionId = huddleChildSessionId(resolved.row)
+  if (childParentSessionId) {
+    return json({ peers: [], nextCursor: null, readOnlyReason: HUDDLE_CHILD_REASON, parentSessionId: childParentSessionId })
+  }
   const limit = qLimit(query, 50)
   if (limit === null) return badRequest(json, 'limit 无效')
   const cursor = qCursor(query)
@@ -480,9 +580,90 @@ async function handleHuddleContacts({ api, query, json, index }) {
   return json(result)
 }
 
-async function handleHuddleMessages({ api, query, json, index }) {
+async function handleHuddleTargets({ api, query, json, index }) {
   const resolved = await resolveSession(api, index, qText(query, 'session', 200))
   if (resolved.status !== 200) return json({ message: resolved.message }, resolved.status)
+  const childParentSessionId = huddleChildSessionId(resolved.row)
+  if (childParentSessionId) {
+    return json({ message: HUDDLE_CHILD_REASON, parentSessionId: childParentSessionId }, 403)
+  }
+  try {
+    const result = await api.request(`/api/threads/${encodeURIComponent(resolved.thread)}/huddle/targets`)
+    if (!Array.isArray(result?.peers)) return json({ message: '网关未返回可联系的会话' }, 502)
+    const peers = result.peers.slice(0, 100).flatMap(row => {
+      const peerId = clean(row?.peerId, 512)
+      return peerId ? [{ peerId, name: clean(row.name, 300) || peerId }] : []
+    })
+    return json({ peers })
+  } catch (error) { return failUpstream(json, error, '无法读取可联系的会话') }
+}
+
+const HUDDLE_KINDS = new Set(['tell', 'ask', 'reply'])
+const HUDDLE_SEND_KEYS = new Set(['peerId', 'kind', 'text', 'replyTo', 'clientRequestId'])
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/
+
+function huddleOptionalFields(row) {
+  const deliveryMode = clean(row.deliveryMode, 32)
+  const error = clean(row.error, 300)
+  const wakePolicy = clean(row.wakePolicy, 32)
+  const threshold = row.tellWakeThreshold
+  let deliveryHint = ''
+  if (row.autoWake === false) deliveryHint = '不会自动唤醒'
+  else if (wakePolicy === 'threshold' && Number.isInteger(threshold) && threshold > 0)
+    deliveryHint = `累计 ${threshold} 条告知后，空闲时合并唤醒`
+  else if (wakePolicy === 'whenIdle') deliveryHint = '空闲时合并唤醒'
+  else if (wakePolicy === 'replyToAsk') deliveryHint = '回复有效询问时，空闲后可唤醒'
+  return {
+    ...(typeof row.autoWake === 'boolean' ? { autoWake: row.autoWake } : {}),
+    ...(deliveryHint ? { deliveryHint } : {}),
+    ...(deliveryMode ? { deliveryMode } : {}),
+    ...(wakePolicy ? { wakePolicy } : {}),
+    ...(error ? { error } : {}),
+  }
+}
+
+function normalizeHuddleDelivery(raw) {
+  const outer = object(raw)
+  if (!outer) return null
+  const record = object(outer.message)
+  if (!record) return null
+  const id = clean(record.messageId ?? record.id, 200)
+  const state = clean(record.state, 32)
+  const deliveryState = clean(record.deliveryState, 32) || state
+  const kind = record.kind
+  const replyTo = clean(record.replyTo, 256)
+  const text = str(record.text, 20000)
+  const createdAt = str(record.createdAt, 64)
+  if (!id || !deliveryState || record.direction !== 'outgoing' || !HUDDLE_KINDS.has(kind) || !text.trim() || !createdAt) return null
+  const optional = huddleOptionalFields(record)
+  const topAutoWake = typeof outer.autoWake === 'boolean' ? outer.autoWake : undefined
+  const autoWake = optional.autoWake ?? topAutoWake
+  const message = {
+    id,
+    direction: record.direction,
+    text,
+    createdAt,
+    kind,
+    state,
+    deliveryState,
+    ...(replyTo ? { replyTo } : {}),
+    ...optional,
+    ...(autoWake === undefined ? {} : { autoWake }),
+  }
+  return {
+    message,
+    duplicate: outer.duplicate === true || record.duplicate === true,
+    autoWake: autoWake === undefined ? null : autoWake,
+  }
+}
+
+async function handleHuddleMessageList({ api, query, json, index }) {
+  const resolved = await resolveSession(api, index, qText(query, 'session', 200))
+  if (resolved.status !== 200) return json({ message: resolved.message }, resolved.status)
+  const childParentSessionId = huddleChildSessionId(resolved.row)
+  if (childParentSessionId) {
+    return json({ messages: [], nextCursor: null, readOnlyReason: HUDDLE_CHILD_REASON, parentSessionId: childParentSessionId })
+  }
   const peerId = clean(query.get('peer'), 512)
   if (!peerId) return badRequest(json, '缺少或无效的联系人')
   const limit = qLimit(query, 50)
@@ -506,21 +687,131 @@ async function handleHuddleMessages({ api, query, json, index }) {
     if (!id || seen.has(id)) continue
     if (row.direction !== 'outgoing' && row.direction !== 'incoming') continue
     seen.add(id)
-    const replyTo = clean(row.replyTo, 200)
+    const replyTo = clean(row.replyTo, 256)
     messages.push({
       id,
       direction: row.direction,
-      text: str(row.text, 8000),
+      text: str(row.text, 20000),
       createdAt: str(row.createdAt, 64),
       kind: ['ask', 'reply', 'tell'].includes(row.kind) ? row.kind : '',
       state: clean(row.state, 32),
       deliveryState: clean(row.deliveryState, 32),
       ...(replyTo ? { replyTo } : {}),
+      ...huddleOptionalFields(row),
     })
   }
   const result = { messages }
   if (typeof raw.nextCursor === 'string' && raw.nextCursor) result.nextCursor = raw.nextCursor.slice(0, MAX_CURSOR)
   return json(result)
+}
+
+async function handleHuddleSend({ api, req, query, json, bodyOf, index }) {
+  const resolved = await resolveSession(api, index, qText(query, 'session', 200))
+  if (resolved.status !== 200) return json({ message: resolved.message }, resolved.status)
+  const childParentSessionId = huddleChildSessionId(resolved.row)
+  if (childParentSessionId) {
+    return json({ message: HUDDLE_CHILD_REASON, parentSessionId: childParentSessionId }, 403)
+  }
+  let body
+  try { body = await bodyOf(req, 128 * 1024) } catch { return badRequest(json, '请求内容无效') }
+  const input = object(body)
+  if (!input || !Object.keys(input).every(key => HUDDLE_SEND_KEYS.has(key))) {
+    return badRequest(json, 'Huddle 消息字段无效')
+  }
+  const peerId = typeof input.peerId === 'string' ? input.peerId.trim() : ''
+  if (!peerId || peerId.length > 512 || /[\x00-\x1f\x7f]/.test(peerId)) return badRequest(json, '缺少或无效的联系人')
+  const kind = clean(input.kind, 16)
+  if (!HUDDLE_KINDS.has(kind)) return badRequest(json, '消息类型无效')
+  const text = typeof input.text === 'string' ? input.text.trim() : ''
+  if (!text) return badRequest(json, '消息不能为空')
+  if (text.length > 20000) return badRequest(json, '消息不能超过 20000 字')
+  const hasReplyTo = Object.hasOwn(input, 'replyTo')
+  const replyTo = typeof input.replyTo === 'string' ? input.replyTo.trim() : ''
+  if (hasReplyTo && (!replyTo || replyTo.length > 256 || /[\x00-\x1f\x7f]/.test(replyTo))) return badRequest(json, '回复引用无效')
+  if (kind === 'reply' && !replyTo) return badRequest(json, '回复需要引用原消息')
+  if (kind !== 'reply' && replyTo) return badRequest(json, '只有回复可以引用原消息')
+  const clientRequestId = typeof input.clientRequestId === 'string' ? input.clientRequestId.trim() : ''
+  if (!REQUEST_ID_PATTERN.test(clientRequestId)) return badRequest(json, '请求标识无效')
+
+  const payload = {
+    peerId,
+    kind,
+    text,
+    clientRequestId,
+    ...(replyTo ? { replyTo } : {}),
+  }
+  let raw
+  try {
+    raw = await api.request(`/api/threads/${encodeURIComponent(resolved.thread)}/huddle/messages`, payload)
+  } catch (error) {
+    const status = upstreamStatus(error)
+    if (status === 400) return badRequest(json, 'Huddle 消息无效')
+    if (status === 403) return json({ message: '当前会话无权发送此 Huddle 消息' }, 403)
+    if (status === 404) return json({ message: 'Huddle 联系人或会话不可用' }, 404)
+    return failUpstream(json, error, '无法发送 Huddle 消息')
+  }
+  const sent = normalizeHuddleDelivery(raw)
+  if (!sent) return json({ message: '网关返回了无效的 Huddle 投递结果' }, 502)
+  const result = { message: sent.message, duplicate: sent.duplicate }
+  if (sent.message.deliveryState) result.deliveryState = sent.message.deliveryState
+  if (sent.autoWake !== null) result.autoWake = sent.autoWake
+  return json(result)
+}
+
+async function handleHuddleMessages(ctx) {
+  if (ctx.method === 'POST') return handleHuddleSend(ctx)
+  return handleHuddleMessageList(ctx)
+}
+
+export async function readSessionContext(api, thread, signal) {
+  const tokenPath = `/api/usage?threadId=${encodeURIComponent(thread)}&days=1&tokensOnly=1&summary=1`
+  const raw = object(await api.request(tokenPath, undefined, {}, signal))?.tokens
+  const tokens = normalizeTokens(raw)
+  const measured = tokens?.context ?? null
+  const report = measured !== null ? object(raw?.contextBreakdown) : null
+  const buckets = []
+  if (report) {
+    const source = [['instructions_tools', report.instructionsAndTools], ['chat', report.conversation]]
+    for (const [id, value] of source) {
+      const tokens = nonNeg(value)
+      if (tokens > 0) buckets.push({ id, tokens })
+    }
+  }
+  return {
+    buckets,
+    window: { measured, limit: tokens?.contextWindow ?? null },
+    sessionTotal: Object.hasOwn(raw ?? {}, 'self') ? nonNeg(raw.self?.total) : tokens?.total ?? null,
+    compacted: tokens?.contextState === 'awaiting_usage',
+  }
+}
+
+// The sidebar is visible even without a session. Read only the gateway's
+// quota snapshot, never session history or the usage statistics index.
+async function handleSidebarQuota({ api, json }) {
+  const harness = api.harness
+  const source = QUOTA_SOURCES[harness]
+  if (!source || source === 'pi') return json({ harness, unsupported: true })
+  const raw = await api.request('/api/quotas?source=' + encodeURIComponent(source))
+  const sources = new Map()
+  mergeQuotaSources(sources, raw?.sources)
+  const info = sources.get(source)
+  const accounts = info?.accounts ?? []
+  const current = accounts.filter(a => a.active || accounts.length === 1)
+  const items = []
+  for (const account of current) {
+    const stale = account.status === 'stale' || info.status === 'stale'
+    const updatedAt = account.updatedAt || info.updatedAt
+    for (const window of account.windows) {
+      const remaining = window.remainingPercent ?? (window.limit > 0 && window.used != null
+        ? Math.max(0, 100 * (1 - window.used / window.limit)) : null)
+      if (remaining != null) items.push({ label: window.label, remaining, resetsAt: window.resetsAt, stale, updatedAt })
+    }
+    if (!account.windows.length && account.balance) items.push({ balance: account.balance, stale, updatedAt })
+  }
+  const windows = source === 'agy'
+    ? ['5h', '7d'].map(period => items.find(item => /^Gemini\b/i.test(item.label) && item.label.endsWith(period))).filter(Boolean)
+    : items
+  return json({ harness, items: windows.slice(0, 2), more: Math.max(0, windows.length - 2) })
 }
 
 async function handleUsage({ api, query, json, index }) {
@@ -537,7 +828,7 @@ async function handleUsage({ api, query, json, index }) {
   }
   const tokenPath = `/api/usage?threadId=${encodeURIComponent(resolved.thread)}&days=1&tokensOnly=1&summary=1`
   const fullPath = `/api/usage?threadId=${encodeURIComponent(resolved.thread)}&days=1`
-  const needsProviderQuotas = harness === 'pi' || harness === 'opencode' || harness === 'zcode'
+  const needsProviderQuotas = Object.hasOwn(QUOTA_SOURCES, harness)
   const readSessionUsage = async () => {
     if (needsProviderQuotas) {
       try { return await api.request(fullPath) } catch { /* fall back to a token-only read */ }
@@ -547,7 +838,7 @@ async function handleUsage({ api, query, json, index }) {
   const [sessionTry, statsTry, quotaTry] = await Promise.all([
     settle(readSessionUsage),
     statsSource
-      ? settle(() => api.request(`/api/local-console/statistics?source=${encodeURIComponent(statsSource)}&range=${encodeURIComponent(range)}&pricing=codex`))
+      ? settle(() => api.request(`/api/local-console/statistics?source=${encodeURIComponent(statsSource)}&range=${encodeURIComponent(range)}&pricing=${encodeURIComponent(statsSource || 'codex')}`))
       : Promise.resolve({ ok: false, unavailable: true }),
     quotaSource
       ? settle(() => api.request(`/api/quotas?source=${encodeURIComponent(quotaSource)}`))
@@ -620,8 +911,23 @@ async function handleUsage({ api, query, json, index }) {
   return json({ harness, range, session, stats, quota })
 }
 
-async function handleSubagents({ api, query, json, index }) {
-  const resolved = await resolveSession(api, index, qText(query, 'session', 200))
+async function resolveSubagentFamily(api, index, findRow, id) {
+  if (!/^ses_cmc[0-9a-f]{1,64}$/.test(id)) return { status: 400, message: '缺少或无效的会话标识' }
+  const lookup = findRow ?? (async session => (await index()).sessions.get(session))
+  let row = await lookup(id)
+  const visited = new Set()
+  while (row?.parentThreadId && !visited.has(row.thread)) {
+    visited.add(row.thread)
+    const parent = await lookup(sessionId(row.parentThreadId))
+    if (!parent) break
+    row = parent
+  }
+  const result = await resolveSession(api, index, row?.info.id ?? id, lookup)
+  return result.status === 200 ? { ...result, catalog: await index() } : result
+}
+
+async function handleSubagents({ api, query, json, index, findRow, registerChild }) {
+  const resolved = await resolveSubagentFamily(api, index, findRow, qText(query, 'session', 200))
   if (resolved.status !== 200) return json({ message: resolved.message }, resolved.status)
   const limit = qLimit(query, 50)
   if (limit === null) return badRequest(json, 'limit 无效')
@@ -629,9 +935,12 @@ async function handleSubagents({ api, query, json, index }) {
   if (cursor === null) return badRequest(json, 'cursor 无效')
   const sessionsByThread = sessionMap(resolved.catalog)
 
-  const [runningResult, historyResult] = await Promise.allSettled([
+  const [runningResult, historyResult, taskResult] = await Promise.allSettled([
     fetchRunningRows(api, resolved.thread, sessionsByThread),
     fetchHistoryPage(api, resolved.thread, limit, cursor, sessionsByThread),
+    !cursor && api.request('/api/cross-harness/tasks?' + new URLSearchParams({
+      parentId: resolved.thread, consume: '0', detail: 'compact', limit: String(Math.min(limit, 100)),
+    })),
   ])
   const warnings = []
   let runningRows = []
@@ -639,7 +948,7 @@ async function handleSubagents({ api, query, json, index }) {
   else warnings.push(upstreamMessage(runningResult.reason, '无法读取运行中的子代理'))
   let history = { threads: [], nextCursor: null }
   if (historyResult.status === 'fulfilled') history = historyResult.value
-  else if (runningRows.length === 0) {
+  else if (runningRows.length === 0 && !taskResult.value?.tasks?.length) {
     return failUpstream(json, historyResult.reason, '无法读取子代理')
   } else {
     warnings.push(upstreamMessage(historyResult.reason, '无法读取历史子代理'))
@@ -651,17 +960,34 @@ async function handleSubagents({ api, query, json, index }) {
     if (merged.has(row.id)) continue
     merged.set(row.id, row)
   }
+  // A child can finish between the running and history snapshots.
+  const tasks = taskResult.value?.tasks
+  if (Array.isArray(tasks)) {
+    const missing = tasks.filter(t => t.parentId === resolved.thread && t.childId && !merged.has(t.childId))
+    if (missing.length) {
+      const ids = new Set(missing.slice(0, 12).map(t => t.childId))
+      const params = new URLSearchParams({ subagents: 'running', limit: '1', include: [...ids].join(',') })
+      try {
+        const page = await api.request('/api/threads?' + params)
+        for (const raw of page.threads) {
+          if (ids.has(raw.id) && parentThreadOf(raw) === resolved.thread)
+            merged.set(raw.id, normalizeSubagentRow(raw, sessionsByThread))
+        }
+      } catch (error) { warnings.push(upstreamMessage(error, '无法补全最近子代理')) }
+    }
+  }
+  for (const row of merged.values()) row.sessionId ??= registerChild(row.id)
   const threads = [...merged.values()].sort((a, b) =>
     Number(Boolean(b.active)) - Number(Boolean(a.active)) ||
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
-  const result = { threads }
+  const result = { threads, parentSessionId: resolved.row.info.id }
   if (history.nextCursor) result.nextCursor = history.nextCursor
   if (warnings.length) result.warning = warnings.join('；')
   return json(result)
 }
 
-async function handleSubagentDetail({ api, query, json, index }) {
-  const resolved = await resolveSession(api, index, qText(query, 'session', 200))
+async function handleSubagentDetail({ api, query, json, index, findRow, registerChild }) {
+  const resolved = await resolveSubagentFamily(api, index, findRow, qText(query, 'session', 200))
   if (resolved.status !== 200) return json({ message: resolved.message }, resolved.status)
   const childId = clean(query.get('child'), 256)
   if (!childId) return badRequest(json, '缺少或无效的子代理')
@@ -669,8 +995,10 @@ async function handleSubagentDetail({ api, query, json, index }) {
   const sessionsByThread = sessionMap(resolved.catalog)
 
   let row = null
+  const direct = await api.threadById?.(childId).catch(() => null)
+  if (direct && parentThreadOf(direct) === resolved.thread) row = normalizeSubagentRow(direct, sessionsByThread)
   let runningError = null
-  try {
+  if (!row) try {
     const running = await fetchRunningRows(api, resolved.thread, sessionsByThread)
     row = running.find(item => item.id === childId) || null
   } catch (error) { runningError = error }
@@ -698,7 +1026,7 @@ async function handleSubagentDetail({ api, query, json, index }) {
     return json({ message: '子代理不存在或不属于当前会话' }, 404)
   }
 
-  const detail = { ...row }
+  const detail = { ...row, sessionId: row.sessionId || registerChild(row.id) }
   let previewError = null
   try {
     const raw = await api.request(`/api/threads/${encodeURIComponent(childId)}/close-preview`)
@@ -733,6 +1061,7 @@ async function handleSubagentDetail({ api, query, json, index }) {
   } catch (error) {
     tokensError = upstreamMessage(error, '无法读取子代理用量')
   }
+  detail.parentSessionId = detail.parentThreadId ? sessionId(detail.parentThreadId) : null
   detail.tokens = tokens
   if (tokensError) detail.tokensError = tokensError
   return json({ detail })
@@ -742,13 +1071,15 @@ const HANDLERS = Object.freeze({
   '/api/cmc/permission': { methods: new Set(['GET', 'POST']), run: handlePermission },
   '/api/cmc/huddle/settings': { methods: new Set(['GET', 'POST']), run: handleHuddleSettings },
   '/api/cmc/huddle/contacts': { methods: new Set(['GET']), run: handleHuddleContacts },
-  '/api/cmc/huddle/messages': { methods: new Set(['GET']), run: handleHuddleMessages },
+  '/api/cmc/huddle/targets': { methods: new Set(['GET']), run: handleHuddleTargets },
+  '/api/cmc/huddle/messages': { methods: new Set(['GET', 'POST']), run: handleHuddleMessages },
   '/api/cmc/usage': { methods: new Set(['GET']), run: handleUsage },
+  '/api/cmc/sidebar-quota': { methods: new Set(['GET']), run: handleSidebarQuota },
   '/api/cmc/subagents': { methods: new Set(['GET']), run: handleSubagents },
   '/api/cmc/subagents/detail': { methods: new Set(['GET']), run: handleSubagentDetail },
 })
 
-export async function handlePanel({ api, req, route, query, json, bodyOf, index } = {}) {
+export async function handlePanel({ api, req, route, query, json, bodyOf, index, findRow, registerChild = sessionId } = {}) {
   if (typeof route !== 'string' || !Object.prototype.hasOwnProperty.call(HANDLERS, route)) return false
   const entry = HANDLERS[route]
   const method = String(req && req.method || 'GET').toUpperCase()
@@ -760,10 +1091,10 @@ export async function handlePanel({ api, req, route, query, json, bodyOf, index 
     await entry.run({
       api, req, method,
       query: normalizeQuery(query, req),
-      json, bodyOf, index,
+      json, bodyOf, index, findRow, registerChild,
     })
   } catch {
-    json({ message: '无法读取 CMC 网关' }, 502)
+    json({ message: '无法读取服务数据' }, 502)
   }
   return true
 }

@@ -32,7 +32,7 @@ private fun ModelServiceNoticeContent(notice:ModelServiceNotice,onDismiss:()->Un
             Text(notice.title,fontSize=13.sp,fontWeight=FontWeight.Medium,color=MaterialTheme.colors.onSurface)
             Text(notice.message,fontSize=12.sp,lineHeight=17.sp,color=MaterialTheme.colors.onSurface.copy(alpha=0.64f),modifier=Modifier.padding(top=3.dp))
         }
-        IconButton(onClick=onDismiss,modifier=Modifier.size(32.dp)){
+        IconButton(onClick=onDismiss,modifier=Modifier.size(48.dp)){
             Icon(painterResource(R.drawable.ic_lucide_x),"关闭模型提醒",Modifier.size(15.dp),MaterialTheme.colors.onSurface)
         }
     }

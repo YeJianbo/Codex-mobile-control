@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import type { GatewayEvent } from '../types.js';
 import { modelAgent } from './agentProtocol.js';
+import { rustReadSync, rustWriteSync } from './rustSync.js';
 import { runSqliteWriteSync } from './sqliteWriteRetry.js';
 
 // Cross-harness continuation (preliminary, Gateway block): read a source
@@ -369,41 +368,30 @@ const DEFAULT_CONTINUATION =
   'Continue from the handed-off context. Check the current workspace state before acting; do not redo completed work.';
 
 export class CrossHandoffContinue {
-  private db?: DatabaseSync;
   private closed = false;
+  private readonly resolvedFile: string;
   private readonly inflight = new Map<string, { fingerprint: string; promise: Promise<HandoffRecord> }>();
 
   constructor(
     private readonly file: string,
     private readonly port: CrossHandoffPort,
-  ) {}
+  ) {
+    this.resolvedFile = path.resolve(file);
+  }
 
-  private database(): DatabaseSync {
-    if (this.db) return this.db;
-    mkdirSync(path.dirname(this.file), { recursive: true });
-    const db = new DatabaseSync(this.file);
-    db.exec('PRAGMA busy_timeout = 100');
-    db.exec('PRAGMA journal_mode = WAL');
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS handoff_continuations(
-        requestId TEXT PRIMARY KEY, roundId TEXT NOT NULL, fingerprint TEXT NOT NULL,
-        sourceThreadId TEXT NOT NULL, sourceHarness TEXT NOT NULL, targetModel TEXT NOT NULL,
-        projectPath TEXT NOT NULL, taskId TEXT, state TEXT NOT NULL, childId TEXT,
-        selectedItemIds TEXT NOT NULL, omittedItemIds TEXT NOT NULL, omittedCount INTEGER NOT NULL,
-        coveredFrom TEXT, coveredTo TEXT, budgetBytes INTEGER NOT NULL,
-        error TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
-    `);
-    // Rows predating the atomic-first-context fix carry no stored context;
-    // dispatch backfills theirs exactly once (see backfillContext).
-    const columns = new Set(db.prepare('PRAGMA table_info(handoff_continuations)').all().map((c) => (c as { name: string }).name));
-    if (!columns.has('contextText')) db.exec("ALTER TABLE handoff_continuations ADD COLUMN contextText TEXT NOT NULL DEFAULT ''");
-    return (this.db = db);
+  private writeHandoff<T extends { ok?: boolean; error?: string }>(payload: Record<string, unknown>): T {
+    const raw = rustWriteSync(['--handoff-continue'], { file: this.resolvedFile, ...payload });
+    const parsed = JSON.parse(raw) as T;
+    if (!parsed.ok) {
+      const err = new Error(parsed.error || 'write_failed') as Error & { code?: string };
+      if (parsed.error === 'sqlite_busy') err.code = 'SQLITE_BUSY';
+      throw err;
+    }
+    return parsed;
   }
 
   close(): void {
     this.closed = true;
-    this.db?.close();
-    this.db = undefined;
   }
 
   private rowToRecord(row: HandoffRow): HandoffRecord {
@@ -429,7 +417,11 @@ export class CrossHandoffContinue {
   }
 
   private loadRecord(requestId: string): HandoffRow | undefined {
-    return this.database().prepare('SELECT * FROM handoff_continuations WHERE requestId=?').get(requestId) as HandoffRow | undefined;
+    const res = rustReadSync<{ row?: HandoffRow | null }>('handoff_continue_get', {
+      file: this.resolvedFile,
+      requestId,
+    });
+    return res?.row ?? undefined;
   }
 
   /**
@@ -440,36 +432,34 @@ export class CrossHandoffContinue {
   private claimRecord(row: HandoffRow): boolean {
     let claimed = false;
     runSqliteWriteSync('crossHandoffContinue.claim', () => {
-      const result = this.database()
-        .prepare(
-          `INSERT INTO handoff_continuations(requestId,roundId,fingerprint,sourceThreadId,sourceHarness,targetModel,projectPath,taskId,state,childId,selectedItemIds,omittedItemIds,omittedCount,coveredFrom,coveredTo,budgetBytes,contextText,error,createdAt,updatedAt)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(requestId) DO NOTHING`,
-        )
-        .run(
-          row.requestId, row.roundId, row.fingerprint, row.sourceThreadId, row.sourceHarness, row.targetModel,
-          row.projectPath, row.taskId, row.state, row.childId, row.selectedItemIds, row.omittedItemIds,
-          row.omittedCount, row.coveredFrom, row.coveredTo, row.budgetBytes, row.contextText, row.error, row.createdAt, row.updatedAt,
-        );
-      claimed = Number((result as { changes?: number }).changes ?? 0) === 1;
+      const res = this.writeHandoff<{ ok?: boolean; error?: string; claimed?: boolean }>({
+        action: 'claim',
+        row,
+      });
+      claimed = res.claimed === true;
     });
     return claimed;
   }
 
   /** Progress-only update (task/state/child/error); never touches the recorded context or selection. */
   private updateProgress(row: HandoffRow): void {
-    runSqliteWriteSync('crossHandoffContinue.progress', () =>
-      this.database()
-        .prepare('UPDATE handoff_continuations SET taskId=?,state=?,childId=?,error=?,updatedAt=? WHERE requestId=?')
-        .run(row.taskId, row.state, row.childId, row.error, row.updatedAt, row.requestId),
-    );
+    runSqliteWriteSync('crossHandoffContinue.progress', () => {
+      this.writeHandoff({ action: 'progress', row });
+    });
   }
 
   /** Legacy rows have no stored context: the first rebuild to claim the empty slot wins, atomically. */
   private backfillContext(requestId: string, context: string): string {
-    runSqliteWriteSync('crossHandoffContinue.backfill', () =>
-      this.database().prepare("UPDATE handoff_continuations SET contextText=? WHERE requestId=? AND contextText=''").run(context, requestId),
-    );
-    return this.loadRecord(requestId)?.contextText || context;
+    let stored = context;
+    runSqliteWriteSync('crossHandoffContinue.backfill', () => {
+      const res = this.writeHandoff<{ ok?: boolean; error?: string; contextText?: string }>({
+        action: 'backfill',
+        requestId,
+        context,
+      });
+      stored = res.contextText || context;
+    });
+    return stored;
   }
 
   private async refresh(row: HandoffRow): Promise<HandoffRecord> {

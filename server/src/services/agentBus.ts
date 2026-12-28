@@ -7,6 +7,8 @@ import { runSqliteWriteSync } from './sqliteWriteRetry.js';
 import { batchScopeKey, projectScopeKey } from './collaborationArtifacts.js';
 import { HuddleMailWriter, HuddleSubagents } from './huddleSubagents.js';
 import { rustRead } from './rustRead.js';
+import { intersectSubagentPolicies, seatTierCapabilities, seatTierToPolicy, validateSeatTierForHarness, type HiveSeatTier, type SubagentPolicy } from './subagentPolicy.js';
+import type { Agent } from './agentProtocol.js';
 
 // Huddle / collaboration-bus service (Gateway block A).
 //
@@ -282,7 +284,78 @@ export interface GroupEvent {
   toAgentId: string | null;
   text: string;
   generation: number;
+  mentions?: string[];
+  blindRoundId?: string | null;
   createdAt: string;
+}
+
+export type RoomTaskStatus = 'open' | 'claimed' | 'done' | 'reviewing' | 'closed';
+
+export interface HiveRoomTask {
+  taskId: string;
+  groupId: string;
+  title: string;
+  status: RoomTaskStatus;
+  assigneeAgentId: string | null;
+  files: string[];
+  revision: number;
+  reviewRound: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HiveBlindAnswer {
+  id: string;
+  fromAgentId: string | null;
+  text: string;
+  createdAt: string;
+}
+
+export interface HiveBlindRound {
+  roundId: string;
+  groupId: string;
+  promptEventId: string;
+  participantIds: string[];
+  submittedIds: string[];
+  answers?: HiveBlindAnswer[];
+  status: 'open' | 'revealed';
+  createdAt: string;
+  revealedAt: string | null;
+}
+
+export interface HiveSeatPolicy {
+  groupId: string;
+  agentId: string;
+  tier: HiveSeatTier;
+  updatedAt: string;
+}
+
+export type HiveRoomMode = 'free' | 'split_work' | 'blind';
+
+export interface HiveRoomProposal {
+  proposalId: string;
+  callerAgentId: string;
+  title: string;
+  mode: HiveRoomMode;
+  memberAgentIds: string[];
+  seatPolicies: Record<string, HiveSeatTier>;
+  status: 'pending' | 'approved' | 'rejected';
+  createdGroupId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HiveApprovalRule {
+  id: string;
+  scope: 'turn' | 'group';
+  groupId: string | null;
+  turnId: string | null;
+  agentId: string | null;
+  approvalType: string;
+  pattern: string | null;
+  decision: 'accept' | 'decline';
+  createdAt: string;
+  expiresAt: string | null;
 }
 
 export interface PendingInteraction {
@@ -290,6 +363,7 @@ export interface PendingInteraction {
   kind: 'approval' | 'question';
   agentId: string;
   groupId: string | null;
+  turnId?: string | null;
   projectName: string;
   summary: string;
   createdAt: string;
@@ -677,6 +751,9 @@ export interface SendMessageInput {
   peerClientRequestId: string;
   deliveryRequestId: string;
   generation: number;
+  peerKind?: 'ask' | 'tell' | 'reply';
+  rootAskId?: string;
+  parentAskId?: string;
 }
 
 export interface RawWorkflowMessage {
@@ -801,6 +878,19 @@ export class HuddleError extends Error {
 }
 
 const TEXT_LIMIT = 8000;
+
+const DANGEROUS_APPROVAL_RE = /\b(?:rm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-[a-z]*r[a-z]*\s+-[a-z]*f|-[a-z]*f[a-z]*\s+-[a-z]*r)|del\s+\/s|rmdir\s+\/s|format\s+[a-z]:|mkfs\.|dd\s+if=|git\s+push\s+(?:--force|-f)\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*f|drop\s+table\b|truncate\s+table\b|chmod\s+-r\s+777|chown\s+-r\b|shutdown\b|reboot\b|reg\s+delete\b)/i;
+const OUT_OF_BOUNDS_APPROVAL_RE = /(?:^|[\s"'=<>;&|(:])(?:\.\.[/\\]|\/etc\/|\/usr\/|\/bin\/|\/sbin\/|\/root\/|c:[/\\]windows[/\\]|c:[/\\]program\s+files|\.ssh[/\\]|\.gnupg[/\\]|id_rsa|credentials?\.json|\.env\b)/i;
+
+/** Detect destructive commands whose approvals must never be widened beyond `once`. */
+export function isDangerousApprovalSummary(summary: string): boolean {
+  return Boolean(summary) && DANGEROUS_APPROVAL_RE.test(summary);
+}
+
+/** Detect system/credential/traversal paths whose approvals must never be widened beyond `once`. */
+export function isOutOfBoundsApprovalSummary(summary: string): boolean {
+  return Boolean(summary) && OUT_OF_BOUNDS_APPROVAL_RE.test(summary);
+}
 const SUMMARY_LIMIT = 500;
 const TASK_LIMIT = 240;
 const ROLE_LIMIT = 80;
@@ -858,12 +948,24 @@ function sanitizeActivityKind(value: unknown, fallback = 'tool'): string {
 const toolActivities: Record<string, { kind: string; label: string }> = {
   read: { kind: 'read', label: '读取文件' },
   read_file: { kind: 'read', label: '读取文件' },
+  view_file: { kind: 'read', label: '查看文件' },
+  list_dir: { kind: 'read', label: '浏览目录' },
+  read_resource: { kind: 'read', label: '读取资源' },
+  list_resources: { kind: 'read', label: '列出资源' },
   edit: { kind: 'file', label: '编辑文件' },
   edit_file: { kind: 'file', label: '编辑文件' },
+  replace_file_content: { kind: 'file', label: '修改文件' },
+  multi_replace_file_content: { kind: 'file', label: '修改文件' },
   write: { kind: 'file', label: '写入文件' },
   write_file: { kind: 'file', label: '写入文件' },
+  write_to_file: { kind: 'file', label: '写入文件' },
+  delete: { kind: 'file', label: '删除文件' },
+  move: { kind: 'file', label: '移动文件' },
   apply_patch: { kind: 'file', label: '编辑文件' },
   filechange: { kind: 'file', label: '编辑文件' },
+  execute: { kind: 'exec', label: '运行命令' },
+  run_command: { kind: 'exec', label: '运行命令' },
+  command: { kind: 'exec', label: '运行命令' },
   bash: { kind: 'exec', label: '运行命令' },
   shell: { kind: 'exec', label: '运行命令' },
   powershell: { kind: 'exec', label: '运行命令' },
@@ -871,17 +973,33 @@ const toolActivities: Record<string, { kind: string; label: string }> = {
   exec: { kind: 'exec', label: '运行命令' },
   exec_command: { kind: 'exec', label: '运行命令' },
   commandexecution: { kind: 'exec', label: '运行命令' },
+  search: { kind: 'search', label: '搜索项目' },
   grep: { kind: 'search', label: '搜索项目' },
+  grep_search: { kind: 'search', label: '搜索代码' },
   glob: { kind: 'search', label: '查找文件' },
   find: { kind: 'search', label: '查找文件' },
+  find_by_name: { kind: 'search', label: '查找文件' },
   web_search: { kind: 'search', label: '搜索网页' },
   websearch: { kind: 'search', label: '搜索网页' },
+  search_web: { kind: 'search', label: '搜索网页' },
+  fetch: { kind: 'search', label: '读取网页' },
+  read_url_content: { kind: 'search', label: '读取网页' },
+  think: { kind: 'plan', label: '思考规划' },
+  update_steps: { kind: 'plan', label: '更新步骤' },
+  update_plan: { kind: 'plan', label: '更新计划' },
+  todo_write: { kind: 'plan', label: '更新计划' },
+  todowrite: { kind: 'plan', label: '更新计划' },
+  write_todos: { kind: 'plan', label: '更新计划' },
   view_image: { kind: 'image', label: '查看图片' },
   imageview: { kind: 'image', label: '查看图片' },
   collabagenttoolcall: { kind: 'collab', label: '联络子代理' },
   spawn_agent: { kind: 'collab', label: '启动子代理' },
+  invoke_subagent: { kind: 'collab', label: '派发子代理' },
+  manage_subagents: { kind: 'collab', label: '管理子代理' },
+  send_message: { kind: 'collab', label: '发送消息' },
   wait_agent: { kind: 'collab', label: '等待子代理' },
   mcptoolcall: { kind: 'mcp', label: '调用 MCP 工具' },
+  call_mcp_tool: { kind: 'mcp', label: '调用 MCP 工具' },
 };
 
 const GENERIC_ACTIVITY_LABELS = new Set([
@@ -976,8 +1094,13 @@ function piProgressLabel(text: unknown): string | undefined {
   return match ? sanitizeProgressLabel(match[1]) : undefined;
 }
 
-const explicitProgress = (event: ThreadProgressEvent) =>
-  !asText(event.phase) || asText(event.phase) === 'commentary' ? piProgressLabel(event.text) : undefined;
+const explicitProgress = (event: ThreadProgressEvent) => {
+  const phase = asText(event.phase);
+  // Phased public commentary already carries the agent's own status text;
+  // sanitizeProgressLabel still strips secrets, templates and placeholders.
+  if (phase === 'commentary') return piProgressLabel(event.text) ?? sanitizeProgressLabel(event.text);
+  return !phase ? piProgressLabel(event.text) : undefined;
+};
 
 /** Count only marked plan entries. A planned item is never an active step. */
 function progressLabelFromPlan(raw: unknown): string | undefined {
@@ -1381,6 +1504,7 @@ export class AgentBus {
     itemId?: unknown;
     toolName?: unknown;
     toolKind?: unknown;
+    detail?: unknown;
     status?: unknown;
     level?: unknown;
     toEffort?: unknown;
@@ -1428,12 +1552,32 @@ export class AgentBus {
       const kind = sanitizeActivityKind(event.toolKind);
       const operation = Object.hasOwn(toolActivities, name) ? toolActivities[name]
         : Object.hasOwn(toolActivities, kind) ? toolActivities[kind] : { kind: 'tool', label: '调用工具' };
-      // Concrete object from already-safe structured paths only (basename,
-      // same rule as file.changed): never titles, commands or arguments.
+      // Concrete object from already-safe structured paths or explicit toolSummary
+      // (never raw titles, commands or arguments): sanitized via sanitizeProgressLabel.
       const rawPaths = [...(Array.isArray(event.files) ? event.files : []), ...(Array.isArray(event.editPaths) ? event.editPaths : [])];
+      let summaryLabel: string | undefined;
+      if (typeof event.detail === 'string' && event.detail.startsWith('{') && event.detail.length <= 4096) {
+        try {
+          const input = JSON.parse(event.detail) as Record<string, unknown>;
+          if (typeof input?.toolSummary === 'string' && input.toolSummary.trim()) {
+            const candidate = sanitizeProgressLabel(input.toolSummary);
+            if (candidate && !/(?:curl|wget|powershell|bash|sh\s+-c|token=|secret|password|key=|https?:\/\/)/i.test(candidate)) {
+              summaryLabel = candidate.slice(0, 64);
+            }
+          }
+          if (!rawPaths.length && operation.kind !== 'exec') {
+            for (const key of ['Path', 'TargetFile', 'AbsolutePath', 'file_path', 'filePath', 'path']) {
+              if (typeof input?.[key] === 'string' && input[key]) rawPaths.push(input[key]);
+            }
+          }
+        } catch {}
+      }
       const names = [...new Set(rawPaths.map(safeActivityFileName).filter(Boolean) as string[])];
-      const label = names.length === 1 ? `${operation.label} ${names[0]}`
+      const baseLabel = names.length === 1 ? `${operation.label} ${names[0]}`
         : names.length > 1 ? `${operation.label} ${names[0]} 等 ${names.length} 个文件` : operation.label;
+      const label = summaryLabel && !baseLabel.includes(summaryLabel)
+        ? `${baseLabel} · ${summaryLabel}`
+        : baseLabel;
       return { ...operation, label, status, updatedAt: stamp };
     };
     if (type === 'thinking.level' || type === 'model.changed') {
@@ -1613,10 +1757,11 @@ export class AgentBus {
     });
   }
 
-  /** Public work follows event time. An initial introduction must not pin a stale step. */
+  /** Public work follows event time, except a manual huddle_me report ('reported') pins this round's work line against inferred plan/commentary updates. */
   private setHotDoing(entry: HotAgentActivity, text: string | undefined, source: NonNullable<AgentActivity['progressSource']>, stamp = nowIso()): void {
     if (entry.settled || (entry.startedAt && Date.parse(stamp) < Date.parse(entry.startedAt)) ||
         (entry.progress && Date.parse(stamp) < Date.parse(entry.progress.updatedAt))) return;
+    if (text && source !== 'reported' && entry.doingSource === 'reported' && entry.doing) return;
     entry.doing = text;
     entry.doingSource = text ? source : undefined;
     entry.progress = text ? { kind: 'progress', label: text, progressSource: source, status: 'running', updatedAt: stamp } : undefined;
@@ -1643,8 +1788,13 @@ export class AgentBus {
   }
 
   private doingOf(hot: HotAgentActivity | undefined, progress: AgentActivity | undefined): { doing?: string; doingSource?: AgentDoingSource } {
-    if (hot?.settled || !progress) return {};
-    return { doing: progress.label, doingSource: progress.progressSource ?? 'commentary' };
+    if (hot?.settled) return {};
+    // Manual huddle_me doing wins over inferred progress, and survives when the
+    // status-gated port progress path yields nothing for this node.
+    if (hot?.doing && hot.doingSource === 'reported') return { doing: hot.doing, doingSource: 'reported' };
+    if (progress) return { doing: progress.label, doingSource: progress.progressSource ?? 'commentary' };
+    if (hot?.doing) return { doing: hot.doing, ...(hot.doingSource ? { doingSource: hot.doingSource } : {}) };
+    return {};
   }
 
   /**
@@ -2105,7 +2255,7 @@ export class AgentBus {
   // Read-only queries on the existing Bus write pipe, used only when the
   // dedicated reader fails on a file-backed bus. They run the same Rust
   // projections on the writer connection: no extra scan, no write replay.
-  private busRead<T>(input: { action: 'snapshot' | 'groupEvents'; [key: string]: unknown }): Promise<T> {
+  private busRead<T>(input: { action: 'snapshot' | 'groupEvents' | 'roomTasks' | 'blindRounds' | 'seatPolicies' | 'roomProposals' | 'approvalRules' | 'matchApprovalRule'; [key: string]: unknown }): Promise<T> {
     return this.getBusWriter().busWrite<T>({ op: 'busWrite', ...input });
   }
 
@@ -3663,9 +3813,10 @@ export class AgentBus {
    * (createdAt,id) boundary, so a room with far more than one page still
    * shows its latest events first and paging neither repeats nor skips.
    */
-  async groupEvents(groupId: string, options: { cursor?: string; limit?: number } = {}): Promise<{ events: GroupEvent[]; nextCursor: string | null }> {
+  async groupEvents(groupId: string, options: { cursor?: string; limit?: number; callerAgentId?: string; includeUnrevealed?: boolean } = {}): Promise<{ events: GroupEvent[]; nextCursor: string | null }> {
     const limit = Math.max(1, Math.min(100, Number(options.limit) || 50));
     const fetchLimit = limit + 1;
+    const includeUnrevealed = options.includeUnrevealed ?? (!options.callerAgentId);
     type NativeGroupEvents = {
       cursorMissing?: boolean;
       boundary?: { createdAt: string; id: string } | null;
@@ -3681,7 +3832,14 @@ export class AgentBus {
     if (this.canUseRustStorage()) {
       await this.ensureSchema();
       const load = async (legacyMembers?: MembershipInterval[]) => {
-        const query = {groupId, limit, cursor: options.cursor, legacyMembers};
+        const query = {
+          groupId,
+          limit,
+          cursor: options.cursor,
+          legacyMembers,
+          includeUnrevealed,
+          ...(options.callerAgentId ? {callerAgentId: options.callerAgentId} : {}),
+        };
         const primary = await rustRead<NativeGroupEvents>('huddle_bus', {
           file: this.file, mode: 'group_events', ...query,
         }).catch(() => undefined);
@@ -3771,8 +3929,16 @@ export class AgentBus {
 
   async respondInteraction(
     requestId: string,
-    payload: { decision?: 'accept' | 'decline'; answers?: Record<string, { answers: string[] }> },
-  ): Promise<{ ok: true; requestId: string }> {
+    payload: {
+      decision?: 'accept' | 'decline';
+      answers?: Record<string, { answers: string[] }>;
+      scope?: 'once' | 'turn' | 'group';
+      isDangerous?: boolean;
+      isOutOfBounds?: boolean;
+      pattern?: string;
+      turnId?: string;
+    },
+  ): Promise<{ ok: true; requestId: string; appliedScope: 'once' | 'turn' | 'group'; rule?: HiveApprovalRule }> {
     const hasDecision = payload.decision !== undefined;
     const hasAnswers = payload.answers !== undefined;
     if (hasDecision === hasAnswers) throw new HuddleError(400, '请提供 decision 或 answers');
@@ -3783,12 +3949,646 @@ export class AgentBus {
       throw new HuddleError(400, '审批适配器未提供');
     }
     const pending = await this.port.pendingInteractions();
-    if (!pending.some((item) => item.requestId === requestId)) {
+    const target = pending.find((item) => item.requestId === requestId);
+    if (!target) {
       throw new HuddleError(404, '待处理请求不存在或已处理');
     }
-    await this.port.respondInteraction(requestId, payload);
+    await this.port.respondInteraction(requestId, {
+      ...(hasDecision ? { decision: payload.decision } : {}),
+      ...(hasAnswers ? { answers: payload.answers } : {}),
+    });
+
+    // Apply batch approval scope gate in synchronous WASM policy: dangerous
+    // commands or out-of-bounds paths always force `once` (detected server-side
+    // as well as honoring caller-supplied flags).
+    const detectedDangerous = Boolean(payload.isDangerous) || isDangerousApprovalSummary(target.summary);
+    const detectedOutOfBounds = Boolean(payload.isOutOfBounds) || isOutOfBoundsApprovalSummary(target.summary);
+    const requestedCode = payload.scope === 'group' ? 2 : payload.scope === 'turn' ? 1 : 0;
+    const allowedCode = gatewayPolicy.huddle_approval_scope_allowed(
+      requestedCode,
+      detectedDangerous ? 1 : 0,
+      detectedOutOfBounds ? 1 : 0,
+    );
+    const appliedScope: 'once' | 'turn' | 'group' =
+      hasDecision && allowedCode === 2 ? 'group' : hasDecision && allowedCode === 1 ? 'turn' : 'once';
+
+    let rule: HiveApprovalRule | undefined;
+    let effectiveScope: 'once' | 'turn' | 'group' = 'once';
+    if (appliedScope !== 'once' && payload.decision && this.canUseRustStorage()) {
+      try {
+        await this.ensureSchema();
+        const snapshot = appliedScope === 'group' ? await this.snapshot().catch(() => undefined) : undefined;
+        const resolvedGroupId = appliedScope === 'group'
+          ? (snapshot?.pendingInteractions.find((item) => item.requestId === requestId)?.groupId ?? null)
+          : null;
+        const resolvedTurnId = appliedScope === 'turn'
+          ? (payload.turnId ?? (target as { turnId?: string | null }).turnId ?? null)
+          : null;
+        const resolvedPattern = (payload.pattern ?? target.summary.slice(0, 120)).trim();
+        // 校验落库 pattern 本身，防止借安全审批写入危险、越界、过短或与当前摘要无关的宽泛规则。
+        const patternSafe =
+          resolvedPattern.length >= 3 &&
+          !isDangerousApprovalSummary(resolvedPattern) &&
+          !isOutOfBoundsApprovalSummary(resolvedPattern) &&
+          (payload.pattern === undefined || target.summary.startsWith(resolvedPattern));
+        const scopeComplete = (appliedScope === 'group' ? Boolean(resolvedGroupId) : Boolean(resolvedTurnId)) && patternSafe;
+        if (scopeComplete) {
+          const res = await this.getBusWriter().busWrite<{ rule?: HiveApprovalRule }>({
+            op: 'busWrite',
+            action: 'upsertApprovalRule',
+            id: `rule-${randomUUID()}`,
+            scope: appliedScope,
+            groupId: resolvedGroupId,
+            turnId: resolvedTurnId,
+            agentId: target.agentId,
+            approvalType: target.kind,
+            pattern: resolvedPattern,
+            decision: payload.decision,
+          });
+          rule = res.rule;
+          if (rule) effectiveScope = appliedScope;
+        }
+      } catch {
+        // 宿主审批已完成；降级返回 once，避免调用方误以为批量规则已落库。
+        effectiveScope = 'once';
+      }
+    }
     this.invalidate();
-    return { ok: true, requestId };
+    if (payload.scope === undefined && !rule) {
+      return { ok: true, requestId } as { ok: true; requestId: string; appliedScope: 'once' | 'turn' | 'group' };
+    }
+    return { ok: true, requestId, appliedScope: effectiveScope, ...(rule ? { rule } : {}) };
+  }
+
+  // ---- Agent Hive (Phase 1–3) -----------------------------------------------
+
+  private async hiveRead<T>(mode: string, params: Record<string, unknown> = {}): Promise<T> {
+    await this.ensureSchema();
+    const primary = await rustRead<T>('huddle_bus', { file: this.file, mode, ...params }).catch(() => undefined);
+    if (primary !== undefined) return primary;
+    const actionMap: Record<string, 'roomTasks' | 'blindRounds' | 'seatPolicies' | 'roomProposals' | 'approvalRules' | 'matchApprovalRule'> = {
+      room_tasks: 'roomTasks',
+      blind_rounds: 'blindRounds',
+      seat_policies: 'seatPolicies',
+      room_proposals: 'roomProposals',
+      approval_rules: 'approvalRules',
+      match_approval_rule: 'matchApprovalRule',
+    };
+    const action = actionMap[mode];
+    if (!action) throw new HuddleError(500, '未知协作台查询');
+    return this.busRead<T>({ action, ...params });
+  }
+
+  /**
+   * Broadcast a message into `huddle_events` (readable by every room member)
+   * and only enqueue mailbox wakes for explicit `mentions[]` via the existing
+   * `port.sendMessage` path so peer ACL, loop guard, halving budget and quotas
+   * stay intact. Unmentioned members are never woken.
+   */
+  async postGroupBroadcast(
+    groupId: string,
+    input: {
+      text: string;
+      requestId: string;
+      mentions?: string[];
+      fromAgentId?: string;
+      operator?: string;
+      rootAskId?: string;
+      parentAskId?: string;
+      blindRoundId?: string;
+    },
+  ): Promise<{ event: GroupEvent; wakeTargets: string[]; receipts: PeerReceipt[]; duplicate: boolean; failedTargets?: Array<{ agentId: string; error: string }> }> {
+    const text = String(input.text ?? '').trim();
+    if (!text) throw new HuddleError(400, '消息不能为空');
+    if (text.length > TEXT_LIMIT) throw new HuddleError(400, `消息不能超过 ${TEXT_LIMIT} 字`);
+    const requestId = bound(input.requestId, 160);
+    if (!requestId) throw new HuddleError(400, '请求编号不能为空');
+    await this.ensureSchema();
+    const stamp = nowIso();
+    const eventId = `evt-${randomUUID()}`;
+    let res: { event?: GroupEvent; wakeTargets?: string[]; duplicate?: boolean };
+    try {
+      res = await this.getBusWriter().busWrite<{ event?: GroupEvent; wakeTargets?: string[]; duplicate?: boolean }>({
+        op: 'busWrite',
+        action: 'postGroupBroadcast',
+        mentions: input.mentions ?? [],
+        event: {
+          id: eventId,
+          groupId,
+          fromAgentId: input.fromAgentId || null,
+          text,
+          generation: 1,
+          clientRequestId: requestId,
+          blindRoundId: input.blindRoundId || null,
+          createdAt: stamp,
+        },
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    const event = res.event!;
+    const wakeTargets = res.wakeTargets ?? [];
+    const receipts: PeerReceipt[] = [];
+    const failedTargets: Array<{ agentId: string; error: string }> = [];
+    if (!res.duplicate && wakeTargets.length && this.port.sendMessage) {
+      const fromParticipant = input.fromAgentId ? await this.resolveAgent(input.fromAgentId) : undefined;
+      for (const targetId of wakeTargets) {
+        try {
+          const toParticipant = await this.resolveAgent(targetId);
+          if (!toParticipant || (!toParticipant.childId && !toParticipant.sessionId)) continue;
+          const derived = createHash('sha256')
+            .update(`${input.fromAgentId || 'human'}\0${groupId}\0${requestId}\0${targetId}`)
+            .digest('hex')
+            .slice(0, 48);
+          const receipt = await this.port.sendMessage({
+            groupId,
+            kind: 'peer_message',
+            fromAgentId: input.fromAgentId || null,
+            operator: input.operator,
+            fromChildId: fromParticipant?.childId,
+            fromParticipantId: fromParticipant?.participantId,
+            toAgentId: targetId,
+            toParticipantId: toParticipant.participantId,
+            toChildId: toParticipant.childId,
+            toSessionId: toParticipant.sessionId || toParticipant.childId,
+            text: `[群播 @你] ${text}`,
+            requestId,
+            peerClientRequestId: `huddle-bc-${derived}`,
+            deliveryRequestId: `huddle-bc-${derived}`,
+            generation: 1,
+            // Explicit wake: an @mention must wake an idle recipient immediately
+            // instead of sitting behind the tellWakeThreshold=10 batch gate.
+            peerKind: 'ask',
+            rootAskId: input.rootAskId,
+            parentAskId: input.parentAskId,
+          });
+          receipts.push(receipt);
+        } catch (error) {
+          failedTargets.push({ agentId: targetId, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    }
+    this.invalidate();
+    return {
+      event,
+      wakeTargets,
+      receipts,
+      duplicate: Boolean(res.duplicate),
+      ...(failedTargets.length ? { failedTargets } : {}),
+    };
+  }
+
+  async listRoomTasks(groupId: string): Promise<HiveRoomTask[]> {
+    const res = await this.hiveRead<{ tasks?: HiveRoomTask[] }>('room_tasks', { groupId });
+    return res.tasks ?? [];
+  }
+
+  async createRoomTasks(groupId: string, tasks: Array<{ taskId?: string; title: string; files?: string[] }>): Promise<HiveRoomTask[]> {
+    await this.ensureSchema();
+    const prepared = tasks.map((t) => ({
+      taskId: t.taskId || `rt-${randomUUID()}`,
+      title: t.title,
+      files: t.files ?? [],
+    }));
+    let res: { tasks?: HiveRoomTask[] };
+    try {
+      res = await this.getBusWriter().busWrite<{ tasks?: HiveRoomTask[] }>({
+        op: 'busWrite',
+        action: 'createRoomTasks',
+        groupId,
+        tasks: prepared,
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    this.invalidate();
+    return res.tasks ?? [];
+  }
+
+  async claimRoomTask(
+    groupId: string,
+    taskId: string,
+    input: { assigneeAgentId: string; expectedRevision?: number; files?: string[] },
+  ): Promise<HiveRoomTask> {
+    await this.ensureSchema();
+    let res: { task: HiveRoomTask };
+    try {
+      res = await this.getBusWriter().busWrite<{ task: HiveRoomTask }>({
+        op: 'busWrite',
+        action: 'claimRoomTask',
+        groupId,
+        taskId,
+        assigneeAgentId: input.assigneeAgentId,
+        expectedRevision: input.expectedRevision,
+        files: input.files,
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    // Mirror acquired files into the in-memory WriteLeaseRegistry using its real object contract.
+    const leases = this.port.writeLeases as {
+      acquire?: (input: { scopeKey: string; holderTaskId: string; holderLabel?: string; path: string }) => unknown;
+    } | undefined;
+    if (leases && typeof leases.acquire === 'function') {
+      for (const file of res.task.files) {
+        try {
+          leases.acquire({ scopeKey: groupId, holderTaskId: taskId, holderLabel: input.assigneeAgentId, path: file });
+        } catch { /* SQLite check already enforced */ }
+      }
+    }
+    this.invalidate();
+    return res.task;
+  }
+
+  async completeRoomTask(
+    groupId: string,
+    taskId: string,
+    input: { actorAgentId?: string; expectedRevision?: number; files?: string[]; status?: 'done' | 'closed' | 'open' },
+  ): Promise<{ task: HiveRoomTask; autoReviewRequired: boolean }> {
+    await this.ensureSchema();
+    let res: { task: HiveRoomTask; releasedFiles?: string[]; autoReviewRequired?: boolean };
+    try {
+      res = await this.getBusWriter().busWrite<{ task: HiveRoomTask; releasedFiles?: string[]; autoReviewRequired?: boolean }>({
+        op: 'busWrite',
+        action: 'completeRoomTask',
+        groupId,
+        taskId,
+        actorAgentId: input.actorAgentId,
+        expectedRevision: input.expectedRevision,
+        files: input.files,
+        status: input.status ?? 'done',
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    const leases = this.port.writeLeases as {
+      releaseByHolder?: (holderTaskId: string, scopeKey?: string) => number;
+    } | undefined;
+    if (leases && typeof leases.releaseByHolder === 'function') {
+      try { leases.releaseByHolder(taskId, groupId); } catch { /* best-effort mirror release */ }
+    }
+    const autoReviewRequired = Boolean(res.autoReviewRequired);
+    if (autoReviewRequired) {
+      await this.triggerRoomAutoReview(groupId, res.task.reviewRound);
+    }
+    this.invalidate();
+    return { task: res.task, autoReviewRequired };
+  }
+
+  private async triggerRoomAutoReview(groupId: string, reviewRound: number): Promise<void> {
+    const policies = await this.listSeatPolicies(groupId);
+    const reviewers = policies
+      .filter((p) => p.tier === 'readonly' || p.tier === 'plan')
+      .map((p) => p.agentId);
+    const canWake = Boolean(this.port.sendMessage) && reviewers.length > 0;
+    await this.postGroupBroadcast(groupId, {
+      text: canWake
+        ? `全组看板任务已完成（第 ${reviewRound} 轮交叉审查），请只读/规划席位核对改动文件并给出审查结论。`
+        : reviewers.length
+          ? `全组看板任务已完成（第 ${reviewRound} 轮），唤醒适配器未就绪，请人工通知只读/规划席位审查。`
+          : `全组看板任务已完成（第 ${reviewRound} 轮），当前房间无只读/规划席位，请人工指定交叉审查。`,
+      requestId: `auto-review-${groupId}-${reviewRound}`,
+      mentions: canWake ? reviewers : [],
+      operator: 'human',
+    }).catch(() => {});
+  }
+
+  /** Forward incremental cursor query for Phase 4 cross-host federation. */
+  async federationEvents(
+    groupId: string,
+    options: { afterEventId?: string; limit?: number } = {},
+  ): Promise<{ events: GroupEvent[]; lastEventId: string | null; hasMore: boolean; cursorMissing?: boolean }> {
+    const limit = Math.max(1, Math.min(200, Number(options.limit) || 100));
+    if (this.canUseRustStorage()) {
+      await this.ensureSchema();
+      const res = await rustRead<{
+        events?: GroupEvent[];
+        lastEventId?: string | null;
+        hasMore?: boolean;
+        cursorMissing?: boolean;
+      }>('huddle_bus', {
+        file: this.file,
+        mode: 'federation_events',
+        groupId,
+        limit,
+        ...(options.afterEventId ? { afterEventId: options.afterEventId } : {}),
+      });
+      return {
+        events: res?.events ?? [],
+        lastEventId: res?.lastEventId ?? options.afterEventId ?? null,
+        hasMore: Boolean(res?.hasMore),
+        ...(res?.cursorMissing ? { cursorMissing: true } : {}),
+      };
+    }
+    const page = await this.groupEvents(groupId, { limit: Math.min(100, limit), includeUnrevealed: false });
+    let rows = page.events;
+    if (options.afterEventId) {
+      const idx = rows.findIndex((e) => e.id === options.afterEventId);
+      if (idx < 0) return { events: [], lastEventId: options.afterEventId, hasMore: false, cursorMissing: true };
+      rows = rows.slice(idx + 1);
+    }
+    return {
+      events: rows,
+      lastEventId: rows.length ? rows[rows.length - 1].id : (options.afterEventId ?? null),
+      hasMore: false,
+    };
+  }
+
+  async listBlindRounds(groupId: string, includeUnrevealed = false): Promise<HiveBlindRound[]> {
+    const res = await this.hiveRead<{ rounds?: HiveBlindRound[] }>('blind_rounds', { groupId, includeUnrevealed });
+    return res.rounds ?? [];
+  }
+
+  async startBlindRound(
+    groupId: string,
+    input: { prompt: string; participantIds?: string[]; fromAgentId?: string; operator?: string },
+  ): Promise<{ round: HiveBlindRound; wakeTargets: string[] }> {
+    await this.ensureSchema();
+    const roundId = `br-${randomUUID()}`;
+    const promptEventId = `evt-${randomUUID()}`;
+    let res: { round: HiveBlindRound; wakeTargets: string[] };
+    try {
+      res = await this.getBusWriter().busWrite<{ round: HiveBlindRound; wakeTargets: string[] }>({
+        op: 'busWrite',
+        action: 'startBlindRound',
+        groupId,
+        roundId,
+        promptEventId,
+        prompt: input.prompt,
+        participantIds: input.participantIds,
+        fromAgentId: input.fromAgentId,
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    // Wake participants with the prompt ONLY; their answers stay isolated in
+    // `huddle_events` until the round flips to `revealed`.
+    if (res.wakeTargets.length && this.port.sendMessage) {
+      const fromParticipant = input.fromAgentId ? await this.resolveAgent(input.fromAgentId) : undefined;
+      for (const targetId of res.wakeTargets) {
+        const toParticipant = await this.resolveAgent(targetId);
+        if (!toParticipant || (!toParticipant.childId && !toParticipant.sessionId)) continue;
+        const derived = createHash('sha256')
+          .update(`blind\0${roundId}\0${targetId}`)
+          .digest('hex')
+          .slice(0, 48);
+        await this.port.sendMessage({
+          groupId,
+          kind: 'peer_message',
+          fromAgentId: input.fromAgentId || null,
+          operator: input.operator,
+          fromChildId: fromParticipant?.childId,
+          fromParticipantId: fromParticipant?.participantId,
+          toAgentId: targetId,
+          toParticipantId: toParticipant.participantId,
+          toChildId: toParticipant.childId,
+          toSessionId: toParticipant.sessionId || toParticipant.childId,
+          text: `[盲答轮次 ${roundId}] 请独立作答并用 hive_blind_answer 提交，揭晓前不要读取他人答案：\n${input.prompt}`,
+          requestId: `blind-${roundId}`,
+          peerClientRequestId: `huddle-br-${derived}`,
+          deliveryRequestId: `huddle-br-${derived}`,
+          generation: 1,
+          peerKind: 'ask',
+        }).catch(() => {});
+      }
+    }
+    this.invalidate();
+    return res;
+  }
+
+  async submitBlindAnswer(
+    groupId: string,
+    roundId: string,
+    input: { fromAgentId: string; text: string },
+  ): Promise<{ eventId: string; round: HiveBlindRound; revealedNow: boolean }> {
+    await this.ensureSchema();
+    let res: { eventId: string; round: HiveBlindRound; revealedNow: boolean };
+    try {
+      res = await this.getBusWriter().busWrite<{ eventId: string; round: HiveBlindRound; revealedNow: boolean }>({
+        op: 'busWrite',
+        action: 'submitBlindAnswer',
+        groupId,
+        roundId,
+        fromAgentId: input.fromAgentId,
+        eventId: `evt-${randomUUID()}`,
+        text: input.text,
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    this.invalidate();
+    return res;
+  }
+
+  /**
+   * Resolves the strictest active Huddle seat policy for `agentId` (if the agent
+   * belongs to an active room with an explicit seat policy). Used at dispatch
+   * and delivery time to narrow — never widen — the base SubagentPolicy.
+   */
+  async resolveEffectiveSeatPolicy(agentId: string, projectPath: string): Promise<SubagentPolicy | undefined> {
+    if (!agentId || !projectPath) return undefined;
+    const allPolicies = await this.listSeatPolicies().catch(() => [] as HiveSeatPolicy[]);
+    if (!allPolicies.length) return undefined;
+    const matching = allPolicies.filter((p) => p.agentId === agentId);
+    if (!matching.length) return undefined;
+    const snapshot = await this.snapshot(true).catch(() => undefined);
+    const activeGroupIds = new Set(snapshot?.groups.filter((g) => g.members.some((m) => m.agentId === agentId && !m.terminalState)).map((g) => g.groupId) ?? []);
+    const activePolicies = activeGroupIds.size ? matching.filter((p) => activeGroupIds.has(p.groupId)) : [];
+    if (!activePolicies.length) return undefined;
+    let combined: SubagentPolicy | undefined;
+    for (const row of activePolicies) {
+      const next = seatTierToPolicy(row.tier, projectPath, `hive-seat:${row.groupId}`);
+      combined = combined ? intersectSubagentPolicies(combined, next) : next;
+    }
+    return combined;
+  }
+
+  async listSeatPolicies(groupId?: string): Promise<HiveSeatPolicy[]> {
+    const res = await this.hiveRead<{ seatPolicies?: HiveSeatPolicy[] }>('seat_policies', groupId ? { groupId } : {});
+    return res.seatPolicies ?? [];
+  }
+
+  async setSeatPolicy(
+    groupId: string,
+    agentId: string,
+    tier: HiveSeatTier,
+  ): Promise<{ seatPolicy: HiveSeatPolicy; capabilities: ReturnType<typeof seatTierCapabilities> }> {
+    await this.ensureSchema();
+    const snapshot = await this.snapshot(true);
+    const group = snapshot.groups.find((g) => g.groupId === groupId);
+    const member = group?.members.find((m) => m.agentId === agentId);
+    if (!group || !member) throw new HuddleError(404, '目标 Agent 不在该协作组中');
+    const harness = (member.harness || 'codex') as Agent;
+    const workspace = member.workspace || process.cwd();
+    // Fail-closed capability validation via Rust WASM policy + assertSubagentCapability.
+    try {
+      validateSeatTierForHarness(harness, tier, workspace);
+    } catch (error) {
+      throw new HuddleError(400, error instanceof Error ? error.message : '当前执行器不支持该席位权限档位');
+    }
+    let res: { seatPolicy: HiveSeatPolicy };
+    try {
+      res = await this.getBusWriter().busWrite<{ seatPolicy: HiveSeatPolicy }>({
+        op: 'busWrite',
+        action: 'setSeatPolicy',
+        groupId,
+        agentId,
+        tier,
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    this.invalidate();
+    return { seatPolicy: res.seatPolicy, capabilities: seatTierCapabilities(harness, workspace) };
+  }
+
+  async listRoomProposals(status?: 'pending' | 'approved' | 'rejected'): Promise<HiveRoomProposal[]> {
+    const res = await this.hiveRead<{ proposals?: HiveRoomProposal[] }>('room_proposals', status ? { status } : {});
+    return res.proposals ?? [];
+  }
+
+  async proposeRoom(
+    callerChildId: string,
+    input: { title: string; mode: HiveRoomMode; memberAgentIds: string[]; seatPolicies?: Record<string, HiveSeatTier>; requestId?: string },
+  ): Promise<HiveRoomProposal> {
+    await this.ensureSchema();
+    const caller = await this.resolveAgent(callerChildId);
+    const callerAgentId = caller?.agentId || callerChildId;
+    let res: { proposal: HiveRoomProposal };
+    try {
+      res = await this.getBusWriter().busWrite<{ proposal: HiveRoomProposal }>({
+        op: 'busWrite',
+        action: 'proposeRoom',
+        proposalId: `prop-${randomUUID()}`,
+        callerAgentId,
+        title: input.title,
+        mode: input.mode,
+        memberAgentIds: input.memberAgentIds,
+        seatPolicies: input.seatPolicies ?? {},
+        requestId: input.requestId,
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    this.invalidate();
+    return res.proposal;
+  }
+
+  async decideRoomProposal(
+    proposalId: string,
+    decision: 'approved' | 'rejected',
+  ): Promise<{ proposal: HiveRoomProposal; group?: WorkGroup }> {
+    await this.ensureSchema();
+    const proposals = await this.listRoomProposals();
+    const target = proposals.find((p) => p.proposalId === proposalId);
+    if (!target) throw new HuddleError(404, '建房提案不存在');
+    if (target.status !== 'pending') throw new HuddleError(409, '该建房提案已处理');
+
+    let createdGroup: WorkGroup | undefined;
+    if (decision === 'approved') {
+      createdGroup = await this.createGroup({
+        title: target.title,
+        memberAgentIds: target.memberAgentIds,
+        requestId: `proposal-${proposalId}`,
+        operator: 'human',
+      });
+      for (const [agentId, tier] of Object.entries(target.seatPolicies)) {
+        await this.setSeatPolicy(createdGroup.groupId, agentId, tier).catch(() => {});
+      }
+    }
+    let res: { proposal: HiveRoomProposal };
+    try {
+      res = await this.getBusWriter().busWrite<{ proposal: HiveRoomProposal }>({
+        op: 'busWrite',
+        action: 'decideRoomProposal',
+        proposalId,
+        decision,
+        createdGroupId: createdGroup?.groupId ?? null,
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    this.invalidate();
+    return { proposal: res.proposal, ...(createdGroup ? { group: createdGroup } : {}) };
+  }
+
+  async listApprovalRules(groupId?: string): Promise<HiveApprovalRule[]> {
+    const res = await this.hiveRead<{ rules?: HiveApprovalRule[] }>('approval_rules', groupId ? { groupId } : {});
+    return res.rules ?? [];
+  }
+
+  /** Match a pending interaction against unexpired `turn`/`group` approval rules. */
+  async matchApprovalRule(input: {
+    groupId?: string | null;
+    turnId?: string | null;
+    agentId?: string | null;
+    approvalType: string;
+    summary: string;
+  }): Promise<HiveApprovalRule | null> {
+    if (isDangerousApprovalSummary(input.summary) || isOutOfBoundsApprovalSummary(input.summary)) {
+      return null;
+    }
+    const res = await this.hiveRead<{ rule?: HiveApprovalRule | null }>('match_approval_rule', {
+      groupId: input.groupId ?? undefined,
+      turnId: input.turnId ?? undefined,
+      agentId: input.agentId ?? undefined,
+      approvalType: input.approvalType,
+      summary: input.summary,
+    });
+    return res.rule ?? null;
+  }
+
+  async revokeApprovalRule(ruleId: string): Promise<{ deleted: true; id: string }> {
+    await this.ensureSchema();
+    let res: { deleted?: boolean; id?: string };
+    try {
+      res = await this.getBusWriter().busWrite<{ deleted?: boolean; id?: string }>({
+        op: 'busWrite',
+        action: 'deleteApprovalRule',
+        id: ruleId,
+      });
+    } catch (error) {
+      this.busWriteError(error);
+    }
+    this.invalidate();
+    return { deleted: true, id: res.id ?? ruleId };
+  }
+
+  /** Rebuild in-memory WriteLeaseRegistry entries from durable `claimed` room tasks after restart. */
+  async hydrateRoomLeases(groupId: string): Promise<number> {
+    const leases = this.port.writeLeases as {
+      acquire?: (input: { scopeKey: string; holderTaskId: string; holderLabel?: string; path: string }) => { acquired?: boolean };
+    } | undefined;
+    if (!leases || typeof leases.acquire !== 'function') return 0;
+    const tasks = await this.listRoomTasks(groupId);
+    let restored = 0;
+    for (const task of tasks) {
+      if (task.status !== 'claimed' || !task.assigneeAgentId) continue;
+      for (const file of task.files) {
+        try {
+          const result = leases.acquire({
+            scopeKey: groupId,
+            holderTaskId: task.taskId,
+            holderLabel: task.assigneeAgentId,
+            path: file,
+          });
+          if (result?.acquired) restored += 1;
+        } catch { /* ignore conflicting duplicate mirrors */ }
+      }
+    }
+    return restored;
+  }
+
+  /** Rebuild in-memory WriteLeaseRegistry entries across all active huddle rooms after gateway restart. */
+  async hydrateAllRoomLeases(): Promise<number> {
+    if (!this.port.writeLeases) return 0;
+    const snap = await this.snapshot();
+    let total = 0;
+    for (const group of snap.groups) {
+      if (group.kind !== 'huddle') continue;
+      total += await this.hydrateRoomLeases(group.groupId);
+    }
+    return total;
   }
 
   private capabilityCtxOf(node: AgentNode): AgentActionCapabilityInput {
@@ -4240,14 +5040,19 @@ export class AgentBus {
     let stored: GroupEvent | null | undefined;
     let message: RawWorkflowMessage | null | undefined;
     if (this.canUseRustStorage()) {
-      const row = await rustRead<{stored: GroupEvent | null; message?: RawWorkflowMessage | null; external?: boolean}>('huddle_bus', {
-        file: this.file, mode: 'read_handoff', id: handoffId, runId,
+      const row = await rustRead<{stored: GroupEvent | null; hidden?: boolean; message?: RawWorkflowMessage | null; external?: boolean}>('huddle_bus', {
+        file: this.file, mode: 'read_handoff', id: handoffId, runId, callerAgentId: caller.agentId, includeUnrevealed: false,
       });
       if (!row || !('stored' in row)) throw new HuddleError(503, '协作组暂不可用，请重试');
+      if (row.hidden) throw forbidden();
       stored = row.stored;
       if (!row.external) message = row.message ?? null;
     } else {
-      const row = this.database().prepare('SELECT * FROM huddle_events WHERE id=?').get(handoffId) as HuddleEventRow | undefined;
+      const row = this.database().prepare('SELECT * FROM huddle_events WHERE id=?').get(handoffId) as (HuddleEventRow & { blindRoundId?: string | null }) | undefined;
+      if (row?.blindRoundId) {
+        const round = this.database().prepare('SELECT status FROM huddle_blind_rounds WHERE roundId=?').get(row.blindRoundId) as { status?: string } | undefined;
+        if (round?.status !== 'revealed' && row.fromAgentId !== caller.agentId) throw forbidden();
+      }
       stored = row && eventDto(row);
     }
     if (stored) {

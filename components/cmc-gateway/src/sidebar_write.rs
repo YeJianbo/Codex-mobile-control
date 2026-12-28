@@ -370,6 +370,19 @@ pub fn write(input: Value) -> rusqlite::Result<Value> {
             tx.commit()?;
             Ok(json!({"status":"ok"}))
         }
+        "setRetentionDays" => {
+            let days = input
+                .get("days")
+                .and_then(Value::as_i64)
+                .filter(|v| *v >= 1 && *v <= 3650)
+                .ok_or_else(invalid)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO child_retention(id,days) VALUES(1,?1)",
+                params![days],
+            )?;
+            tx.commit()?;
+            Ok(json!({"status":"ok"}))
+        }
         "archive" => {
             let rows = input
                 .get("rows")
@@ -472,6 +485,119 @@ pub fn write(input: Value) -> rusqlite::Result<Value> {
                 }
                 _ => return Err(invalid()),
             }
+            tx.commit()?;
+            Ok(json!({"status":"ok"}))
+        }
+        "loadGatewayGoals" => {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS gateway_goals (
+                    thread_id TEXT PRIMARY KEY,
+                    goal_id TEXT NOT NULL,
+                    objective TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    max_rounds INTEGER NOT NULL,
+                    rounds_used INTEGER NOT NULL,
+                    last_request_id TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL
+                )",
+            )?;
+            let mut results = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT thread_id,goal_id,objective,status,max_rounds,rounds_used,last_request_id,created_at_ms,updated_at_ms,expires_at_ms \
+                     FROM gateway_goals ORDER BY updated_at_ms DESC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(json!({
+                        "threadId": r.get::<_, String>(0)?,
+                        "goalId": r.get::<_, String>(1)?,
+                        "objective": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "maxRounds": r.get::<_, i64>(4)?,
+                        "roundsUsed": r.get::<_, i64>(5)?,
+                        "lastRequestId": r.get::<_, Option<String>>(6)?,
+                        "createdAtMs": r.get::<_, i64>(7)?,
+                        "updatedAtMs": r.get::<_, i64>(8)?,
+                        "expiresAtMs": r.get::<_, i64>(9)?,
+                    }))
+                })?;
+                for row in rows {
+                    results.push(row?);
+                }
+            }
+            tx.commit()?;
+            Ok(json!({"status":"ok","results":results}))
+        }
+        "setGatewayGoal" => {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS gateway_goals (
+                    thread_id TEXT PRIMARY KEY,
+                    goal_id TEXT NOT NULL,
+                    objective TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    max_rounds INTEGER NOT NULL,
+                    rounds_used INTEGER NOT NULL,
+                    last_request_id TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL
+                )",
+            )?;
+            let thread_id = input.get("threadId").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(invalid)?;
+            let goal_id = input.get("goalId").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(invalid)?;
+            let objective = input.get("objective").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(invalid)?;
+            let status = input.get("status").and_then(Value::as_str).filter(|v| matches!(*v, "active" | "paused" | "blocked" | "complete")).ok_or_else(invalid)?;
+            let max_rounds = input.get("maxRounds").and_then(Value::as_i64).filter(|v| (1..=200).contains(v)).ok_or_else(invalid)?;
+            let rounds_used = input.get("roundsUsed").and_then(Value::as_i64).filter(|v| *v >= 0).ok_or_else(invalid)?;
+            let last_request_id = input.get("lastRequestId").and_then(Value::as_str);
+            let created_at_ms = input.get("createdAtMs").and_then(Value::as_i64).ok_or_else(invalid)?;
+            let updated_at_ms = input.get("updatedAtMs").and_then(Value::as_i64).ok_or_else(invalid)?;
+            let expires_at_ms = input.get("expiresAtMs").and_then(Value::as_i64).ok_or_else(invalid)?;
+            tx.execute(
+                "INSERT INTO gateway_goals(thread_id,goal_id,objective,status,max_rounds,rounds_used,last_request_id,created_at_ms,updated_at_ms,expires_at_ms) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) \
+                 ON CONFLICT(thread_id) DO UPDATE SET \
+                   goal_id=excluded.goal_id,objective=excluded.objective,status=excluded.status,\
+                   max_rounds=excluded.max_rounds,rounds_used=excluded.rounds_used,last_request_id=excluded.last_request_id,\
+                   created_at_ms=excluded.created_at_ms,updated_at_ms=excluded.updated_at_ms,expires_at_ms=excluded.expires_at_ms",
+                params![thread_id, goal_id, objective, status, max_rounds, rounds_used, last_request_id, created_at_ms, updated_at_ms, expires_at_ms],
+            )?;
+            tx.commit()?;
+            Ok(json!({"status":"ok"}))
+        }
+        "bumpGatewayGoalRound" => {
+            let thread_id = input.get("threadId").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(invalid)?;
+            let goal_id = input.get("goalId").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(invalid)?;
+            let request_id = input.get("requestId").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(invalid)?;
+            let now_ms = input.get("nowMs").and_then(Value::as_i64).ok_or_else(invalid)?;
+            let changed = tx.execute(
+                "UPDATE gateway_goals SET rounds_used=rounds_used+1,last_request_id=?3,updated_at_ms=?4 \
+                 WHERE thread_id=?1 AND goal_id=?2 AND status='active' AND rounds_used<max_rounds AND expires_at_ms>?4 \
+                   AND (last_request_id IS NULL OR last_request_id<>?3)",
+                params![thread_id, goal_id, request_id, now_ms],
+            )?;
+            let rounds_used: Option<i64> = tx
+                .query_row(
+                    "SELECT rounds_used FROM gateway_goals WHERE thread_id=?1 AND goal_id=?2",
+                    params![thread_id, goal_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            tx.commit()?;
+            Ok(json!({"status":"ok","claimed":changed==1,"roundsUsed":rounds_used}))
+        }
+        "hideThread" => {
+            let id = input
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(invalid)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO hidden_threads(id) VALUES(?1)",
+                params![id],
+            )?;
             tx.commit()?;
             Ok(json!({"status":"ok"}))
         }

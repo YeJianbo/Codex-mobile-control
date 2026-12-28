@@ -517,7 +517,7 @@ export class SessionManager {
     const turn=turns.map(readRecord).find(item=>item?.status==='inProgress');
     return this.activeTurns.get(threadId)||(turn&&readString(turn.id));
   }
-  canSteer(threadId:string):boolean { return this.activeTurns.has(threadId)||['zcode','pi'].includes(threadAgent(threadId))&&this.agents.owns(threadId); }
+  canSteer(threadId:string):boolean { return this.activeTurns.has(threadId)||['zcode','pi','claude'].includes(threadAgent(threadId))&&(this.agents.owns(threadId)||threadId.startsWith('claude-desktop-')&&Boolean(claudeDesktopSessions.livePeer(threadId)?.socketPath)); }
   canSteerPublic(threadId:string):boolean { return this.publicActiveTurns.has(threadId)&&this.activeTurns.has(threadId); }
   async guideCallback(threadId:string,text:string,requestId:string):Promise<boolean> {
     const agent=threadAgent(threadId);
@@ -529,7 +529,7 @@ export class SessionManager {
       if(!await this.agents.deepseekSteerable?.(threadId))return false;
     }else if(agent==='zcode'&&!this.agents.owns(threadId)){
       if(!await zcodeDesktopSteer.canSteer(threadId))return false;
-    }else if(['antigravity','zcode','pi'].includes(agent)){
+    }else if(['antigravity','zcode','pi','claude'].includes(agent)){
       if(!(await this.agents.settings(threadId)).canSteer)return false;
     }else return false;
     await this.steer(threadId,text,[],[],turnId,requestId);
@@ -590,7 +590,7 @@ export class SessionManager {
     // A desktop-owned DSH turn is not in this ledger: hand the text to the host
     // process that actually owns the Agent instead of asking for a turn id here.
     if(threadAgent(threadId)==='deepseek'){await this.agents.steer(threadId,text,images,files,requestId,permission);return {delivery:'guide'};}
-    if(['antigravity','zcode','pi'].includes(threadAgent(threadId))){
+    if(['antigravity','zcode','pi','claude'].includes(threadAgent(threadId))){
       const result=await this.agents.steer(threadId,text,images,files,requestId,permission,model,effort,{noPreempt:noPreempt===true});
       return {delivery:result?.delivery==='queue'?'queue':'guide'};
     }
@@ -707,11 +707,12 @@ export class SessionManager {
       }else await this.receipts.noteThread(command.requestId,threadId);
       this.activeThreads.add(threadId);
       this.relayThreads.set(threadId,Boolean(route.modelProvider));
+      const existingTitle=lookupStoreThread(this.store,threadId,true)?.title;
       const thread = await this.store.upsertThread({
         id: threadId,
         source: "localCodex",
         projectPath: command.projectPath,
-        title: goalObjective||command.initialText?.trim() ? titleFromPrompt(goalObjective||command.initialText!) : "新对话",
+        title: goalObjective||command.initialText?.trim() ? titleFromPrompt(goalObjective||command.initialText!) : (existingTitle ? undefined : "新对话"),
         status: "idle",
       });
       this.hub.publish({ type: "thread.started", threadId, thread, requestId: command.requestId });
@@ -1446,8 +1447,10 @@ export class SessionManager {
       } : null;
       if (threadRecord) {
         const metadata={...threadRecord,...(thread?.ephemeral===true?{ephemeral:true,forkedFromId:readString(thread.forkedFromId)}:{})};
-        void this.saveThreadWithTitle(metadata);
-        this.hub.publish({ type: "thread.started", threadId: threadRecord.id, thread: { ...metadata, createdAt: nowIso(), updatedAt: nowIso() } });
+        const payload={ ...metadata, createdAt: nowIso(), updatedAt: nowIso() };
+        void this.saveThreadWithTitle(metadata).catch(warnStoreWrite('会话建档写入失败')).finally(()=>{
+          this.hub.publish({ type: "thread.started", threadId: threadRecord.id, thread: payload });
+        });
       }
       return;
     }
@@ -1475,7 +1478,7 @@ export class SessionManager {
       const title = readString(params.threadName)?.trim();
       if (title && threadId !== "unknown" &&
           (this.pendingThreadTitles.get(threadId)?.title ?? lookupStoreThread(this.store,threadId,true)?.title) !== title) {
-        void this.saveThreadWithTitle({ id: threadId, title });
+        void this.saveThreadWithTitle({ id: threadId, title }).catch(warnStoreWrite('会话标题写入失败'));
         // A rename is a title patch, not a thread (re)start: publish the
         // dedicated lightweight event (not persisted as history; the threads
         // row above is the durable copy) instead of thread.started, whose
@@ -1965,7 +1968,7 @@ function shouldRetitleThread(title: string | undefined, prompt: string): boolean
   if (isInternalPrompt(prompt)) {
     return false;
   }
-  return !title || title === "新对话" || title.startsWith("对话 · ");
+  return !title || title === "新对话" || title === "Codex 会话" || title === "未命名会话" || title.startsWith("对话 · ");
 }
 
 function isInternalPrompt(prompt: string): boolean {

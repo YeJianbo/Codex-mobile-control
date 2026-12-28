@@ -76,7 +76,7 @@ test('Dot is opt-in for new chats while an existing harness binding keeps its ro
   assert.equal(receipt.threadId,'thread-1');
   assert.equal(f.store.bindings().find(binding=>binding.chatId==='new').threadId,'thread-1');
   // The first Dot message owns its request row before the binding exists.
-  assert.equal(f.store.findRequest(account.id,'new','owner','new-1').threadId,'thread-1');
+  assert.equal((await f.store.findRequestAsync(account.id,'new','owner','new-1')).threadId,'thread-1');
 });
 
 test('Dot chats stay private per sender/chat, reuse one receipt and continue their own thread',async t=>{

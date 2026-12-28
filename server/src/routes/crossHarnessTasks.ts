@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { z } from 'zod';
 import type { ThreadRecord } from '../types.js';
 import type { CrossHarnessTasks, PeerHistoryOptions, PeerTargetsOptions } from '../services/crossHarnessTasks.js';
-import { huddleSettingsSchema, cacheWindowMs, cleanTaskDisplayName, completionResultVersion } from '../services/crossHarnessTasks.js';
+import { huddleSettingsSchema, cacheHotWindowMs, cacheReuseWindowMs, cleanTaskDisplayName, completionResultVersion } from '../services/crossHarnessTasks.js';
 import { compactSubagentResult, receiptEvidence } from '../services/subagentPrompt.js';
 import type { EventHub } from '../services/eventHub.js';
 import type { StateStore } from '../services/stateStore.js';
@@ -30,7 +30,9 @@ function mergeTaskReuse(task: { model?: string; reuse?: TaskReuse }, meta?: Chil
     const age = Date.now() - Date.parse(base.lastModelAt);
     if (age >= 0) {
       computed.idleSinceModelSec = Math.floor(age / 1000);
-      computed.cacheRemainingSec = Math.max(0, Math.ceil((cacheWindowMs - age) / 1000));
+      computed.cacheRemainingSec = Math.max(0, Math.ceil((cacheHotWindowMs - age) / 1000));
+      computed.cacheAffinity = age < cacheHotWindowMs ? 'hot' :
+        age < cacheReuseWindowMs(task.model ?? '') ? 'recent' : 'unconfirmed';
     }
   }
   const inclusive = /^(pi|antigravity|zcode)::/.test(task.model || '') || /^pi::/.test(meta?.actualModel || '');
@@ -178,7 +180,6 @@ export function registerCrossHarnessPeerRoutes(app: FastifyInstance, deps: Cross
   const settingsPath='/api/mobile-management/huddle/settings';
   app.get(settingsPath, async () => crossHarnessTasks.huddleSettings);
   app.post(settingsPath, async (request,reply) => {
-    if(!await requireAdmin(request,reply))return;
     const patch=huddleSettingsSchema.partial().strict().safeParse(request.body);
     if(!patch.success)return reply.code(400).send({error:'Huddle 设置无效，请检查字段和取值范围'});
     return crossHarnessTasks.updateHuddleSettings(patch.data);
@@ -248,6 +249,9 @@ export function registerCrossHarnessPeerRoutes(app: FastifyInstance, deps: Cross
       replaceMessageId: z.string().trim().min(1).max(256).optional(),
       clientRequestId: z.string().min(1).max(160).optional(),
       expiresAt: z.string().min(1).max(64).optional(),
+      rootAskId: z.string().min(1).max(256).optional(),
+      parentAskId: z.string().min(1).max(256).optional(),
+      budget: z.number().int().min(1).max(64).optional(),
     }).strict().parse(request.body);
     if (!await assertPeer(request, reply, body.childId)) return;
     const { childId, delegate: _legacyDelegate, ...input } = body;
@@ -352,6 +356,7 @@ export function registerCrossHarnessPeerRoutes(app: FastifyInstance, deps: Cross
 }
 
 export interface CrossHarnessTaskRouteDeps {
+  parentQuestionNotices?: (parentId:string)=>{id:string;text:string}[];
   takePiWake?: (childId:string,claim:string)=>Promise<string|undefined>;
   onDispatched?: (sessionId:string,label:string)=>void;
   tasks: CrossHarnessTasks;
@@ -406,6 +411,51 @@ export function registerCrossHarnessTaskRoutes(app: FastifyInstance, deps: Cross
   const progressStreams=new Set<PassThrough>();
   app.addHook('preClose',async()=>{for(const stream of progressStreams)stream.end();});
   const { tasks: crossHarnessTasks, store, hub, managedThread, assertProjectAccess, subagentRoles, observeCrossTasks, assertCrossHarnessLocal, assertAssistantLocal } = deps;
+  // Native OpenCode owns the run. Only mirror completed public messages and
+  // bind the ACP session so a mobile continuation resumes the same history.
+  const nativeWrites = new Map<string,Promise<unknown>>();
+  app.post('/api/opencode/native-session', async request => {
+    assertCrossHarnessLocal(request);
+    const body = z.object({
+      sessionId:z.string().regex(/^ses_(?!cmc)[\w-]{1,120}$/),
+      projectPath:z.string().min(1).max(2048),title:z.string().max(300),
+      model:z.string().regex(/^opencode::[^\s/]+\/.+$/).max(320),
+      messages:z.array(z.object({id:z.string().regex(/^msg_[\w-]{1,128}$/),
+        role:z.enum(['user','assistant']),text:z.string().min(1).max(160000),
+        createdAt:z.number().int().positive().max(8640000000000000)})).max(60),
+    }).strict().parse(request.body);
+    const id='opencode-native-'+body.sessionId;
+    const write=(nativeWrites.get(id)??Promise.resolve()).catch(()=>{}).then(async()=>{
+      const projectPath=await assertProjectAccess(body.projectPath);
+      const prior=store.findStoredThread(id);
+      const meta=store.readAgentMeta(id);
+      if(store.isThreadHidden(id)||prior?.closureKind||prior?.projectPath&&prior.projectPath!==projectPath||
+        (prior||meta?.session)&&meta?.session!==body.sessionId)throw Error('原生会话绑定不可用');
+      const title=body.title.trim()||prior?.title||'OpenCode';
+      if(!prior)store.writeAgentMeta(id,{model:body.model,session:body.sessionId,transport:'acp',hostScope:'opencode'});
+      const seen=new Set<string>(meta?.nativeMessageIds??[]);
+      const fresh=body.messages.filter(m=>!seen.has(m.id)&&(!meta?.nativeThrough||m.createdAt>=meta.nativeThrough));
+      if(!prior||prior.title!==title||fresh.length){
+        const thread=await store.upsertThread({id,title,projectPath,...(!prior?{status:'idle' as const}:{})});
+        if(!prior)hub.publish({type:'thread.started',threadId:id,thread});
+      }
+      let turnId=meta?.nativeTurnId;
+      for(const m of fresh){
+        if(seen.has(m.id))continue;
+        seen.add(m.id);
+        if(m.role==='user'||!turnId)turnId=m.id;
+        const common={threadId:id,turnId,itemId:m.id,text:m.text,eventId:id+':'+m.id,createdAt:new Date(m.createdAt).toISOString()};
+        const event=m.role==='user'?{...common,type:'user.message' as const}:{...common,type:'message.delta' as const,textComplete:true};
+        await store.appendEvent(event);
+        hub.publish(event,false);
+      }
+      if(fresh.length)store.writeAgentMeta(id,{...store.readAgentMeta(id),model:body.model,nativeTurnId:turnId,
+        nativeThrough:Math.max(...fresh.map(m=>m.createdAt)),nativeMessageIds:[...seen].slice(-120)});
+      return {threadId:id};
+    });
+    nativeWrites.set(id,write);
+    try{return await write;}finally{if(nativeWrites.get(id)===write)nativeWrites.delete(id);}
+  });
   const fullTask = (task: TaskInspect, addressedRoundId?: string) => {
     const version = taskResultVersion(compactable(task));
     const roundId = taskRoundId(compactable(task), addressedRoundId);
@@ -649,7 +699,7 @@ export function registerCrossHarnessTaskRoutes(app: FastifyInstance, deps: Cross
             .localeCompare(a.reuse?.lastModelAt ?? a.reuse?.lastActivityAt ?? a.rounds.at(-1)?.createdAt ?? a.createdAt)).slice(0,8);
         const meta = await store.taskAgentMeta(recent.map(t => t.childId!));
         return { tasks: recent.map(t => ({
-          id:t.id,parentId,name:t.name,model:t.model,effort:t.effort,state:t.state,
+          id:t.id,parentId,name:t.name,projectPath:t.projectPath,workstream:t.workstream??undefined,model:t.model,effort:t.effort,state:t.state,
           reuse:mergeTaskReuse(t,meta.get(t.childId!)),
           ...(t.piAuto!=null?{modelMode:t.piAuto?'auto':'fixed'}:{}),
         })) };
@@ -742,7 +792,9 @@ export function registerCrossHarnessTaskRoutes(app: FastifyInstance, deps: Cross
         const hint=await crossHarnessTasks.takeExternalHint(parentId);
         if(hint)lines.push(hint);
       }
+      const questions=deps.parentQuestionNotices?.(parentId);
       return {lines,progressAck:claimed.progressAck,...(mail?{mail:{claim:mail.claim,text:mail.text}}:{}),
+        ...(questions?.length?{questions}:{}),
         ...(lines.length===3?{more:true}:{}),
         ...(schedule?{nextAt:schedule.delay?Date.now()+schedule.delay:schedule.remindAt}:{})};
     });
@@ -904,7 +956,7 @@ export function registerCrossHarnessTaskRoutes(app: FastifyInstance, deps: Cross
         delivery: z.enum(['wait','callback','passive','passive_then_barrier']).optional(),
         fallbackModels: fallbackModelsSchema, maxRetries: maxRetriesSchema,
         tasks: z.array(z.object({
-          taskId: crossTaskId.optional(),
+          taskId: crossTaskId.optional(), workstream: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}$/).optional(),
           model: z.string().min(1).max(512).optional(), effort: z.string().max(80).optional(), role: z.string().max(64).optional(), need: subagentNeed.optional(),
           label: z.string().trim().min(1).max(80).optional(),
           text: z.string().trim().min(1).max(200000),
@@ -925,6 +977,7 @@ export function registerCrossHarnessTaskRoutes(app: FastifyInstance, deps: Cross
       const presets = body.tasks.some(m => m.need && !m.model && !m.role) ? await subagentRoles.list() : undefined;
       for (const [index, member] of body.tasks.entries()) {
         if (member.taskId) {
+          if (member.workstream !== undefined) throw Error('工作线标识不能与 taskId 同时指定');
           if (member.need !== undefined) throw Error(`批次成员 #${index + 1}：续派沿用原任务，不接受 need`);
           if (member.role !== undefined) throw Error(`批次成员 #${index + 1}：续派不能指定 role，原任务沿用既有角色和会话`);
           if (member.execution !== undefined) throw Error(`批次成员 #${index + 1}：续派不能指定 execution，原任务沿用既有执行方式`);
@@ -959,7 +1012,7 @@ export function registerCrossHarnessTaskRoutes(app: FastifyInstance, deps: Cross
         if (role?.readOnly && member.readOnly === false) throw Error(`批次成员 #${index + 1} 不能扩大所选角色的只读权限`);
         const readOnly = role?.readOnly === true ? true : member.readOnly;
         members.push({
-          model, effort: member.effort ?? role?.effort, text: member.text, execution: member.execution,
+          workstream: member.workstream, model, effort: member.effort ?? role?.effort, text: member.text, execution: member.execution,
           accessMode: readOnly === undefined ? undefined : readOnly ? 'read' as const : 'write' as const,
           writablePaths, approval: member.approval,
           roleContext: role ? renderSubagentRole(role) : undefined, name: member.label ?? role?.name,

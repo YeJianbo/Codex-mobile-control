@@ -11,7 +11,7 @@ import {HarnessWatchers} from './harnesses/watchers.js';
 import {registerHarnessRoutes} from './harnesses/routes.js';
 import {registerModelDirectory} from './routes/modelDirectory.js';
 import {registerNetworkRoutes} from './routes/network.js';
-import {registerUsageRoutes} from './routes/usage.js';
+import {registerUsageRoutes,normalizeAgyAcpLegacyTokens} from './routes/usage.js';
 import {AssistantModelCatalog,withWorkflowAgyAcp,isAgyAcpModel,agyCatalogModelId} from './services/assistantModelCatalog.js';
 import {CrossHarnessTasks,cleanTaskDisplayName,idleLivePresenceWindowMs} from './services/crossHarnessTasks.js';
 import {compactSubagentResult,receiptEvidence} from './services/subagentPrompt.js';
@@ -52,7 +52,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createServer as createPipeServer } from "node:net";
 import { once } from "node:events";
 import { z } from "zod";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { loadServerConfig, serverConfigPath } from "./services/configStore.js";
 import { addProject, addProjectRoot, listProjectRootsWithStatus, listProjects, removeProjectRoot, canonicalProjectPath } from "./services/projects.js";
 import { readApprovalPolicySummary, readUserSettings, readUserSettingsRaw, writeUserSettings, writeUserSettingsRaw } from "./services/codexSettings.js";
@@ -60,7 +60,7 @@ import { EventHub } from "./services/eventHub.js";
 import { CodexAppServerClient } from "./codex/appServerClient.js";
 import { RemoteCodexAppServerClient, createGatewayCodexClient } from "./codex/remoteAppServerClient.js";
 import { bearerToken, GatewayAuthManager } from "./routes/auth.js";
-import { isSanitizableSystemError, requireAdmin } from "./routes/roleAuth.js";
+import { readFlightIdentity, isPairedDeviceDailyRoute, isSanitizableSystemError, requireAdmin, requireAdminOrPairedDevice } from "./routes/roleAuth.js";
 import { registerShellRoutes } from "./routes/shell.js";
 import { SessionManager } from "./services/sessionManager.js";
 import { projectHostedLifecycleEvent, RemoteAgentSessions } from "./services/remoteAgentSessions.js";
@@ -90,11 +90,12 @@ import {deepseekNativeSessions} from './services/deepseekNativeSessions.js';
 import {zcodeNativeSessions} from './services/zcodeNativeSessions.js';
 import {agyDesktopSessions} from './services/agyDesktopSessions.js';
 import {refreshZcodeDesktop} from './services/zcodeDesktopRefresh.js';
-import {zcodeFailedDispatches} from './services/zcodeAutomations.js';
+import {zcodeFailedDispatchesAsync} from './services/zcodeAutomations.js';
 import {claudeDesktopSessions} from './services/claudeDesktopSessions.js';
 import {zcodeSubagents} from './services/zcodeSubagents.js';
 import {zcodeDesktopSteer,ZcodeTurnEnded} from './services/zcodeDesktopSteer.js';
 import {codexGoalSnapshot} from './services/codexGoalSnapshot.js';
+import {GatewayGoalsService,buildGoalContinuePrompt,nextGoalAction,toPublicGoal,usesGatewayGoal} from './services/gatewayGoals.js';
 import {agyWorkerCall,historyWorkerStatus,warmHistoryWorkers,closeHistoryWorkers} from './services/historyWorkers.js';
 import {readPublicAccessSettings,updatePublicAccessPassword,updatePublicAccessSettings} from './services/publicAccessSettings.js';
 import {mergeMobileThreadEvents,mergeDeepSeekThreadEvents,mergeZcodeThreadEvents,latestMobileThreadLifecycle} from './services/mobileHistory.js';
@@ -287,7 +288,7 @@ const hostedAgents=new RemoteAgentSessions((event,meta)=>{
     const {suppressBroadcast}=projectHostedLifecycleEvent(store,event,meta,(error,label)=>app.log.error({error},label));
     if(!suppressBroadcast||meta?.historyOnly)hub.publish(event,true,meta);
   },(events,running,created,scope,onDisconnect)=>new AgentHostClient(
-    events,running,created,onDisconnect,scope,undefined,store.hostCursor(scope)
+    events,running,created,onDisconnect,scope,undefined,()=>store.readHostCursor(scope)
   ),id=>Boolean(crossHarnessTasks?.linked(id)),id=>store.approvals.find(approval=>approval.id===id)?.threadId,dropped=>{
     for(const threadId of dropped)store.refreshThreadProjection(threadId);
   });
@@ -370,6 +371,8 @@ app.addHook('onClose',async()=>{if(codex instanceof RemoteCodexAppServerClient)c
 //    response resolves to the same durable receipt instead of sending twice.
 const autoContinueState={retryAfter:new Map<string,number>(),checking:new Set<string>()};
 const autoContinueLoaded=await store.loadAutoContinue();
+const gatewayGoals=new GatewayGoalsService(()=>store.retentionFile());
+await gatewayGoals.load();
 const autoContinueUntils=new Map<string,{until:number;external:boolean}>([...autoContinueLoaded].map(([threadId,until])=>[threadId,{until,external:false}]));
 const autoContinueEnabled=(threadId:string)=>{
   const entry=autoContinueUntils.get(threadId);
@@ -390,9 +393,11 @@ const reconcileAutoContinue=async(threadId:string,token:object)=>{
 };
 const autoContinueTimer=setInterval(()=>{
   void (async()=>{
-    for(const threadId of [...autoContinueUntils.keys()]){
+    for(const threadId of new Set([...autoContinueUntils.keys(),...gatewayGoals.activeThreadIds()])){
       if(autoContinueState.checking.has(threadId))continue;
-      if(!autoContinueEnabled(threadId)){autoContinueUntils.delete(threadId);autoContinueState.retryAfter.delete(threadId);continue;}
+      const managedGoal=gatewayGoals.get(threadId);
+      const goalActive=Boolean(managedGoal&&managedGoal.status==='active');
+      if(!goalActive&&!autoContinueEnabled(threadId)){autoContinueUntils.delete(threadId);autoContinueState.retryAfter.delete(threadId);continue;}
       if(Date.now()<(autoContinueState.retryAfter.get(threadId)??0))continue;
       autoContinueState.checking.add(threadId);
       const existingToken=autoContinueTokens.get(threadId);
@@ -417,10 +422,13 @@ const autoContinueTimer=setInterval(()=>{
         const said=await planAutoContinue({
           threadId,
           snapshot,
-          switchOn:()=>autoContinueEnabled(threadId)>0,
+          switchOn:()=>{
+            const g=gatewayGoals.get(threadId);
+            return Boolean((g&&g.status==='active')||autoContinueEnabled(threadId)>0);
+          },
           // Only pending deliveries hold the thread; failed entries must not
           // block the continuation (they stay for the user to retry).
-          pendingDelivery:()=>followups.list(threadId).some(entry=>entry.status==='queued'||entry.status==='sending'),
+          pendingDelivery:()=>followups.list(threadId).some(entry=>entry.status==='queued'||entry.status==='sending')||Boolean(crossHarnessTasks?.hasPendingSubagentsForParent(threadId)),
           status:async()=>{
             const status=await currentThreadStatus(threadId,store.recentEventsForThread(threadId));
             if(!['running','queued','starting'].includes(status))nativeZcode=await readNativeZcode();
@@ -440,6 +448,36 @@ const autoContinueTimer=setInterval(()=>{
           ledgerStatus:()=>sessions.currentThreadStatus(threadId,store.recentEventsForThread(threadId),false),
         });
         if(!said)continue;
+        const latestGoal=gatewayGoals.get(threadId);
+        if(latestGoal&&latestGoal.status==='active'){
+          const marker=nextGoalAction(latestGoal,store.recentEventsForThread(threadId));
+          if(marker==='done'){
+            const done=await gatewayGoals.setStatus(threadId,latestGoal.goalId,'complete');
+            if(done){
+              const pub=toPublicGoal(done);
+              hub.publish({type:'goal.completed',threadId,title:'目标已达成',text:pub.objective,status:'complete',timeUsedSeconds:pub.timeUsedSeconds,eventId:`goal-completed:${threadId}:${done.goalId}`});
+              hub.publish({type:'goal.changed',threadId});
+            }
+            continue;
+          }
+          if(marker==='blocked'){
+            await gatewayGoals.setStatus(threadId,latestGoal.goalId,'blocked');
+            hub.publish({type:'goal.changed',threadId});
+            continue;
+          }
+          if(marker==='pause'){
+            await gatewayGoals.setStatus(threadId,latestGoal.goalId,'paused');
+            hub.publish({type:'goal.changed',threadId});
+            continue;
+          }
+          if(autoContinueTokens.get(threadId)!==token)continue;
+          autoContinueState.retryAfter.set(threadId,Date.now()+10000);
+          const claimed=await gatewayGoals.claimRound(threadId,latestGoal.goalId,said);
+          if(!claimed)continue;
+          hub.publish({type:'goal.changed',threadId});
+          await sessions.handleClientCommand({type:'turn.start',threadId,text:buildGoalContinuePrompt(latestGoal),requestId:said});
+          continue;
+        }
         // Final synchronous gate: the switch version must be the one this
         // check started with (a close+reopen during the probes replaces the
         // token) and the switch must still be on.
@@ -1160,7 +1198,7 @@ async function readRunningEcnu(){
   }
   throw Object.assign(Error('运行会话已变化，请重试派发'),{statusCode:503});
 }
-crossHarnessTasks=new CrossHarnessTasks(path.join(appHome(),'cross-harness.sqlite'),{
+crossHarnessTasks=await CrossHarnessTasks.open(path.join(appHome(),'cross-harness.sqlite'),{
   piMaxSessions:()=>hostedAgents.delegatedPiLimit(),
   ecnuDispatchSample:()=>quotaService.ecnuDispatchSample(),
   autoDispatchCandidates:async agents=>{
@@ -1172,12 +1210,17 @@ crossHarnessTasks=new CrossHarnessTasks(path.join(appHome(),'cross-harness.sqlit
       .map(row=>({model:row.model,supportedEfforts:row.supportedReasoningEfforts.map(level=>level.reasoningEffort)})));
   },
   runningEcnu:()=>liveEcnuIds??=readRunningEcnu().finally(()=>{liveEcnuIds=undefined;}),
-  childTokens:id=>store.readAgentMeta(id)?.tokens?.total,
+  childTokens:id=>{
+    const meta=store.readAgentMeta(id);
+    if(!meta?.tokens)return undefined;
+    const normalized=threadAgent(id)==='antigravity'?normalizeAgyAcpLegacyTokens(meta,meta.tokens):meta.tokens;
+    return normalized?.total;
+  },
   childInputUsage:id=>{
     const agent=threadAgent(id),meta=store.readAgentMeta(id);
-    if(!meta?.tokens||!['pi','claude','antigravity','opencode','commandcode','zcode'].includes(agent)||
-       (agent==='antigravity'&&meta.transport==='acp'))return;
-    const {input,cached}=meta.tokens;
+    if(!meta?.tokens||!['pi','claude','antigravity','opencode','commandcode','zcode'].includes(agent))return;
+    const tokens=agent==='antigravity'?normalizeAgyAcpLegacyTokens(meta,meta.tokens):meta.tokens;
+    const {input,cached}=tokens;
     if(!Number.isSafeInteger(input)||!Number.isSafeInteger(cached)||input<0||cached<0)return;
     const inclusive=agent==='pi'&&meta.tokensAccounting!=='cache-in-input'?input+cached:input;
     if(cached<=inclusive)return {input:inclusive,cached};
@@ -1263,11 +1306,11 @@ crossHarnessTasks=new CrossHarnessTasks(path.join(appHome(),'cross-harness.sqlit
   workflowInputPending:id=>followups.list(id).some(entry=>entry.status==='queued'||entry.status==='sending'),
   peerMailArrived:id=>{huddleDelivery.arrived(id);},
   connected:threadId=>threadAgent(threadId)==='codex'?codex.connectionState().initialized:hostedAgents.connected(threadId),
-  // Same admission predicate as Gemini discovery: recent settled successful
-  // turn (bus hot store) + connected executor + main-session identity.
-  idleMainSessions:projectPath=>huddleOnlineIdleAgents(projectPath,true),
+  // Discovery and mailbox admission share the visible main-session check.
+  idleMainSessions:projectPath=>huddleIdleMainSessions(projectPath,true),
   idleMainAdmitted:(threadId,projectPath)=>huddleIdleMainCandidate(store.visibleThread(threadId),projectPath)!==undefined,
   grantedIdleMain:id=>huddleConfirmedIdle(store.visibleThread(id)),
+  seatPolicy:(agentId,projectPath)=>agentBus.resolveEffectiveSeatPolicy(agentId,projectPath),
   directMainAllowed:id=>{
     const thread=store.visibleThread(id);
     if(!thread?.projectPath||thread.readOnly||thread.ephemeral||thread.closureKind||thread.subagent||
@@ -1356,6 +1399,14 @@ crossHarnessTasks=new CrossHarnessTasks(path.join(appHome(),'cross-harness.sqlit
     }
     // Urgency changes the inbox priority, never the parent's active turn.
     await followups.add({id:completion.id,threadId:completion.parentId,text,images:[],files:[],sourcePublic:false,internal:'subagent-result'});
+    // A blocked child cannot finish. Offer its question natively even when
+    // Codex only uses built-in tools. Keep the idle fallback until answered.
+    if(completion.parentQuestion&&threadAgent(completion.parentId)==='codex'&&codex.connectionState().initialized){
+      const {parentId,id}=completion;
+      void huddleDelivery.offerParentQuestion(parentId,id,text).then(offered=>{
+        if(offered)followups.markQuestionOffered(parentId,id);
+      }).catch(err=>app.log.warn({err,threadId:parentId},'Parent question remains queued'));
+    }
   },
   suppressNotification:(notificationId,threadId)=>followups.suppressInternal(notificationId,threadId),
   parentActive:threadId=>sessions.ownsThread(threadId)||store.visibleThread(threadId)?.status==='running',
@@ -1432,6 +1483,7 @@ const huddleDelivery:HuddleDelivery=new HuddleDelivery(crossHarnessTasks,{
   hosted:{
     matches:id=>{const a=threadAgent(id);return a!=='codex'&&a!=='pi';},
     completed:id=>{const s=store.visibleThread(id)?.status;return s==='completed'||s==='idle';},
+    confirmIdle:async id=>threadAgent(id)!=='zcode'||await zcodeDesktopSteer.runtimeTurnState(id)==='idle',
     wake:(threadId,claim,text)=>sessions.agents.handle({type:'huddle.wake',threadId,claim,text}),
   },
   request:(method,params)=>codex.request(method,params),
@@ -1439,6 +1491,12 @@ const huddleDelivery:HuddleDelivery=new HuddleDelivery(crossHarnessTasks,{
     const agent=threadAgent(id);
     if(agent==='codex'){
       if(!codex.connectionState().initialized)return false;
+    }else if(agent==='claude'&&id.startsWith('claude-desktop-')){
+      // Desktop-owned Claude Code sessions need no gateway agent meta; they
+      // are reachable only while the desktop holds no live peer process.
+      const desktop=claudeDesktopSessions.peek(id);
+      if(!desktop||!desktop.thread.projectPath||claudeDesktopSessions.hasLivePeer(id)||store.isThreadHidden(id)||crossHarnessTasks?.linked(id))return false;
+      return !store.sideParent(id)&&desktop.thread.status!=='running';
     }else{
       const meta=store.readAgentMeta(id) as {session?:string;transport?:string;workflowPeer?:unknown;workflowCoordinator?:unknown;subagentPolicy?:unknown}|undefined;
       if(!meta?.session||meta.workflowPeer||meta.workflowCoordinator||meta.subagentPolicy||store.isThreadHidden(id)||store.sideParent(id))return false;
@@ -1449,18 +1507,21 @@ const huddleDelivery:HuddleDelivery=new HuddleDelivery(crossHarnessTasks,{
       !crossHarnessTasks?.linked(id)&&thread.source!=='cloudCodex'&&thread.source!=='cloudSnapshot'&&
       !crossHarnessPortExtras.pendingApprovals(id));
   },
-  busy:id=>sessions.ownsThread(id)||followups.list(id).some(entry=>entry.status==='queued'||entry.status==='sending'),
+  busy:id=>sessions.ownsThread(id)||followups.list(id).some(entry=>entry.status==='queued'||entry.status==='sending')||(id.startsWith('claude-desktop-')&&(store.visibleThread(id)?.status==='running'||claudeDesktopSessions.hasLivePeer(id))),
   warn:(threadId,error)=>app.log.warn({threadId,err:error},'Huddle delivery deferred')
 });
 codex.on('ready',()=>{huddleDelivery.recover();});
 codex.on('notification',({method,params})=>{
   if(!params?.threadId)return;
-  if(method==='item/started'||method==='item/completed'){
+  if(method==='thread/tokenUsage/updated')huddleDelivery.codexProgress(params.threadId);
+  else if(method==='item/started'||method==='item/completed'){
     if(['commandExecution','fileChange','mcpToolCall','dynamicToolCall','webSearch','collabAgentToolCall'].includes(params.item?.type))huddleDelivery.event(params.threadId,true);
   }else if(method==='turn/started'||method==='turn/completed'||method==='thread/goal/updated'||method==='thread/status/changed'){
     huddleDelivery.event(params.threadId,false,method==='turn/started');
-    if(method==='turn/completed'&&params.turn?.status==='completed'){
-      void huddleDelivery.beforeGoalResume(params.threadId,true);
+    if(method==='turn/completed'){
+      if(params.turn?.status==='completed')huddleDelivery.codexProgress(params.threadId,true);
+      else huddleDelivery.cancelCodexReceipts(params.threadId);
+      if(params.turn?.status==='completed')void huddleDelivery.beforeGoalResume(params.threadId,true);
     }
   }
 });
@@ -1561,6 +1622,13 @@ const huddleQuestions=(detail?:string)=>{try{const parsed=JSON.parse(detail||'{}
 const huddleNativeCodex = (thread: ThreadRecord): boolean =>
   thread.status === 'running' && threadAgent(thread.id) === 'codex' &&
   agentBus.hasLiveTurn(thread.id);
+const huddleNativeClaudeDesktop=(thread:ThreadRecord)=>{
+  if(thread.status!=='running'||thread.readOnly||thread.ephemeral||thread.closureKind||
+    !thread.id.startsWith('claude-desktop-'))return;
+  // Reuse the desktop watcher’s native busy status and process ownership.
+  const desktop=claudeDesktopSessions.peek(thread.id);
+  if(desktop?.thread.status==='running'&&claudeDesktopSessions.hasLivePeer(thread.id))return desktop;
+};
 const huddleLiveAgents=async():Promise<LiveAgentSource[]>=>{
   const peerTargets=await crossHarnessTasks!.peerLiveProjectionAsync('tasks');
   const pendingByThread=new Map<string,string>();
@@ -1576,7 +1644,8 @@ const huddleLiveAgents=async():Promise<LiveAgentSource[]>=>{
     // Codex 宿主盖章的 subagent.parentThreadId（与侧栏同一现成来源）：仅纳入 running 的
     // 这类线程，不为它们另开文件扫描或订阅。
     if(!thread.projectPath||(thread.status!=='running'&&!sessions.ownsThread(thread.id))||store.isThreadHidden(thread.id))continue;
-    if(!hosted(thread.id)&&!thread.subagent?.parentThreadId&&!huddleNativeCodex(thread))continue;
+    const nativeClaude=huddleNativeClaudeDesktop(thread);
+    if(!hosted(thread.id)&&!thread.subagent?.parentThreadId&&!huddleNativeCodex(thread)&&!nativeClaude)continue;
     const task=crossHarnessTasks!.linked(thread.id);
     if(task?.workflowRunId)continue;
     const meta=store.readAgentMeta(thread.id) as {model?:string;actualModel?:string;effort?:string}|undefined;
@@ -1593,7 +1662,7 @@ const huddleLiveAgents=async():Promise<LiveAgentSource[]>=>{
     // agent name or its current task.
     const cleanedTitle=cleanTaskDisplayName(thread.title);
     const cleanedTask=cleanTaskDisplayName(thread.subagent?.task);
-    out.push({agentId:thread.id,sessionId:thread.id,participantId:task?.id??thread.id,childId:thread.id,harness,workspace:thread.projectPath,model:meta?.actualModel||nativeSettings?.model||meta?.model||task?.model||null,name:task?.name||cleanTaskDisplayName(thread.subagent?.nickname)||cleanedTitle,role:thread.subagent?.role||null,currentTask:task?.name||cleanedTask||cleanedTitle,status:pending?'waiting_approval':'running',waitingSince:pending??null,startedAt:task?.createdAt??null,updatedAt:thread.updatedAt,workflowRunId:task?.workflowRunId??null,workflowNodeId:task?.workflowNodeId??null,kind:task?'task':'live',parentId,running:true,effort:nativeSettings?.effort||meta?.effort||task?.effort||thread.subagent?.effort||null,parentTitle:parentThread?.title||null,parentHarness:parentThread?threadAgent(parentId):null,remoteParent});
+    out.push({agentId:thread.id,sessionId:thread.id,participantId:task?.id??thread.id,childId:thread.id,harness,workspace:thread.projectPath,model:meta?.actualModel||nativeSettings?.model||nativeClaude?.model||meta?.model||task?.model||null,name:task?.name||cleanTaskDisplayName(thread.subagent?.nickname)||cleanedTitle,role:thread.subagent?.role||null,currentTask:task?.name||cleanedTask||cleanedTitle,status:pending?'waiting_approval':'running',waitingSince:pending??null,startedAt:task?.createdAt??null,updatedAt:thread.updatedAt,workflowRunId:task?.workflowRunId??null,workflowNodeId:task?.workflowNodeId??null,kind:task?'task':'live',parentId,running:true,effort:nativeSettings?.effort||nativeClaude?.effort||meta?.effort||task?.effort||thread.subagent?.effort||null,parentTitle:parentThread?.title||null,parentHarness:parentThread?threadAgent(parentId):null,remoteParent});
     seen.add(thread.id);
   }
   for(const target of peerTargets){
@@ -1609,17 +1678,8 @@ const huddleLiveAgents=async():Promise<LiveAgentSource[]>=>{
   }
   return out;
 };
-// Gemini-only supplement to the public Huddle snapshot. A normal turn end
-// lands the thread at status 'completed' (idle only on some harnesses), so
-// completed/idle main sessions are admitted by evidence, not by updatedAt
-// alone: a settled successful turn in the bus hot store within the shared
-// window AND the executor still connected (same signal as the CrossHarness
-// `connected` port). Identity comes from the thread record itself — no
-// subagent parent, no linked gateway task, no workflow peer meta, never an
-// initiator guess; hidden/archived/closed threads never resolve through
-// visibleThread, and error/interrupted records stay out. One predicate
-// serves both discovery here and send admission (Port.idleMainAdmitted).
-const huddleExecutorConnected=(threadId:string)=>{try{return threadAgent(threadId)==='codex'?codex.connectionState().initialized:hostedAgents.connected(threadId);}catch{return false;}};
+// A visible ordinary main session owns its mailbox regardless of current
+// executor connectivity. HuddleDelivery independently checks how to wake it.
 type IdleMainCandidate={sessionId:string;name?:string;charter?:string;harness:string;updatedAt:string};
 const huddleIdleMainCandidate=(thread:ThreadRecord|undefined,projectPath:string,hot?:{sessionId:string;updatedAt:string;name?:string;charter?:string}):IdleMainCandidate|undefined=>{
   if(!thread||store.isThreadHidden(thread.id)||!thread.projectPath)return undefined;
@@ -1628,29 +1688,39 @@ const huddleIdleMainCandidate=(thread:ThreadRecord|undefined,projectPath:string,
   if(thread.status!=='idle'&&thread.status!=='completed')return undefined;
   if(thread.readOnly||thread.ephemeral||thread.closureKind||thread.source==='cloudCodex'||thread.source==='cloudSnapshot'
     ||thread.subagent?.parentThreadId)return undefined;
-  const updatedAt=hot?.updatedAt??agentBus.recentSuccessfulTurnAt(thread.id,idleLivePresenceWindowMs);
-  if(!updatedAt)return undefined;
   if(crossHarnessTasks!.linked(thread.id))return undefined;
   const meta=store.readAgentMeta(thread.id) as {workflowPeer?:{runId?:string}}|undefined;
   if(meta?.workflowPeer?.runId)return undefined;
-  if(!huddleExecutorConnected(thread.id))return undefined;
-  return {sessionId:thread.id,name:hot?.name||cleanTaskDisplayName(thread.title)||undefined,charter:hot?.charter,harness:threadAgent(thread.id),updatedAt};
+  return {sessionId:thread.id,name:hot?.name||cleanTaskDisplayName(thread.title)||undefined,charter:hot?.charter,
+    harness:threadAgent(thread.id),updatedAt:hot?.updatedAt??thread.updatedAt};
 };
-const huddleOnlineIdleAgents=(projectPath:string,exactProject=false)=>{
-  const out:ReturnType<typeof huddleIdleMainCandidate>[]=[];
+const huddleIdleMainSessions=(projectPath:string,exactProject=false,matches?:(candidate:IdleMainCandidate)=>boolean,limit=50)=>{
+  const out:IdleMainCandidate[]=[];
+  const seen=new Set<string>();
   const directories=new Map<string,boolean>();
-  for(const hot of agentBus.recentSuccessfulSessions(idleLivePresenceWindowMs)){
-    const thread=store.visibleThread(hot.sessionId);
-    if(!thread?.projectPath)continue;
-    if(!directories.has(thread.projectPath))directories.set(thread.projectPath,exactProject
-      ?path.relative(canonicalProjectPath(projectPath),canonicalProjectPath(thread.projectPath))===''
-      :geminiHuddleDirectory(projectPath,thread.projectPath));
-    if(!directories.get(thread.projectPath))continue;
+  const dirAllowed=(dir:string)=>{
+    if(!directories.has(dir))directories.set(dir,exactProject
+      ?path.relative(canonicalProjectPath(projectPath),canonicalProjectPath(dir))===''
+      :geminiHuddleDirectory(projectPath,dir));
+    return Boolean(directories.get(dir));
+  };
+  const collect=(thread:ThreadRecord|undefined,hot?:Parameters<typeof huddleIdleMainCandidate>[2])=>{
+    if(!thread?.projectPath||seen.has(thread.id)||!dirAllowed(thread.projectPath))return false;
     const candidate=huddleIdleMainCandidate(thread,thread.projectPath,hot);
-    if(candidate)out.push(candidate);
-    if(out.length>=50)break;
+    if(candidate&&(!matches||matches(candidate))){
+      seen.add(thread.id);
+      out.push(candidate);
+    }
+    return out.length>=limit;
+  };
+  for(const hot of agentBus.recentSuccessfulSessions(idleLivePresenceWindowMs)){
+    if(collect(store.visibleThread(hot.sessionId),hot))return out;
   }
-  return out.filter((row):row is NonNullable<typeof row>=>Boolean(row));
+  const ordered=store.threads.slice().sort((a,b)=>a.updatedAt>b.updatedAt?-1:a.updatedAt<b.updatedAt?1:0);
+  for(const row of ordered){
+    if(collect(store.visibleThread(row.id)))break;
+  }
+  return out;
 };
 const huddleConfirmedIdle=async(thread:ThreadRecord|undefined):Promise<boolean>=>{
   if(!thread||!thread.projectPath||!['idle','completed'].includes(thread.status))return false;
@@ -1678,18 +1748,19 @@ const huddleResolveAgent=async(agentId:string,purpose?:'join'|'inspect'):Promise
   const linkedTask=crossHarnessTasks!.linkedTaskById(agentId);
   if(linkedTask?.childId&&store.visibleThread(linkedTask.childId))return {agentId:linkedTask.childId,participantId:linkedTask.id,childId:linkedTask.childId,sessionId:linkedTask.childId,projectPath:linkedTask.projectPath,model:linkedTask.model,harness:modelAgent(linkedTask.model),workflowRunId:linkedTask.workflowRunId??null,workflowNodeId:linkedTask.workflowNodeId??null,kind:'task',parentId:linkedTask.parentId};
   const thread=store.visibleThread(agentId);
+  const nativeClaude=thread&&huddleNativeClaudeDesktop(thread);
   // A proof-bound AGY plugin can still inspect its own identity after a turn.
   // This does not add idle threads to the active roster or grant a wake/join.
   const inspectIdle=purpose==='inspect'&&thread&&threadAgent(agentId)==='antigravity'&&
     (thread.status==='idle'||thread.status==='completed')&&!thread.subagent?.parentThreadId&&
     !thread.ephemeral&&!thread.readOnly&&livePeerSession(thread);
   if(thread&&(sessions.agents.owns(agentId)||sessions.ownsThread(agentId)||thread.subagent?.parentThreadId||huddleNativeCodex(thread)
-    ||inspectIdle||(purpose==='join'&&await huddleConfirmedIdle(thread)))&&thread.projectPath){
+    ||nativeClaude||inspectIdle||(purpose==='join'&&await huddleConfirmedIdle(thread)))&&thread.projectPath){
     const meta=store.readAgentMeta(agentId) as {model?:string;actualModel?:string;effort?:string;hostScope?:string;transport?:string;workflowPeer?:unknown;workflowCoordinator?:unknown;subagentPolicy?:unknown}|undefined;
     if(inspectIdle&&(meta?.hostScope===undefined||!['cli','acp'].includes(meta.transport||'')||meta.workflowPeer||meta.workflowCoordinator||meta.subagentPolicy))return undefined;
     const nativeParentId=thread.subagent?.parentThreadId;
     const parentThread=nativeParentId?store.cachedThread(nativeParentId):undefined;
-    return {agentId,participantId:agentId,childId:agentId,sessionId:agentId,projectPath:thread.projectPath,model:meta?.actualModel||meta?.model||null,harness:threadAgent(agentId),kind:'live',parentId:nativeParentId??`live:${agentId}`,effort:meta?.effort||thread.subagent?.effort||null,parentTitle:parentThread?.title||null,parentHarness:parentThread&&nativeParentId?threadAgent(nativeParentId):null};
+    return {agentId,participantId:agentId,childId:agentId,sessionId:agentId,projectPath:thread.projectPath,model:meta?.actualModel||nativeClaude?.model||meta?.model||null,harness:threadAgent(agentId),kind:'live',parentId:nativeParentId??`live:${agentId}`,effort:nativeClaude?.effort||meta?.effort||thread.subagent?.effort||null,parentTitle:parentThread?.title||null,parentHarness:parentThread&&nativeParentId?threadAgent(nativeParentId):null};
   }
   return undefined;
 };
@@ -1857,15 +1928,20 @@ const agentBus=new AgentBus(path.join(appHome(),'cross-harness.sqlite'),{
   // re-checks authorization and delivery constraints at send time.
   peerAuthorizedAgents:async childId=>{try{return (await crossHarnessTasks!.peerLiveTargetsAsync(childId)).map(target=>({sessionId:target.sessionId,participantId:target.participantId,crossGroupGrant:target.scope==='grant'||target.scope==='direct'}));}catch{return [];}},
   sendMessage:async input=>{
+    const extra={
+      ...(input.peerKind?{kind:input.peerKind}:{}),
+      ...(input.rootAskId?{rootAskId:input.rootAskId}:{}),
+      ...(input.parentAskId?{parentAskId:input.parentAskId}:{}),
+    };
     if(input.fromChildId){
-      const sent=await crossHarnessTasks!.peerSend(input.fromChildId,{targetTaskId:input.toParticipantId,text:input.text,replyTo:input.replyTo,clientRequestId:input.peerClientRequestId});
+      const sent=await crossHarnessTasks!.peerSend(input.fromChildId,{targetTaskId:input.toParticipantId,text:input.text,replyTo:input.replyTo,clientRequestId:input.peerClientRequestId,...extra});
       return {messageId:sent.message.messageId,state:sent.message.state,duplicate:sent.duplicate,deliveryMode:(sent.message as {deliveryMode?:string}).deliveryMode,grantId:(sent.message as {grantId?:string}).grantId};
     }
     // Human operator: the fixed host participant through the same peer
     // queue (idempotency, depth/expiry bounds, delivery drain).
     // AgentBus has already verified group membership; target resolution
     // and validation stay inside peerSendFromHost.
-    const sent=await crossHarnessTasks!.peerSendFromHost({targetTaskId:input.toParticipantId,text:input.text,replyTo:input.replyTo,clientRequestId:input.peerClientRequestId});
+    const sent=await crossHarnessTasks!.peerSendFromHost({targetTaskId:input.toParticipantId,text:input.text,replyTo:input.replyTo,clientRequestId:input.peerClientRequestId,...extra});
     return {messageId:sent.message.messageId,state:sent.message.state,duplicate:sent.duplicate,deliveryMode:(sent.message as {deliveryMode?:string}).deliveryMode,grantId:(sent.message as {grantId?:string}).grantId};
   },
   prepareGroupGrants:pairs=>crossHarnessTasks!.prepareGroupGrants(pairs),
@@ -1898,7 +1974,7 @@ async function huddleVisibleThreads(viaPublic:boolean){
       if(thread?.projectPath&&!thread.closureKind&&projects.has(key(thread.projectPath)))return thread;
     };
 }
-registerHuddleRoutes(app,{bus:agentBus,workspaceHistory,visibleMembers:request=>huddleVisibleThreads(isPublicProxyRequest(request.headers)),remoteMcpTasks:options=>crossHarnessTasks!.remoteMcpTasks(options),huddleConversations:async(options,request)=>{
+registerHuddleRoutes(app,{bus:agentBus,workspaceHistory,localHostId:process.env.CMC_HOST_ID?.trim()||'local',visibleMembers:request=>huddleVisibleThreads(isPublicProxyRequest(request.headers)),remoteMcpTasks:options=>crossHarnessTasks!.remoteMcpTasks(options),huddleConversations:async(options,request)=>{
     if(options.peerId)return crossHarnessTasks!.huddleConversations(options);
     return crossHarnessTasks!.huddleConversations(options,await huddleVisibleThreads(isPublicProxyRequest(request.headers)));
   },assertCrossHarnessLocal,assertPeerSession:assertPeerSessionProof,
@@ -1914,6 +1990,8 @@ registerHuddleRoutes(app,{bus:agentBus,workspaceHistory,visibleMembers:request=>
     await assertProjectAccess(undefined,threadId);
     return true;
   },
+  huddleThreadSend:(threadId,input)=>crossHarnessTasks!.peerSendFromUserThread(threadId,input),
+  huddleThreadTargets:threadId=>crossHarnessTasks!.userThreadPeerTargets(threadId),
   isLinkedTask:id=>Boolean(crossHarnessTasks!.linked(id)),
   parentDelegation:async id=>{
     if(store.isThreadHidden(id))return;
@@ -1925,6 +2003,8 @@ registerHuddleRoutes(app,{bus:agentBus,workspaceHistory,visibleMembers:request=>
     return desktopParentDelegation(id);
   },
 });
+// Rebuild in-memory WriteLeaseRegistry entries for any room tasks left claimed across restart.
+void agentBus.hydrateAllRoomLeases().catch(()=>{});
 // Cross-harness continuation: the source session is read with its original
 // harness, a new target-harness session starts through the delegation path
 // above, and a bounded inspected context plus an explicit receipt record
@@ -2020,7 +2100,7 @@ async function delegationParent(threadId:string){
   crossHarnessTasks!.workflowPeerSubmitOptions({threadId,projectPath:thread.projectPath});
   return thread;
 }
-registerCrossHarnessTaskRoutes(app,{tasks:crossHarnessTasks!,store,hub,managedThread:delegationParent,assertProjectAccess,subagentRoles,observeCrossTasks,assertCrossHarnessLocal,assertAssistantLocal,onDispatched:(id,label)=>agentBus.noteDispatch(id,label),takePiWake:(id,claim)=>huddleDelivery.takePiWake(id,claim)});
+registerCrossHarnessTaskRoutes(app,{tasks:crossHarnessTasks!,store,hub,managedThread:delegationParent,assertProjectAccess,subagentRoles,observeCrossTasks,assertCrossHarnessLocal,assertAssistantLocal,onDispatched:(id,label)=>agentBus.noteDispatch(id,label),takePiWake:(id,claim)=>huddleDelivery.takePiWake(id,claim),parentQuestionNotices:id=>followups.parentQuestionNotices(id)});
 // Workflow Studio DAG (/api/console-management/workflow-studio/dag/...):
 // exact gateway routes over CrossHarnessTasks batches, with parents drawn
 // only from dispatchable local main sessions and models only from the real
@@ -2156,6 +2236,7 @@ const channelProject=async(projectPath?:string,threadId?:string)=>{
 // an account without a scope gets no project or workflow overview at all.
 const channelDotClient=new LocalConsoleClient();
 const channelStore=new ChannelStore();
+await channelStore.prepareRestore();
 const channelScope=(accountId:string):string[]=>channelProjectScope(channelStore,accountId);
 const channelProjects=async(identity:{accountId:string})=>{
   const scope=channelScope(identity.accountId);
@@ -2250,7 +2331,7 @@ app.addHook('onReady',async()=>{channels.restore();});
 const unsubscribeChannels=hub.subscribe(event=>channels.publish(event));
 app.addHook('onClose',async()=>{unsubscribeChannels();await channels.close();});
 
-registerThreadListRoutes(app,{store,sessions,cloudThreads,cloudSnapshots,sidebar:sidebarState,hub,crossHarnessTasks:()=>crossHarnessTasks,currentThreadStatus,assertCrossHarnessLocal});
+registerThreadListRoutes(app,{store,sessions,cloudThreads,cloudSnapshots,sidebar:sidebarState,hub,gatewayGoals,crossHarnessTasks:()=>crossHarnessTasks,currentThreadStatus,assertCrossHarnessLocal});
 
 
 app.get('/api/threads/:threadId/queue',async request=>{
@@ -2266,10 +2347,17 @@ app.get('/api/threads/:threadId/queue',async request=>{
   // reports a real failure (and keeps the entry queued) when it cannot reach it.
   // AGY desktop turns are guided over the desktop's own RPC, so they take the
   // same path instead of being refused.
+  // A live Claude Desktop peer takes guidance through its local inbox, the
+  // same way AGY/ZCode desktop turns take theirs over the desktop's own IPC.
+  let claudeInboxSteerable=false;
+  if(agent==='claude'&&threadId.startsWith('claude-desktop-')){
+    await claudeDesktopSessions.find(threadId).catch(()=>null);
+    claudeInboxSteerable=Boolean(claudeDesktopSessions.livePeer(threadId)?.socketPath);
+  }
   const agentCanSteer=status==='running'&&agent!=='codex'
     ?sessions.agents.owns(threadId)
       ?(await sessions.agents.settings(threadId)).canSteer===true
-      :agent==='zcode'||(agent==='antigravity'&&await agyDesktopSessions.isDesktopSessionAsync(threadId))||await sessions.agents.deepseekSteerable?.(threadId)===true
+      :claudeInboxSteerable||agent==='zcode'||(agent==='antigravity'&&await agyDesktopSessions.isDesktopSessionAsync(threadId))||await sessions.agents.deepseekSteerable?.(threadId)===true
     :false;
   const canSteer=status==='running'&&(agent==='codex'||agentCanSteer);
   return {canSteer,messages:followups.list(threadId).map(message=>({...message,canSteer:canSteer&&(!viaPublic||message.sourcePublic===true)})),drafts:followups.drafts(threadId).filter(message=>!viaPublic||message.sourcePublic===true)};
@@ -2364,7 +2452,7 @@ app.post('/api/threads/:threadId/queue/:id/:action',async request=>{
   return {ok:true};
 });
 
-registerThreadReadingRoutes(app,{store,sessions,codex,cloudSnapshots,cloudThreads,sidebarStatuses,activityHistory,config,assertProjectAccess,currentThreadStatus,recoverPiHistory,contentTypeFor});
+registerThreadReadingRoutes(app,{store,sessions,codex,cloudSnapshots,cloudThreads,sidebarStatuses,activityHistory,config,gatewayGoals,assertProjectAccess,currentThreadStatus,recoverPiHistory,contentTypeFor});
 
 
 
@@ -2433,10 +2521,28 @@ const goalEdits=new Set<string>();
 app.patch('/api/threads/:threadId/goal',async (request,reply)=>{
   const {threadId}=request.params as {threadId:string};
   assertControllableThread(threadId);
-  const {expectedObjective,...body}=z.object({expectedObjective:z.string().max(200000).optional(),objective:z.string().trim().min(1).max(200000).optional(),status:z.enum(['active','paused','complete']).optional()}).refine(value=>value.objective!==undefined||value.status!==undefined).parse(request.body);
+  const {expectedObjective,...body}=z.object({expectedObjective:z.string().max(200000).optional(),objective:z.string().trim().min(1).max(200000).optional(),status:z.enum(['active','paused','complete']).optional(),maxRounds:z.number().int().min(1).max(200).optional(),durationMs:z.number().int().min(60_000).max(24*60*60_000).optional()}).refine(value=>value.objective!==undefined||value.status!==undefined).parse(request.body);
   await assertProjectAccess(undefined,threadId);
   if(threadAgent(threadId)!=='codex'){
     if(isPublicProxyRequest(request.headers)&&!publicAgentAllowed(threadAgent(threadId)))throw Error('此助手的公网访问已关闭');
+    if(usesGatewayGoal(threadAgent(threadId))){
+      if(goalEdits.has(threadId))return reply.code(409).send({error:'目标正在更新，请稍后重试'});
+      goalEdits.add(threadId);
+      try{
+        const current=gatewayGoals.get(threadId);
+        if(body.objective!==undefined&&expectedObjective!==undefined){
+          const original=current&&current.status!=='complete'?current.objective:'';
+          if(original!==expectedObjective)return reply.code(409).send({error:'目标已更改，请核对最新内容后再保存'});
+        }
+        const saved=await gatewayGoals.save(threadId,body);
+        const pub=toPublicGoal(saved);
+        if(saved.status==='complete'&&current&&current.status!=='complete'){
+          hub.publish({type:'goal.completed',threadId,title:'目标已结束',text:pub.objective,status:'complete',timeUsedSeconds:pub.timeUsedSeconds,eventId:`goal-completed:${threadId}:${saved.goalId}`});
+        }
+        hub.publish({type:'goal.changed',threadId});
+        return {goal:pub};
+      }finally{goalEdits.delete(threadId);}
+    }
     if(!sessions.agents.control)throw Error('执行器尚未提供会话控制，请更新网关');
     return sessions.agents.control(threadId,{kind:'goal',...body});
   }
@@ -2477,7 +2583,7 @@ const automations=new HarnessAutomations({
     // A persisted receipt prevents a second send after a lost acknowledgement/restart.
     if(await sessions.receipts.get(requestId))return;
     const model=`zcode::${encodeURIComponent(task.modelSelection.providerId)}/${encodeURIComponent(task.modelSelection.modelId)}`;
-    if(!zcodeFailedDispatches().some(current=>current.runId===task.runId))return;
+    if(!(await zcodeFailedDispatchesAsync()).some(current=>current.runId===task.runId))return;
     const projectPath=await assertProjectAccess(task.workspacePath);
     await validateAgentModel(model);
     const settings={requestId,projectPath,model,effort:task.modelSelection.options.reasoningLevel,
@@ -2520,6 +2626,16 @@ const automationVisible=(harness:string)=>{
   const agent=automationHarness.safeParse(harness);
   return agent.success&&publicAgentAllowed(agent.data==='agy-desktop'?'antigravity':agent.data);
 };
+const publicAutomationAllowed=async(request:FastifyRequest,options:{id?:string;threadId?:string})=>{
+  if(!isPublicProxyRequest(request.headers))return true;
+  if(options.threadId&&!automationVisible(sidebarHarness(options.threadId)))return false;
+  if(options.id){
+    const listed=await automations.list().catch(()=>null);
+    const row=listed?.automations.find((item:{id?:string;harness?:string})=>item.id===options.id);
+    if(!row?.harness||!automationVisible(row.harness))return false;
+  }
+  return true;
+};
 app.get('/api/automations',async request=>{
   const query=z.object({harness:automationHarness.optional()}).parse(request.query);
   const remote=isPublicProxyRequest(request.headers);
@@ -2537,26 +2653,34 @@ app.get('/api/automations/targets',async request=>{
   return remote?{...result,threads:result.threads.filter(row=>automationVisible(row.harness))}:result;
 });
 app.post('/api/automations',async(request,reply)=>{
-  if(isPublicProxyRequest(request.headers))return reply.code(403).send({error:'公网代理不能修改定时任务'});
-  if(!await requireAdmin(request,reply))return;
-  const body=automationEdit.parse(request.body);if(body.threadId)assertControllableThread(body.threadId);
+  if(isPublicProxyRequest(request.headers)&&!isPairedDeviceDailyRoute(request))return reply.code(403).send({error:'公网代理不能修改定时任务'});
+  if(!await requireAdminOrPairedDevice(request,reply))return;
+  const body=automationEdit.parse(request.body);
+  if(!await publicAutomationAllowed(request,{threadId:body.threadId}))return reply.code(403).send({error:'此助手的公网访问已关闭'});
+  if(body.threadId)assertControllableThread(body.threadId);
   return {automation:await automations.save(undefined,body)};
 });
 app.patch('/api/automations/:id',async(request,reply)=>{
-  if(isPublicProxyRequest(request.headers))return reply.code(403).send({error:'公网代理不能修改定时任务'});
-  if(!await requireAdmin(request,reply))return;
-  const body=automationEdit.parse(request.body);if(body.threadId)assertControllableThread(body.threadId);
-  return {automation:await automations.save((request.params as {id:string}).id,body)};
+  if(isPublicProxyRequest(request.headers)&&!isPairedDeviceDailyRoute(request))return reply.code(403).send({error:'公网代理不能修改定时任务'});
+  if(!await requireAdminOrPairedDevice(request,reply))return;
+  const id=(request.params as {id:string}).id;
+  const body=automationEdit.parse(request.body);
+  if(!await publicAutomationAllowed(request,{id,threadId:body.threadId}))return reply.code(403).send({error:'此助手的公网访问已关闭'});
+  if(body.threadId)assertControllableThread(body.threadId);
+  return {automation:await automations.save(id,body)};
 });
 app.delete('/api/automations/:id',async(request,reply)=>{
-  if(isPublicProxyRequest(request.headers))return reply.code(403).send({error:'公网代理不能修改定时任务'});
-  if(!await requireAdmin(request,reply))return;
-  await automations.delete((request.params as {id:string}).id);return {ok:true};
+  if(isPublicProxyRequest(request.headers)&&!isPairedDeviceDailyRoute(request))return reply.code(403).send({error:'公网代理不能修改定时任务'});
+  if(!await requireAdminOrPairedDevice(request,reply))return;
+  const id=(request.params as {id:string}).id;
+  if(!await publicAutomationAllowed(request,{id}))return reply.code(403).send({error:'此助手的公网访问已关闭'});
+  await automations.delete(id);return {ok:true};
 });
 app.post('/api/automations/:id/run',async(request,reply)=>{
-  if(isPublicProxyRequest(request.headers))return reply.code(403).send({error:'公网代理不能运行定时任务'});
-  if(!await requireAdmin(request,reply))return;
+  if(isPublicProxyRequest(request.headers)&&!isPairedDeviceDailyRoute(request))return reply.code(403).send({error:'公网代理不能运行定时任务'});
+  if(!await requireAdminOrPairedDevice(request,reply))return;
   const {id}=z.object({id:z.string().min(1).max(200)}).parse(request.params);
+  if(!await publicAutomationAllowed(request,{id}))return reply.code(403).send({error:'此助手的公网访问已关闭'});
   const body=z.object({requestId:z.string().uuid(),expectedUpdatedAt:z.number().int().nonnegative()}).strict().parse(request.body);
   return automations.runNow(id,body.requestId,body.expectedUpdatedAt);
 });
@@ -2570,6 +2694,18 @@ app.post('/api/threads/:threadId/goal/continue',async(request,reply)=>{
   const viaPublic=isPublicProxyRequest(request.headers);
   if(threadAgent(threadId)!=='codex'){
     if(viaPublic&&!publicAgentAllowed(threadAgent(threadId)))throw Error('此助手的公网访问已关闭');
+    if(usesGatewayGoal(threadAgent(threadId))){
+      const current=gatewayGoals.get(threadId);
+      if(!current||current.status==='complete')throw Error('当前没有可继续的目标');
+      let result:unknown;
+      await sessions.receipts.run({type:'goal.continue',threadId,...body},async()=>{
+        const saved=await gatewayGoals.save(threadId,{status:'active'});
+        hub.publish({type:'goal.changed',threadId});
+        autoContinueState.retryAfter.delete(threadId);
+        result={goal:toPublicGoal(saved)};
+      },()=>{});
+      return reply.code(202).send({...result as object,request:await sessions.receipts.get(body.requestId)});
+    }
     if(!sessions.agents.control)throw Error('执行器尚未提供会话控制，请更新网关');
     let result:unknown;
     await sessions.receipts.run({type:'goal.continue',threadId,...body},async()=>{result=await sessions.agents.control!(threadId,{kind:'goal',status:'active',model:body.model,effort:body.effort,permission:body.permission,mode:body.mode});},()=>{});
@@ -2822,9 +2958,10 @@ app.delete("/api/threads/:threadId", async (request) => {
   return { ok: true };
 });
 
+const approvalReads=new Map<string,Promise<Awaited<ReturnType<typeof readCodexQuestionEvents>>[]>>();
 app.get("/api/approvals", {compress:historyCompression}, async request => {
-  await sessions.reconcileApprovalMirrors();
   const threadId=z.object({threadId:z.string().optional()}).parse(request.query).threadId;
+  await sessions.reconcileApprovalMirrors();
   if(threadId&&isCloudSnapshot(threadId))return {approvals:[]};
   const resolvedIds=store.approvals.filter(item=>item.status!=='pending'&&(!item.id.startsWith('desktop-question:')||item.method==='desktop/questionReply')).map(item=>item.id);
   // Only revisit conversations with a known pending asynchronous prompt. This
@@ -2834,7 +2971,16 @@ app.get("/api/approvals", {compress:historyCompression}, async request => {
     if(threadId&&threadAgent(id)==='codex')continue;
     if(!pendingDesktopQuestions(id,store.recentEventsForThread(id),resolvedIds).length)questionThreads.delete(id);
   }
-  const desktop=(await Promise.all([...questionThreads].map(async id=>pendingDesktopQuestions(id,await readCodexQuestionEvents(id),resolvedIds)))).flat();
+  const ids=[...questionThreads];
+  const key=ids.length?JSON.stringify([readFlightIdentity(request),isPublicProxyRequest(request.headers),threadId,ids]):'';
+  let read=approvalReads.get(key);
+  if(!read&&ids.length){
+    read=Promise.all(ids.map(id=>readCodexQuestionEvents(id))).finally(()=>approvalReads.delete(key));
+    approvalReads.set(key,read);
+  }
+  const histories=read?await read:[];
+  const currentResolved=!read?resolvedIds:store.approvals.filter(item=>item.status!=='pending'&&(!item.id.startsWith('desktop-question:')||item.method==='desktop/questionReply')).map(item=>item.id);
+  const desktop=histories.flatMap((events,i)=>pendingDesktopQuestions(ids[i],events,currentResolved));
   const pendingIds=new Set(desktop.map(item=>item.id));
   const approvals=store.approvals.filter(item=>(!threadId||item.threadId===threadId)&&!pendingIds.has(item.id)&&!(item.status==='pending'&&sessions.isApprovalBeingPrepared(item.id)));
   // The thread poll reconciles decisions. Android matches MCP mirrors by
@@ -3030,7 +3176,7 @@ app.addHook('onReady', async () => {
     geminiMcp = await listenGeminiSubagentMcp(geminiMcpConfig, {
       huddle: {
         snapshot: () => agentBus.snapshot(),
-        onlineAgents: (projectPath: string) => huddleOnlineIdleAgents(projectPath),
+        idleAgents: (projectPath, matches, limit) => huddleIdleMainSessions(projectPath,false,matches,limit),
         huddleExternalSend: (...args) => crossHarnessTasks!.huddleExternalSend(...args),
         huddleExternalMessages: (...args) => crossHarnessTasks!.huddleExternalMessages(...args),
       },

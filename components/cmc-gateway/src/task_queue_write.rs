@@ -127,6 +127,19 @@ fn write_inner(db: &Connection, input: &Value) -> Result<Value> {
             )?;
             Ok(json!({"status": "ok", "changes": changes}))
         }
+        Some("queueWriteCancelDependent") => {
+            let round_id = required(input, "roundId")?;
+            let queue_reason = input["queueReason"].as_str().ok_or(Error::InvalidQuery)?;
+            let local_error = input["localError"].as_str().ok_or(Error::InvalidQuery)?;
+            let stopped_at = input["stoppedAt"].as_str();
+            let changes = db.execute(
+                "UPDATE rounds SET queueState='cancelled',queueReason=?,localError=?,localState='cancelled',\
+                 parentStopAt=?,progressSeen=CASE WHEN ? IS NOT NULL THEN 'cancelled' ELSE progressSeen END \
+                 WHERE id=? AND queueState='queued'",
+                params![queue_reason, local_error, stopped_at, stopped_at, round_id],
+            )?;
+            Ok(json!({"status": "ok", "changes": changes}))
+        }
         Some("queueWriteConcurrencyPolicy") => {
             let policy = input
                 .get("policy")

@@ -1086,8 +1086,7 @@ export class BoundedFixController {
       this.nodesById.get(responsibleNodeId)?.maxFixRounds ??
       this.nodesById.get(failedNodeId)?.maxFixRounds ??
       this.defaultMax;
-    const value = Number.isInteger(candidate) && candidate >= 0 ? candidate : this.defaultMax;
-    return Math.min(value, this.hardMax);
+    return gatewayPolicy.dag_fix_limit(typeof candidate === 'number' ? candidate : NaN, this.defaultMax, this.hardMax);
   }
 
   getFixRound(nodeId: string): number {
@@ -1097,7 +1096,7 @@ export class BoundedFixController {
   canAutoFix(input: BoundedFixFailureInput | string): boolean {
     const parsed = typeof input === 'string' ? { failedNodeId: input } : input;
     const responsible = this.resolveWithKind(parsed);
-    return (this.fixRounds.get(responsible) ?? 0) < this.effectiveMax(parsed.failedNodeId, responsible);
+    return gatewayPolicy.dag_fix_action(0, 0, this.fixRounds.get(responsible) ?? 0, this.effectiveMax(parsed.failedNodeId, responsible)) === 2;
   }
 
   recordFailure(input: BoundedFixFailureInput | string): BoundedFixDecision {
@@ -1110,7 +1109,7 @@ export class BoundedFixController {
     const maxFixRounds = this.effectiveMax(parsed.failedNodeId, responsibleNodeId);
     const used = this.fixRounds.get(responsibleNodeId) ?? 0;
     let decision: BoundedFixDecision;
-    if (used < maxFixRounds) {
+    if (gatewayPolicy.dag_fix_action(0, 0, used, maxFixRounds) === 2) {
       const fixRound = used + 1;
       this.fixRounds.set(responsibleNodeId, fixRound);
       decision = {

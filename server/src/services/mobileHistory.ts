@@ -146,6 +146,10 @@ export function mergeMobileThreadEvents(historicalEvents:GatewayEvent[],storedEv
     if(candidate.images?.length&&candidate.images.every(image=>event.attachments?.some(file=>matchesUploadedImagePath(image,file.path))))return true;
     if(candidate.files?.length&&candidate.files.every(file=>event.attachments?.some(attachment=>matchesUploadedFilePath(file,attachment.path))))return true;
     if(event.requestId&&event.requestId===candidate.requestId||realItem(event)&&realItem(event)===realItem(candidate)||turns.get(event)&&turns.get(event)===candidate.turnId)return true;
+    // A Claude Desktop inbox message can wait behind a long desktop turn before
+    // its native user row reaches the transcript; the receipt still describes
+    // that row, so match it on text without the two-minute guard.
+    if(event.eventId?.startsWith('claude-desktop:'))return true;
     const when=time(event);
     return Number.isFinite(when)&&Math.abs(time(candidate)-when)<120000;
   };

@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {RemoteAgentSessions} from '../src/services/remoteAgentSessions.ts';
+
+// Isolate from the developer machine's real ~/.codex-mobile-control/agent-host-*.json files.
+const isolatedHome=fs.mkdtempSync(path.join(os.tmpdir(),'cmc-agent-host-upgrade-'));
+const previousHome=process.env.CODEX_MOBILE_CONTROL_HOME;
+process.env.CODEX_MOBILE_CONTROL_HOME=isolatedHome;
+test.after(()=>{
+  if(previousHome===undefined)delete process.env.CODEX_MOBILE_CONTROL_HOME;
+  else process.env.CODEX_MOBILE_CONTROL_HOME=previousHome;
+  fs.rmSync(isolatedHome,{recursive:true,force:true});
+});
 
 function fixture(isDelegated,interactionThread){
   const clients=new Map(),calls=[],published=[],state={usage:null};
@@ -40,6 +53,32 @@ test('a second upgrade drains the prior scoped owner without retrying a fresh tu
     await remote.handle({type:'turn.interrupt',threadId:'claude-active'});
     assert.equal(calls.at(-1).scope,'claude');
     assert.equal(old.connected,true);
+  }finally{await remote.close();}
+});
+
+test('an outdated primary or connect-discovered outdated host switches to the current revision for a fresh turn',async()=>{
+  const {remote,clients,calls}=fixture();
+  try{
+    await remote.ready();
+    const primary=clients.get('');
+    primary.outdated=true;primary.connected=true;primary.running(['antigravity-active']);
+    // Fresh turn on an idle thread must not fail with not_started on an outdated primary.
+    await remote.handle({type:'turn.start',threadId:'antigravity-idle',model:'antigravity::gemini'});
+    const agyScope=calls.at(-1).scope;
+    assert.ok(agyScope==='antigravity'||/^antigravity-rev-[a-f0-9]{16}$/.test(agyScope),`unexpected scope ${agyScope}`);
+    // Even if a scoped host is discovered outdated on connect(), switch once to its current revision.
+    const agyClient=clients.get(agyScope);
+    agyClient.outdated=true;agyClient.version='old';agyClient.connected=true;
+    await remote.handle({type:'turn.start',threadId:'antigravity-idle-2',model:'antigravity::gemini'});
+    const switched=calls.at(-1).scope;
+    assert.notEqual(switched,agyScope);
+    assert.match(switched,/^antigravity-rev-[a-f0-9]{16}$/);
+    // Active owner keeps draining on the old primary.
+    await remote.handle({type:'turn.interrupt',threadId:'antigravity-active'});
+    assert.equal(calls.at(-1).scope,'');
+    // Unscoped fresh turn directly hitting an outdated primary also switches to primary-rev-*.
+    await remote.handle({type:'thread.start'});
+    assert.match(calls.at(-1).scope,/^primary-rev-[a-f0-9]{16}$/);
   }finally{await remote.close();}
 });
 

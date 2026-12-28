@@ -206,7 +206,7 @@ private val sidebarModuleKeys=listOf("projects","goals","unread","pinned","recen
     // 键盘事件仍由宿主处理，返回键经 BackHandler(expanded) 关闭菜单。
     Popup(onDismissRequest={if(expanded)dismiss()},popupPositionProvider=positioner,properties=PopupProperties(focusable=false,dismissOnClickOutside=true)){
         CompositionLocalProvider(LocalNativeGlassBackdrop provides backdrop,LocalNativeGlassMotion provides samplingMotion){
-        NativeGlassSurface(shape=Radius.Panel,kind=NativeGlassKind.MENU,elevation=0.dp,border=BorderStroke(1.dp,GlassEdge),color=MaterialTheme.colors.surface,modifier=modifier.padding(6.dp).width(contentWidth).graphicsLayer{transformOrigin=origin.value;alpha=visibility.value;scaleX=0.95f+0.05f*visibility.value;scaleY=scaleX}){
+        NativeGlassSurface(shape=RoundedCornerShape(22.dp),kind=NativeGlassKind.MENU,elevation=0.dp,color=MaterialTheme.colors.surface,modifier=modifier.padding(6.dp).width(contentWidth).graphicsLayer{transformOrigin=origin.value;alpha=visibility.value;scaleX=0.95f+0.05f*visibility.value;scaleY=scaleX}){
             Column(Modifier.testTag("modernDropdown").onSizeChanged{if(it.width>0&&it.height>0)layoutReady=true}.heightIn(max=maxHeight).then(if(scrollable)Modifier.verticalScroll(rememberScrollState()) else Modifier),content=content)
         }
         }
@@ -226,7 +226,7 @@ private val sidebarModuleKeys=listOf("projects","goals","unread","pinned","recen
     }}
     Popup(onDismissRequest={},popupPositionProvider=positioner,properties=PopupProperties(focusable=false,dismissOnClickOutside=false,dismissOnBackPress=false)){
         CompositionLocalProvider(LocalNativeGlassBackdrop provides backdrop){
-        NativeGlassSurface(shape=Radius.Panel,kind=NativeGlassKind.MENU,color=MaterialTheme.colors.surface,border=BorderStroke(1.dp,GlassEdge),elevation=0.dp,modifier=Modifier.padding(6.dp).width(width)){
+        NativeGlassSurface(shape=RoundedCornerShape(22.dp),kind=NativeGlassKind.MENU,color=MaterialTheme.colors.surface,elevation=0.dp,modifier=Modifier.padding(6.dp).width(width)){
             Column(Modifier.testTag("slashCommands").heightIn(max=220.dp).verticalScroll(rememberScrollState()).padding(4.dp)){
                 commands.forEach{command->NativeCommandRow(command){select(command.name)}}
             }
@@ -250,7 +250,7 @@ private fun nativeCommandIcon(name:String)=when(name){
     else->R.drawable.ic_lucide_terminal
 }
 @Composable private fun NativeCommandRow(command:NativeCommand,onClick:(()->Unit)?=null){
-    val row=Modifier.fillMaxWidth().heightIn(min=42.dp).clip(Radius.MenuItem)
+    val row=Modifier.fillMaxWidth().heightIn(min=48.dp).clip(Radius.MenuItem)
     Row(row.then(if(onClick!=null)Modifier.clickable(onClick=onClick) else Modifier).padding(horizontal=10.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically){
         ModernIcon(nativeCommandIcon(command.name),null,Modifier.size(16.dp),Muted)
         Text("/${command.name}",Modifier.padding(start=9.dp),fontSize=13.sp,fontFamily=FontFamily.Monospace,fontWeight=FontWeight.Medium,maxLines=1)
@@ -1327,30 +1327,42 @@ private fun nativeBranchTime(timestamp:String):String=try{
                         ChromeControl({val now=android.os.SystemClock.uptimeMillis();if(more){more=false;moreDismissedAt=now}else if(now-moreDismissedAt>300)more=true},false){Crossfade(more,animationSpec=tween(150,easing=ControlEase),label="menuIcon"){open->ModernIcon(if(open)R.drawable.ic_lucide_x else R.drawable.ic_lucide_ellipsis,if(open)"关闭会话菜单" else "会话菜单",Modifier.size(21.dp))}}
                         ModernDropdown(more,{more=false;moreDismissedAt=android.os.SystemClock.uptimeMillis()},250.dp,placement=NativePopupPlacement.ADJACENT){
                             Column(Modifier.padding(6.dp)){
-                                if(lazyHistoryEntry)PopupMenuRow(R.drawable.ic_lucide_bot,if(finishedCount>0)"已结束子代理 · $finishedCount" else "已结束子代理"){more=false;vm.openSubagentHistory(s.threadId)}
-                                else if(finishedCount>0)PopupMenuRow(R.drawable.ic_lucide_bot,"子代理 · $finishedCount"){more=false;conversationAgentsOpen=true}
-                                if(chatWorkflows.isNotEmpty())PopupMenuRow(R.drawable.ic_lucide_activity,"本会话工作流"){more=false;conversationWorkflowsOpen=true}
-                                if(s.connected&&s.harness=="codex"&&s.threadId.isNotBlank()&&!readOnly){
-                                    if("thread-side-chat" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_messages_square,"侧聊"){more=false;vm.sideChat.open(s.threadId,s.model,s.effort,s.permission)}
-                                    if("thread-fork" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_git_branch,"创建会话分支"){more=false;vm.forkConversation()}
-                                    if("codex-background-terminals" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_terminal,"后台终端"){more=false;workPanel="后台终端"}
-                                    if("codex-review" in s.capabilities&&!s.running)PopupMenuRow(R.drawable.ic_lucide_file_diff,"审阅改动"){more=false;workPanel="审阅改动"}
-                                    if("desktop-browser" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_globe,"电脑浏览器"){more=false;workPanel="电脑浏览器"}
-                                }
-                                if(s.connected&&s.harness=="pi"&&s.threadId.isNotBlank()&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_git_branch,"会话分支树"){more=false;branchTreeThread=s.threadId}
-                                if(s.threadId.isNotBlank()&&"automations" in s.capabilities&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_clock_3,"本会话定时任务"){more=false;openAutomationSheet(s.threadId)}
-                                if(s.connected&&s.threadId.isNotBlank())PopupMenuRow(R.drawable.ic_lucide_circle_user_round,"Huddle 往来"){more=false;huddleConversationsThread=s.threadId}
-                                PopupMenuRow(R.drawable.ic_lucide_gauge,"上下文与连接"){more=false;sessionTab=if(s.threadId.isBlank())"connection" else "context";connectionOpen=true}
-                                // Request history is scoped to the open local thread; older
-                                // gateways do not get an entry that would read as global data.
-                                if(!home&&s.connected&&s.threadId.isNotBlank()&&!nativeReadOnlyThreadId(s.threadId)&&"thread-request-records" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_chart_no_axes_column,"本会话请求记录"){more=false;requestRecordsThreadId=s.threadId;requestRecordsThreadTitle=s.threads.find{it.id==s.threadId}?.title.orEmpty();openManagement("thread-request-records")}
-                                if(nativeGoalAvailable(s.harness,s.backends)&&s.threadId.isNotBlank()&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_target,"会话目标"){more=false;executeCommand("goal")}
-                                if(s.connected&&s.threadId.isNotBlank()&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_file_text,"工作区指令"){more=false;instructionThread=s.threadId;instructionAgent=s.harness;openManagement("session-instructions")}
+                                val showCodex=s.connected&&s.harness=="codex"&&s.threadId.isNotBlank()&&!readOnly
+                                val showFork=showCodex&&"thread-fork" in s.capabilities
+                                val showSide=showCodex&&"thread-side-chat" in s.capabilities
+                                val showPiTree=s.connected&&s.harness=="pi"&&s.threadId.isNotBlank()&&!readOnly
+                                val showPlan=!readOnly&&s.harness!="codex"&&nativePlanAvailable(s.harness,s.backends)
+                                val showGoal=nativeGoalAvailable(s.harness,s.backends)&&s.threadId.isNotBlank()&&!readOnly
+                                val showControl=!readOnly||showPlan||showGoal||showSide||showFork||showPiTree
+                                val showCollab=lazyHistoryEntry||finishedCount>0||chatWorkflows.isNotEmpty()||(s.threadId.isNotBlank()&&"automations" in s.capabilities&&!readOnly)||(s.connected&&s.threadId.isNotBlank())
+                                // 1. 会话控制
                                 if(!readOnly)PopupMenuRow(R.drawable.ic_lucide_sliders_horizontal,"模型与权限"){more=false;if(s.connected)vm.loadRemoteApproval();settings=true}
-                                if(!readOnly&&s.harness!="codex"&&nativePlanAvailable(s.harness,s.backends))PopupMenuRow(R.drawable.ic_lucide_list_todo,if(s.nextMode=="plan")"退出计划模式" else "计划模式"){more=false;vm.togglePlan()}
+                                if(showPlan)PopupMenuRow(R.drawable.ic_lucide_list_todo,if(s.nextMode=="plan")"退出计划模式" else "计划模式"){more=false;vm.togglePlan()}
+                                if(showGoal)PopupMenuRow(R.drawable.ic_lucide_target,"会话目标"){more=false;executeCommand("goal")}
+                                if(showSide)PopupMenuRow(R.drawable.ic_lucide_messages_square,"侧聊"){more=false;vm.sideChat.open(s.threadId,s.model,s.effort,s.permission)}
+                                if(showFork)PopupMenuRow(R.drawable.ic_lucide_git_branch,"创建会话分支"){more=false;vm.forkConversation()}
+                                if(showPiTree)PopupMenuRow(R.drawable.ic_lucide_git_branch,"会话分支树"){more=false;branchTreeThread=s.threadId}
+                                // 2. 协作与进度
+                                if(showCollab){
+                                    if(showControl)Divider(Modifier.padding(vertical=5.dp,horizontal=8.dp),color=Ink.copy(alpha=0.08f))
+                                    if(s.connected&&s.threadId.isNotBlank())PopupMenuRow(R.drawable.ic_lucide_circle_user_round,"分工与往来消息"){more=false;huddleConversationsThread=s.threadId}
+                                    if(lazyHistoryEntry)PopupMenuRow(R.drawable.ic_lucide_bot,if(finishedCount>0)"已结束子代理 · $finishedCount" else "已结束子代理"){more=false;vm.openSubagentHistory(s.threadId)}
+                                    else if(finishedCount>0)PopupMenuRow(R.drawable.ic_lucide_bot,"子代理 · $finishedCount"){more=false;conversationAgentsOpen=true}
+                                    if(chatWorkflows.isNotEmpty())PopupMenuRow(R.drawable.ic_lucide_activity,"本会话工作流"){more=false;conversationWorkflowsOpen=true}
+                                    if(s.threadId.isNotBlank()&&"automations" in s.capabilities&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_clock_3,"本会话定时任务"){more=false;openAutomationSheet(s.threadId)}
+                                }
+                                // 3. 工作区与记录
+                                Divider(Modifier.padding(vertical=5.dp,horizontal=8.dp),color=Ink.copy(alpha=0.08f))
                                 if(s.connected&&"files" in s.capabilities&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_folder,"工作区文件"){more=false;vm.files();workPanel="文件"}
                                 if(s.connected&&s.projectId.isNotBlank()&&!readOnly&&s.capabilities.any{it in listOf("diff","terminal-pty")})PopupMenuRow(R.drawable.ic_lucide_wrench,"项目工具"){more=false;projectToolsOpen=true}
-                                Divider(Modifier.padding(vertical=5.dp),color=Ink.copy(alpha=0.08f))
+                                if(showCodex&&"codex-background-terminals" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_terminal,"后台终端"){more=false;workPanel="后台终端"}
+                                if(showCodex&&"codex-review" in s.capabilities&&!s.running)PopupMenuRow(R.drawable.ic_lucide_file_diff,"审阅改动"){more=false;workPanel="审阅改动"}
+                                if(showCodex&&"desktop-browser" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_globe,"电脑浏览器"){more=false;workPanel="电脑浏览器"}
+                                if(s.connected&&s.threadId.isNotBlank()&&!readOnly)PopupMenuRow(R.drawable.ic_lucide_file_text,"工作区指令"){more=false;instructionThread=s.threadId;instructionAgent=s.harness;openManagement("session-instructions")}
+                                if(!home&&s.connected&&s.threadId.isNotBlank()&&!nativeReadOnlyThreadId(s.threadId)&&"thread-request-records" in s.capabilities)PopupMenuRow(R.drawable.ic_lucide_chart_no_axes_column,"本会话请求记录"){more=false;requestRecordsThreadId=s.threadId;requestRecordsThreadTitle=s.threads.find{it.id==s.threadId}?.title.orEmpty();openManagement("thread-request-records")}
+                                PopupMenuRow(R.drawable.ic_lucide_gauge,"上下文与连接"){more=false;sessionTab=if(s.threadId.isBlank())"connection" else "context";connectionOpen=true}
+                                // 4. 全局设置
+                                Divider(Modifier.padding(vertical=5.dp,horizontal=8.dp),color=Ink.copy(alpha=0.08f))
                                 PopupMenuRow(R.drawable.ic_lucide_settings,"设置"){more=false;openManagement("home")}
                             }
                         }
@@ -1406,7 +1418,7 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 if(readOnly&&s.threadId.startsWith("cloud:"))Text("云端会话 · 自动刷新 · 在桌面继续",Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=8.dp).testTag("cloudThreadNotice"),fontSize=12.sp,color=Muted)
                 if(readOnly&&s.threadId.startsWith("antigravity-"))Text("AGY 桌面会话 · 自动同步 · 在桌面继续",Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=8.dp),fontSize=12.sp,color=Muted)
                 if(readOnly&&!s.threadId.startsWith("cloud:")&&!s.threadId.startsWith("antigravity-"))s.threads.find{it.id==s.threadId}?.let{snapshot->
-                    Surface(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=6.dp).testTag("cloudSnapshotNotice"),shape=Radius.Field,color=Wash){
+                    NativeLiquidSurface(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=6.dp).testTag("cloudSnapshotNotice"),shape=Radius.Notice,color=Wash,kind=NativeGlassKind.DOCK){
                         Column(Modifier.padding(12.dp)){
                             Text("云端会话 · 只读快照",fontWeight=FontWeight.Medium,fontSize=14.sp)
                             Text("采集于 ${snapshot.snapshotUpdatedAt} · ${if(snapshot.snapshotStale)"已过期 · " else ""}非实时状态（${nativeSnapshotStatus(snapshot.snapshotStatus)}）",fontSize=12.sp,color=Muted)
@@ -1709,6 +1721,12 @@ private fun nativeBranchTime(timestamp:String):String=try{
                     if(!(connectionOpen&&sessionTab=="context"&&s.connected&&s.harness=="agy-desktop"&&s.threadId.isNotBlank()&&vm.uiForeground))return@LaunchedEffect
                     while(true){vm.refreshAgySessionContext();delay(8000)}
                 }
+                LaunchedEffect(connectionOpen,sessionTab,s.threadId,s.connected,vm.uiForeground){
+                    if(connectionOpen&&sessionTab=="context"&&s.connected&&s.threadId.isNotBlank()&&vm.uiForeground)vm.watchHuddleWork()
+                }
+                val ctxThread=s.threads.find{it.id==s.threadId}?:s.projectThreads.values.firstNotNullOfOrNull{p->p.rows.find{it.id==s.threadId}}
+                val ctxWorkspace=ctxThread?.projectPath.orEmpty().ifBlank{vm.huddleMemberFor(s.threadId)?.workspace.orEmpty()}
+                NativeHuddleWorkspaceStatusCard(vm,s.threadId,ctxWorkspace,{targetId->connectionOpen=false;vm.openThreadById(targetId)},Modifier.padding(bottom=12.dp))
                 NativeAutoContinueSection(vm,vm.state)
                 Spacer(Modifier.height(12.dp))
                 NativeSessionOverview(vm.state,s.connected&&!s.running&&!vm.currentWorkBusy(),vm::compactContext)
@@ -1867,13 +1885,13 @@ private fun nativeBranchTime(timestamp:String):String=try{
 }
 }
 }
-@Composable internal fun NativeFileFeedback(busy:Boolean,message:String,error:String,onRetry:()->Unit,onDismiss:()->Unit,modifier:Modifier=Modifier,kind:NativeGlassKind=NativeGlassKind.MENU,progress:NativeFileProgress?=null,onCancel:(()->Unit)?=null){
+@Composable internal fun NativeFileFeedback(busy:Boolean,message:String,error:String,onRetry:()->Unit,onDismiss:()->Unit,modifier:Modifier=Modifier,kind:NativeGlassKind=NativeGlassKind.PANEL,progress:NativeFileProgress?=null,onCancel:(()->Unit)?=null){
     val context=LocalContext.current
     val fraction=progress?.totalBytes?.takeIf{it>0}?.let{(progress.downloadedBytes.toDouble()/it).toFloat().coerceIn(0f,1f)}
     var waiting by remember(busy,progress?.downloadedBytes){mutableStateOf(false)}
     LaunchedEffect(busy,progress?.downloadedBytes){if(busy){delay(5000);waiting=true}}
     NativeLiquidSurface(modifier.fillMaxWidth().testTag("fileFeedback"),shape=Radius.Notice,kind=kind){
-        Column(Modifier.padding(start=16.dp,end=8.dp,top=6.dp,bottom=12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+        Column(Modifier.padding(start=18.dp,end=6.dp,top=6.dp,bottom=if(busy)12.dp else 6.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
             Row(verticalAlignment=Alignment.CenterVertically){
                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
                     Text(error.ifBlank{message},fontSize=13.sp,color=if(error.isNotBlank())MaterialTheme.colors.error else Ink,maxLines=2,overflow=TextOverflow.Ellipsis)
@@ -2194,9 +2212,6 @@ private fun nativeBranchTime(timestamp:String):String=try{
                 else Text(title,fontSize=15.sp,fontWeight=if(selected)FontWeight.Medium else FontWeight.Normal,maxLines=1,overflow=TextOverflow.Ellipsis)
                 if(subMeta.isNotBlank())Text(subMeta,fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                 if(huddle!=null&&t.subagent!=null)NativeHuddleMetaLines(huddle,title,includeStatus=true)
-                else if(running)huddle?.currentWork?.takeUnless{it==title}?.let{
-                    Text(it,fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
-                }
             }
             if(desktop)Text("桌面",Modifier.padding(start=8.dp).clip(Radius.Inset).background(Muted.copy(alpha=.08f)).padding(horizontal=5.dp,vertical=2.dp),fontSize=10.sp,lineHeight=12.sp,color=Muted,maxLines=1)
             if(!running&&t.unread)Box(Modifier.padding(start=10.dp).size(6.dp).testTag("threadUnread:${t.id}").semantics{contentDescription="完成未读"}.background(Accent,CircleShape))
@@ -2609,10 +2624,18 @@ private fun streamingText(text:String,caretColor:Color)=buildAnnotatedString{app
     else if(event.type=="model.changed"){
         // A switch is a separator between turns: a hairline with the two models,
         // not a paragraph. The old message.delta form merged into the reply text
-        // and read as one run-on line.
-        val from=nativeCompactModelName(event.fromModel.ifBlank{event.text.substringBefore("→").substringAfter("：").trim()})
-        val to=nativeCompactModelName(event.toModel.ifBlank{event.text.substringAfter("→").trim()})
-        Row(Modifier.fillMaxWidth().padding(vertical=10.dp).testTag("modelChanged"),verticalAlignment=Alignment.CenterVertically){
+        // and read as one run-on line. Same-model spelling variants collapse to
+        // one catalog name; a real thinking-level change shows the level delta.
+        val fromEffort=event.fromEffort.ifBlank{if(event.toEffort.isBlank())event.thinkingLevel else ""}
+        val toEffort=event.toEffort.ifBlank{event.thinkingLevel}
+        val sameModel=event.fromModel.isNotBlank()&&event.toModel.isNotBlank()&&nativeSameModelId(event.fromModel,event.toModel)
+        val fromText=event.text.substringBefore("→").substringAfter("：").trim()
+        val toText=event.text.substringAfter("→").trim()
+        val from=if(sameModel)"" else nativeModelEventLabel(event.fromModel,vm.state.models,fromText)
+        val to=nativeModelEventLabel(event.toModel,vm.state.models,toText)
+        val effortChange=if(fromEffort.isNotBlank()&&toEffort.isNotBlank()&&fromEffort!=toEffort)"${effortName(fromEffort)} → ${effortName(toEffort)}" else ""
+        val show=if(sameModel)effortChange.isNotBlank() else from.isNotBlank()||to.isNotBlank()
+        if(show)Row(Modifier.fillMaxWidth().padding(vertical=10.dp).testTag("modelChanged"),verticalAlignment=Alignment.CenterVertically){
             Box(Modifier.weight(1f).height(1.dp).background(GlassEdge))
             Row(Modifier.padding(horizontal=10.dp),verticalAlignment=Alignment.CenterVertically){
                 if(from.isNotBlank()){
@@ -2624,6 +2647,7 @@ private fun streamingText(text:String,caretColor:Color)=buildAnnotatedString{app
                     NativeModelBrandMark(nativeCompactModelLabel(NativeModel(event.toModel,to,emptyList(),"")),15.dp,Muted)
                     Text(to,Modifier.padding(start=5.dp),fontSize=12.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
+                if(effortChange.isNotBlank())Text(effortChange,Modifier.padding(start=5.dp),fontSize=11.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
             }
             Box(Modifier.weight(1f).height(1.dp).background(GlassEdge))
         }

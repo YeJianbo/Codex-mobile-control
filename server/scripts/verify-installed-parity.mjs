@@ -16,6 +16,7 @@ export const DEPLOYED_GATEWAY_SCRIPTS=[
   'cross-harness-mcp.mjs','cross-harness-gateway.mjs','cross-harness-peer-mcp.mjs',
   'cross-harness-panel.mjs','cross-harness-panel-launcher.mjs','cross-harness-panel-host.mjs',
   'dsh-bridge-client.mjs','dsh-mobile-bridge.mjs',
+  'claude-peer-hook.mjs','claude-desktop-peer-mcp.mjs',
 ];
 export const DEPLOYED_GATEWAY_SCRIPT_DIRS=['opencode-mobile-policy-v2','hermes-mobile-acp'];
 const PLUGIN_FILES=['server.mjs','panel.mjs'];

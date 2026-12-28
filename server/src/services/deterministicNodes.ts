@@ -808,13 +808,9 @@ function readField(source: unknown, field: string): unknown {
 function evaluateCondition(spec: ConditionSpec, actual: unknown): boolean {
   if (spec.in !== undefined) return Array.isArray(spec.in) && spec.in.some((value) => value === actual);
   if (typeof actual === 'number') {
-    if (spec.gt !== undefined && !(actual > spec.gt)) return false;
-    if (spec.gte !== undefined && !(actual >= spec.gte)) return false;
-    if (spec.lt !== undefined && !(actual < spec.lt)) return false;
-    if (spec.lte !== undefined && !(actual <= spec.lte)) return false;
-    if (spec.gt !== undefined || spec.gte !== undefined || spec.lt !== undefined || spec.lte !== undefined) {
-      return true;
-    }
+    const mask = Number(spec.gt !== undefined) | (Number(spec.gte !== undefined) << 1)
+      | (Number(spec.lt !== undefined) << 2) | (Number(spec.lte !== undefined) << 3);
+    if (mask) return gatewayPolicy.dag_numeric_condition(actual, mask, spec.gt!, spec.gte!, spec.lt!, spec.lte!) === 1;
   }
   if ('equals' in spec) return actual === spec.equals;
   return false;

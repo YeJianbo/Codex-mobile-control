@@ -41,7 +41,9 @@ import { readZcodeMobileQueueInputs, zcodeNativeSessions } from '../services/zco
 import { claudeDesktopSessions } from '../services/claudeDesktopSessions.js';
 import { threadAgent } from '../services/agentProtocol.js';
 import { codexGoalSnapshot } from '../services/codexGoalSnapshot.js';
+import { toPublicGoal, usesGatewayGoal, type GatewayGoalsService } from '../services/gatewayGoals.js';
 import { readSubmissionStatus } from '../services/messageSubmissions.js';
+import { readFlightIdentity } from './roleAuth.js';
 import { isPublicProxyRequest, replyDirectReadPermit } from './auth.js';
 
 // Thread transcript reads. Everything with its own service already lives in
@@ -56,6 +58,7 @@ export interface ThreadReadingDeps {
   sidebarStatuses: SidebarStatusCache;
   activityHistory: MobileActivityHistory;
   config: ServerConfig;
+  gatewayGoals?: GatewayGoalsService;
   assertProjectAccess: (projectPath?: string, threadId?: string, allowProjectlessAgyDesktop?: boolean) => Promise<string>;
   currentThreadStatus: (id: string, events: GatewayEvent[]) => Promise<string>;
   recoverPiHistory: (threadId: string, events: GatewayEvent[]) => Promise<GatewayEvent[]>;
@@ -63,7 +66,7 @@ export interface ThreadReadingDeps {
 }
 
 export function registerThreadReadingRoutes(app: FastifyInstance, deps: ThreadReadingDeps): void {
-  const { store, sessions, codex, cloudSnapshots, cloudThreads, sidebarStatuses, activityHistory,config, assertProjectAccess, currentThreadStatus, recoverPiHistory, contentTypeFor } = deps;
+  const { store, sessions, codex, cloudSnapshots, cloudThreads, sidebarStatuses, activityHistory,config, gatewayGoals, assertProjectAccess, currentThreadStatus, recoverPiHistory, contentTypeFor } = deps;
 
   // The history workers dedupe their own reads, but every identical concurrent
   // request still re-ran the main-thread merge/enrich/compact pass and the
@@ -92,7 +95,13 @@ export function registerThreadReadingRoutes(app: FastifyInstance, deps: ThreadRe
 
   app.get('/api/threads/:threadId/goal', async (request, reply) => {
     const {threadId} = request.params as {threadId:string};
-    if(threadAgent(threadId)!=='codex')return reply.code(404).send({error:'非 Codex 会话'});
+    const agent = threadAgent(threadId);
+    if (agent !== 'codex') {
+      if (!gatewayGoals || !usesGatewayGoal(agent)) return reply.code(404).send({error:'非 Codex 会话'});
+      await assertProjectAccess(undefined,threadId);
+      const record = gatewayGoals.get(threadId);
+      return {threadId,goal:!record||record.status==='complete'?null:toPublicGoal(record)};
+    }
     await assertProjectAccess(undefined,threadId);
     if(replyDirectReadPermit(request,reply))return;
     const snapshot=await codexGoalSnapshot.latest();
@@ -191,7 +200,14 @@ export function registerThreadReadingRoutes(app: FastifyInstance, deps: ThreadRe
         // hasMore probe and merge mapping intact.
         const storedWindow = count !== undefined ? { count } :
           historicalEvents.length ? undefined : (threadAgent(params.threadId) !== 'codex') ? { count: 200 } : undefined;
-        const storedEvents = await recoverPiHistory(params.threadId, storedPage ?? await store.readThreadEvents(params.threadId, activityDetails === 'deferred' ? 'live' : false, signal, storedWindow));
+        const storedRaw = await recoverPiHistory(params.threadId, storedPage ?? await store.readThreadEvents(params.threadId, activityDetails === 'deferred' ? 'live' : false, signal, storedWindow));
+        // Claude Desktop's JSONL transcript is the authoritative copy of every
+        // desktop turn, including turns the gateway ran by resuming that session.
+        // Its native reader re-derives these event types from the same messages,
+        // so keeping the gateway's mirror would double every reply and terminal.
+        const storedEvents = params.threadId.startsWith('claude-desktop-')
+          ? storedRaw.filter(event => !['message.delta','reasoning.summary','tool.started','tool.output','tool.completed','turn.started','turn.completed'].includes(event.type))
+          : storedRaw;
         const lifecycle = latestMobileThreadLifecycle(historicalEvents, storedEvents);
         const status = lifecycle?.type === 'turn.completed' && lifecycle.eventId?.startsWith('pi-recovered:') ? lifecycle.status :
           sidebarStatuses.read({ id: params.threadId, status: snapshotStatus as ThreadRecord['status'], updatedAt: [storedThread?.updatedAt, lifecycle?.createdAt].filter(Boolean).sort().at(-1) || '' }, () => currentThreadStatus(params.threadId, historicalEvents));
@@ -231,9 +247,10 @@ export function registerThreadReadingRoutes(app: FastifyInstance, deps: ThreadRe
           // native guidance, so canSteer follows the running status instead of being
           // hard-disabled. Desktop ZCode turns guide the same way: without the field
           // the composer read it as false and parked the send in the queue even while
-          // the turn was visibly running. Only a read-only (native Claude) mirror
-          // stays non-steerable.
-          settings: nativeAgy ? { ...(agySettings??await sessions.agents.settings(params.threadId)), ...(nativeAgy.model ? { actualModel: nativeAgy.model } : {}), canSteer: status === 'running' } : nativeDeepSeek ? { ...await sessions.agents.settings(params.threadId), model: nativeDeepSeek.model, effort: nativeDeepSeek.effort || '' } : (nativeClaude || nativeZcode) && !sessions.agents.owns(params.threadId) ? { model: (nativeClaude || nativeZcode)!.model, effort: (nativeClaude || nativeZcode)!.effort || '', ...(nativeClaude ? { modelLabel: nativeClaude.modelLabel, canSteer: false, readOnly: true } : { canSteer: status === 'running' }) } : external ? await sessions.agents.settings(params.threadId) : await desktopThreadSettings(params.threadId),
+          // the turn was visibly running. Desktop Claude sessions are resume-able
+          // from the phone while no desktop peer owns them, so they stay writable
+          // and only the desktop-owned turn itself is non-steerable.
+          settings: nativeAgy ? { ...(agySettings??await sessions.agents.settings(params.threadId)), ...(nativeAgy.model ? { actualModel: nativeAgy.model } : {}), canSteer: status === 'running' } : nativeDeepSeek ? { ...await sessions.agents.settings(params.threadId), model: nativeDeepSeek.model, effort: nativeDeepSeek.effort || '' } : nativeClaude && !sessions.agents.owns(params.threadId) ? { ...await sessions.agents.settings(params.threadId), ...(nativeClaude.modelLabel ? { modelLabel: nativeClaude.modelLabel } : {}) } : nativeZcode && !sessions.agents.owns(params.threadId) ? { model: nativeZcode.model, effort: nativeZcode.effort || '', canSteer: status === 'running' } : external ? await sessions.agents.settings(params.threadId) : await desktopThreadSettings(params.threadId),
           hasMore: merged.length > selected.length,
           ...(nativeAgy ? { runningTasks: status==='running'?nativeAgy.runningTasks:0 } : {}),
           // A streaming harness stores one row per token fragment. Send the folded
@@ -247,7 +264,7 @@ export function registerThreadReadingRoutes(app: FastifyInstance, deps: ThreadRe
           )),
         };
       };
-      const key=JSON.stringify([params.threadId,count??null,turns??null,activityDetails??null]);
+      const key=JSON.stringify([readFlightIdentity(request),isPublicProxyRequest(request.headers),params.threadId,count,turns,activityDetails,chat?chatAfter:null,store.recentEventsForThread?.(params.threadId).at(-1)?.eventId]);
       let flight=eventsFlights.get(key);
       const openedHere=!flight||flight.controller.signal.aborted;
       if(!flight||flight.controller.signal.aborted){

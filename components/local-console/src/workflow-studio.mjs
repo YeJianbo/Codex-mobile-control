@@ -32,6 +32,10 @@ const TERMINAL_NODE = new Set(['completed', 'failed', 'skipped']);
 const NODE_POLL_INTERVAL_MS = 1200;
 const NODE_IDLE_TIMEOUT_MS = 30 * 60_000;
 const PEER_SETTLE_TIMEOUT_MS = 60_000;
+// Bootstrap polls the same catalog while the gateway occasionally rebuilds it
+// (multi-second /api/workflow-models). Keep the last good answer and refresh
+// it in the background so a stale read never stalls the page.
+const BOOTSTRAP_CATALOG_TTL_MS = 10_000;
 
 /** ACP ids are a distinct dispatch binding, not an alias of the AGY CLI. */
 function isAgyAcpModel(value = '') {
@@ -330,6 +334,9 @@ export class WorkflowStudio {
     this.db.exec('CREATE INDEX IF NOT EXISTS workflows_source_thread ON workflows(source_thread_id, updated_at DESC)');
     this.closed = false;
     this.chatCache = new Map();
+    this.catalogCacheFile = path.join(directory, 'bootstrap-catalog-cache.json');
+    this.catalogCache = this.loadBootstrapCatalogCache();
+    this.catalogLoading = null;
     this.nodeActivity = new Map();
     this.active = new Set();
     this.stopping = new Set();
@@ -466,8 +473,54 @@ export class WorkflowStudio {
     return {models, projects, defaults: {coordinator, executor}, agyAcp};
   }
 
+  loadBootstrapCatalogCache() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.catalogCacheFile, 'utf8'));
+      if (parsed?.version === 1 && parsed.catalog && Array.isArray(parsed.catalog.models)) {
+        // Seed as expired so the very first bootstrap returns immediately while refreshing in the background.
+        return {at: 0, catalog: parsed.catalog};
+      }
+    } catch {}
+    return null;
+  }
+
+  saveBootstrapCatalogCache(catalog) {
+    try {
+      if (!catalog || !Array.isArray(catalog.models)) return;
+      const tmp = `${this.catalogCacheFile}.next`;
+      fs.writeFileSync(tmp, JSON.stringify({version: 1, at: Date.now(), catalog}));
+      fs.renameSync(tmp, this.catalogCacheFile);
+    } catch {}
+  }
+
+  async bootstrapCatalog() {
+    const entry = this.catalogCache;
+    if (!entry) {
+      if (!this.catalogLoading) {
+        this.catalogLoading = this.catalog(false)
+          .then((catalog) => {
+            this.catalogCache = {at: Date.now(), catalog};
+            this.saveBootstrapCatalogCache(catalog);
+            return catalog;
+          })
+          .finally(() => { this.catalogLoading = null; });
+      }
+      return this.catalogLoading;
+    }
+    if (Date.now() - entry.at >= BOOTSTRAP_CATALOG_TTL_MS && !this.catalogLoading) {
+      this.catalogLoading = this.catalog(false)
+        .then((catalog) => {
+          this.catalogCache = {at: Date.now(), catalog};
+          this.saveBootstrapCatalogCache(catalog);
+        })
+        .catch(() => { entry.at = Date.now(); })
+        .finally(() => { this.catalogLoading = null; });
+    }
+    return entry.catalog;
+  }
+
   async bootstrap(workflowId) {
-    const catalog = await this.catalog(false);
+    const catalog = await this.bootstrapCatalog();
     const workflows = this.listWorkflows();
     const workflow = workflowId ? this.workflowView(this.workflowRow(workflowId)) : workflows[0] || null;
     const runs = workflow ? this.listRuns(workflow.id, 12) : [];

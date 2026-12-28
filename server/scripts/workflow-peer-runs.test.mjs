@@ -1425,10 +1425,10 @@ test('mailbox ask blocks whenIdle until processed or expired, while tell and rep
   assert.equal(rowOf(reply.message.messageId).error, null);
 
   const expirePair = await bindPair('mailbox-run-expire', 'pi-mail-expire');
-  const expiring = await tasks.peerSend(expirePair.n1.childId, {targetTaskId: expirePair.n2.id, text: '限时确认', kind: 'ask', expiresAt: new Date(Date.now() + 80).toISOString(), clientRequestId: 'mail-expire-1'});
+  const expiring = await tasks.peerSend(expirePair.n1.childId, {targetTaskId: expirePair.n2.id, text: '限时确认', kind: 'ask', expiresAt: new Date(Date.now() + 60_000).toISOString(), clientRequestId: 'mail-expire-1'});
   assert.equal(expiring.message.state, 'inboxed');
   assert.equal((await tasks.closeWorkflowRun('mailbox-run-expire', {whenIdle: true})).closed, false, 'an unexpired ask blocks');
-  await new Promise((resolve) => setTimeout(resolve, 160));
+  tasks.database().prepare('UPDATE peer_messages SET expiresAt=? WHERE id=?').run(new Date(Date.now() - 1000).toISOString(), expiring.message.messageId);
   assert.equal((await tasks.closeWorkflowRun('mailbox-run-expire', {whenIdle: true})).closed, true, 'an expired ask no longer blocks');
   assert.equal(steers.length, 0, 'no mailbox row was ever steered');
 }));

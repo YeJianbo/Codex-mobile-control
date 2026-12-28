@@ -61,6 +61,16 @@ try{
  const pair=await api('POST','/api/pair/start');
  const claimResponse=await fetch(base+'/api/pair/claim',{method:'POST',headers:{'Content-Type':'application/json',...proof('POST','/api/pair/claim')},body:JSON.stringify({code:pair.code,certificate:Buffer.from(cert.cert).toString('base64'),name:'isolated permissions test'})});
  assert.equal(claimResponse.status,200);token=(await claimResponse.json()).token;
+ const huddleSettings='/api/mobile-management/huddle/settings';
+ const savedHuddle=await api('POST',huddleSettings,{tellWakeThreshold:3},true);
+ assert.equal(savedHuddle.tellWakeThreshold,3);
+ assert.equal((await api('GET',huddleSettings,undefined,true)).tellWakeThreshold,3);
+ const huddleHeaders={'Content-Type':'application/json',Authorization:`Bearer ${token}`};
+ const unsignedHuddle=await fetch(base+huddleSettings,{method:'POST',headers:{...huddleHeaders,'X-Public-Proxy-Secret':secret},body:JSON.stringify({tellWakeThreshold:5})});
+ assert.equal(unsignedHuddle.status,401);
+ const invalidHuddle=await fetch(base+huddleSettings,{method:'POST',headers:{...huddleHeaders,...proof('POST',huddleSettings)},body:JSON.stringify({tellWakeThreshold:17})});
+ assert.equal(invalidHuddle.status,400);
+ assert.equal((await api('GET',huddleSettings)).tellWakeThreshold,3);
  const access=await api('GET','/api/settings/harness-access',undefined,true);
  assert.equal(access.agents.length,11);assert(access.agents.every(agent=>agent.enabled));
  const deniedAccess=await fetch(base+'/api/settings/harness-access',{method:'PUT',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json','X-Public-Proxy-Secret':secret,...proof('PUT','/api/settings/harness-access')},body:JSON.stringify({agents:{claude:false}})});

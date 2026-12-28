@@ -181,10 +181,15 @@ function baselineContextWindow(id:string):number|null{
   if(/^claude[.-]/i.test(id))return 200_000;
   if(/^gemini[.-]/i.test(id)){
     if(/tiered/i.test(id))return 160_000;
-    if(/^gemini[.-](?:4\b|pro\b)/i.test(id))return 512_000;
+    if(/^gemini[.-](?:4\b|pro\b|helium\b)/i.test(id))return 512_000;
     return 300_000;
   }
   return null;
+}
+
+export function agyBaselineContextWindow(model:string|undefined):number|null{
+  const id=normalizeAgyModel(model);
+  return id?baselineContextWindow(id):null;
 }
 
 function scaleAboveObserved(base:number,observed:number):number{

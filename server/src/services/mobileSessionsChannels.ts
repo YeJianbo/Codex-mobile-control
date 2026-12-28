@@ -2,7 +2,7 @@ import type {FastifyInstance,FastifyReply} from 'fastify';
 import {z} from 'zod';
 import type {ChannelService} from '../channels/service.js';
 import {LocalConsoleClient} from './localConsole.js';
-import {requireAdmin} from '../routes/roleAuth.js';
+import {requireAdmin,requireAdminOrPairedDevice} from '../routes/roleAuth.js';
 
 type Data=Record<string,any>;
 type ManagementClient=Pick<LocalConsoleClient,'managementRequest'>;
@@ -62,7 +62,7 @@ export function registerMobileSessionsChannels(app:FastifyInstance,options:{clie
       pageLogBytes:number(raw.pageLogBytes),unknownSizes:number(raw.unknownSizes)??0};
   }));
   app.post('/api/mobile-management/sessions/delete-preview',async(request,reply)=>{
-    if(!await requireAdmin(request,reply,{message:'需要管理员权限才能管理会话'}))return;
+    if(!await requireAdminOrPairedDevice(request,reply,{message:'需要管理员权限才能管理会话'}))return;
     return respond(reply,async()=>{
     const body=z.object({ids,source}).strict().parse(request.body);
     const raw=await client.managementRequest('/api/sessions/delete-preview',body,120000);
@@ -70,7 +70,7 @@ export function registerMobileSessionsChannels(app:FastifyInstance,options:{clie
       logBytes:number(raw.logBytes),unknownSizes:number(raw.unknownSizes)??0};
   });});
   app.post('/api/mobile-management/sessions/change',async(request,reply)=>{
-    if(!await requireAdmin(request,reply,{message:'需要管理员权限才能管理会话'}))return;
+    if(!await requireAdminOrPairedDevice(request,reply,{message:'需要管理员权限才能管理会话'}))return;
     return respond(reply,async()=>{
     const body=z.object({ids,source,action:z.enum(['archive','restore','delete']),planId:z.string().uuid().optional()}).strict()
       .refine(value=>value.action!=='delete'||!!value.planId,{message:'请先预览删除范围'}).parse(request.body);

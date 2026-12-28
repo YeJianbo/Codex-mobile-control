@@ -216,11 +216,8 @@ private data class QuotaHistoryReadKey(
     val harness:String,
     val source:String,
     val accountId:String,
-    val days:Int,
-    val rangeStart:Long,
-    val rangeEnd:Long
+    val days:Int
 )
-private data class QuotaHistoryRead(val key:QuotaHistoryReadKey,val payload:QuotaHistoryPayload)
 
 @Composable internal fun NativeUsage(vm:NativeViewModel,onOpenAllQuotas:()->Unit={}){
     val s=vm.state
@@ -253,20 +250,6 @@ private data class QuotaHistoryRead(val key:QuotaHistoryReadKey,val payload:Quot
         val begin=if(s.usageDataDays==1)java.util.Calendar.getInstance().apply{set(java.util.Calendar.HOUR_OF_DAY,0);set(java.util.Calendar.MINUTE,0);set(java.util.Calendar.SECOND,0);set(java.util.Calendar.MILLISECOND,0)}.timeInMillis else end-s.usageDataDays*86400000L
         begin to end
     }
-    // null means the inline series is still being parsed.
-    var samples by remember(data,start,now){
-        mutableStateOf<List<QuotaPoint>?>(if(trend==null||trend.length()==0)emptyList() else null)
-    }
-    LaunchedEffect(data,start,now){
-        if(trend==null||trend.length()==0)return@LaunchedEffect
-        samples=withContext(Dispatchers.Default){
-            (0 until trend.length()).mapNotNull{index->
-                val item=trend.optJSONObject(index)?:return@mapNotNull null
-                val at=item.optLong("at");val remaining=item.optDouble("remainingPercent",Double.NaN)
-                if(at !in start..now||!remaining.isFinite())null else QuotaPoint(at,item.optInt("durationMins"),remaining.toFloat(),item.optString("seriesId").takeIf{it.isNotBlank()}?:item.optInt("durationMins").toString())
-            }
-        }
-    }
     val historySource=remember(s.harness,providerSources){
         when(s.harness){
             "codex"->"codex"
@@ -284,15 +267,31 @@ private data class QuotaHistoryRead(val key:QuotaHistoryReadKey,val payload:Quot
     // AGY history is account-scoped: the endpoint returns every account when
     // accountId is omitted, so an unknown account must never trigger a read.
     val agyAccountId=if(nativeIsAgy(s.harness))quota?.optString("accountId")?.takeIf{it.isNotBlank()&&it!="null"}.orEmpty() else ""
-    val historyKey=remember(vm,s.address,s.certificateSha256,s.harness,historySource,agyAccountId,s.usageDataDays,start,now){
-        QuotaHistoryReadKey(s.address,s.certificateSha256,s.harness,historySource,agyAccountId,s.usageDataDays,start,now)
+    val accountKey=remember(s.address,s.certificateSha256,s.harness,historySource,agyAccountId){
+        listOf(s.address,s.certificateSha256,s.harness,historySource,agyAccountId)
     }
-    var fallbackHistory by remember(vm){mutableStateOf<QuotaHistoryRead?>(null)}
-    val latestHistoryKey by rememberUpdatedState(historyKey)
-    val needsFallback=samples?.isEmpty()==true
-    LaunchedEffect(vm,s.connected,historyKey,needsFallback){
-        if(!s.connected||!needsFallback||historySource.isBlank()||historySource=="agy"&&agyAccountId.isBlank()){
+    val historyKey=remember(accountKey,s.usageDataDays){
+        QuotaHistoryReadKey(s.address,s.certificateSha256,s.harness,historySource,agyAccountId,s.usageDataDays)
+    }
+    var inlinePoints by remember(vm,accountKey){mutableStateOf(emptyList<QuotaPoint>())}
+    var fallbackHistory by remember(vm,accountKey){mutableStateOf<QuotaHistoryPayload?>(null)}
+    var displayedWindow by remember(vm,accountKey){mutableStateOf(Triple(start,now,s.usageDataDays))}
+    var seenTrend by remember(vm,accountKey){mutableStateOf(false)}
+    // Keep the chart for this account while switching ranges so the card never
+    // collapses and clamps the sheet scroll back to the top.
+    LaunchedEffect(vm,s.connected,historyKey,trend,start,now){
+        val parsed=if(trend==null||trend.length()==0)emptyList() else withContext(Dispatchers.Default){
+            (0 until trend.length()).mapNotNull{index->
+                val item=trend.optJSONObject(index)?:return@mapNotNull null
+                val at=item.optLong("at");val remaining=item.optDouble("remainingPercent",Double.NaN)
+                if(at !in start..now||!remaining.isFinite())null else QuotaPoint(at,item.optInt("durationMins"),remaining.toFloat(),item.optString("seriesId").takeIf{it.isNotBlank()}?:item.optInt("durationMins").toString())
+            }
+        }
+        if(parsed.isNotEmpty()||!s.connected||historySource.isBlank()||historySource=="agy"&&agyAccountId.isBlank()){
+            inlinePoints=parsed
             fallbackHistory=null
+            displayedWindow=Triple(start,now,s.usageDataDays)
+            if(parsed.isNotEmpty())seenTrend=true
             return@LaunchedEffect
         }
         val accountFilter=agyAccountId.takeIf{historySource=="agy"}
@@ -304,17 +303,21 @@ private data class QuotaHistoryRead(val key:QuotaHistoryReadKey,val payload:Quot
             }
         }catch(error:CancellationException){throw error}
         catch(_:Exception){null}
-        if(payload!=null&&latestHistoryKey==historyKey)fallbackHistory=QuotaHistoryRead(historyKey,payload)
+        if(payload!=null){
+            inlinePoints=emptyList()
+            fallbackHistory=payload
+            displayedWindow=Triple(start,now,s.usageDataDays)
+            if(payload.points.isNotEmpty())seenTrend=true
+        }
     }
-    val fallbackRead=fallbackHistory?.takeIf{s.connected&&needsFallback&&it.key==historyKey}
-    val inlinePoints=samples.orEmpty()
-    val effectivePoints=inlinePoints.ifEmpty{fallbackRead?.payload?.points.orEmpty()}
+    val effectivePoints=inlinePoints.ifEmpty{fallbackHistory?.points.orEmpty()}
     val hasQuotaTrend=effectivePoints.isNotEmpty()
 
+    val showRangeTabs=seenTrend||hasQuotaTrend||historySource=="zcode"||historySource=="opencode"||historySource=="ecnu"||historySource=="claude"
+    val rangeTabs:@Composable ()->Unit={
+        DashboardTabs(listOf("1" to "今天","7" to "近 7 天","30" to "近 30 天"),s.usageDays.toString(),{vm.loadUsage(it.toInt())})
+    }
     Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
-        if(hasQuotaTrend||historySource=="zcode"||historySource=="opencode"||historySource=="ecnu"||historySource=="claude"){
-            DashboardTabs(listOf("1" to "今天","7" to "近 7 天","30" to "近 30 天"),s.usageDays.toString(),{vm.loadUsage(it.toInt())})
-        }
         if(s.harness=="zcode"){
             val zcodeStatus=quotaStatusText(quota,s.usageLoading,hasWindows=false,isAgy=false,hasCached=quotaHasCachedAccounts(quota))
             NativeZcodeUsageQuota(quotaForDisplay(quota,zcodeStatus.refreshing),s.usageLoading||zcodeStatus.refreshing,usageHarnessLabel(s.harness))
@@ -330,8 +333,8 @@ private data class QuotaHistoryRead(val key:QuotaHistoryReadKey,val payload:Quot
                         Text("${usageHarnessLabel(s.harness)} 账号额度",Modifier.testTag("accountQuotaHeading"),fontSize=15.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
                     }
                 }
-                Box(Modifier.padding(start=8.dp).size(24.dp),contentAlignment=Alignment.Center){
-                    if(s.usageLoading||quotaStatus.refreshing)CircularProgressIndicator(Modifier.size(16.dp).testTag("quotaRefreshing").semantics{contentDescription="正在更新额度"},strokeWidth=2.dp)
+                if(s.usageLoading||quotaStatus.refreshing){
+                    CircularProgressIndicator(Modifier.padding(start=6.dp).size(16.dp).testTag("quotaRefreshing").semantics{contentDescription="正在更新额度"},strokeWidth=2.dp)
                 }
                 TextButton(onClick=onOpenAllQuotas,contentPadding=PaddingValues(horizontal=8.dp),modifier=Modifier.heightIn(min=48.dp).testTag("openAllQuotas")){Text("全部额度",fontSize=12.sp)}
                 quota?.optString("plan")?.takeIf{it.isNotBlank()&&it!="null"}?.let{
@@ -339,14 +342,26 @@ private data class QuotaHistoryRead(val key:QuotaHistoryReadKey,val payload:Quot
                 }
             }
             if(nativeIsAgy(s.harness)){
-                quota?.optString("usageLabel")?.takeIf{it.isNotBlank()&&it!="null"}?.let{Text(it,fontSize=11.sp,color=usageMuted)}
-                quotaStatus.sampledAtMillis?.let{at->
-                    val suffix=when{
-                        quotaStatus.refreshing->" · 刷新中"
-                        quotaStatus.stale->" · 上次记录"
-                        else->""
+                val headingText=usageSwitchLabel(s.harness,quota?.optString("accountLabel"))
+                val usageMetaParts=buildList{
+                    quota?.optString("usageLabel")?.takeIf{it.isNotBlank()&&it!="null"}?.let{raw->
+                        val norm=raw.trim().lowercase(Locale.ROOT)
+                        val headingNorm=headingText.lowercase(Locale.ROOT)
+                        if(!headingNorm.contains(norm)&&!norm.contains(usageHarnessLabel(s.harness).lowercase(Locale.ROOT))){
+                            add(raw.trim())
+                        }
                     }
-                    Text(formatQuotaLocalTime(at)+" 采集"+suffix,fontSize=11.sp,color=usageMuted)
+                    quotaStatus.sampledAtMillis?.let{at->
+                        val suffix=when{
+                            quotaStatus.refreshing->" · 刷新中"
+                            quotaStatus.stale->" · 上次记录"
+                            else->""
+                        }
+                        add(formatQuotaLocalTime(at)+" 采集"+suffix)
+                    }
+                }
+                if(usageMetaParts.isNotEmpty()){
+                    Text(usageMetaParts.joinToString(" · "),fontSize=11.sp,color=usageMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
             }
             if(windows==null&&data==null&&s.usageLoading)Text("正在读取账号额度…",color=usageMuted,fontSize=13.sp)
@@ -420,20 +435,33 @@ private data class QuotaHistoryRead(val key:QuotaHistoryReadKey,val payload:Quot
         }
         if(!anyProviderRefreshing)providerQuotas?.optString("error")?.takeIf{it.isNotBlank()}?.let{Text(it,fontSize=12.sp,color=usageMuted)}
         if(data!=null){
-            if(hasQuotaTrend)DashboardCard{
-                val series=if(inlinePoints.isNotEmpty()){
-                    if(nativeIsAgy(s.harness))agyGroups.flatMap{group->
-                        group.items.mapNotNull{item->
-                            val id=agyJsonText(item.raw,"seriesId").takeIf{it.isNotBlank()}?:return@mapNotNull null
-                            val label=item.name.takeIf{it.isNotBlank()}?:(group.title+" · "+agyPeriodLabel(item.window,item.durationMins))
-                            QuotaSeries(id,label)
-                        }
-                    } else listOf(QuotaSeries("300","5h 额度"),QuotaSeries("10080","7d 额度"))
-                }else fallbackRead?.payload?.series.orEmpty()
-                QuotaTrendChart(effectivePoints,start,now,s.usageDataDays,series)
+            if(hasQuotaTrend||showRangeTabs)DashboardCard{
+                if(hasQuotaTrend){
+                    val series=if(inlinePoints.isNotEmpty()){
+                        if(nativeIsAgy(s.harness))agyGroups.flatMap{group->
+                            group.items.mapNotNull{item->
+                                val id=agyJsonText(item.raw,"seriesId").takeIf{it.isNotBlank()}?:return@mapNotNull null
+                                val label=item.name.takeIf{it.isNotBlank()}?:(group.title+" · "+agyPeriodLabel(item.window,item.durationMins))
+                                QuotaSeries(id,label)
+                            }
+                        } else listOf(QuotaSeries("300","5h 额度"),QuotaSeries("10080","7d 额度"))
+                    }else fallbackHistory?.series.orEmpty()
+                    QuotaTrendChart(effectivePoints,displayedWindow.first,displayedWindow.second,displayedWindow.third,series,headerControl=if(showRangeTabs)rangeTabs else null)
+                }else{
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        ModernIcon(R.drawable.ic_lucide_gauge,null,Modifier.size(16.dp),MaterialTheme.colors.primary)
+                        Text("配额剩余趋势",Modifier.padding(start=6.dp),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
+                    }
+                    rangeTabs()
+                    Box(Modifier.fillMaxWidth().height(144.dp),contentAlignment=Alignment.Center){
+                        Text(if(s.usageLoading)"正在读取趋势数据…" else "当前时间范围暂无采样记录",fontSize=13.sp,color=usageMuted)
+                    }
+                }
                 data.optString("quotaTrendError").takeIf{it.isNotBlank()}?.let{Text(it,fontSize=11.sp,color=usageMuted)}
             }
             if(s.harness=="codex")NativeCreditBalance(quota?.optJSONObject("credits"),data.optJSONArray("creditTrend"),quota?.optJSONObject("subscriptionEstimate"),start,now,s.usageDataDays)
+        }else if(showRangeTabs){
+            rangeTabs()
         }
         if(s.usageError.isNotBlank())Text(s.usageError,color=MaterialTheme.colors.error,fontSize=13.sp)
         if(!s.connected)Text("连接电脑后查看用量",color=usageMuted,fontSize=13.sp)
@@ -576,7 +604,7 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
     }
 }
 
-@Composable internal fun QuotaTrendChart(points:List<QuotaPoint>,start:Long,end:Long,days:Int,series:List<QuotaSeries> = listOf(QuotaSeries("300","5h 额度"),QuotaSeries("10080","7d 额度"))){
+@Composable internal fun QuotaTrendChart(points:List<QuotaPoint>,start:Long,end:Long,days:Int,series:List<QuotaSeries> = listOf(QuotaSeries("300","5h 额度"),QuotaSeries("10080","7d 额度")),headerControl:(@Composable ()->Unit)?=null){
     val groups=remember(points,series){series.map{definition->points.filter{it.seriesId==definition.id}.associateBy{it.at}.values.sortedBy{it.at}}}
     val timeline=remember(groups){groups.flatten().map{it.at}.distinct().sorted()}
     val palette=listOf(AppColor.ChartPurple,MaterialTheme.colors.primary,Color(0xFFCE8744),Color(0xFF449F85),Color(0xFF2B6CB0),Color(0xFFC53030),Color(0xFF0891B2),Color(0xFFD97706),Color(0xFF4F46E5),Color(0xFF0D9488))
@@ -593,6 +621,7 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
         ModernIcon(R.drawable.ic_lucide_gauge,null,Modifier.size(16.dp),MaterialTheme.colors.primary)
         Text("配额剩余趋势",Modifier.padding(start=6.dp),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
     }
+    headerControl?.invoke()
     legendIndices.chunked(2).forEach{indices->
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){
         indices.forEach{index->
@@ -606,10 +635,10 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
     }
     }
     Row(Modifier.fillMaxWidth()){
-        Column(Modifier.width(36.dp).height(136.dp),verticalArrangement=Arrangement.SpaceBetween){
+        Column(Modifier.width(36.dp).height(144.dp),verticalArrangement=Arrangement.SpaceBetween){
             listOf("100%","50%","0%").forEach{Text(it,fontSize=10.sp,color=usageMuted)}
         }
-        Box(Modifier.weight(1f).height(136.dp)){
+        Box(Modifier.weight(1f).height(144.dp)){
         Canvas(Modifier.fillMaxSize().testTag("quota-trend").semantics{contentDescription="配额剩余趋势，按住或横向滑动查看明细"}
             .nativeChartPress(Triple(points,start,end),{position,size->
                 touchPosition.value=position
@@ -617,25 +646,27 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
                 selectedAt=nearestQuotaTime(timeline,at)
             },{selectedAt=null})){
             val width=size.width;val height=size.height;val span=(end-start).coerceAtLeast(1L).toFloat()
-            listOf(0f,0.5f,1f).forEach{drawLine(guide,Offset(0f,height*it),Offset(width,height*it),1.dp.toPx())}
+            val padY=4.dp.toPx();val plotH=(height-padY*2).coerceAtLeast(1f)
+            fun yFor(remaining:Float)=padY+(1f-remaining.coerceIn(0f,100f)/100f)*plotH
+            listOf(0f,0.5f,1f).forEach{val ly=padY+plotH*it;drawLine(guide,Offset(0f,ly),Offset(width,ly),1.dp.toPx())}
             groups.forEachIndexed{index,seriesPoints->
                 val path=Path();var prior:QuotaPoint?=null
                 if(seriesPoints.size==1){
                     val single=seriesPoints.first()
-                    val y=(1f-single.remaining.coerceIn(0f,100f)/100f)*height
+                    val y=yFor(single.remaining)
                     val x=((single.at-start)/span*width).coerceIn(0f,width)
                     drawLine(colors[index].copy(alpha=.4f),Offset(0f,y),Offset(width,y),strokeWidth=1.2.dp.toPx(),pathEffect=PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(),4.dp.toPx())))
                     drawCircle(colors[index],3.5.dp.toPx(),Offset(x,y))
                 }else{
                     seriesPoints.forEach{point->
-                        val x=((point.at-start)/span*width).coerceIn(0f,width);val y=(1f-point.remaining.coerceIn(0f,100f)/100f)*height
+                        val x=((point.at-start)/span*width).coerceIn(0f,width);val y=yFor(point.remaining)
                         val previous=prior
                         if(previous!=null&&point.at-previous.at<=QUOTA_TREND_MAX_GAP){
-                            val previousY=(1f-previous.remaining.coerceIn(0f,100f)/100f)*height
+                            val previousY=yFor(previous.remaining)
                             path.lineTo(x,previousY);path.lineTo(x,y)
                         }else{
                             if(previous!=null)drawLine(colors[index].copy(alpha=.55f),
-                                Offset(((previous.at-start)/span*width).coerceIn(0f,width),(1f-previous.remaining.coerceIn(0f,100f)/100f)*height),Offset(x,y),
+                                Offset(((previous.at-start)/span*width).coerceIn(0f,width),yFor(previous.remaining)),Offset(x,y),
                                 strokeWidth=1.5.dp.toPx(),pathEffect=PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(),4.dp.toPx())))
                             path.moveTo(x,y)
                             drawCircle(colors[index],2.5.dp.toPx(),Offset(x,y))
@@ -643,13 +674,13 @@ internal fun quotaHistoryRange(days:Int):Pair<Long,Long>{
                         prior=point
                     }
                     drawPath(path,colors[index],style=Stroke(2.dp.toPx()))
-                    seriesPoints.lastOrNull()?.let{drawCircle(colors[index],3.dp.toPx(),Offset(((it.at-start)/span*width).coerceIn(0f,width),(1f-it.remaining.coerceIn(0f,100f)/100f)*height))}
+                    seriesPoints.lastOrNull()?.let{drawCircle(colors[index],3.dp.toPx(),Offset(((it.at-start)/span*width).coerceIn(0f,width),yFor(it.remaining)))}
                 }
             }
             selectedAt?.let{at->val x=((at-start)/span*width).coerceIn(0f,width)
-                drawLine(guide,Offset(x,0f),Offset(x,height),1.dp.toPx())
+                drawLine(guide,Offset(x,padY),Offset(x,padY+plotH),1.dp.toPx())
                 selection?.forEachIndexed{index,point->point?.let{
-                    drawCircle(colors[index],4.dp.toPx(),Offset(x,(1f-it.remaining.coerceIn(0f,100f)/100f)*height))
+                    drawCircle(colors[index],4.dp.toPx(),Offset(x,yFor(it.remaining)))
                 }}
             }
         }

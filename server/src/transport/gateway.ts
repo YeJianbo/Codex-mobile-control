@@ -75,12 +75,16 @@ export function registerGatewayTransport(deps:GatewayTransportDeps){
         const identity=await authManager.authenticateDesktop(token);
         const cert=identity?.certificate;
         const hasCert=cert?1:0;
-        const proofOk=cert?await verifyDeviceProof(deps.rustGateway,cert,'GET',deviceProofTarget(request.url??'/ws/desktop',request.headers),request.headers):true;
+        const target=deviceProofTarget(request.url??'/ws/desktop',request.headers);
+        const proofOk=cert?await verifyDeviceProof(deps.rustGateway,cert,'GET',target,request.headers):true;
         const tokenValid=hasCert&&proofOk?store.isValidDeviceToken(token):false;
         const certMatches=hasCert&&proofOk&&tokenValid?store.certificateForToken(token)===cert:false;
         if(gatewayPolicy.command_desktop_admit(identity?1:0,hasCert,proofOk?1:0,tokenValid?1:0,certMatches?1:0)!==1)return failed();
         if(socket.destroyed)return;
-        desktopWss.handleUpgrade(request,socket,head,client=>remoteDesktop.attach(url.searchParams.get('session')||'',token,request.socket.remoteAddress||'',client,()=>authManager.isIdentityActive(identity!)));
+        const time=request.headers['x-device-time'],nonce=request.headers['x-device-nonce'],signature=request.headers['x-device-signature'];
+        const deviceProof=cert&&typeof time==='string'&&typeof nonce==='string'&&typeof signature==='string'
+          ?{certificate:cert,target,time,nonce,signature}:undefined;
+        desktopWss.handleUpgrade(request,socket,head,client=>remoteDesktop.attach(url.searchParams.get('session')||'',token,request.socket.remoteAddress||'',client,()=>authManager.isIdentityActive(identity!),deviceProof));
       }else if(url.pathname==='/ws'){
         const identity=await authManager.authenticateWsUpgrade(request);
         const viaPublic=isPublicProxyRequest(request.headers);

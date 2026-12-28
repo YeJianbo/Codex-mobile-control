@@ -32,6 +32,7 @@ import {
   withTimeout,
 } from './shared';
 import { RIGHT_PANEL_CSS, styles } from './styles';
+import { HiveRoomPanel } from './hive-room-panel';
 import {
   agentDisplayName,
   agentLabel,
@@ -88,7 +89,7 @@ import {
   renderWorkspaceChangesList,
   useWorkspaceChangesState,
 } from './workspace-changes-view';
-import { renderCommDetail, renderCommList, renderComposerCards } from './conversation-view';
+import { BROADCAST_TARGET, extractBroadcastMentions, renderCommDetail, renderCommList, renderComposerCards } from './conversation-view';
 import { renderAgentDetail, renderAgentsListPane, renderGroupDetail } from './agents-view';
 import {
   renderPendingDetail,
@@ -659,6 +660,13 @@ export function HuddleConsole(props?: HuddleConsoleProps) {
         parentId: parentAgent.sessionId, model: parsed.model, text: parsed.text, clientRequestId: requestId,
       }), REQUEST_TIMEOUT_MS);
     }
+    if (parsed.kind === 'message' && composerTarget === BROADCAST_TARGET) {
+      if (!selectedGroup) throw new Error('群播需要先选择一个协作组');
+      const mentions = extractBroadcastMentions(parsed.text, selectedGroup.memberAgentIds);
+      return withTimeout(huddleApi('POST', 'groups/' + encodeURIComponent(selectedGroup.groupId) + '/message', {
+        text: parsed.text, mentions, requestId,
+      }), REQUEST_TIMEOUT_MS);
+    }
     const toAgentId = parsed.kind === 'huddle' ? parsed.toAgentId : composerTarget;
     if (!toAgentId) throw new Error('请选择消息目标');
     if (selectedGroup && selectedGroup.memberAgentIds.includes(toAgentId)) {
@@ -708,8 +716,11 @@ export function HuddleConsole(props?: HuddleConsoleProps) {
       : directHuddle
         ? '/api/console-management/huddle/direct-message'
         : selectedGroup ? 'groups/' + encodeURIComponent(selectedGroup.groupId) + '/message' : '';
+    const isBroadcast = parsed.kind === 'message' && composerTarget === BROADCAST_TARGET;
     const parentForRetry = !isDelegate && (directHuddle || selectedGroup)
-      ? { toAgentId: parsed.kind === 'huddle' ? parsed.toAgentId : composerTarget, text: parsed.text, requestId }
+      ? (isBroadcast && selectedGroup
+          ? { text: parsed.text, mentions: extractBroadcastMentions(parsed.text, selectedGroup.memberAgentIds), requestId }
+          : { toAgentId: parsed.kind === 'huddle' ? parsed.toAgentId : composerTarget, text: parsed.text, requestId })
       : null;
     const cardId = addCard({
       kind: isDelegate ? 'delegate' : 'huddle', title: composerText.trim().slice(0, 80),
@@ -914,9 +925,14 @@ export function HuddleConsole(props?: HuddleConsoleProps) {
               runAgentAction, openSession, togglePanel, commLabel,
               onSelectContactPeer: (sessionId, peer) => { pickSession(sessionId, peer); setView('comm'); },
               onClosePanel: () => setOpen(false),
-            }) : selectedGroup ? renderGroupDetail({
-              group: selectedGroup, unavailable, busyKey, confirmDissolve, setConfirmDissolve, dissolveGroup,
-            }) : <p style={styles.note}>选择成员查看详情。</p>}
+            }) : selectedGroup ? (
+              <>
+                {renderGroupDetail({
+                  group: selectedGroup, unavailable, busyKey, confirmDissolve, setConfirmDissolve, dissolveGroup,
+                })}
+                <HiveRoomPanel groupId={selectedGroup.groupId} members={selectedGroup.members} events={events} disabled={unavailable} />
+              </>
+            ) : <p style={styles.note}>选择成员查看详情。</p>}
           </div>
           <div role="tabpanel" id="cmc-huddle-view-panel-changes" aria-labelledby="cmc-huddle-view-tab-changes" hidden={view !== 'changes'}>
             {renderWorkspaceChangesDetail(gitState, () => setDetailOpen(false))}

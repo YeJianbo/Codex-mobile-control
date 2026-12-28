@@ -347,17 +347,15 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             }
             val bytes=originalImageBytes(endpoint,refresh)
             currentCoroutineContext().ensureActive()
-            val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true}
-            android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.size,bounds)
-            require(bounds.outWidth>0&&bounds.outHeight>0){"图片格式无法解码"}
-            var sample=1
-            while(bounds.outWidth/sample>maxSide||bounds.outHeight/sample>maxSide)sample*=2
-            val bitmap=android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.size,android.graphics.BitmapFactory.Options().apply{inSampleSize=sample})?:kotlin.error("图片格式无法解码")
+            val image=decodeNativeImage(bytes){width,height->
+                val scale=minOf(1.0,maxSide.toDouble()/maxOf(width,height))
+                (width*scale).toInt().coerceAtLeast(1) to (height*scale).toInt().coerceAtLeast(1)
+            }
             currentCoroutineContext().ensureActive()
-            val result=bitmap to (bounds.outMimeType?:"image/png")
+            val result=image.bitmap to image.mime
             synchronized(imageCacheLock){
                 if(imageEpoch.get()!=epoch)throw CancellationException("图片连接已切换")
-                imageDimensions.put(endpoint,android.util.Size(bounds.outWidth,bounds.outHeight))
+                imageDimensions.put(endpoint,image.originalSize)
                 if(maxSide==512)thumbnailCache.put(endpoint,result) else previewCache.put(endpoint to maxSide,result)
             }
             result
@@ -823,6 +821,9 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             if(pending?.id==id)recoverPending("消息回执与发送会话不一致，内容已保留，请检查会话")
             return
         }
+        // 只有回执对应的会话与提交的模型/等级都与当前手选相符才清除本地保护，
+        // 上一条消息的迟到回执不能放掉之后新选的模型。
+        if(desktopLocalPick?.let{it.first==confirmedThread&&it.second==nativeModelIdentityKey(p.model)&&(p.effort.isBlank()||it.third==p.effort)}==true)desktopLocalPick=null
         val scopes=listOfNotNull(attachmentScope(draftKey=p.draftKey),confirmedThread.takeIf{it.isNotBlank()}?.let{
             attachmentScope(state.copy(threadId=it,harness=threadHarness(it)))
         }).distinct()
@@ -1001,24 +1002,42 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     }
     private data class DesktopModelSettings(val model:String,val effort:String,val generation:Int,val selection:Int,val revision:Int,var applied:Boolean=false)
     private val desktopModels=mutableMapOf<String,DesktopModelSettings>()
+    // 手选的桌面模型/思考等级在消息确认前是本地权威：网关轮询的迟到或后台
+    // model.changed 不得把它改回旧模型或同一模型的另一 id 拼写。
+    private var desktopLocalPick:Triple<String,String,String>?=null
+    private fun rememberDesktopPick(){if(state.threadId.isNotBlank()&&state.harness=="agy-desktop")desktopLocalPick=Triple(state.threadId,nativeModelIdentityKey(state.model),state.effort)}
+    private fun desktopPickBlocks(id:String,model:String,effort:String):Boolean{
+        val pick=desktopLocalPick?:return false
+        if(pick.first!=id)return false
+        return pick.second!=nativeModelIdentityKey(model)||(effort.isNotBlank()&&pick.third!=effort)
+    }
     private fun syncDesktopModel(id:String,model:String,effort:String,revision:Int=modelRevision) {
         if(id!=state.threadId||model.isBlank())return
         val previous=desktopModels[id]
-        if(previous==null||previous.model!=model||previous.effort!=effort||previous.generation!=generation||previous.selection!=selection)
+        val sameModel=if(previous!=null&&state.harness=="agy-desktop")nativeSameModelId(previous.model,model) else previous?.model==model
+        if(previous==null||!sameModel||previous.effort!=effort||previous.generation!=generation||previous.selection!=selection)
             desktopModels[id]=DesktopModelSettings(model,effort,generation,selection,revision)
         applyDesktopModel()
     }
     private fun applyDesktopModel():Boolean {
         val pending=desktopModels[state.threadId]?:return false
         if(pending.applied||pending.generation!=generation||pending.selection!=selection)return false
+        val desktop=state.harness=="agy-desktop"
+        // 手选尚未确认发送：历史/后台回填的旧模型或另一 id 拼写不得改回它（仅 AGY 桌面）。
+        if(desktop&&desktopPickBlocks(state.threadId,pending.model,pending.effort)){pending.applied=true;return false}
         // A choice is durable local input while the matching history request is
         // still in flight. Only a later explicit catalog pick may supersede it.
-        if(pending.model==state.model&&pending.effort==state.effort){pending.applied=true;return false}
+        if(if(desktop) nativeSameModelId(pending.model,state.model)&&(pending.effort==state.effort||pending.effort.isBlank()) else pending.model==state.model&&pending.effort==state.effort){pending.applied=true;return false}
         // A later catalog may complete history synchronization, but never replace a manual choice.
         if(pending.revision!=modelRevision){pending.applied=true;return false}
-        val available=state.models.find{it.id==pending.model}?:(if(state.harness=="opencode")nativeOpenCodeSelection(state.models,pending.model) else null)?:return false
+        val available=state.models.find{it.id==pending.model}?:(if(state.harness=="opencode")nativeOpenCodeSelection(state.models,pending.model) else if(desktop) nativeResolveModel(state.models,pending.model) else null)?:return false
         pending.applied=true
-        state=state.copy(models=nativeModelsWithSelection(state.models,available),model=available.id,effort=if(pending.effort in available.efforts)pending.effort else available.defaultEffort)
+        val effort=if(desktop) when{
+            pending.effort.isNotBlank()&&pending.effort in available.efforts->pending.effort
+            nativeSameModelId(pending.model,state.model)&&state.effort in available.efforts->state.effort
+            else->available.defaultEffort
+        } else if(pending.effort in available.efforts)pending.effort else available.defaultEffort
+        state=state.copy(models=nativeModelsWithSelection(state.models,available),model=available.id,effort=effort)
         rememberThreadSettings()
         return true
     }
@@ -1029,9 +1048,9 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         // the other AGY channel on an open conversation.
         val candidates=models.filter{it.available&&nativeModelBelongsToHarness(it,state.harness,if(state.threadId.isBlank())"" else state.model)}
         val model=if(state.harness=="opencode"&&state.harness !in pending)nativeOpenCodeSelection(models,state.model.takeIf{it.startsWith("opencode::")}?:prefs.getString("model:opencode","").orEmpty(),state.models)
-            else candidates.firstOrNull{it.id==state.model}?:candidates.firstOrNull{it.id==prefs.getString("model:${state.harness}",prefs.getString("model",""))}?:candidates.firstOrNull{it.id.endsWith("::default")}?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull()
+            else nativeResolveModel(candidates,state.model)?:nativeResolveModel(candidates,prefs.getString("model:${state.harness}",prefs.getString("model","")).orEmpty())?:candidates.firstOrNull{it.id.endsWith("::default")}?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull()
         val keepSelection=model==null&&(state.harness in pending||state.harness=="agy-desktop")
-        val savedEffort=if(model?.id==state.model)state.effort else model?.let{prefs.getString("effort:${it.id}",nativeTaskDefaultEffort(it.id,it.defaultEffort)).orEmpty()}
+        val savedEffort=if(model!=null&&nativeSameModelId(model.id,state.model))state.effort else model?.let{prefs.getString("effort:${it.id}",nativeTaskDefaultEffort(it.id,it.defaultEffort)).orEmpty()}
         state=state.copy(models=nativeModelsWithSelection(models,model),modelsFallback=false,backends=api.nativeBackendStatuses,backendStatusError="",model=if(keepSelection)state.model else model?.id.orEmpty(),effort=if(keepSelection)state.effort else if(model?.efforts?.contains(savedEffort)==true)savedEffort.orEmpty() else model?.defaultEffort.orEmpty())
         applyDesktopModel()
     }
@@ -1077,8 +1096,8 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             // the other AGY channel on an open conversation.
             val candidates=models.filter{it.available&&nativeModelBelongsToHarness(it,state.harness,if(state.threadId.isBlank())"" else state.model)}
             val current=state.model.takeIf{preserveSelection}
-            val model=if(state.harness=="opencode")nativeOpenCodeSelection(models,current?:prefs.getString("model:opencode","").orEmpty()) else candidates.find{it.id==current}?:candidates.find{it.id==prefs.getString("model:${state.harness}","")}?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull()
-            val saved=if(model!=null&&model.id==current)state.effort else model?.let{prefs.getString("effort:${it.id}",nativeTaskDefaultEffort(it.id,it.defaultEffort)).orEmpty()}
+            val model=if(state.harness=="opencode")nativeOpenCodeSelection(models,current?:prefs.getString("model:opencode","").orEmpty()) else nativeResolveModel(candidates,current.orEmpty())?:nativeResolveModel(candidates,prefs.getString("model:${state.harness}","").orEmpty())?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull()
+            val saved=if(model!=null&&nativeSameModelId(model.id,current.orEmpty()))state.effort else model?.let{prefs.getString("effort:${it.id}",nativeTaskDefaultEffort(it.id,it.defaultEffort)).orEmpty()}
             state=state.copy(models=nativeModelsWithSelection(models,model),modelsFallback=cached.isEmpty(),model=model?.id?:if(state.harness=="agy-desktop")"antigravity::desktop/" else "",effort=if(saved in model?.efforts.orEmpty())saved.orEmpty() else model?.defaultEffort.orEmpty())
         }
     }
@@ -1607,11 +1626,11 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         if(!hasSavedPairing()){error("请先连接电脑并完成配对");return}
         connect(state.address,publicUrl=state.publicUrl,remotePassword=state.remotePassword,certificateSha256=state.certificateSha256,route=route)
     }
-    fun disconnect(){client?.markEventDisconnect("user_disconnect");ProcessGatewayCoordinator.releaseForeground(explicitDisconnect=true,coordinationGeneration);cancelActivityLoads();agentHealthController.reset();foregroundSocketCheck?.cancel();preferLocalReconnect=false;clearFileContext();clearStop();resetStatusReads();resetConsole();resetNetwork();resetArchivedThreads();searchJob?.cancel();searchTicket++;state=state.copy(remoteSearch=NativeThreadSearch());queueMutationVersions.clear();generation++;foregroundTasks=TaskNotificationTracker();taskNoticeWork.clear();taskNoticeTicket++;completedGoalNotices.clear();questionNoticeKeys.clear();state=state.copy(taskNotice=null,automationSaving=false,automationsLoading=false,automationError="");connection?.cancel();polling?.cancel();listJob?.cancel();historyJob?.cancel();historyTicket++;historyInFlightFor=null;hydration=null;clearImageLoads();recoverPending();state=state.copy(connected=false,connecting=false,historySyncing=false,loadingHistory=false,loadingOlderHistory=false,codexReady=false,codexStarting=false,codexStatusLoading=false,codexStatusError="",backendRestart=NativeBackendRestart(),backendStatusLoading=false,backendStatusError="",agyDesktopStarting=false,agyDesktopStartError="")}
+    fun disconnect(){desktopLocalPick=null;client?.markEventDisconnect("user_disconnect");ProcessGatewayCoordinator.releaseForeground(explicitDisconnect=true,coordinationGeneration);cancelActivityLoads();agentHealthController.reset();foregroundSocketCheck?.cancel();preferLocalReconnect=false;clearFileContext();clearStop();resetStatusReads();resetConsole();resetNetwork();resetArchivedThreads();searchJob?.cancel();searchTicket++;state=state.copy(remoteSearch=NativeThreadSearch());queueMutationVersions.clear();generation++;foregroundTasks=TaskNotificationTracker();taskNoticeWork.clear();taskNoticeTicket++;completedGoalNotices.clear();questionNoticeKeys.clear();state=state.copy(taskNotice=null,automationSaving=false,automationsLoading=false,automationError="");connection?.cancel();polling?.cancel();listJob?.cancel();historyJob?.cancel();historyTicket++;historyInFlightFor=null;hydration=null;clearImageLoads();recoverPending();state=state.copy(connected=false,connecting=false,historySyncing=false,loadingHistory=false,loadingOlderHistory=false,codexReady=false,codexStarting=false,codexStatusLoading=false,codexStatusError="",backendRestart=NativeBackendRestart(),backendStatusLoading=false,backendStatusError="",agyDesktopStarting=false,agyDesktopStartError="")}
     internal fun recentModelIds():List<String>{val saved=prefs.getString("recentModels:${state.harness}",null)?:return emptyList();return saved.split(',').filter{it.isNotEmpty()}}
     private fun recordRecentModel(id:String){val key="recentModels:${state.harness}";val next=(listOf(id)+recentModelIds().filter{it!=id}).take(6);prefs.edit().putString(key,next.joinToString(",")).apply()}
 
-    fun chooseModel(id:String){if(state.models.any{it.id==id&&!it.available}&&!(state.harness=="agy-desktop"&&nativeBackendCanStart(state.harness,state.backends))){error(state.models.find{it.id==id}?.unavailableReason.orEmpty());return};modelRevision++;if(nativeAgent(id)!=state.harness){error("请在新会话中切换助手");return};if(state.harness=="antigravity"&&state.threadId.isNotBlank()&&id.startsWith("antigravity::desktop/")!=state.model.startsWith("antigravity::desktop/")){error(if(id.startsWith("antigravity::desktop/"))"桌面模型仅适用于 AGY 桌面会话，请新建桌面会话后选择" else "这个 AGY 会话由桌面端管理，请选择桌面模型");return};val m=state.models.find{it.id==id}?:return;val saved=prefs.getString("effort:$id",nativeTaskDefaultEffort(id,m.defaultEffort)).orEmpty();state=state.copy(model=id,effort=if(saved in m.efforts)saved else m.defaultEffort,modelEffortLoading=false,modelEffortError="");recordRecentModel(id);prefs.edit().putString("model:${state.harness}",id).apply();rememberThreadSettings();if(nativeIsAgy(state.harness)){resetUsageRefresh();state=state.copy(modelServiceNotice=state.modelServiceNotice?.takeUnless{it.quotaSnapshot});if(state.connected)loadUsage()}}
+    fun chooseModel(id:String){if(state.models.any{it.id==id&&!it.available}&&!(state.harness=="agy-desktop"&&nativeBackendCanStart(state.harness,state.backends))){error(state.models.find{it.id==id}?.unavailableReason.orEmpty());return};modelRevision++;if(nativeAgent(id)!=state.harness){error("请在新会话中切换助手");return};if(state.harness=="antigravity"&&state.threadId.isNotBlank()&&id.startsWith("antigravity::desktop/")!=state.model.startsWith("antigravity::desktop/")){error(if(id.startsWith("antigravity::desktop/"))"桌面模型仅适用于 AGY 桌面会话，请新建桌面会话后选择" else "这个 AGY 会话由桌面端管理，请选择桌面模型");return};val m=state.models.find{it.id==id}?:return;val saved=prefs.getString("effort:$id",nativeTaskDefaultEffort(id,m.defaultEffort)).orEmpty();state=state.copy(model=id,effort=if(saved in m.efforts)saved else m.defaultEffort,modelEffortLoading=false,modelEffortError="");recordRecentModel(id);prefs.edit().putString("model:${state.harness}",id).apply();rememberThreadSettings();rememberDesktopPick();if(nativeIsAgy(state.harness)){resetUsageRefresh();state=state.copy(modelServiceNotice=state.modelServiceNotice?.takeUnless{it.quotaSnapshot});if(state.connected)loadUsage()}}
     private var modelEffortJob:Job?=null
     private var modelEffortTicket=0L
     private var modelEffortModel=""
@@ -1645,7 +1664,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             finally{if(current())state=state.copy(modelEffortLoading=false)}
         }
     }
-    fun effort(value:String){modelRevision++;if(state.models.find{it.id==state.model}?.efforts?.contains(value)==true){state=state.copy(effort=value);prefs.edit().putString("effort:${state.model}",value).apply();rememberThreadSettings()}}
+    fun effort(value:String){modelRevision++;if(state.models.find{it.id==state.model}?.efforts?.contains(value)==true){state=state.copy(effort=value);prefs.edit().putString("effort:${state.model}",value).apply();rememberThreadSettings();rememberDesktopPick()}}
     fun permission(value:String){if(value in setOf("ask","auto","full")||(value=="custom"&&state.harness=="codex")){state=state.copy(permission=value);prefs.edit().putString("permission:${state.harness}",value).apply();rememberThreadSettings()}}
     fun loadRemoteApproval()=remoteApprovalSetting(null)
     fun setRemoteAutoApproval(enabled:Boolean)=remoteApprovalSetting(enabled)
@@ -1704,6 +1723,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private fun rememberThreadSettings(){if(state.threadId.isNotBlank())prefs.edit().putString("thread:${state.threadId}:model",state.model).putString("thread:${state.threadId}:effort",state.effort).putString("thread:${state.threadId}:permission",state.permission).apply()}
     fun switchHarness(harness:String):Boolean{
         if(harness==state.harness)return true
+        desktopLocalPick=null
         cancelAgyStartup()
         clearModelServiceNotice()
         searchJob?.cancel();searchTicket++;state=state.copy(remoteSearch=NativeThreadSearch())
@@ -1750,6 +1770,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
         }
     }
     fun newThread(project:Project?=null,saveCurrent:Boolean=true){
+        desktopLocalPick=null
         sideChat.minimize()
         notificationThreadId=""
         cancelActivityLoads()
@@ -2049,7 +2070,7 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             catch(e:Exception){if(epoch==generation&&api===client&&chosen==selection)error(nativeError(e))}
         }
     }
-    fun openThread(thread:ThreadRecord){sideChat.minimize();notificationThreadId="";cancelActivityLoads();if(state.taskNotice?.threadId==thread.id)state=state.copy(taskNotice=null);clearFileContext();rememberConversation();val cached=conversations.get(conversationKey(thread.id,nativeThreadAgent(thread)));recoverPending();clearStop();resetUsageRefresh();if(nativeThreadAgent(thread)!=state.harness)clearModelServiceNotice() else clearConversationModelServiceNotice();state=state.copy(threads=(state.threads+thread).distinctBy{it.id});desktopModels.remove(thread.id);store.saveChatDraft(attachmentScope(),state.draft);state=state.copy(harness=nativeThreadAgent(thread));prefs.edit().putString("harness",state.harness).apply();selection++;historyTicket++;historyInFlightFor=null;historyJob?.cancel();historyTurns=(cached?.turns?:readingPositions.get(readingPositionKey(thread.id))?.historyTurns?:10).coerceIn(10,2000);val chosenModel=prefs.getString("thread:${thread.id}:model",state.model).orEmpty();val candidates=state.models.filter{it.harness==nativeThreadAgent(thread)};val model=if(state.harness=="opencode")nativeOpenCodeSelection(state.models,chosenModel) else candidates.find{it.id==chosenModel}?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull();val chosenEffort=prefs.getString("thread:${thread.id}:effort",model?.let{nativeTaskDefaultEffort(it.id,it.defaultEffort)}).orEmpty();state=state.copy(models=nativeModelsWithSelection(state.models,model),threadId=thread.id,submissionNotice="",submissionNoticeRequestId="",actualModel=cached?.actualModel.orEmpty(),nextMode="default",fastMode=null,sessionFast=null,projectId=(state.projects+state.sidebarProjects).find{nativePath(it.path)==nativePath(thread.projectPath)}?.id.orEmpty(),model=model?.id.orEmpty(),effort=if(chosenEffort in model?.efforts.orEmpty())chosenEffort else model?.defaultEffort.orEmpty(),permission=prefs.getString("thread:${thread.id}:permission",prefs.getString("permission:${state.harness}","full"))?:"full",events=cached?.events.orEmpty(),queue=emptyList(),queueDrafts=emptyList(),canSteer=false,extUi=extUiByThread[thread.id]?:NativeExtUi(),running=thread.status=="running",sending=false,loadingHistory=cached==null,loadingOlderHistory=false,historySyncing=false,historyErrors=emptyMap(),hasMoreHistory=cached?.hasMore?:false,activityLoading=emptySet(),activityErrors=emptyMap(),usage=null,usageError="");state=state.copy(draft=store.chatDraft(attachmentScope()));restoreAttachmentDraft();viewModelScope.launch{refreshLists(true)};viewModelScope.launch{refreshHistory(force=true)}}
+    fun openThread(thread:ThreadRecord){desktopLocalPick=null;sideChat.minimize();notificationThreadId="";cancelActivityLoads();if(state.taskNotice?.threadId==thread.id)state=state.copy(taskNotice=null);clearFileContext();rememberConversation();val cached=conversations.get(conversationKey(thread.id,nativeThreadAgent(thread)));recoverPending();clearStop();resetUsageRefresh();if(nativeThreadAgent(thread)!=state.harness)clearModelServiceNotice() else clearConversationModelServiceNotice();state=state.copy(threads=(state.threads+thread).distinctBy{it.id});desktopModels.remove(thread.id);store.saveChatDraft(attachmentScope(),state.draft);state=state.copy(harness=nativeThreadAgent(thread));prefs.edit().putString("harness",state.harness).apply();selection++;historyTicket++;historyInFlightFor=null;historyJob?.cancel();historyTurns=(cached?.turns?:readingPositions.get(readingPositionKey(thread.id))?.historyTurns?:10).coerceIn(10,2000);val chosenModel=prefs.getString("thread:${thread.id}:model",state.model).orEmpty();val candidates=state.models.filter{it.harness==nativeThreadAgent(thread)};val model=if(state.harness=="opencode")nativeOpenCodeSelection(state.models,chosenModel) else nativeResolveModel(candidates,chosenModel)?:candidates.find{it.id=="gpt-6-sol"}?:candidates.find{it.id=="gpt-6.1-sol"}?:candidates.firstOrNull();val chosenEffort=prefs.getString("thread:${thread.id}:effort",model?.let{nativeTaskDefaultEffort(it.id,it.defaultEffort)}).orEmpty();state=state.copy(models=nativeModelsWithSelection(state.models,model),threadId=thread.id,submissionNotice="",submissionNoticeRequestId="",actualModel=cached?.actualModel.orEmpty(),nextMode="default",fastMode=null,sessionFast=null,projectId=(state.projects+state.sidebarProjects).find{nativePath(it.path)==nativePath(thread.projectPath)}?.id.orEmpty(),model=model?.id.orEmpty(),effort=if(chosenEffort in model?.efforts.orEmpty())chosenEffort else model?.defaultEffort.orEmpty(),permission=prefs.getString("thread:${thread.id}:permission",prefs.getString("permission:${state.harness}","full"))?:"full",events=cached?.events.orEmpty(),queue=emptyList(),queueDrafts=emptyList(),canSteer=false,extUi=extUiByThread[thread.id]?:NativeExtUi(),running=thread.status=="running",sending=false,loadingHistory=cached==null,loadingOlderHistory=false,historySyncing=false,historyErrors=emptyMap(),hasMoreHistory=cached?.hasMore?:false,activityLoading=emptySet(),activityErrors=emptyMap(),usage=null,usageError="");state=state.copy(draft=store.chatDraft(attachmentScope()));restoreAttachmentDraft();viewModelScope.launch{refreshLists(true)};viewModelScope.launch{refreshHistory(force=true)}}
     fun loadOlderHistory(){
         if(state.threadId.isBlank()||!state.hasMoreHistory||state.loadingOlderHistory)return
         historyTurns=(historyTurns+10).coerceAtMost(2000);state=state.copy(loadingOlderHistory=true)
@@ -2082,22 +2103,35 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
             delay(8000)
         }
     }
-    fun loadHuddleState(){
+    fun loadHuddleState(force:Boolean=false){
         if(!state.connected||huddleJob?.isActive==true)return
         val now=android.os.SystemClock.elapsedRealtime()
-        if(huddleLoadedAt!=0L && now-huddleLoadedAt<8000)return
+        if(!force && huddleLoadedAt!=0L && now-huddleLoadedAt<8000)return
         val api=client?:return;val epoch=generation
         huddleJob=viewModelScope.launch{
             try{
                 val (revision,members)=api.huddleState()
                 if(epoch!=generation || api!==client)return@launch
                 huddleLoadedAt=android.os.SystemClock.elapsedRealtime()
-                if(revision!=huddleRevision){huddleRevision=revision;huddleMembers=members}
+                if(revision!=huddleRevision || force){huddleRevision=revision;huddleMembers=members}
             }catch(e:CancellationException){throw e}catch(_:Exception){}
         }
     }
     internal fun huddleMemberFor(threadId:String):NativeHuddleMember?=
         huddleMembers.firstOrNull{it.sessionId==threadId}?:huddleMembers.firstOrNull{it.taskId==threadId}?:huddleMembers.firstOrNull{it.agentId==threadId}
+    internal fun huddleMembersInWorkspace(projectPath:String,excludeThreadId:String=""):List<NativeHuddleMember>{
+        val key=nativePath(projectPath).trimEnd('/')
+        if(key.isBlank())return emptyList()
+        return huddleMembers
+            .filter{member->
+                val memberPath=nativePath(member.workspace).trimEnd('/')
+                val matchesWorkspace=memberPath.isNotBlank() && memberPath==key
+                val isSelf=excludeThreadId.isNotBlank() && (member.sessionId==excludeThreadId || member.taskId==excludeThreadId || member.agentId==excludeThreadId)
+                matchesWorkspace && !isSelf
+            }
+            .distinctBy{it.sessionId.ifBlank{it.agentId}}
+            .sortedWith(compareByDescending<NativeHuddleMember>{it.isActive}.thenByDescending{it.status=="idle"}.thenBy{it.name.ifBlank{it.agentId}})
+    }
     fun loadArchivedThreads(){
         val api=client?:return;if(!state.connected||archivedThreadsLoading)return
         val epoch=generation;val harness=state.harness
@@ -2471,8 +2505,11 @@ class NativeViewModel(application:Application):AndroidViewModel(application) {
     private fun syncDesktopModelEvent(event:ChatEvent){
         if(event.threadId!=state.threadId)return
         if(state.harness=="agy-desktop"){
-            if(event.fromModel.isBlank()&&event.toModel.isNotBlank()&&event.toModel==state.model)return
-            syncDesktopModel(event.threadId,event.toModel,event.toEffort.ifBlank{event.thinkingLevel},modelRevision)
+            val effort=event.toEffort.ifBlank{event.thinkingLevel}
+            if(desktopPickBlocks(event.threadId,event.toModel,effort))return
+            // 同一桌面模型的另一种 id 拼写、且思考等级未变，不是一次切换。
+            if(event.toModel.isNotBlank()&&nativeSameModelId(event.toModel,state.model)&&(effort.isBlank()||effort==state.effort))return
+            syncDesktopModel(event.threadId,event.toModel,effort,modelRevision)
             return
         }
         // ZCode records desktop-side switches as timeline events carrying full

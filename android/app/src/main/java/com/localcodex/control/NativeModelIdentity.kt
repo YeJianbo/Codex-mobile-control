@@ -227,3 +227,66 @@ internal fun nativeCompactModelLabel(model:NativeModel):NativeModelCompactLabel 
     if(label.isNotBlank()&&model.harness in setOf("opencode","zcode","pi","commandcode","acp"))return NativeModelCompactLabel(display,nativeAgentName(model.harness),model.harness,"")
     return NativeModelCompactLabel(display)
 }
+
+private const val nativeDesktopModelPrefix="antigravity::desktop/"
+private val nativeDesktopEffortSuffix=Regex("-(?:low|medium|high|xhigh|max)$",RegexOption.IGNORE_CASE)
+private val nativeDesktopParentheticalEffort=Regex("\\s*\\((?:low|medium|high|xhigh|max)\\)\\s*$",RegexOption.IGNORE_CASE)
+private val nativeDesktopTieredSuffix=Regex("-tiered$",RegexOption.IGNORE_CASE)
+private val nativeDesktopVersionToken=Regex("^(gemini)(\\d+)(?=[a-z])")
+private val nativeDesktopKeyNoise=Regex("[^a-z0-9]+")
+
+private fun nativeDesktopBase(id:String):String?{
+    val trimmed=id.trim()
+    if(!trimmed.startsWith(nativeDesktopModelPrefix,true))return null
+    var base=trimmed.substring(nativeDesktopModelPrefix.length)
+    base=nativeDesktopParentheticalEffort.replace(base,"")
+    base=nativeDesktopEffortSuffix.replace(base,"")
+    base=nativeDesktopTieredSuffix.replace(base,"")
+    base=nativeDesktopEffortSuffix.replace(base,"")
+    return base.trim()
+}
+
+// AGY 桌面会话摘要的模型 id 与目录拼写可能不同：省略目录名里的版本号
+// （gemini-helium 对 gemini-4-helium）、带内部 -tiered 后缀或等级后缀。身份键
+// 保留通道前缀，只有同一桌面通道内才会折叠；CLI、ACP 与其他渠道保持原样。
+internal fun nativeModelIdentityKey(id:String):String{
+    val base=nativeDesktopBase(id)?:return id.trim()
+    val compact=nativeDesktopKeyNoise.replace(base.lowercase(),"")
+    return if(compact.isEmpty())id.trim() else nativeDesktopModelPrefix+compact
+}
+
+private fun nativeDesktopVersionFolded(key:String):String?{
+    if(!key.startsWith(nativeDesktopModelPrefix))return null
+    val compact=key.substring(nativeDesktopModelPrefix.length)
+    val folded=nativeDesktopVersionToken.replace(compact,"$1")
+    return if(folded!=compact) nativeDesktopModelPrefix+folded else null
+}
+
+internal fun nativeSameModelId(left:String,right:String):Boolean{
+    if(left==right)return true
+    if(left.isBlank()||right.isBlank())return false
+    val a=nativeModelIdentityKey(left)
+    val b=nativeModelIdentityKey(right)
+    if(a==b)return true
+    // 一侧带版本号、另一侧省略版本号时视为同一桌面模型；两个版本号不同的
+    // 目录条目（gemini-3.8-flash 与 gemini-4-flash）不会因此合并。
+    val fa=nativeDesktopVersionFolded(a)
+    val fb=nativeDesktopVersionFolded(b)
+    return fa!=null&&fb==null&&fa==b||fb!=null&&fa==null&&fb==a
+}
+
+internal fun nativeResolveModel(models:List<NativeModel>,target:String):NativeModel?{
+    if(target.isBlank())return null
+    models.firstOrNull{it.id==target}?.let{return it}
+    val key=nativeModelIdentityKey(target)
+    if(!key.startsWith(nativeDesktopModelPrefix))return null
+    models.firstOrNull{nativeModelIdentityKey(it.id)==key}?.let{return it}
+    return models.filter{nativeSameModelId(target,it.id)}.singleOrNull()
+}
+
+// 时间线切换记录按目录条目显示模型名：摘要内部 id 与目录 id 指向同一模型时
+// 不再出现两种写法。
+internal fun nativeModelEventLabel(modelId:String,models:List<NativeModel>,fallback:String=""):String{
+    val resolved=if(modelId.isBlank())null else nativeResolveModel(models,modelId)
+    return nativeCompactModelName(resolved?.id ?: modelId.ifBlank{fallback})
+}

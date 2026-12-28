@@ -54,8 +54,8 @@ export async function hostTransportEnv(withWriter:boolean):Promise<NodeJS.Proces
   const [read,write]=await Promise.all([offerHostPipe('read'),withWriter?offerHostPipe('write'):undefined]);
   return {...read,...write};
 }
-type Metric='sent'|'success'|'failed'|'timeout'|'timeout_queued'|'timeout_sent'|'timeout_before_ready'|'late_success'|'late_failure'|'unavailable'|'invalid'|'rejected'|'fallback'|'busy'
-  |import('./huddleSubagents.js').RustRejectionMetric;
+type Metric='sent'|'success'|'failed'|'timeout'|'timeout_queued'|'timeout_sent'|'timeout_before_ready'|'late_success'|'late_failure'|'unavailable'|'invalid'|'rejected'|'fallback'|'busy'|'one_shot'|'reader_retry'
+  |`one_shot_${string}`|import('./huddleSubagents.js').RustRejectionMetric;
 type Open={kind:Kind;lane:string;args:string[]};
 type Request={id:number;open?:Open;line?:string}|{op:string;metric:Metric};
 type Response={id:number;line?:string;reason?:string};
@@ -91,6 +91,7 @@ let windowEnd=0,remaining=0;
 function diagnostic(kind:Kind,reason:string){
   const key=kind+'.'+reason;
   errors.set(key,(errors.get(key)??0)+1);
+  if(reason==='checkpoint_busy')return; // Count post-commit contention without consuming the failure log budget.
   if(Date.now()>=windowEnd){windowEnd=Date.now()+60000;remaining=8;}
   if(remaining>0){remaining--;console.warn('[cmc-mux]',key);}
 }

@@ -1,11 +1,11 @@
 import {RustChannel,rustCount} from './rustTransport.js';
 import {isMainThread} from 'node:worker_threads';
 
-type ReadOp='agent_meta_batch'|'agy_turn_result'|'task_promotion'|'dispatch_metrics'|'task_batch'|'task_pool'|'task_meta'|'task_index'|'task_notices'|'task_listing'|'active_followups'|'upload_list'|'state_snapshot'|'state_archives'|'usage_meta'|'event_details'|'terminal_history'|'event_search'|'desktop_threads'|'desktop_sidebar'|'desktop_pinned'|'desktop_archived'|'desktop_sections'|'desktop_usage_relations'|'runtime_revision'|'history'|'completion'|'archives'|'archive_cache'|'retention_inventory'|'stored_history'|'agent_turns'|'usage'|'usage_files'|'approval'|'catalog'|'cli_paths'|'quota'|'quota_trend'|'mobile_statistics'|'ledger_family'|'sidebar_state'|'sidebar_meta'|'speed'|'opencode'|'claude'|'claude_desktop_index'|'claude_desktop_events'|'zcode'|'zcode_tokens'|'pi_tokens'|'pi_branch_entries'|'pi_session_read'|'agy_windows'|'agy_session_tokens'|'agy_desktop_index'|'agy_desktop_stamp'|'agy_desktop_summary'|'agy_desktop_steps'|'thread_summary'|'workspace_directory'|'project_roots'|'workspace_diff'|'agy_inventory'|'agy_models'|'agy_status'|'agy_page_stamp'|'dsh_inventory'|'deepseek_session'|'session_files'|'thread_index'|'calendar'|'activity'|'sidebar_family'|'scheduler'|'desktop_unread'|'huddle_batches'|'huddle_bus'|'huddle_delivery'|'huddle_conversations'|'collaboration_read'|'workflow_dag_read'|'codex_goals';
+type ReadOp='agent_meta_batch'|'agy_turn_result'|'task_promotion'|'dispatch_metrics'|'task_batch'|'task_pool'|'task_meta'|'task_index'|'task_notices'|'task_listing'|'active_followups'|'upload_list'|'state_snapshot'|'state_archives'|'usage_meta'|'event_details'|'terminal_history'|'event_search'|'desktop_threads'|'desktop_sidebar'|'desktop_pinned'|'desktop_archived'|'desktop_sections'|'desktop_usage_relations'|'runtime_revision'|'history'|'completion'|'archives'|'archive_cache'|'retention_inventory'|'stored_history'|'agent_turns'|'usage'|'usage_files'|'approval'|'catalog'|'cli_paths'|'quota'|'quota_trend'|'mobile_statistics'|'ledger_family'|'sidebar_state'|'sidebar_meta'|'speed'|'opencode'|'claude'|'claude_desktop_index'|'claude_desktop_events'|'zcode'|'zcode_tokens'|'pi_tokens'|'pi_branch_entries'|'pi_session_read'|'agy_windows'|'agy_session_tokens'|'agy_desktop_index'|'agy_desktop_stamp'|'agy_desktop_summary'|'agy_desktop_steps'|'thread_summary'|'workspace_directory'|'project_roots'|'workspace_diff'|'agy_inventory'|'agy_models'|'agy_status'|'agy_page_stamp'|'dsh_inventory'|'deepseek_session'|'session_files'|'thread_index'|'calendar'|'external_usage_summary'|'external_usage_scan'|'external_usage_speed'|'research_and_opencode_activity'|'codex_analytics_summary'|'activity'|'sidebar_family'|'scheduler'|'desktop_unread'|'huddle_batches'|'huddle_bus'|'huddle_delivery'|'huddle_conversations'|'collaboration_read'|'workflow_dag_read'|'codex_goals'|'codex_automations'|'pi_usage_total'|'peer_proof_check'|'task_grants_read'|'zcode_sqlite'|'channels_store';
 type WorkerOp=ReadOp|'terminal'|'submit'|'admission'|'followup'|'upload_write'|'device_write'|'receipt_store'|'sidebar_write'|'usage_relations'|'usage_notifications'|'yesterday_snapshot';
 type ChunkSink=(rows:unknown[])=>void;
 let nextId=0,keepWarm=false;
-type Lane='dshInventory'|'agyTurn'|'progress'|'terminal'|'admission'|'promotion'|'taskList'|'followups'|'uploadList'|'uploadWrite'|'sidebar'|'sidebarWrite'|'devices'|'receipts'|'events'|'desktop'|'history'|'control'|'ledger'|'usageMeta'|'revision'|'goals'|'metrics'|'zcodeTokens'|'piTokens'|'agyModels'|'agyStatus'|'agyHost'|'huddle'|'collaboration'|'conversations'|'cliPaths'|'workspaceDiff';
+type Lane='dshInventory'|'agyTurn'|'progress'|'terminal'|'admission'|'promotion'|'taskList'|'followups'|'uploadList'|'uploadWrite'|'sidebar'|'sidebarWrite'|'devices'|'receipts'|'events'|'desktop'|'history'|'control'|'ledger'|'usageMeta'|'usageSummary'|'usageScan'|'usageSpeed'|'codexAnalytics'|'revision'|'goals'|'metrics'|'zcodeTokens'|'piTokens'|'agyModels'|'agyStatus'|'agyHost'|'huddle'|'collaboration'|'conversations'|'cliPaths'|'workspaceDiff'|'grants'|'huddleBatches'|'workflowDag'|'zcodeSqlite'|'channels'|'retention';
 const retryAfter:Partial<Record<Lane,number>>={};
 const readers:Partial<Record<Lane,ReturnType<typeof openWorker>>>={};
 // timeout remains the single settled total; the phase keys are diagnostic
@@ -131,7 +131,7 @@ function openWorker(lane:Lane){
       // busy_timeout; codex_goals' Rust busy wait is only 50ms but the 200ms
       // hot-lane budget loses to startup event-loop stalls and queueing
       // behind prior goal reads. Neither inherits a hot lane's 200ms.
-      const timeout=op==='usage_meta'||op==='codex_goals'?3000:op==='agy_turn_result'?(ready?1500:3000):hostProbe&&!ready?1500:op==='agy_status'?100:op==='agy_desktop_summary'?1500:
+      const timeout=op==='usage_meta'||op==='codex_goals'?3000:op==='external_usage_scan'?30000:op==='external_usage_summary'||op==='external_usage_speed'||op==='research_and_opencode_activity'?15000:op==='codex_analytics_summary'?20000:op==='agy_turn_result'?(ready?1500:3000):hostProbe&&!ready?1500:op==='agy_status'?100:op==='agy_desktop_summary'?1500:
         history?.kind==='archive_events'||((history?.kind==='lines'||history?.kind==='image')&&history.file?.endsWith('.jsonl.zst'))?15000:
         lane==='metrics'&&(op==='usage'||op==='quota_trend')?3000:
         lane==='metrics'?(ready?200:1500):op==='dsh_inventory'&&!savingSummaries?200:op==='deepseek_session'||op==='stored_history'?25000:(lane==='huddle'||lane==='collaboration'||lane==='control'||lane==='ledger')?(ready?200:3000):op==='agy_windows'?800:op==='agy_session_tokens'?1500:op==='cli_paths'?3000:10000;
@@ -265,7 +265,7 @@ export async function rustReceiptStore<T>(input:unknown):Promise<T|undefined>{
 export async function rustSidebarWrite(input:unknown){
   if(Date.now()<(retryAfter.sidebarWrite??0)){rustCount('sidebar_write','unavailable');return;}
   const worker=readers.sidebarWrite??=openWorker('sidebarWrite');
-  return await worker('sidebar_write',input) as {status:'ok'|'failed';pins?:string[];results?:unknown[]}|undefined;
+  return await worker('sidebar_write',input) as {status:'ok'|'failed';pins?:string[];results?:unknown[];claimed?:boolean;roundsUsed?:number|null}|undefined;
 }
 
 // Batch usage-relation writes share the sidebar write channel (same state
@@ -313,10 +313,13 @@ export async function rustRead<T>(op:ReadOp,input:unknown,onChunk?:ChunkSink):Pr
   const priority=op==='task_promotion'||scope==='active'||scope==='dispatch'||scope==='batch_dispatch'||scope==='batch_preview'||scope==='stop'||scope==='descendants'||scope==='pending_stops';
   // Keep inventory and its summary cache ordered, independent of transcript reads.
   const inventory=op==='dsh_inventory'||(op==='deepseek_session'&&(input as {action?:string}).action==='cache_load');
-  const lane=inventory?'dshInventory':op==='agy_turn_result'?'agyTurn':priority?(readers.taskList?.canScreen()?'taskList':'promotion'):op==='dispatch_metrics'||op==='task_batch'||op==='task_pool'||op==='task_meta'||op==='task_index'||op==='task_notices'||op==='task_listing'?'taskList':op==='upload_list'?'uploadList':op==='agent_meta_batch'||op==='sidebar_meta'||op==='sidebar_state'?'sidebar':op==='thread_summary'||op==='terminal_history'||op==='event_details'||(op==='state_archives'&&(input as {threadId?:string}).threadId!==undefined)?'events':op==='desktop_sidebar'||op==='desktop_usage_relations'?'desktop':op==='cli_paths'?'cliPaths':
+  const lane=op==='task_grants_read'?'grants':op==='zcode_sqlite'?'zcodeSqlite':op==='channels_store'?'channels':op==='retention_inventory'?'retention':inventory?'dshInventory':op==='agy_turn_result'?'agyTurn':priority?(readers.taskList?.canScreen()?'taskList':'promotion'):op==='dispatch_metrics'||op==='task_batch'||op==='task_pool'||op==='task_meta'||op==='task_index'||op==='task_notices'||op==='task_listing'?'taskList':op==='upload_list'?'uploadList':op==='agent_meta_batch'||op==='sidebar_meta'||op==='sidebar_state'?'sidebar':op==='thread_summary'||op==='terminal_history'||op==='event_details'||(op==='state_archives'&&(input as {threadId?:string}).threadId!==undefined)?'events':op==='desktop_sidebar'||op==='desktop_usage_relations'?'desktop':op==='cli_paths'?'cliPaths':
     // Artifact snapshots must not consume the deadline for live peer messages.
     op==='collaboration_read'?'collaboration':op==='huddle_conversations'?'conversations':
-    op==='huddle_batches'||op==='huddle_bus'||op==='huddle_delivery'||op==='workflow_dag_read'?'huddle':
+    // A batch summary or DAG read can outlast the 200ms Huddle budget; it must
+    // not head-of-line block bus reads queued on the same FIFO.
+    op==='huddle_batches'?'huddleBatches':op==='workflow_dag_read'?'workflowDag':
+    op==='huddle_bus'||op==='huddle_delivery'?'huddle':
     // A slow Git child must not hold up history pages or the control worker.
     op==='workspace_diff'?'workspaceDiff':
     op==='project_roots'?(readers.history?.idleReady()?'history':'desktop'):
@@ -329,8 +332,14 @@ export async function rustRead<T>(op:ReadOp,input:unknown,onChunk?:ChunkSink):Pr
     op==='agy_models'&&isMainThread?'agyModels':
     // Discovery can take longer than a sidebar refresh. Keep independent FIFOs in the same process.
     op==='agy_status'?((input as {kind?:string}).kind==='host'?'agyHost':'agyStatus'):
-    op==='pi_tokens'?'piTokens':op==='zcode_tokens'?'zcodeTokens':
+    op==='pi_tokens'||op==='pi_usage_total'?'piTokens':op==='zcode_tokens'?'zcodeTokens':
+    op==='codex_automations'?'desktop':
     op==='quota_trend'||op==='speed'||op==='mobile_statistics'?'metrics':
+    op==='external_usage_summary'?'usageSummary':
+    op==='external_usage_scan'?'usageScan':
+    op==='external_usage_speed'?'usageSpeed':
+    op==='research_and_opencode_activity'?((input as {mode?:string}).mode==='research'?'usageScan':'usageSummary'):
+    op==='codex_analytics_summary'?'codexAnalytics':
     // Goal reads must not spend their entire deadline waiting for usage or scheduler replies.
     op==='runtime_revision'?'revision':
     op==='codex_goals'?'goals':
@@ -428,8 +437,11 @@ export async function warmRustReader(){
     const control=readers.control??=openWorker('control');
     const desktop=readers.desktop??=openWorker('desktop');
     const events=Date.now()>=(retryAfter.events??0)?(readers.events??=openWorker('events')):undefined;
-    const ledger=Date.now()>=(retryAfter.ledger??0)?(readers.ledger??=openWorker('ledger')):undefined;
+    // The ledger channel is opened here but deliberately not warmed with a
+    // throwaway read: the lane is one FIFO, and a real ledger_family arriving
+    // behind that read spent its 3000ms cold budget waiting instead of reading.
+    if(Date.now()>=(retryAfter.ledger??0))readers.ledger??=openWorker('ledger');
     const usageMeta=Date.now()>=(retryAfter.usageMeta??0)?(readers.usageMeta??=openWorker('usageMeta')):undefined;
-    await Promise.all([history,ledger?.('usage',{files:[]}),usageMeta?.('usage',{files:[]}),control('usage',{files:[]}),desktop('usage',{files:[]}),events?.('usage',{files:[]})]);
+    await Promise.all([history,usageMeta?.('usage',{files:[]}),control('usage',{files:[]}),desktop('usage',{files:[]}),events?.('usage',{files:[]})]);
   }else await history;
 }

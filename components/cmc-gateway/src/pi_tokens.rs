@@ -558,6 +558,39 @@ fn read_thread(input: &Value, thread_id: &str) -> Result<Value, String> {
     }
 }
 
+pub fn usage_total(input: &Value) -> Result<Value, String> {
+    let file = input
+        .get("file")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing file".to_string())?;
+    let session = input
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing sessionId".to_string())?;
+    if !Path::new(file).is_file() {
+        return Ok(json!({ "total": Value::Null }));
+    }
+    let db = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "usage database unavailable".to_string())?;
+    let _ = db.busy_timeout(Duration::from_millis(100));
+    let total: Option<f64> = db
+        .query_row(
+            "SELECT SUM(json_extract(data,'$.input')+json_extract(data,'$.output')) \
+             FROM usage WHERE source='pi' AND json_extract(data,'$.sessionId')=?1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "usage total query failed".to_string())?
+        .flatten();
+    Ok(json!({ "total": total }))
+}
+
 pub fn run(input: &Value) -> Result<Value, String> {
     if let Some(file) = input.get("file").and_then(Value::as_str) {
         return parse_file(file);

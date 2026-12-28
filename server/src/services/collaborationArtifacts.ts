@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { gatewayPolicy } from './gatewayPolicy.js';
+import { closeSync, existsSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { runSqliteWriteSync } from './sqliteWriteRetry.js';
@@ -422,7 +423,7 @@ function parsePublishArtifactInput(input: PublishArtifactInput) {
 }
 
 export class ArtifactRegistry {
-  private db: DatabaseSync;
+  private localDb?: DatabaseSync;
   private readonly ownsDb: boolean;
   private readonly filePath?: string;
   private writer?: HuddleMailWriter;
@@ -435,25 +436,28 @@ export class ArtifactRegistry {
     options: { now?: () => string } = {},
   ) {
     this.now = options.now ?? (() => new Date().toISOString());
-    if (dbOrPath instanceof DatabaseSync) {
-      this.db = dbOrPath;
-      this.ownsDb = false;
-      this.db.exec('PRAGMA busy_timeout=100');
-    } else {
-      const file = dbOrPath ?? ':memory:';
-      if (file !== ':memory:') {
-        const resolved = path.resolve(file);
-        mkdirSync(path.dirname(resolved), { recursive: true });
-        this.filePath = resolved;
-      }
-      this.db = new DatabaseSync(file);
-      this.ownsDb = true;
-      this.db.exec('PRAGMA busy_timeout=100');
-      if (file !== ':memory:') this.db.exec('PRAGMA journal_mode=WAL');
+    this.ownsDb = !(dbOrPath instanceof DatabaseSync);
+    if (typeof dbOrPath === 'string' && dbOrPath !== ':memory:') {
+      this.filePath = path.resolve(dbOrPath);
+      mkdirSync(path.dirname(this.filePath), { recursive: true });
+      // The shared writer opens existing files without SQLITE_OPEN_CREATE.
+      closeSync(openSync(this.filePath, 'a'));
+      return;
     }
+    this.localDb = this.openLocal(dbOrPath instanceof DatabaseSync ? dbOrPath : new DatabaseSync(':memory:'));
+  }
+
+  private get db(): DatabaseSync {
+    this.assertOpen();
+    return this.localDb ??= this.openLocal(new DatabaseSync(this.filePath!));
+  }
+
+  private openLocal(db: DatabaseSync): DatabaseSync {
     try {
+      db.exec('PRAGMA busy_timeout=100');
+      if (this.filePath) db.exec('PRAGMA journal_mode=WAL');
       runSqliteWriteSync('collaborationArtifacts.open', () => {
-        this.db.exec(
+        db.exec(
           `CREATE TABLE IF NOT EXISTS collaboration_artifacts (
             scope_key TEXT NOT NULL,
             artifact_id TEXT NOT NULL,
@@ -476,13 +480,14 @@ export class ArtifactRegistry {
             ON collaboration_artifacts(scope_key, artifact_id, revision DESC);`,
         );
       });
-      this.insertStmt = this.db.prepare(
+      this.insertStmt = db.prepare(
         `INSERT INTO collaboration_artifacts (${ARTIFACT_COLUMNS})
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
+      return db;
     } catch (error) {
       if (this.ownsDb) {
-        try { this.db.close(); } catch { /* already failing to open */ }
+        try { db.close(); } catch { /* already failing to open */ }
       }
       throw error;
     }
@@ -946,7 +951,7 @@ export class ArtifactRegistry {
     this.insertStmt = undefined;
     const stopped = this.writer?.close();
     this.writer = undefined;
-    if (this.ownsDb) this.db.close();
+    if (this.ownsDb) this.localDb?.close();
     await stopped;
   }
 }
@@ -994,7 +999,7 @@ export class WriteLeaseRegistry {
 
   private prune(nowMs: number): void {
     for (const [leaseId, lease] of this.leases) {
-      if (lease.expiresAtMs <= nowMs) this.leases.delete(leaseId);
+      if (gatewayPolicy.lease_is_expired(lease.expiresAtMs, nowMs) !== 0) this.leases.delete(leaseId);
     }
   }
 
@@ -1022,25 +1027,24 @@ export class WriteLeaseRegistry {
       (lease) => lease.scopeKey === scopeKey && pathsOverlapNormalized(lease.path, normalizedPath),
     );
     for (const lease of overlapping) {
-      if (lease.holderTaskId !== holderTaskId) {
+      const covered = lease.path === normalizedPath || isAncestorPath(lease.path, normalizedPath);
+      const action = gatewayPolicy.lease_overlap_action(
+        gatewayPolicy.lease_is_expired(lease.expiresAtMs, nowMs),
+        lease.holderTaskId === holderTaskId ? 1 : 0,
+        lease.kind === kind ? 1 : 0,
+        covered ? 1 : 0,
+      );
+      if (action === 0) continue;
+      if (action === 1) {
         return { acquired: false, conflict: leaseConflict(lease) };
       }
-      if (lease.kind !== kind) {
-        return { acquired: false, conflict: leaseConflict(lease) };
-      }
-      if (lease.path === normalizedPath || isAncestorPath(lease.path, normalizedPath)) {
-        // Same holder, same kind, already covered: renew in place instead
-        // of self-conflicting (exact path, or a narrower path under a
-        // lease this holder already owns).
+      if (action === 2) {
         lease.expiresAtMs = nowMs + ttlMs;
         lease.ttlMs = ttlMs;
         lease.expiresAt = new Date(lease.expiresAtMs).toISOString();
         lease.holderLabel = holderLabel;
         return { acquired: true, lease: publicLease(lease), renewed: true };
       }
-      // Same holder holds a narrower lease; requesting a broader path is
-      // not covered by it, but is not a self-conflict either. Keep
-      // checking the remaining leases, then create the broader lease.
     }
 
     const lease: InternalLease = {
@@ -1203,9 +1207,14 @@ export function classifyOwnedChanges(
     if (inOtherLease) reasons.push('other_leased');
     if (inOwnLease) reasons.push('leased');
 
-    if (inDirtyBefore || inOtherLease) {
+    const clsCode = gatewayPolicy.lease_change_class(
+      inOwnLease ? 1 : 0,
+      inOtherLease ? 1 : 0,
+      inDirtyBefore ? 1 : 0,
+    );
+    if (clsCode === 1 || clsCode === 2) {
       classification = 'shared_dirty';
-    } else if (inOwnLease) {
+    } else if (clsCode === 0) {
       reasons.push('verified');
       classification = 'verified';
     } else {

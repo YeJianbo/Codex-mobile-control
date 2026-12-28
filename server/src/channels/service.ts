@@ -86,12 +86,23 @@ export class ChannelService {
     }
     return '未知指令。发送 /帮助 查看用法；普通文字会作为新任务发送。';
   }
+  // The recorded-request read runs on the resident reader, so authorization
+  // and the conversation binding can change while it is in flight. Every
+  // stored side effect re-checks both on the far side of that await; an absent
+  // binding must also still be absent so one chat never gains two threads.
+  private claimStillValid(accountId:string,message:ChannelMessage,binding:ChannelBinding|undefined){
+    if(!this.isAuthorized(accountId,message.senderId))return false;
+    if(!binding)return !this.store.bindings().some(b=>b.accountId===accountId&&b.chatId===message.chatId&&b.senderId===message.senderId);
+    return this.store.bindings().some(b=>b.id===binding.id&&b.threadId===binding.threadId);
+  }
   private async receiveDot(accountId:string,message:ChannelMessage,binding:ChannelBinding|undefined,current:()=>boolean){
     if(!current())throw Error('通道已断开');
     const dot=this.tasks.dot;if(!dot)throw Error('Dot 统筹暂不可用');
     const text=message.text.trim();
     if(!text||text.startsWith('/'))return;
-    const recorded=this.store.findRequest(accountId,message.chatId,message.senderId,message.id);
+    const recorded=await this.store.findRequestAsync(accountId,message.chatId,message.senderId,message.id);
+    if(!current())throw Error('通道已断开');
+    if(!this.claimStillValid(accountId,message,binding))throw Error('通道或会话绑定已改变');
     if(recorded){const receipt=await this.tasks.receipt(recorded.requestId);if(receipt)return receipt;}
     if(recorded?.threadId&&binding&&recorded.threadId!==binding.threadId)throw Error('这条消息已属于原会话，请发送新消息');
     const request=recorded??this.store.request({id:'',accountId,chatId:message.chatId,senderId:message.senderId,threadId:binding?.threadId??''},message.id);
@@ -142,7 +153,8 @@ export class ChannelService {
     if(command==='/启动'){
       const workflowId=args[0];if(!workflowId)return '用法：/启动 工作流编号 [项目目录]';
       const messageId='dot-start:'+message.id;
-      const recorded=this.store.findRequest(accountId,message.chatId,message.senderId,messageId);
+      const recorded=await this.store.findRequestAsync(accountId,message.chatId,message.senderId,messageId);
+      if(!this.isAuthorized(accountId,message.senderId))throw Error('QQ 账号尚未授权');
       if(recorded){const saved=this.store.privateValue<string>(accountId,dotStartKey(recorded.requestId));if(saved)return saved;}
       const request=recorded??this.store.request({id:'',accountId,chatId:message.chatId,senderId:message.senderId,threadId:''},messageId);
       const projectPath=args.slice(1).join(' ').trim();
@@ -198,7 +210,9 @@ export class ChannelService {
     if(!this.isAuthorized(accountId,message.senderId))throw Error('QQ 账号尚未授权');
     const binding=this.store.bindings().find(b=>b.accountId===accountId&&b.chatId===message.chatId&&b.senderId===message.senderId);
     if(this.chatRoute(accountId,message.chatId,message.senderId,binding)==='dot')return this.receiveDot(accountId,message,binding,current);
-    const recorded=this.store.findRequest(accountId,message.chatId,message.senderId,message.id);
+    const recorded=await this.store.findRequestAsync(accountId,message.chatId,message.senderId,message.id);
+    if(!current())throw Error('通道已断开');
+    if(!this.claimStillValid(accountId,message,binding))throw Error('通道或会话绑定已改变');
     if(recorded?.threadId&&recorded.threadId!==binding?.threadId)throw Error('这条消息已属于原会话，请发送新消息');
     if(recorded){const receipt=await this.tasks.receipt(recorded.requestId);if(receipt)return receipt;}
     const changeRoute=!!binding&&(!recorded||!recorded.threadId)&&await this.tasks.requiresNewThread?.(binding.threadId,this.directModel(accountId)||undefined)===true;

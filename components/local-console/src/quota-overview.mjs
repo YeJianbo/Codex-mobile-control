@@ -306,10 +306,13 @@ export class QuotaOverview{
       const state=await this.claude.list(),points=this.claude.history(),items=[...state.items];
       if(!items.some(row=>row.active))items.unshift({...state.current,id:state.currentAccountId||'current',active:true});
       return items.map(row=>{
-        const {latest,success}=latestSamples(points,row.id);
-        return account(row,{updatedAt:iso(success?.at),stale:latest?.status==='unavailable',
-          reason:text(latest?.reason)||text(row.usageReason),
-          windows:windows((success?.windows||[]).map(value=>[value,value.name]))});
+        const {success}=latestSamples(points,row.id);
+        const local=row.active?state.currentUsage:null;
+        const sample=local||success;
+        const pastReset=sample?.windows.some(window=>Date.parse(window.resetsAt)<=this.now());
+        return account(row,{updatedAt:iso(sample?.at),cached:!!sample,stale:!!sample&&(!local||pastReset),
+          reason:pastReset?'额度窗口已重置':text(row.active?state.current.usageReason:row.usageReason),
+          windows:windows((sample?.windows||[]).map(value=>[value,value.name]))});
       });
     }
     return [];
@@ -407,6 +410,75 @@ export class QuotaOverview{
     }
     return {accepted:true,sources:source==='all'?Object.keys(this.refreshers):[source]};
   }
+  _agyHistoryEntries(){
+    const agy=this.agy,file=agy?.historyFile;
+    if(typeof file!=='string')return this._transformAgyHistory(agy.history({days:90}));
+    let stamp;try{const s=fs.statSync(file);stamp=`${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;}catch{stamp=null;}
+    const cached=this._agyHistoryCache;
+    if(stamp&&cached&&cached.file===file&&cached.stamp===stamp)return cached.entries;
+    // The history file is a single rewritten JSON document; cache its parsed
+    // projection until the file stamp changes, then filter the window per call.
+    const entries=this._transformAgyHistory(agy.history({days:90}));
+    if(stamp)this._agyHistoryCache={file,stamp,entries};
+    return entries;
+  }
+  _transformAgyHistory(raw){
+    const entries=[];
+    for(const point of raw?.points||[]){
+      const at=Date.parse(point.at);if(!Number.isFinite(at))continue;
+      entries.push({accountId:point.accountId??null,atMs:at,point:{sourceId:'agy',accountId:point.accountId??null,at:new Date(at).toISOString(),windows:(point.windows||[]).flatMap(window=>{
+        const remaining=percent(window.remainingPercent);if(remaining===null)return [];
+        return [{key:window.poolId?`${window.poolId}:${window.window||''}`:(window.name||'quota'),label:window.name||'额度',durationMins:null,remainingPercent:remaining,resetsAt:iso(window.resetsAt),poolId:window.poolId??null}];
+      }),status:point.status==='unavailable'?'stale':'fresh',error:text(point.reason)}});
+    }
+    return entries;
+  }
+  _claudeHistoryEntries(){
+    const claude=this.claude,file=claude?.historyFile;
+    if(typeof file!=='string')return this._transformClaudeHistory(claude.history());
+    let stamp;try{const s=fs.statSync(file);stamp=`${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;}catch{stamp=null;}
+    const cached=this._claudeHistoryCache;
+    if(stamp&&cached&&cached.file===file&&cached.stamp===stamp)return cached.entries;
+    const entries=this._transformClaudeHistory(claude.history());
+    if(stamp)this._claudeHistoryCache={file,stamp,entries};
+    return entries;
+  }
+  _transformClaudeHistory(raw){
+    const entries=[];
+    for(const point of raw||[]){
+      const at=Date.parse(point.at);if(!Number.isFinite(at))continue;
+      entries.push({accountId:point.accountId??null,atMs:at,point:{sourceId:'claude',accountId:point.accountId??null,at:new Date(at).toISOString(),windows:(point.windows||[]).flatMap(window=>{
+        const remaining=percent(window.remainingPercent);if(remaining===null)return [];
+        return [{key:window.name||'quota',label:window.name||'额度',durationMins:null,remainingPercent:remaining,resetsAt:iso(window.resetsAt),poolId:null}];
+      }),status:point.status==='ok'?'fresh':'stale',error:text(point.reason)}});
+    }
+    return entries;
+  }
+  _codexHistoryEntries(key,count){
+    let series;try{series=this.usage.history(key,count);}catch{return [];}
+    const entries=[];
+    for(const sample of series?.points||[]){
+      const at=Number(sample.timestamp)*1000;
+      if(!Number.isFinite(at))continue;
+      const created=new Date(at).toISOString();
+      const rows=[['会话额度',300,sample.primary],['每周额度',10080,sample.secondary]];
+      const windows=rows.flatMap(([label,duration,used])=>percent(used)===null?[]:[{key:`${label}:${duration}m`,label,durationMins:duration,remainingPercent:100-percent(used),resetsAt:null,poolId:null}]);
+      if(windows.length)entries.push({accountId:key,atMs:Date.parse(created),point:{sourceId:'codex',accountId:key,at:created,windows,status:'fresh',error:null}});
+    }
+    return entries;
+  }
+  _sourceHistoryView(){
+    const history=this._loadSourceHistory(),cached=this._sourceHistoryViewCache;
+    if(cached&&cached.history===history&&cached.length===history.length)return cached.bySource;
+    const bySource=new Map();
+    for(const point of history){
+      const at=Date.parse(point.at);if(!Number.isFinite(at))continue;
+      let list=bySource.get(point.sourceId);if(!list)bySource.set(point.sourceId,list=[]);
+      list.push({accountId:point.accountId??null,atMs:at,point});
+    }
+    this._sourceHistoryViewCache={history,length:history.length,bySource};
+    return bySource;
+  }
   /**
    * Unified trend samples for the Web chart and the phone.
    *
@@ -418,58 +490,35 @@ export class QuotaOverview{
   async history({source='all',accountId=null,days=7}={}){
     const count=Math.max(1,Math.min(90,Number(days)||7)),since=this.now()-count*86400000;
     const wanted=source==='all'?['codex','agy','claude','zcode','opencode','ecnu'].filter(id=>this.enabled(id)):[source];
-    const points=[];
+    const entries=[],counts=new Map();
+    const add=(id,list)=>{
+      let added=0;
+      for(const entry of list){
+        if(accountId&&entry.accountId!==accountId)continue;
+        if(entry.atMs<since)continue;
+        entries.push(entry);added++;
+      }
+      counts.set(id,(counts.get(id)||0)+added);
+    };
     for(const id of wanted){
       if(!this.enabled(id))continue;
-      if(id==='agy'){
-        const raw=this.agy.history({days:count});
-        for(const point of raw.points||[]){
-          if(accountId&&point.accountId!==accountId)continue;
-          const at=Date.parse(point.at);if(!Number.isFinite(at)||at<since)continue;
-          points.push({sourceId:'agy',accountId:point.accountId??null,at:new Date(at).toISOString(),windows:(point.windows||[]).flatMap(window=>{
-            const remaining=percent(window.remainingPercent);if(remaining===null)return [];
-            return [{key:window.poolId?`${window.poolId}:${window.window||''}`:(window.name||'quota'),label:window.name||'额度',durationMins:null,remainingPercent:remaining,resetsAt:iso(window.resetsAt),poolId:window.poolId??null}];
-          }),status:point.status==='unavailable'?'stale':'fresh',error:text(point.reason)});
-        }
-      }else if(id==='claude'){
-        for(const point of this.claude.history()){
-          if(accountId&&point.accountId!==accountId)continue;
-          const at=Date.parse(point.at);if(!Number.isFinite(at)||at<since)continue;
-          points.push({sourceId:'claude',accountId:point.accountId??null,at:new Date(at).toISOString(),windows:(point.windows||[]).flatMap(window=>{
-            const remaining=percent(window.remainingPercent);if(remaining===null)return [];
-            return [{key:window.name||'quota',label:window.name||'额度',durationMins:null,remainingPercent:remaining,resetsAt:iso(window.resetsAt),poolId:null}];
-          }),status:point.status==='ok'?'fresh':'stale',error:text(point.reason)});
-        }
-      }else if(id==='codex'){
+      if(id==='agy')add(id,this._agyHistoryEntries());
+      else if(id==='claude')add(id,this._claudeHistoryEntries());
+      else if(id==='codex'){
         // Codex keeps five-minute samples per account key. Read the requested
         // account's series (or the current account) and project each sample
         // into the same window shape the live overview uses.
         const keys=accountId?[accountId]:this.store.accounts().items.map(row=>row.id).filter(Boolean);
-        for(const key of keys){
-          let series;try{series=this.usage.history(key,count);}catch{continue;}
-          if(!series?.points?.length)continue;
-          for(const sample of series.points){
-            const at=Number(sample.timestamp)*1000;
-            if(!Number.isFinite(at)||at<since)continue;
-            const iso_=new Date(at).toISOString();
-            const rows=[['会话额度',300,sample.primary],['每周额度',10080,sample.secondary]];
-            const windows=rows.flatMap(([label,duration,used])=>percent(used)===null?[]:[{key:`${label}:${duration}m`,label,durationMins:duration,remainingPercent:100-percent(used),resetsAt:null,poolId:null}]);
-            if(windows.length)points.push({sourceId:'codex',accountId:key,at:iso_,windows,status:'fresh',error:null});
-          }
-        }
+        for(const key of keys)add(id,this._codexHistoryEntries(key,count));
       }else if(['zcode','ecnu','opencode'].includes(id)){
-        const existing=this._loadSourceHistory().filter(point=>point.sourceId===id&&Date.parse(point.at)>=since);
-        if(!existing.length){try{await this.snapshot(id);}catch{}}
-        for(const point of this._loadSourceHistory()){
-          if(point.sourceId!==id)continue;
-          if(accountId&&point.accountId!==accountId)continue;
-          const at=Date.parse(point.at);if(!Number.isFinite(at)||at<since)continue;
-          points.push(point);
-        }
+        let list=this._sourceHistoryView().get(id)||[];
+        if(!list.some(entry=>entry.atMs>=since)){try{await this.snapshot(id);}catch{}list=this._sourceHistoryView().get(id)||[];}
+        add(id,list);
       }
     }
-    points.sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));
-    return {sources:wanted.map(id=>({sourceId:id,samples:points.filter(point=>point.sourceId===id).length})),days:count,points,
+    entries.sort((a,b)=>a.atMs-b.atMs);
+    const points=entries.map(entry=>entry.point);
+    return {sources:wanted.map(id=>({sourceId:id,samples:counts.get(id)||0})),days:count,points,
       note:'趋势只包含各来源真实采集到的样本；没有历史序列的来源不会出现在这里。'};
   }
 }

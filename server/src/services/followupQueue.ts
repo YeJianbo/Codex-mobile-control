@@ -406,6 +406,21 @@ export class FollowupQueue {
       if(!this.threadRows(target).some(e=>internalResult(e)&&gatewayPolicy.queue_has_queued(statusCode(e.status))===1))this.coalesceByThread.delete(target);
     }).catch(error=>console.warn('[followup] suppress failed',id,userFacingError(error)));
   }
+  private readonly offeredQuestions=new WeakSet<Followup>();
+  markQuestionOffered(threadId:string,id:string){
+    const entry=this.threadRows(threadId).find(row=>row.id===id);
+    if(entry)this.offeredQuestions.add(entry);
+  }
+  parentQuestionNotices(threadId:string){
+    const notices:{id:string;text:string}[]=[];
+    for(const entry of this.threadRows(threadId)){
+      if(entry.internal!=='subagent-result'||entry.status!=='queued'||
+        !entry.id.startsWith('cross-question-')||this.withdrawn.has(entry)||this.offeredQuestions.has(entry))continue;
+      notices.push({id:entry.id,text:entry.text});
+      if(notices.length===3)break;
+    }
+    return notices;
+  }
   list(threadId:string){
     const paused=this.pausedHeads.get(threadId);
     return this.threadRows(threadId).filter(e=>!internalResult(e)&&e.status!=='sent'&&e.status!=='editing').map(e=>({

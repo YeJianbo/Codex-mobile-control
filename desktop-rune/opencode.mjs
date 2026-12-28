@@ -1,21 +1,24 @@
-import fs from 'node:fs'
 import { parseArgs } from 'node:util'
-import { harnesses } from './scope.mjs'
 import { spawn } from 'node:child_process'
-import { startNative, relay } from './native.mjs'
-import { createHash } from 'node:crypto'
+import { antigravityVariants, harnesses, modelDisplayName, modelHarness, modelProviderName, ownsThread, persistedMessageId, sessionId } from './scope.mjs'
+import { taskCards } from './task-cards.mjs'
+import { nativeCollaboration, nativeId } from './native-collaboration.mjs'
+import { nativeService, relay } from './native.mjs'
+import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import http from 'node:http'
 import path from 'node:path'
+import { readFile, writeFile, rename } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { liveSessions, bodyOf } from './live.mjs'
-import { gateway, modelRef } from './gateway.mjs'
+import { gateway, modelFamily, modelRef } from './gateway.mjs'
 import { observeSessions } from './observer.mjs'
-import { handlePanel } from './panel.mjs'
+import { handlePanel, readSessionContext } from './panel.mjs'
 
-const root = path.dirname(fileURLToPath(import.meta.url))
+const pdfRenderer = fileURLToPath(new URL('./pdf-preview.mjs', import.meta.url))
+
 const key = value => createHash('sha256').update(value).digest('hex').slice(0, 24)
-export const sessionId = id => 'ses_cmc' + key(id)
+export { sessionId }
 
 const BUSY = status => status === 'running' || status === 'waiting_approval'
 const MESSAGE_TYPES = new Set([
@@ -26,7 +29,7 @@ const MESSAGE_TYPES = new Set([
 function stripExtended(value) {
   const text = String(value ?? '')
   if (/^\\\\\?\\UNC\\/i.test(text)) return '\\\\' + text.slice(8)
-  return text.replace(/^\\\\\?\\/, '')
+  return text.replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, '')
 }
 
 // Match the gateway's path comparison: extended-length paths, slashes and case
@@ -95,13 +98,7 @@ function decodeBridgeCursor(input) {
 }
 
 function applySettings(live, row, settings) {
-  if (!settings) return
-  if (!settings.model) {
-    delete row.info.model
-    row.info.agent = settings.mode === 'plan' ? 'plan' : 'build'
-    return
-  }
-  live.select(row, settings)
+  if (settings) live.select(row, settings)
 }
 
 function numberMessages(row, data) {
@@ -110,7 +107,7 @@ function numberMessages(row, data) {
     const stamp = Number.isFinite(item?.time?.created) ? item.time.created : 0
     const order = occurrences.get(stamp) ?? 0
     occurrences.set(stamp, order + 1)
-    item.id = 'msg_' + row.info.id.slice(4) + '_' + stamp.toString(16) + '_' + order.toString(16).padStart(5, '0')
+    item.id = item[persistedMessageId] ?? 'msg_' + row.info.id.slice(4) + '_' + stamp.toString(16) + '_' + order.toString(16).padStart(5, '0')
   }
   return data
 }
@@ -136,12 +133,13 @@ async function historyPage(api, row, query, live) {
   const type = query.has('type') ? query.get('type') : undefined
   if (type !== undefined && !MESSAGE_TYPES.has(type)) badRequest('Invalid message type')
 
-  let turns = Math.min(2000, Math.max(12, Math.ceil(limit / 2)))
+  // The desktop asks for 12 newest messages, then 68 before that anchor.
+  let turns = Math.max(6, Math.ceil(limit / 2) + (decoded ? 6 : 0))
   let result, messages
   for (;;) {
     const page = await api.history(row.thread, turns)
     result = page
-    const data = numberMessages(row, Array.isArray(page.data) ? page.data : [])
+    const data = numberMessages(row, live.includeRecentReplies(row, Array.isArray(page.data) ? page.data : []))
     messages = type === undefined ? data : data.filter(message => message.type === type)
     const expand = Boolean(page.hasMore) && turns < 2000
     if (decoded) {
@@ -199,7 +197,7 @@ async function historyMessage(api, row, messageId, live) {
   for (;;) {
     const page = await api.history(row.thread, turns)
     settings = page.settings ?? settings
-    const data = numberMessages(row, Array.isArray(page.data) ? page.data : [])
+    const data = numberMessages(row, live.includeRecentReplies(row, Array.isArray(page.data) ? page.data : []))
     const message = data.find(item => item.id === messageId)
     if (message) {
       applySettings(live, row, settings)
@@ -213,27 +211,374 @@ async function historyMessage(api, row, messageId, live) {
 }
 
 // Only CMC thread operations use the gateway. Native workspaces stay on OpenCode.
-export async function serve(api, initialThread) {
-  const native = await startNative(api.harness)
-  try {
-    return await bind(native, api, initialThread)
-  } catch (error) {
-    native.close()
-    throw error
+// A window entry keeps one bridge and one stable password. Switching the
+// assistant rebinds that bridge in place, so the desktop's own (local) server
+// never lists two harnesses at once.
+export async function serve(api, initialThread, { desktop } = {}) {
+  const cli = desktop ? path.join(path.dirname(desktop), 'opencode-cli.exe') : undefined
+  const password = randomBytes(32).toString('base64url')
+  const auth = 'Basic ' + Buffer.from('opencode:' + password).toString('base64')
+  const remembered = new Map()
+  // The native pin document belongs to the window profile, which survives
+  // in-place server switches. Keep only opaque root IDs, never titles or text.
+  const owners = new Map()
+  const ownerFile = desktop && path.join(import.meta.dirname, 'dist', 'profile', api.harness, 'session-owners.json')
+  if (ownerFile) {
+    try {
+      for (const [sid, owner] of Object.entries(JSON.parse(await readFile(ownerFile, 'utf8'))))
+        if ((/^ses_cmc[0-9a-f]{24}$/.test(sid) || nativeId(sid)) && harnesses.has(owner)) owners.set(sid, owner)
+    } catch (error) { if (error.code !== 'ENOENT') throw error }
+  }
+  async function saveOwners() {
+    if (!ownerFile) return
+    const tmp = ownerFile + '.' + process.pid
+    await writeFile(tmp, JSON.stringify(Object.fromEntries(owners)))
+    await rename(tmp, ownerFile)
+  }
+  const visibilityFile = path.join(import.meta.dirname, 'dist', 'harness-visibility.json')
+  async function readHiddenHarnesses() {
+    try {
+      return new Set(JSON.parse(await readFile(visibilityFile, 'utf8')))
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      return new Set()
+    }
+  }
+  // Native pins can be visible even before their sessions load. Read their
+  // IDs once, before Desktop takes its exclusive lock on the profile.
+  let nativePins
+  if (ownerFile) {
+    const dbPath = path.join(path.dirname(ownerFile), 'desktop-stock', 'data', 'rune-opencode', 'opencode.sqlite')
+    let db
+    try {
+      const { DatabaseSync } = await import('node:sqlite')
+      db = new DatabaseSync(dbPath, { readOnly: true })
+      const row = db.prepare("SELECT value FROM state WHERE name='opencode.global.dat' AND key='navigation.pins'").get()
+      const items = row ? JSON.parse(row.value).items : []
+      nativePins = items.flatMap(item => item.type === 'group' ? item.sessions : [item]).map(pin => pin.sessionId)
+    } catch { /* An unavailable profile requires the full ownership filter. */ }
+    finally { db?.close() }
+  }
+  const hiddenSessions = id => [...owners].filter(([, owner]) => owner !== id).map(([sid]) => sid)
+  let current = null, closed = false, url = '', queue = Promise.resolve()
+
+  let directBridge, parked, parkTimer
+  function releaseParked() {
+    clearTimeout(parkTimer)
+    parked?.close()
+    parked = undefined
+  }
+
+  function park(bridge) {
+    bridge.disconnect()
+    if (bridge === directBridge) return
+    releaseParked()
+    parked = bridge
+    parkTimer = setTimeout(releaseParked, 180000)
+    parkTimer.unref()
+  }
+  const toolToken = randomBytes(32).toString('base64url')
+  async function openBridge(scopedApi, thread) {
+    const direct = scopedApi.harness === 'opencode'
+    if (direct && directBridge) return directBridge
+    const native = nativeService(scopedApi.harness, cli, direct ? () => ({
+      endpoint: url + '/api/cmc/native-tool', token: toolToken,
+    }) : undefined)
+    try {
+      const bridge = await bind(native, scopedApi, thread, auth, owners)
+      if (direct) directBridge = bridge
+      return bridge
+    } catch (error) {
+      native.close()
+      throw error
+    }
+  }
+
+  async function prepareBridge(bridge) {
+    try {
+      await bridge.ready()
+      return bridge
+    } catch (error) {
+      if (bridge === directBridge) directBridge = undefined
+      bridge.close()
+      throw error
+    }
+  }
+
+  // The replacement is ready before the old bridge is dropped. Closing the old
+  // bridge only ends local subscriptions; a turn still running in the gateway
+  // keeps going and the next visit remembers its session.
+  async function switchHarness(id) {
+    if (closed) badRequest('OpenCode 窗口已关闭')
+    if (id === current.harness) return { id, url, password, initialSessionId: await current.resumeSessionId() }
+    remembered.set(current.harness, current.lastThread())
+    const wanted = remembered.get(id)
+    let next = null
+    if (parked?.harness === id) {
+      clearTimeout(parkTimer)
+      next = parked
+      parked = undefined
+      try { await next.resume() }
+      catch { next.close(); next = null }
+    }
+    if (!next && wanted) {
+      try { next = await openBridge(gateway(id), wanted) } catch { next = null }
+    }
+    if (!next) next = await openBridge(gateway(id))
+    const [, initialSessionId] = await Promise.all([prepareBridge(next), next.resumeSessionId()])
+    if (closed) {
+      next.close()
+      badRequest('OpenCode 窗口已关闭')
+    }
+    const previous = current
+    current = next
+    park(previous)
+    await saveOwners().catch(error => console.warn('session ownership:', error.message))
+    return { id, url, password, initialSessionId, nativePins, hiddenSessions: hiddenSessions(id) }
+  }
+
+  function enqueue(task) {
+    const result = queue.then(task, task)
+    queue = result.then(() => {}, () => {})
+    return result
+  }
+
+  const sockets = new Set()
+  function respond(res, data, code = 200) {
+    const body = JSON.stringify(data)
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) })
+    res.end(body)
+  }
+  const pdfWorker = { child: null, seq: 0, pending: new Map(), idleTimer: null }
+  function pdfWorkerScheduleIdle() {
+    if (pdfWorker.idleTimer) clearTimeout(pdfWorker.idleTimer)
+    pdfWorker.idleTimer = setTimeout(() => pdfWorkerStop(), 5 * 60 * 1000)
+    pdfWorker.idleTimer.unref?.()
+  }
+  function pdfWorkerStop() {
+    if (pdfWorker.idleTimer) { clearTimeout(pdfWorker.idleTimer); pdfWorker.idleTimer = null }
+    const child = pdfWorker.child
+    pdfWorker.child = null
+    for (const entry of pdfWorker.pending.values()) {
+      clearTimeout(entry.timer)
+      entry.reject(new Error('PDF worker stopped'))
+    }
+    pdfWorker.pending.clear()
+    if (child) {
+      try { child.stdin.destroy() } catch { /* ignore */ }
+      try { child.kill() } catch { /* ignore */ }
+    }
+  }
+  function pdfWorkerEnsure() {
+    const current = pdfWorker.child
+    if (current && current.exitCode === null && !current.killed) return current
+    if (current) pdfWorker.child = null
+    const child = spawn(process.execPath, [pdfRenderer], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
+    pdfWorker.child = child
+    let buffer = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => {
+      buffer += chunk
+      let at
+      while ((at = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, at)
+        buffer = buffer.slice(at + 1)
+        if (!line.trim()) continue
+        let message
+        try { message = JSON.parse(line) } catch { continue }
+        const entry = pdfWorker.pending.get(message.id)
+        if (!entry) continue
+        pdfWorker.pending.delete(message.id)
+        clearTimeout(entry.timer)
+        entry.resolve(message)
+        if (pdfWorker.pending.size === 0) pdfWorkerScheduleIdle()
+      }
+    })
+    const fail = () => {
+      if (pdfWorker.child !== child) return
+      pdfWorkerStop()
+    }
+    child.stdin.on('error', fail)
+    child.on('error', fail)
+    child.on('exit', fail)
+    return child
+  }
+  function pdfRender(file, page, metadata) {
+    return new Promise((resolve, reject) => {
+      const child = pdfWorkerEnsure()
+      if (pdfWorker.idleTimer) { clearTimeout(pdfWorker.idleTimer); pdfWorker.idleTimer = null }
+      const id = ++pdfWorker.seq
+      const timer = setTimeout(() => {
+        if (pdfWorker.pending.has(id)) pdfWorkerStop()
+      }, 30000)
+      timer.unref?.()
+      pdfWorker.pending.set(id, { resolve, reject, timer })
+      child.stdin.write(JSON.stringify({ id, path: file, page, metadata }) + '\n', error => {
+        if (!error) return
+        if (pdfWorker.pending.delete(id)) { clearTimeout(timer); reject(error) }
+      })
+    })
+  }
+  const server = http.createServer(async (req, res) => {
+    const { pathname, searchParams } = new URL(req.url || '/', 'http://localhost')
+    if (pathname === '/api/cmc/native-tool') {
+      if (!directBridge || req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + toolToken)
+        return respond(res, { message: 'Unauthorized' }, 401)
+      try { return respond(res, await directBridge.collaboration.invoke(await bodyOf(req, 256 * 1024))) }
+      catch (error) { return respond(res, { message: error.message }, 502) }
+    }
+    if (!current) return respond(res, { message: '正在连接' }, 503)
+    if (pathname === '/api/cmc/pdf-preview' && process.platform === 'win32' && req.headers.authorization === auth) {
+      if (req.method !== 'GET') return respond(res, { message: 'Method not allowed' }, 405)
+      const file = searchParams.get('path')
+      const page = Number(searchParams.get('page'))
+      if (!file || file.length > 2048 || file.includes('\0') || !Number.isInteger(page) || page < 1) {
+        return respond(res, { message: '无效的 PDF 预览请求' }, 400)
+      }
+      if (pdfWorker.pending.size >= 8) return respond(res, { message: 'PDF 正在加载，请重试' }, 429)
+      try {
+        const format = searchParams.get('format')
+        const { id: _id, ...data } = await pdfRender(file, page, format === 'meta')
+        if (format === 'png') {
+          if (!data.image || data.stamp !== searchParams.get('stamp')) return respond(res, { message: 'PDF 已更新' }, 409)
+          const bytes = Buffer.from(data.image, 'base64')
+          res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': bytes.length, 'Cache-Control': 'no-store' })
+          return res.end(bytes)
+        }
+        return respond(res, data)
+      } catch {
+        return respond(res, { message: '无法渲染 PDF' }, 502)
+      }
+    }
+
+    const base = req.url.startsWith('/api/')
+    if (req.method === 'POST' && pathname === '/api/cmc/harness' && base && req.headers.authorization === auth) {
+      try {
+        const { id } = await bodyOf(req, 1024)
+        if (!harnesses.has(id)) return respond(res, { message: '助手不存在' }, 400)
+        return respond(res, await enqueue(() => switchHarness(id)))
+      } catch (error) {
+        const status = Number(error?.statusCode ?? error?.status)
+        return respond(res, { message: error?.message || '无法切换助手' },
+          Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502)
+      }
+    }
+    if (pathname === '/api/cmc/harness' && req.headers.authorization === auth) {
+      try {
+        if (req.method === 'GET') {
+          const active = current
+          const [hidden, initialSessionId] = await Promise.all([readHiddenHarnesses(), active.resumeSessionId()])
+          return respond(res, {
+            current: active.harness, initialSessionId, nativePins, hiddenSessions: hiddenSessions(active.harness),
+            items: [...harnesses].map(([id, label]) => ({
+              id, label, hidden: hidden.has(id), tag: antigravityVariants.get(id),
+            })),
+          })
+        }
+        if (req.method === 'PATCH') {
+          const { id, visible } = await bodyOf(req, 1024)
+          if (!harnesses.has(id) || typeof visible !== 'boolean') return respond(res, { message: '无效的助手设置' }, 400)
+          await enqueue(async () => {
+            const hidden = await readHiddenHarnesses()
+            if (visible) hidden.delete(id)
+            else hidden.add(id)
+            const temporary = visibilityFile + '.' + process.pid + '.' + randomBytes(4).toString('hex')
+            await writeFile(temporary, JSON.stringify([...hidden]))
+            await rename(temporary, visibilityFile)
+          })
+          return respond(res, { id, visible })
+        }
+        return respond(res, { message: 'Method not allowed' }, 405)
+      } catch (error) {
+        return respond(res, { message: error.message }, error.statusCode || 500)
+      }
+    }
+    return current.handle(req, res)
+  })
+  server.on('connection', socket => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+  })
+  server.on('upgrade', (req, socket, head) => current?.upgrade(req, socket, head))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  url = 'http://127.0.0.1:' + server.address().port
+  try { current = await prepareBridge(await openBridge(api, initialThread)) }
+  catch (error) { server.close(); throw error }
+  const root = current
+  return {
+    url, password, selected: root.selected,
+    close() {
+      closed = true
+      releaseParked()
+      pdfWorkerStop()
+      void enqueue(saveOwners).catch(error => console.warn('session ownership:', error.message))
+      current.close()
+      if (directBridge && current !== directBridge) directBridge.close()
+      server.close()
+      for (const socket of sockets) socket.destroy()
+    },
   }
 }
 
-async function bind(native, api, initialThread) {
-  async function readNative(route) {
-    const result = await fetch(native.url.origin + route, {
-      headers: { Authorization: native.auth }, redirect: 'error', signal: AbortSignal.timeout(15000),
+async function bind(native, api, initialThread, auth, owners) {
+  async function readNative(route, timeout = 15000) {
+    const { url } = await native.ensure()
+    const result = await fetch(url.origin + route, {
+      headers: { Authorization: native.auth }, redirect: 'error', signal: AbortSignal.timeout(timeout),
     })
-    if (!result.ok) throw new Error('OpenCode HTTP ' + result.status)
+    if (!result.ok) throw Object.assign(new Error('OpenCode HTTP ' + result.status), { status: result.status })
     return result.json()
   }
 
-  const knownRaw = new Map(), archivedIds = new Set(), rowsById = new Map()
-  let knownRevision = 0, expires = 0, base = null, snapshot = null, snapshotBase = null, snapshotRevision = -1
+  const collaboration = api.harness === 'opencode' ? nativeCollaboration(api, readNative) : null
+  let nativeFocus
+  const nativeZcodeChecks = new Map()
+  async function hasNativeSession(thread, listed) {
+    const id = thread.nativeSessionID
+    if (!id) return false
+    const route = '/api/session/' + encodeURIComponent(id)
+    try {
+      if (!listed?.has(id)) {
+        const info = await readNative(route)
+        if ((info?.data ?? info)?.id !== id) return false
+      }
+      if (api.harness !== 'zcode') return true
+      const cached = nativeZcodeChecks.get(id)
+      if (cached?.expires > Date.now()) return !cached.detached
+      // A first turn interrupted by closing OpenCode leaves an empty local
+      // reply, while its gateway execution and history continue in ZCode.
+      const { data } = await readNative(route + '/message?limit=3')
+      const aborted = data?.find(message => message.type === 'assistant')
+      const detached = data?.length === 2 && data.some(message => message.type === 'user') &&
+        aborted?.finish === 'error' && aborted.error?.type === 'aborted' &&
+        !aborted.content?.some(part => part.type === 'text' && part.text?.trim())
+      nativeZcodeChecks.delete(id)
+      nativeZcodeChecks.set(id, { detached, expires: Date.now() + 5000 })
+      if (nativeZcodeChecks.size > 128) nativeZcodeChecks.delete(nativeZcodeChecks.keys().next().value)
+      return !detached
+    } catch (error) {
+      if (error.status === 404) return false
+      throw error
+    }
+  }
+
+  function sessionTime(thread, status = thread.status) {
+    const created = timeOf(thread.createdAt)
+    const updated = timeOf(thread.updatedAt)
+    if (BUSY(status)) return { created, updated, busy: updated || created }
+    const idle = timeOf(thread.completedAt) || updated || created
+    return { created, updated, idle, ...(thread.unread !== true && { viewed: idle }) }
+  }
+
+  const knownRaw = new Map(), archivedIds = new Set(), rowsById = new Map(), streams = new Set(), responses = new Set()
+  // Models already bound to cross-harness child sessions opened in this window.
+  // Their provider/catalog rows are supplemented into /api/model and
+  // /api/provider so the child header and context meter resolve a real limit.
+  const foreignBoundModels = new Set()
+  let foreignModelsCache = [], foreignModelsAt = 0
+  let lastThread = initialThread, pinRanks = null, pinsExpires = 0
+  let knownRevision = 0, expires = 0, base = null, snapshot = null, snapshotBase = null, snapshotRevision = -1, baseLoad = null
 
   const invalidate = () => { expires = 0 }
 
@@ -242,6 +587,8 @@ async function bind(native, api, initialThread) {
     for (const thread of threads ?? []) {
       if (!thread || typeof thread.id !== 'string' || !thread.id) continue
       knownRaw.set(thread.id, thread)
+      if (!thread.subagent && !thread.parentThreadId && ownsThread(api.harness, thread))
+        owners.set(sessionId(thread.id), api.harness)
       if (archived) archivedIds.add(thread.id)
       else archivedIds.delete(thread.id)
       changed = true
@@ -250,41 +597,80 @@ async function bind(native, api, initialThread) {
     return changed
   }
 
+  // Gateway pin ranks still describe gateway thread pages. The desktop
+  // manages its own pinned section.
+  async function readPins() {
+    if (api.harness !== 'codex') return null
+    if (pinRanks && Date.now() < pinsExpires) return pinRanks
+    try {
+      const result = await gatewayRequest('/api/sidebar/pins')
+      if (!Array.isArray(result?.pinned)) return pinRanks
+      pinRanks = new Map(result.pinned.map((id, i) => [id, i + 1]))
+      for (const id of pinRanks.keys()) owners.set(sessionId(id), api.harness)
+      pinsExpires = Date.now() + 2000
+      return pinRanks
+    } catch { return pinRanks }
+  }
+
+  function pinnedOf(thread) {
+    const rank = pinRanks?.get(thread.id)
+    if (rank !== undefined) return rank
+    const index = thread.pinnedIndex == null ? -1 : Number(thread.pinnedIndex)
+    return Number.isFinite(index) && index >= 0 ? index : null
+  }
+
+  function refreshStreams() { for (const res of streams) res.destroy() }
+
+  function noteForeignModel(row, model) {
+    if (!row || row.agent === api.harness) return
+    const value = typeof model === 'string' && model ? model
+      : typeof row.info?.model?.id === 'string' && row.info.model.id ? row.agent + '::' + row.info.model.id : ''
+    if (value) foreignBoundModels.add(value)
+  }
+
   function buildCatalog(nativeProjects, gatewayProjects, threads) {
     const projects = new Map(), roots = new Map()
-    for (const project of nativeProjects ?? []) {
-      if (!project || typeof project.id !== 'string' || !project.id) continue
-      const copy = { ...project, time: { ...(project.time ?? {}) } }
-      projects.set(copy.id, copy)
-    }
     const addRoot = (directory, id) => {
       const norm = canonical(directory)
       if (norm && !roots.has(norm)) roots.set(norm, id)
     }
-    for (const project of projects.values()) {
-      addRoot(project.canonical ?? project.worktree ?? project.path ?? '', project.id)
-    }
+    // Gateway projects carry the authoritative name and recency order (the page
+    // Android reads from /api/sidebar). Native OpenCode projects only fill
+    // directories the gateway does not cover.
     for (const project of Array.isArray(gatewayProjects) ? gatewayProjects : []) {
       if (!project) continue
       const directory = project.path ?? project.canonical ?? project.worktree ?? ''
       const norm = canonical(directory)
       if (!norm || roots.has(norm)) continue
-      const id = key(norm)
+      const display = stripExtended(directory)
+      const id = typeof project.id === 'string' && project.id && !projects.has(project.id) ? project.id : key(norm)
       if (!projects.has(id)) {
-        const display = stripExtended(directory)
         projects.set(id, {
           id, name: project.name || baseName(display),
-          canonical: display, worktree: display, time: { created: 0, updated: 0 },
+          canonical: display, worktree: display,
+          ...(typeof project.trusted === 'boolean' ? { trusted: project.trusted } : {}),
+          time: { created: 0, updated: 0 },
         })
-        roots.set(norm, id)
       }
+      roots.set(norm, id)
+    }
+    for (const project of nativeProjects ?? []) {
+      if (!project || typeof project.id !== 'string' || !project.id) continue
+      const copy = { ...project, time: { ...(project.time ?? {}) } }
+      for (const field of ['canonical', 'worktree', 'path']) {
+        if (typeof copy[field] === 'string') copy[field] = stripExtended(copy[field])
+      }
+      const norm = canonical(copy.canonical ?? copy.worktree ?? copy.path ?? '')
+      if ((norm && roots.has(norm)) || projects.has(copy.id)) continue
+      projects.set(copy.id, copy)
+      if (norm) roots.set(norm, copy.id)
     }
 
     const sessions = new Map(), rowsForThread = new Map()
     for (const thread of threads ?? []) {
       if (!thread || typeof thread.id !== 'string' || !thread.id) continue
       const id = sessionId(thread.id)
-      const directory = String(thread.projectPath || '')
+      const directory = stripExtended(thread.projectPath)
       const norm = canonical(directory)
       const projectID = roots.get(norm) ?? key(norm)
       const created = timeOf(thread.createdAt), updated = timeOf(thread.updatedAt)
@@ -307,16 +693,14 @@ async function bind(native, api, initialThread) {
         }
       }
       const parentThread = thread.subagent?.parentThreadId || thread.parentThreadId
+      const childModel = parentThread && thread.harness && thread.subagent?.model
       const archived = archivedIds.has(thread.id)
       const info = {
         id, projectID, location: { directory },
         title: typeof thread.title === 'string' && thread.title.trim() ? thread.title.trim() : thread.id,
-        time: {
-          created, updated,
-          ...(BUSY(thread.status) ? { busy: updated || created } : { idle: updated || created }),
-          ...(archived ? { archived: updated || created } : {}),
-        },
+        time: { ...sessionTime(thread), ...(archived ? { archived: updated || created } : {}) },
         ...(parentThread ? { parentID: sessionId(parentThread) } : {}),
+        ...(childModel ? { model: modelRef({ model: childModel, harness: thread.harness }, thread.subagent.effort) } : {}),
       }
       let row = rowsById.get(id)
       if (!row) {
@@ -330,7 +714,7 @@ async function bind(native, api, initialThread) {
       }
       row.nativeSessionID = typeof thread.nativeSessionID === 'string' && thread.nativeSessionID
         ? thread.nativeSessionID : undefined
-      row.pinnedIndex = Number.isFinite(Number(thread.pinnedIndex)) ? Number(thread.pinnedIndex) : -1
+      row.pinnedIndex = pinnedOf(thread) ?? -1
       row.subagent = thread.subagent
       row.parentThreadId = parentThread
       row.raw = thread
@@ -354,13 +738,15 @@ async function bind(native, api, initialThread) {
       const rows = await api.threads(params.get('project') ?? undefined, params.get('include') ?? undefined)
       return { threads: Array.isArray(rows) ? rows : [], hasMore: false }
     }
-    throw new Error('CMC 网关接口不可用')
+    throw new Error('服务接口不可用')
   }
 
   async function readGatewayProjects() {
     if (typeof api.request !== 'function') return []
+    const query = new URLSearchParams({ limit: '20000' })
+    if (lastThread) query.set('threadId', lastThread)
     try {
-      const sidebar = await api.request('/api/sidebar')
+      const sidebar = await api.request('/api/sidebar?' + query)
       if (Array.isArray(sidebar?.projects)) return sidebar.projects
       if (Array.isArray(sidebar?.allowedProjects)) return sidebar.allowedProjects
     } catch { /* Project enrichment is best effort; native projects still load. */ }
@@ -371,31 +757,80 @@ async function bind(native, api, initialThread) {
     return []
   }
 
-  async function loadBase() {
-    if (base && Date.now() < expires) return base
-    expires = Date.now() + 5000
-    try {
-      const params = new URLSearchParams({ subagents: 'running', limit: '60' })
-      if (initialThread) params.set('include', initialThread)
-      const [nativeProjects, page, gatewayProjects] = await Promise.all([
-        readNative('/api/project'),
-        fetchThreadPage(params).catch(error => {
-          if (initialThread) throw error
-          console.warn('CMC 会话暂时不可用', error.message)
-          return { threads: [] }
-        }),
-        readGatewayProjects(),
-      ])
-      if (Array.isArray(page?.threads)) ingest(page.threads)
-      base = {
-        nativeProjects: Array.isArray(nativeProjects) ? nativeProjects : (nativeProjects?.data ?? []),
-        gatewayProjects,
+  async function fetchThreadDirect(threadId) {
+    if (typeof api.threadById === 'function') return api.threadById(threadId)
+    if (typeof api.request !== 'function') return undefined
+    const params = new URLSearchParams({ include: threadId, subagents: 'running', limit: '1' })
+    const page = await api.request('/api/threads?' + params)
+    return (Array.isArray(page?.threads) ? page.threads : []).find(thread => thread?.id === threadId)
+  }
+
+  // Load one thread straight from the gateway, bypassing the window-scoped
+  // threadPage filter. A cross-harness child is kept only when its root
+  // ancestor (or the thread itself) belongs to this window; the ancestor
+  // chain is ingested alongside it so parent lookups resolve.
+  async function loadThreadDirect(threadId) {
+    if (typeof threadId !== 'string' || !threadId) return undefined
+    if (knownRaw.has(threadId)) return knownRaw.get(threadId)
+    let thread
+    try { thread = await fetchThreadDirect(threadId) } catch { return undefined }
+    if (!thread) return undefined
+    const chain = [thread]
+    const seen = new Set([thread.id])
+    let cursorThread = thread
+    for (let depth = 0; depth < 32; depth++) {
+      const parentId = cursorThread.subagent?.parentThreadId || cursorThread.parentThreadId
+      if (typeof parentId !== 'string' || !parentId || seen.has(parentId)) break
+      seen.add(parentId)
+      let parent = knownRaw.get(parentId)
+      if (!parent) {
+        try { parent = await fetchThreadDirect(parentId) } catch { parent = undefined }
       }
-      return base
-    } catch (error) {
-      expires = 0
-      throw error
+      if (!parent) break
+      chain.push(parent)
+      cursorThread = parent
     }
+    const root = chain[chain.length - 1]
+    if (!ownsThread(api.harness, thread) && !ownsThread(api.harness, root) && root.id !== initialThread) return undefined
+    ingest(chain)
+    invalidate()
+    return thread
+  }
+
+  async function loadBase() {
+    // The desktop issues /api/project, /api/session and /api/session/active
+    // together on open/reconnect. Share one base read across them instead of
+    // fetching the same project/thread pages once per caller.
+    if (baseLoad) return baseLoad
+    if (base && Date.now() < expires) return base
+    baseLoad = (async () => {
+      expires = Date.now() + 5000
+      try {
+        const params = new URLSearchParams({ subagents: 'running', limit: '60' })
+        if (initialThread) params.set('include', initialThread)
+        const [nativeProjects, page, gatewayProjects] = await Promise.all([
+          readNative('/api/project'),
+          fetchThreadPage(params).catch(error => {
+            if (initialThread) throw error
+            console.warn('会话暂时不可用', error.message)
+            return { threads: [] }
+          }),
+          readGatewayProjects(),
+          readPins(),
+        ])
+        if (Array.isArray(page?.threads)) ingest(page.threads)
+        if (initialThread && !knownRaw.has(initialThread)) await loadThreadDirect(initialThread)
+        base = {
+          nativeProjects: Array.isArray(nativeProjects) ? nativeProjects : (nativeProjects?.data ?? []),
+          gatewayProjects,
+        }
+        return base
+      } catch (error) {
+        expires = 0
+        throw error
+      }
+    })().finally(() => { baseLoad = null })
+    return baseLoad
   }
 
   async function index() {
@@ -408,31 +843,93 @@ async function bind(native, api, initialThread) {
     return snapshot
   }
 
+  const childThreads = new Map()
+  function registerChild(thread) {
+    const id = sessionId(thread)
+    childThreads.set(id, thread)
+    return id
+  }
+
+  // Desktop resolves saved pins concurrently on reconnect. Share each
+  // fallback directory read across misses in this bridge.
+  const directoryReads = new Map()
+  function directoryRead(route, load) {
+    if (!directoryReads.has(route)) {
+      directoryReads.set(route, load().finally(() => directoryReads.delete(route)))
+    }
+    return directoryReads.get(route)
+  }
+
   async function findRow(id) {
+    const owner = owners.get(id)
+    if (owner && owner !== api.harness && !childThreads.has(id) && !rowsById.has(id)) return undefined
     let catalog = await index()
     let row = catalog.sessions.get(id) || rowsById.get(id)
-    if (row) return row
+    if (row) { noteForeignModel(row); return row }
+    if (childThreads.has(id)) {
+      if (!await loadThreadDirect(childThreads.get(id))) return undefined
+      row = (await index()).sessions.get(id)
+      if (row) noteForeignModel(row)
+      return row
+    }
     if (typeof api.request === 'function') {
       try {
-        const archived = await api.request('/api/threads/archived?agent=' + encodeURIComponent(api.harness))
+        const route = '/api/threads/archived?agent=' + encodeURIComponent(api.harness)
+        const archived = await directoryRead(route, () => api.request(route))
         if (Array.isArray(archived?.threads)) {
           ingest(archived.threads, true)
           catalog = await index()
           row = catalog.sessions.get(id) || rowsById.get(id)
-          if (row) return row
+          if (row) { noteForeignModel(row); return row }
         }
       } catch { /* Fall through to the complete active projection. */ }
     }
     try {
       const params = new URLSearchParams({ subagents: 'running' })
       if (initialThread) params.set('include', initialThread)
-      const page = await fetchThreadPage(params)
+      const page = await directoryRead('active', () => fetchThreadPage(params))
       if (Array.isArray(page?.threads)) {
         ingest(page.threads)
         catalog = await index()
         row = catalog.sessions.get(id) || rowsById.get(id)
+        if (row) { noteForeignModel(row); return row }
       }
-    } catch { /* Unknown id. */ }
+    } catch { /* Fall through to the unfiltered scan below. */ }
+    // A cross-harness child is filtered out of threadPage, so scan the
+    // unfiltered gateway projection for this session hash. Only the matching
+    // thread and its ancestors are ingested, and only when the root of the
+    // chain belongs to this window (or is this window's initial thread).
+    if (typeof api.request === 'function') {
+      try {
+        const params = new URLSearchParams({ subagents: 'running', limit: '20000' })
+        const route = '/api/threads?' + params
+        const page = await directoryRead(route, () => api.request(route))
+        const threads = Array.isArray(page?.threads) ? page.threads : []
+        const target = threads.find(thread => thread && sessionId(thread.id) === id)
+        if (target) {
+          const pool = new Map(threads.map(thread => [thread.id, thread]))
+          const chain = [target]
+          const seen = new Set([target.id])
+          let cursorThread = target
+          for (let depth = 0; depth < 32; depth++) {
+            const parentId = cursorThread.subagent?.parentThreadId || cursorThread.parentThreadId
+            if (typeof parentId !== 'string' || !parentId || seen.has(parentId)) break
+            seen.add(parentId)
+            const parent = pool.get(parentId) || knownRaw.get(parentId)
+            if (!parent) break
+            chain.push(parent)
+            cursorThread = parent
+          }
+          const root = chain[chain.length - 1]
+          if (ownsThread(api.harness, target) || ownsThread(api.harness, root) || root.id === initialThread) {
+            ingest(chain)
+            catalog = await index()
+            row = catalog.sessions.get(id) || rowsById.get(id)
+            if (row) noteForeignModel(row)
+          }
+        }
+      } catch { /* Unknown id. */ }
+    }
     return row
   }
 
@@ -445,9 +942,11 @@ async function bind(native, api, initialThread) {
   }
 
   async function gatewayRequest(route, body, method = body == null ? 'GET' : 'POST') {
-    if (typeof api.request !== 'function') throw new Error('CMC 网关接口不可用')
+    if (typeof api.request !== 'function') throw new Error('服务接口不可用')
     return api.request(route, body, {}, undefined, method)
   }
+
+  const prepareTaskLinks = taskCards(gatewayRequest, id => knownRaw.get(id), ingest, registerChild)
 
   async function completeCmcRows() {
     const rows = []
@@ -525,11 +1024,8 @@ async function bind(native, api, initialThread) {
     return Buffer.from(JSON.stringify(value)).toString('base64url')
   }
 
-  const UNPINNED = Number.MAX_SAFE_INTEGER
-
-  function entryOf(id, info, raw, pinnedRank) {
+  function entryOf(id, info, raw) {
     return {
-      pin: pinnedRank === null || pinnedRank === undefined ? UNPINNED : pinnedRank,
       updated: raw ? timeOf(raw.updatedAt) : timeOf(info?.time?.updated),
       id: raw ? sessionId(raw.id) : info.id,
       info, raw,
@@ -537,7 +1033,6 @@ async function bind(native, api, initialThread) {
   }
 
   function compareEntries(a, b, order) {
-    if (a.pin !== b.pin) return a.pin - b.pin
     if (a.updated !== b.updated) return order === 'asc' ? a.updated - b.updated : b.updated - a.updated
     if (a.id === b.id) return 0
     const id = a.id < b.id ? -1 : 1
@@ -545,7 +1040,7 @@ async function bind(native, api, initialThread) {
   }
 
   function anchorEntry(entry) {
-    return { pin: entry.pin, updated: entry.updated, id: entry.id }
+    return { updated: entry.updated, id: entry.id }
   }
 
   function childCompare(a, b, order) {
@@ -578,19 +1073,53 @@ async function bind(native, api, initialThread) {
     const runningParams = new URLSearchParams({
       subagents: 'running', limit: '200', include: parent.thread,
     })
-    const historyParams = new URLSearchParams({
-      subagents: 'history', parent: parent.thread, limit: String(Math.min(200, limit)),
-    })
-    if (cursorState?.anchor && direction === 'next' && effectiveOrder === 'desc') {
-      const cursor = Buffer.from(JSON.stringify([cursorState.anchor.updatedAt, cursorState.anchor.id])).toString('base64url')
-      historyParams.set('cursor', cursor)
-    }
-    const [runningPage, historyPage] = await Promise.all([
-      fetchThreadPage(runningParams),
-      fetchThreadPage(historyParams),
-    ])
+    const pageSize = Math.min(200, limit)
+    // A parent may delegate to another harness. Keep the window's root list
+    // scoped to its harness, and use the parent relation for its child list.
+    const runningPage = await gatewayRequest('/api/threads?' + runningParams)
     const runningRows = Array.isArray(runningPage?.threads) ? runningPage.threads : []
-    const historyRows = Array.isArray(historyPage?.threads) ? historyPage.threads : []
+    let historyRows = []
+    if (direction === 'previous' || effectiveOrder === 'asc') {
+      // The gateway history cursor only pages the desc/next direction. For
+      // asc or previous pages, walk its cursor chain locally until the
+      // requested side of the anchor is covered, instead of filtering the
+      // first gateway page (which loses anchors beyond 200 children).
+      let cursorArg = ''
+      for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
+        const params = new URLSearchParams({
+          subagents: 'history', parent: parent.thread, limit: String(pageSize),
+        })
+        if (cursorArg) params.set('cursor', cursorArg)
+        const page = await gatewayRequest('/api/threads?' + params)
+        const rows = Array.isArray(page?.threads) ? page.threads : []
+        historyRows.push(...rows)
+        if (!rows.length || typeof page?.nextCursor !== 'string' || !page.nextCursor) break
+        if (historyRows.length >= 20000) break
+        if (anchor) {
+          const beyond = historyRows.filter(thread =>
+            childCompare({ updatedAt: String(thread.updatedAt ?? ''), id: thread.id }, anchor, effectiveOrder) > 0).length
+          // In asc order the page after the anchor is the smallest entries
+          // beyond it, which sit at the end of the desc stream segment just
+          // before the anchor itself; stopping at `limit` beyond entries
+          // would return the newest segment instead. In desc order the page
+          // is the first beyond entries met, so `limit` is enough there.
+          const anchorSeen = historyRows.some(thread =>
+            String(thread.updatedAt ?? '') === anchor.updatedAt && thread.id === anchor.id)
+          if (effectiveOrder === 'asc' ? anchorSeen : beyond >= limit) break
+        }
+        cursorArg = page.nextCursor
+      }
+    } else {
+      const historyParams = new URLSearchParams({
+        subagents: 'history', parent: parent.thread, limit: String(pageSize),
+      })
+      if (cursorState?.anchor && direction === 'next' && effectiveOrder === 'desc') {
+        const cursor = Buffer.from(JSON.stringify([cursorState.anchor.updatedAt, cursorState.anchor.id])).toString('base64url')
+        historyParams.set('cursor', cursor)
+      }
+      const historyPage = await gatewayRequest('/api/threads?' + historyParams)
+      historyRows = Array.isArray(historyPage?.threads) ? historyPage.threads : []
+    }
     const parentsOf = thread => thread.subagent?.parentThreadId || thread.parentThreadId
     const directRunning = runningRows.filter(thread => parentsOf(thread) === parent.thread)
     const directHistory = historyRows.filter(thread => parentsOf(thread) === parent.thread)
@@ -646,7 +1175,7 @@ async function bind(native, api, initialThread) {
           || !['asc', 'desc'].includes(decoded.filters.order)
           || !['next', 'previous'].includes(decoded.direction)
           || !decoded.anchor || typeof decoded.anchor.id !== 'string'
-          || !Number.isFinite(decoded.anchor.updated) || !Number.isFinite(decoded.anchor.pin))
+          || !Number.isFinite(decoded.anchor.updated))
           badRequest('Invalid cursor')
         own = decoded
       } else if (decoded.anchor && typeof decoded.anchor.id === 'string' && Number.isFinite(decoded.anchor.time)) {
@@ -676,7 +1205,7 @@ async function bind(native, api, initialThread) {
     const order = filters.order
     let anchor = own?.anchor
       ?? (nativeCursorValue
-        ? { pin: UNPINNED, updated: nativeCursorValue.anchor.time, id: nativeCursorValue.anchor.id }
+        ? { updated: nativeCursorValue.anchor.time, id: nativeCursorValue.anchor.id }
         : null)
     const relativeToAnchor = entry => {
       if (!anchor) return 0
@@ -711,10 +1240,6 @@ async function bind(native, api, initialThread) {
       if (search && !String(thread.title || '').toLowerCase().includes(search)) return false
       return true
     }
-    const pinnedOf = thread => {
-      const index = Number(thread.pinnedIndex)
-      return Number.isFinite(index) && index >= 0 ? index : null
-    }
 
     let cmcRaw = [], cmcHasMore = false, asked = own?.cmcLimit ?? limit
     if (filters.archived === 'true') {
@@ -723,7 +1248,7 @@ async function bind(native, api, initialThread) {
       ingest(cmcRaw, true)
     } else {
       let previousSignature = ''
-      for (let attempt = 0; attempt < 6; attempt++) {
+      while (true) {
         const params = new URLSearchParams({
           subagents: 'running', limit: String(Math.min(20000, Math.max(1, asked))),
         })
@@ -735,12 +1260,20 @@ async function bind(native, api, initialThread) {
         ingest(fetched)
         cmcRaw = archivedNow ? fetched.filter(thread => !archivedNow.has(thread.id)) : fetched
         cmcHasMore = Boolean(page?.hasMore)
-        const matched = cmcRaw.filter(matchesBase)
-        const candidateCount = matched.filter(thread => {
-          const entry = entryOf(sessionId(thread.id), null, thread, pinnedOf(thread))
-          return !anchor || relativeToAnchor(entry) > 0
-        }).length
-        if (!cmcHasMore || candidateCount >= limit) break
+        if (!cmcHasMore) break
+        // Pins and explicitly included rows do not establish how far the descending
+        // gateway page extends. A bound native session does not fill a CMC slot.
+        const mainPage = cmcRaw.filter(thread => thread.id !== initialThread && pinnedOf(thread) === null &&
+          !thread.subagent && !thread.parentThreadId)
+        if (order === 'desc') {
+          if (previous) {
+            if (anchor && mainPage.some(thread => relativeToAnchor(entryOf(sessionId(thread.id), null, thread)) < 0)) break
+          } else {
+            const candidateCount = mainPage.filter(thread => !thread.nativeSessionID && matchesBase(thread) &&
+              (!anchor || relativeToAnchor(entryOf(sessionId(thread.id), null, thread)) > 0)).length
+            if (candidateCount >= limit) break
+          }
+        }
         const signature = cmcRaw.map(thread => thread.id).join(',')
         if (signature === previousSignature) break
         previousSignature = signature
@@ -752,22 +1285,11 @@ async function bind(native, api, initialThread) {
 
     const nativeRoute = nativeCursorValue
       ? '/api/session?' + new URLSearchParams({ cursor: rawCursor, limit: String(limit) }).toString()
-      : own && anchor && anchor.pin !== UNPINNED
+      : own && anchor
         ? '/api/session?' + new URLSearchParams({
           cursor: encodeNativeListCursor(filters, anchor, direction), limit: String(limit),
         }).toString()
-        : own && anchor && anchor.pin === UNPINNED
-          ? '/api/session?' + new URLSearchParams({
-            ...(filters.order && { order: filters.order }),
-            ...(filters.search && { search: filters.search }),
-            ...(filters.parentID !== null && filters.parentID !== undefined && filters.parentID !== '' && { parentID: String(filters.parentID) }),
-            ...(filters.archived === 'true' || filters.archived === 'false' ? { archived: filters.archived } : {}),
-            ...(filters.directory ? { directory: filters.directory } : {}),
-            ...(!filters.directory && filters.project ? { project: filters.project } : {}),
-            ...(!filters.directory && filters.project && filters.subpath ? { subpath: filters.subpath } : {}),
-            limit: String(limit),
-          }).toString()
-          : req.url
+        : req.url
     const listing = await readNative(nativeRoute)
     const nativeData = Array.isArray(listing) ? listing : (Array.isArray(listing?.data) ? listing.data : [])
     const catalog = await index()
@@ -776,8 +1298,11 @@ async function bind(native, api, initialThread) {
     for (const info of nativeData) {
       if (!info || typeof info.id !== 'string') continue
       nativeIds.add(info.id)
+      if (!info.parentID && nativeId(info.id)) owners.set(info.id, api.harness)
       if (rootOnly && info.parentID) continue
-      const entry = entryOf(info.id, info, null, null)
+      if (api.harness === 'zcode' && await api.threadForNativeSession?.(info.id) &&
+          !(await hasNativeSession({ nativeSessionID: info.id }, nativeIds))) continue
+      const entry = entryOf(info.id, info, null)
       if (anchor && relativeToAnchor(entry) <= 0) continue
       combined.set(entry.id, entry)
     }
@@ -785,8 +1310,9 @@ async function bind(native, api, initialThread) {
       if (!matchesBase(thread)) continue
       const row = catalog.rowsForThread.get(thread.id)
       if (!row) continue
-      if (row.nativeSessionID && nativeIds.has(row.nativeSessionID)) continue
-      const entry = entryOf(row.info.id, row.info, thread, pinnedOf(thread))
+      if (await hasNativeSession(thread, nativeIds)) continue
+      if (thread.nativeSessionID) combined.delete(thread.nativeSessionID)
+      const entry = entryOf(row.info.id, row.info, thread)
       if (anchor && relativeToAnchor(entry) <= 0) continue
       if (combined.has(entry.id)) continue
       combined.set(entry.id, entry)
@@ -811,7 +1337,31 @@ async function bind(native, api, initialThread) {
       '/api/threads/' + encodeURIComponent(row.thread) + '/pin',
       { pinned }, 'POST',
     )
-    if (knownRaw.has(row.thread)) updateKnownThread(row.thread, { pinnedIndex: pinned ? 0 : -1 })
+    pinRanks = null
+    pinsExpires = 0
+    await readPins()
+    const raw = knownRaw.get(row.thread)
+    if (raw) {
+      // Gateway pinnedIndex values are 1-based. Writing 0 here would jump a
+      // freshly pinned non-Codex thread ahead of every existing pin, so fall
+      // back to one past the current maximum instead.
+      let pinnedIndex = pinRanks?.get(row.thread)
+      if (pinnedIndex === undefined) {
+        if (pinned) {
+          let maxRank = -1
+          for (const thread of knownRaw.values()) {
+            if (thread.id === row.thread) continue
+            const rank = pinRanks?.get(thread.id) ?? Number(thread.pinnedIndex)
+            if (Number.isFinite(rank) && rank >= 0) maxRank = Math.max(maxRank, rank)
+          }
+          pinnedIndex = maxRank + 1
+        } else pinnedIndex = -1
+      }
+      knownRaw.set(row.thread, { ...raw, pinnedIndex })
+    }
+    knownRevision++
+    invalidate()
+    live.notifyPinned(row, pinned)
     return result ?? { ok: true, pinned }
   }
 
@@ -852,15 +1402,179 @@ async function bind(native, api, initialThread) {
     return result ?? { ok: true }
   }
 
-  const live = observeSessions(api, liveSessions(api, invalidate), invalidate)
+  const readContext = (row, signal) => readSessionContext(api, row.thread, signal)
 
-  const first = await index()
-  const selected = initialThread ? first.sessions.get(sessionId(initialThread)) : undefined
-  if (initialThread && !selected) throw new Error('CMC 会话不存在或不可用')
-  if (selected) applySettings(live, selected, (await api.history(selected.thread, 1)).settings)
+  // Mirror provider/index.mjs modelRegistration so a supplemented foreign
+  // model carries the same fields (notably limit.context) the native
+  // provider registration would have produced for it.
+  function foreignModelEntry(m) {
+    const { id, providerID } = modelRef(m)
+    const declared = Array.isArray(m.inputModalities)
+      ? m.inputModalities.filter(value => typeof value === 'string')
+      : m.supportsImages ? ['text', 'image'] : ['text']
+    const input = [...new Set(declared.filter(value => ['text', 'image', 'audio', 'video', 'pdf'].includes(value)))]
+    if (!input.includes('text')) input.unshift('text')
+    const output = Array.isArray(m.outputModalities)
+      ? m.outputModalities.filter(value => typeof value === 'string') : ['text']
+    const variantIds = Array.isArray(m.supportedReasoningEfforts)
+      ? m.supportedReasoningEfforts.map(entry => typeof entry === 'string' ? entry : entry?.reasoningEffort) : []
+    return {
+      harness: m.harness,
+      model: {
+        id, modelID: id, providerID,
+        name: modelDisplayName(m, id), family: modelFamily(id), type: 'chat',
+        capabilities: {
+          tools: m.capabilities?.tools === true, input, output: output.length ? output : ['text'],
+        },
+        limit: {
+          context: Number.isFinite(m.contextWindow) && m.contextWindow > 0 ? m.contextWindow : 200000,
+          output: Number.isFinite(m.maxOutputTokens) && m.maxOutputTokens > 0 ? m.maxOutputTokens : 0,
+        },
+        time: { released: 0 },
+        cost: Array.isArray(m.cost) ? m.cost : m.cost && typeof m.cost === 'object' ? [m.cost] : [],
+        status: 'active', enabled: true,
+        variants: [...new Set(variantIds.filter(value => typeof value === 'string' && value))].map(value => ({ id: value })),
+      },
+    }
+  }
 
-  const authorized = req => req.headers.authorization === native.auth && req.url.startsWith('/api/')
-  const server = http.createServer(async (req, res) => {
+  async function foreignBoundEntries() {
+    if (!foreignBoundModels.size || typeof api.models !== 'function') return []
+    if (foreignModelsCache.length && Date.now() - foreignModelsAt < 10000) return foreignModelsCache
+    const entries = [], seen = new Set()
+    for (const bound of foreignBoundModels) {
+      try {
+        const boundHarness = modelHarness(bound)
+        for (const m of await api.models(bound) ?? []) {
+          if (!m || m.harness === api.harness || (boundHarness && m.harness !== boundHarness)) continue
+          const key2 = m.harness + '::' + modelRef(m).id
+          if (seen.has(key2)) continue
+          seen.add(key2)
+          entries.push(foreignModelEntry(m))
+        }
+      } catch { /* One unavailable bound model must not empty the whole catalog. */ }
+    }
+    foreignModelsCache = entries
+    foreignModelsAt = Date.now()
+    return entries
+  }
+
+  function supplementModelList(payload, entries) {
+    const list = Array.isArray(payload) ? payload : payload?.data
+    if (!Array.isArray(list)) return payload
+    for (const { model } of entries) {
+      if (!list.some(item => item && item.id === model.id && item.providerID === model.providerID)) list.push(model)
+    }
+    return payload
+  }
+
+  function supplementProviderList(payload, entries) {
+    const list = Array.isArray(payload) ? payload : payload?.data
+    if (!Array.isArray(list)) return payload
+    const byProvider = new Map()
+    for (const entry of entries) {
+      const { providerID } = entry.model
+      if (!byProvider.has(providerID)) byProvider.set(providerID, [])
+      byProvider.get(providerID).push(entry)
+    }
+    for (const [providerID, group] of byProvider) {
+      const { harness } = group[0]
+      const models = group.map(entry => entry.model)
+      let provider = list.find(item => item && item.id === providerID)
+      if (!provider) {
+        provider = {
+          id: providerID,
+          name: modelProviderName(harness) + (antigravityVariants.has(harness) ? '' : '（子会话）'),
+          activation: 'enabled',
+          package: 'aisdk:' + providerID,
+          models: {},
+        }
+        list.push(provider)
+      }
+      if (Array.isArray(provider.models)) {
+        for (const model of models) {
+          if (!provider.models.some(item => item && (item.id === model.id || item.modelID === model.id))) provider.models.push(model)
+        }
+      } else {
+        if (!provider.models || typeof provider.models !== 'object') provider.models = {}
+        for (const model of models) if (!(model.id in provider.models)) provider.models[model.id] = model
+      }
+    }
+    return payload
+  }
+
+  async function showNativeContext(row, page, context) {
+    if (!context || !row.info.model) return
+    const latest = page.data.find(message => message.type === 'assistant')
+    if (!latest) return
+    if (Number.isFinite(latest.time?.completed) && latest.time.completed >= (row.contextStep?.completed ?? 0))
+      row.contextStep = { id: latest.id, completed: latest.time.completed }
+    try {
+      const { window } = await context
+      if (!window) return
+      // Only a real measurement may overwrite the projected step. When usage is
+      // awaiting a fresh read (or unavailable) the gateway value is null and
+      // the native step keeps whatever it already carried. Cross-harness
+      // children project the same way once their bound model is known.
+      if (Number.isSafeInteger(window.measured) && window.measured >= 0 && row.info.model) {
+        // The gateway supplies a context total, not a per-channel split. Project
+        // the total onto the latest step for OpenCode's held-context meter.
+        latest.tokens = { input: window.measured }
+        latest.model = row.info.model
+      }
+    } catch { /* The history remains available when usage is temporarily unavailable. */ }
+  }
+  async function readRecent() {
+    await readPins()
+    const { threads } = await fetchThreadPage(new URLSearchParams({ limit: '40', subagents: 'running' }))
+    const roots = threads.filter(thread => !thread.subagent && !thread.parentThreadId && ownsThread(api.harness, thread))
+    const rows = []
+    for (const thread of roots) {
+      rows.push({
+        thread: thread.id, status: thread.status, pinnedIndex: pinnedOf(thread),
+        nativeAlias: await hasNativeSession(thread),
+        info: {
+          id: sessionId(thread.id), title: thread.title?.trim() || thread.id,
+          location: { directory: stripExtended(thread.projectPath) }, time: sessionTime(thread),
+        },
+      })
+    }
+    return rows
+  }
+  const live = observeSessions(api, liveSessions(api, invalidate), invalidate, readContext, prepareTaskLinks, readRecent)
+
+  let selected = initialThread ? (await index()).sessions.get(sessionId(initialThread)) : undefined
+  if (initialThread && !selected) selected = await findRow(sessionId(initialThread))
+  if (initialThread && !selected) throw new Error('会话不存在或不可用')
+  if (selected) {
+    const settings = (await api.history(selected.thread, 1)).settings
+    applySettings(live, selected, settings)
+    noteForeignModel(selected, settings?.model)
+    live.setFocus(selected)
+    lastThread = selected.thread
+  }
+
+  // The most recent CMC thread this window showed for this harness; restored when
+  // the window switches back.
+  const remember = row => { if (row) { nativeFocus = undefined; lastThread = row.parentThreadId || row.thread } }
+  async function resumeSessionId() {
+    if (nativeFocus) return nativeFocus
+    if (!lastThread) return undefined
+    try {
+      const row = (await index()).sessions.get(sessionId(lastThread)) || await findRow(sessionId(lastThread))
+      return row?.info.id
+    } catch { return undefined }
+  }
+
+  const authorized = req => req.headers.authorization === auth && req.url.startsWith('/api/')
+  async function handle(req, res) {
+    // Only responses still open when this bridge is replaced (SSE streams and
+    // unfinished reads) are dropped with it; idle keep-alive sockets belong to
+    // the stable listener and keep serving the bridge that replaced this one.
+    responses.add(res)
+    const settled = () => responses.delete(res)
+    res.once('finish', settled)
+    res.once('close', settled)
     function json(data, code = 200) {
       const body = JSON.stringify(data)
       res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) })
@@ -871,33 +1585,138 @@ async function bind(native, api, initialThread) {
       const { pathname: route, searchParams: query } = new URL(req.url, 'http://localhost')
       const media = req.method === 'GET' && /^\/api\/experimental\/media\/([a-f0-9]{64})$/.exec(route)
       if (media && await api.serveMedia(media[1], req, res)) return
-      if (await handlePanel({ api, req, route, query, json, bodyOf, index, live })) return
-      const cmc = route.startsWith('/api/session/ses_cmc') || route.startsWith('/api/cmc/')
-      if (route === '/api/event' && req.method === 'GET') return relay(native, req, res, undefined, live.attach)
-      if (route === '/api/cmc/harness') {
-        if (req.method === 'GET') return json({ current: api.harness, items: [...harnesses].map(([id, label]) => ({ id, label })) })
-        if (req.method !== 'POST') return json({ message: 'Method not allowed' }, 405)
-        const { id } = await bodyOf(req, 1024)
-        if (!harnesses.has(id)) return json({ message: '助手不存在' }, 400)
-        if (id !== api.harness) {
-          const desktop = spawn(path.join(root, 'dist', 'opencode.exe'), ['--harness', id], {
-            detached: true, stdio: 'ignore',
-          })
-          await once(desktop, 'spawn')
-          desktop.unref()
+      if (req.method === 'POST' && route === '/api/cmc/focus') {
+        const { id, resume } = await bodyOf(req, 1024)
+        if (collaboration && nativeId(id)) {
+          nativeFocus = id
+          live.setFocus(null)
+          return json({ ok: true })
         }
+        const row = id === null ? null : await findRow(id)
+        if (id !== null && !row) return json({ message: 'Not found' }, 404)
+        live.setFocus(row, resume === true)
+        remember(row)
         return json({ ok: true })
+      }
+      const context = req.method === 'GET' && /^\/api\/experimental\/session\/(ses_cmc[\da-f]+)\/context\/usage$/.exec(route)
+      if (context) {
+        const row = await findRow(context[1])
+        if (!row) return json({ message: 'Not found' }, 404)
+        return json(await readContext(row))
+      }
+      const sid = query.get('session')
+      if (collaboration && nativeId(sid) && route.startsWith('/api/cmc/')) {
+        const info = await collaboration.info(sid)
+        if (route === '/api/cmc/session-status') return json({
+          sessionId: sid, isChild: !!info.parentID, parentSessionId: info.parentID,
+        })
+        if (route === '/api/cmc/subagents') {
+          const root = info.parentID || sid
+          const params = new URLSearchParams({ parentID: root, limit: '50', order: 'desc' })
+          if (query.get('cursor')) params.set('cursor', query.get('cursor'))
+          const page = await readNative('/api/session?' + params)
+          const threads = page.data.filter(t => t.parentID === root).map(t => {
+            const active = (t.time.busy || 0) > (t.time.idle || 0)
+            return { id: t.id, sessionId: t.id, native: true, title: t.title || t.agent || t.id,
+              active, status: active ? 'running' : t.outcome === 'error' ? 'failed' : 'completed', harness: 'opencode',
+              model: t.model?.id, effort: t.model?.variant, updatedAt: t.time.updated }
+          })
+          const bound = await api.threadForNativeSession(root)
+          if (!bound || query.get('cursor')) return json({ threads, parentSessionId: root, nextCursor: page.cursor?.next })
+          query.set('session', registerChild(bound))
+          const combined = (data, status = 200) => json({
+            parentSessionId: root, nextCursor: page.cursor?.next, warning: data.warning || data.message,
+            threads: [...threads, ...(status === 200 ? data.threads : [])].sort((a,b) =>
+              Number(b.active) - Number(a.active) || new Date(b.updatedAt) - new Date(a.updatedAt)),
+          })
+          return await handlePanel({ api, req, route, query, json: combined, bodyOf, index, registerChild, findRow })
+        }
+        if (route.startsWith('/api/cmc/huddle/') || route === '/api/cmc/usage' || route === '/api/cmc/subagents/detail') {
+          if (info.parentID) return json({message:'请回到父会话操作'}, 403)
+          const thread = await collaboration.sync(sid)
+          query.set('session', registerChild(thread))
+          if (!knownRaw.has(thread)) await loadThreadDirect(thread)
+        }
+      }
+      if (await handlePanel({ api, req, route, query, json, bodyOf, index, registerChild, findRow: id => rowsById.get(id) ?? findRow(id) })) return
+      const cmc = route.startsWith('/api/session/ses_cmc') || route.startsWith('/api/cmc/')
+      if (route === '/api/event' && req.method === 'GET') {
+        const service = await native.ensure()
+        req.headers.authorization = service.auth
+        streams.add(res)
+        res.once('close', () => streams.delete(res))
+        return relay(service, req, res, undefined, stream => {
+          live.attach(stream)
+          // The desktop keeps loaded catalogs across short reconnects to
+          // the same URL, even when the bridge now serves another harness.
+          stream.sendEvent({ id: 'evt_' + randomBytes(16).toString('hex'),
+            type: 'config.updated', created: Date.now(), data: {} })
+        })
+      }
+      if (route === '/api/cmc/thread-id' && req.method === 'GET') {
+        const id = query.get('session')
+        if (!id || !/^ses_[\w-]+$/.test(id)) return json({ message: '无效的会话标识' }, 400)
+        const threadId = id.startsWith('ses_cmc')
+          ? (await findRow(id))?.thread
+          : await api.threadForNativeSession(id)
+        return threadId ? json({ threadId }) : json({ message: '会话尚未关联到网关' }, 404)
       }
       if (route === '/api/cmc/approvals' && req.method === 'GET') {
         const requests = await api.pending()
         const { sessions } = await index()
-        return json({ data: requests.map(({ id, threadId, approvalType, title, detail }) => ({
-          id, threadId, approvalType, title, detail, session: sessions.get(sessionId(threadId))?.info.title || threadId,
-        })) })
+        return json({ data: requests.map(({ id, threadId, approvalType, title, detail }) => {
+          const row = sessions.get(sessionId(threadId))
+          return {
+            id, threadId, approvalType, title, detail,
+            session: row?.info.title || threadId,
+            sessionId: sessionId(threadId),
+            isChild: Boolean(row?.parentThreadId || row?.subagent?.parentThreadId),
+          }
+        }) })
       }
       if (route === '/api/cmc/approvals' && req.method === 'POST') {
         try { return json(await api.decide(await bodyOf(req, 1024 * 1024))) }
         catch (error) { return json({ message: error.message }, 409) }
+      }
+      if (route === '/api/cmc/session-status' && req.method === 'GET') {
+        const requested = query.get('session')
+        let row = null
+        if (requested) {
+          if (!/^ses_cmc[0-9a-f]+$/.test(requested)) return json({ message: '无效的会话标识' }, 400)
+          row = await findRow(requested)
+          if (!row) return json({ message: '会话不存在' }, 404)
+        } else if (lastThread) {
+          row = rowsById.get(sessionId(lastThread)) || (await index()).sessions.get(sessionId(lastThread))
+            || await findRow(sessionId(lastThread))
+        }
+        if (!row) return json({ sessionId: null, pinned: false, isChild: false, pendingApprovals: 0, pendingQuestions: 0 })
+        await readPins()
+        const parentThreadId = row.parentThreadId || row.subagent?.parentThreadId
+          || row.raw?.parentThreadId || row.raw?.subagent?.parentThreadId || null
+        const isChild = Boolean(parentThreadId)
+        let parentTitle = null
+        if (isChild) {
+          const parentRow = rowsById.get(sessionId(parentThreadId))
+            || (await index()).sessions.get(sessionId(parentThreadId))
+          parentTitle = parentRow?.info.title ?? knownRaw.get(parentThreadId)?.title ?? null
+        }
+        let pendingApprovals = 0, pendingQuestions = 0
+        try {
+          for (const approval of await api.pending(row.thread) ?? []) {
+            if (approval?.approvalType === 'question') pendingQuestions++
+            else pendingApprovals++
+          }
+        } catch { /* Counts stay at zero when the gateway read fails. */ }
+        const rank = pinRanks?.get(row.thread)
+          ?? (Number.isFinite(row.pinnedIndex) && row.pinnedIndex >= 0 ? row.pinnedIndex : null)
+        return json({
+          sessionId: row.info.id, threadId: row.thread, title: row.info.title,
+          harness: row.agent, windowHarness: api.harness, pinned: rank !== null && rank !== undefined,
+          isChild,
+          parentSessionId: isChild ? sessionId(parentThreadId) : null,
+          parentTitle, pendingApprovals, pendingQuestions,
+          ...(isChild ? { huddleReadOnlyReason: '子会话不支持发起 Huddle，请回到父会话' } : {}),
+        })
       }
       if (route === '/api/cmc/sessions' && req.method === 'GET') {
         const rows = await completeCmcRows()
@@ -907,26 +1726,55 @@ async function bind(native, api, initialThread) {
           agent: row.agent, status: row.status,
         })) })
       }
+      const formReply = /^\/api\/session\/(ses_cmc[0-9a-f]+)\/form\/([^/]+)\/reply$/.exec(route)
+      if (formReply && req.method === 'POST') {
+        const row = await findRow(formReply[1])
+        if (!row) return json({ message: '会话不存在' }, 404)
+        let id
+        try { id = decodeURIComponent(formReply[2]) } catch { return json({ message: '无效的提问编号' }, 400) }
+        const form = (await live.readForms(row)).find(item => item.id === id)
+        if (!form) return json({ message: '提问已处理或已失效' }, 404)
+        const { answer } = await bodyOf(req, 1024 * 1024)
+        if (!answer || typeof answer !== 'object' || Array.isArray(answer) ||
+          !form.fields.every(({ key }) => Object.hasOwn(answer, key) && typeof answer[key] === 'string' && answer[key].trim()))
+          return json({ message: '请回答所有问题' }, 400)
+        const answers = Object.fromEntries(form.fields.map(({ key }) => [key, answer[key]]))
+        const result = await live.submitForm(row, form, answers)
+        return json(result ?? { ok: true })
+      }
+      const permissionReply = /^\/api\/session\/(ses_cmc[0-9a-f]+)\/permission\/([^/]+)\/reply$/.exec(route)
+      if (permissionReply && req.method === 'POST') {
+        const row = await findRow(permissionReply[1])
+        if (!row) return json({ message: '会话不存在' }, 404)
+        let decodedId
+        try { decodedId = decodeURIComponent(permissionReply[2]) } catch { return json({ message: '无效的权限编号' }, 400) }
+        let decision
+        try { ({ decision } = await bodyOf(req, 8192)) } catch { return json({ message: '请求内容无效' }, 400) }
+        if (!['once', 'always', 'reject'].includes(decision)) return json({ message: '无效的审批结果' }, 400)
+        const perm = ((await live.readPermissions?.(row)) ?? []).find(item => item && item.id === decodedId)
+        if (!perm) return json({ message: '权限请求已处理或已失效' }, 404)
+        const result = await live.submitPermission(row, perm, decision)
+        return json({ ok: true, ...(result && typeof result === 'object' ? result : {}) })
+      }
       const action = /^\/api\/session\/(ses_cmc[0-9a-f]+)\/(prompt|interrupt|model|agent)$/.exec(route)
       if (action && req.method === 'POST') {
         const [, id, method] = action
         if (method === 'interrupt') {
           const turn = live.running.get(id)
-          if (!turn) return json({ message: '该任务不在此窗口运行' }, 409)
-          turn.abort()
-          return json({ interrupted: true })
+          if (turn) {
+            turn.abort()
+            return json({ interrupted: true })
+          }
+          const row = await findRow(id)
+          if (!row) return json({ message: '会话不存在' }, 404)
+          const result = await live.interrupt?.(row)
+          return json(result && typeof result === 'object' ? result : { interrupted: Boolean(result) })
         }
         const row = await findRow(id)
         if (!row) return json({ message: '会话不存在' }, 404)
         if (method === 'agent' || method === 'model') {
-          const choice = await bodyOf(req, 8192)
-          if (method === 'agent' && !['plan', 'build'].includes(choice.agent))
-            return json({ message: 'CMC 支持 Build 和 Plan' }, 400)
-          if (method === 'model' && choice.model?.providerID !== 'cmc-' + row.agent)
-            return json({ message: '请使用原助手的 CMC 模型，切换助手请新建会话' }, 400)
-          // Desktop sends the same choice with the prompt. Other windows
-          // cannot change the selection between these requests.
-          return json({ data: {} })
+          try { return json({ data: await live.choose(row, method, await bodyOf(req, 8192)) }) }
+          catch (error) { return json({ message: error.message }, 400) }
         }
         try { return json(await live.prompt(row, await bodyOf(req))) }
         catch (error) { return json({ message: error.message }, 409) }
@@ -944,28 +1792,13 @@ async function bind(native, api, initialThread) {
             const row = await findRow(id)
             if (!row) return json({ message: 'Not found' }, 404)
             const { settings, status } = await api.history(row.thread, 1)
-            if (settings) applySettings(live, row, settings)
-            else {
-              delete row.info.model
-              row.info.agent = 'build'
-            }
+            applySettings(live, row, settings ?? {})
+            noteForeignModel(row, settings?.model)
             if (status) row.status = status
-            const busy = BUSY(status ?? row.status) || live.running.has(row.info.id)
-            const created = row.info.time?.created ?? timeOf(row.raw?.createdAt)
-            const updated = row.info.time?.updated ?? timeOf(row.raw?.updatedAt)
-            const display = settings?.displayModel || settings?.model
-            const model = display
-              ? modelRef({ model: display, harness: row.agent }, settings.effort)
-              : undefined
-            if (display) row.info.model = model
-            else delete row.info.model
             return json({
               ...row.info,
-              agent: settings?.mode === 'plan' ? 'plan' : 'build',
-              ...(model ? { model } : {}),
               time: {
-                created, updated,
-                ...(busy ? { busy: updated } : { idle: updated }),
+                ...sessionTime(row.raw, live.running.has(row.info.id) ? 'running' : row.status),
                 ...(row.info.time?.archived !== undefined ? { archived: row.info.time.archived } : {}),
               },
             })
@@ -984,19 +1817,32 @@ async function bind(native, api, initialThread) {
             rowsById.delete(row.info.id)
             knownRevision++
             invalidate()
+            try { await api.unbindSession?.(row.thread) } catch { /* Binding cleanup is best effort after the delete succeeded. */ }
+            try { live.forget?.(row.info.id) } catch { /* Observer state for a deleted session is best effort. */ }
+            refreshStreams()
             return json(result ?? { ok: true })
           }
-          return json({ message: '该操作不适用于 CMC 会话' }, 405)
+          return json({ message: '该操作不适用于当前会话' }, 405)
         }
         const row = await findRow(id)
         if (!row) return json({ message: 'Not found' }, 404)
         if (item === 'message') {
           if (req.method !== 'GET') return json({ message: 'Method not allowed' }, 405)
+          remember(row)
           if (decodedId !== undefined) {
             const message = await historyMessage(api, row, decodedId, live)
+            noteForeignModel(row)
+            if (message) await prepareTaskLinks(row, [message])
             return message ? json({ data: message }) : json({ message: 'Message not found' }, 404)
           }
-          return json(await historyPage(api, row, query, live))
+          const context = !query.has('cursor') && query.get('order') !== 'asc'
+            ? readContext(row).catch(() => ({})) : null
+          const page = await historyPage(api, row, query, live)
+          noteForeignModel(row)
+          await Promise.all([prepareTaskLinks(row, page.data), showNativeContext(row, page, context)])
+          if (!query.has('cursor') && !query.has('type') && query.get('order') !== 'asc')
+            live.noteHistoryPage(row, page.data)
+          return json(page)
         }
         if (item === 'child') {
           if (req.method !== 'GET') return json({ message: 'Method not allowed' }, 405)
@@ -1006,19 +1852,23 @@ async function bind(native, api, initialThread) {
         if (item === 'inbox') {
           if (decodedId !== undefined) {
             if (req.method === 'DELETE') {
+              const queueID = await live.inbox(row, decodedId)
               const result = await gatewayRequest(
-                '/api/threads/' + encodeURIComponent(row.thread) + '/queue/' + encodeURIComponent(decodedId),
+                '/api/threads/' + encodeURIComponent(row.thread) + '/queue/' + encodeURIComponent(queueID),
                 undefined, 'DELETE',
               )
+              live.queueChanged(row)
               return json(result ?? { ok: true })
             }
             if (req.method === 'PATCH') {
               const input = await bodyOf(req, 8192)
               if (input?.delivery === 'steer') {
+                const queueID = await live.inbox(row, decodedId)
                 const result = await gatewayRequest(
-                  '/api/threads/' + encodeURIComponent(row.thread) + '/queue/' + encodeURIComponent(decodedId) + '/steer',
+                  '/api/threads/' + encodeURIComponent(row.thread) + '/queue/' + encodeURIComponent(queueID) + '/steer',
                   undefined, 'POST',
                 )
+                live.queueChanged(row)
                 return json(result ?? { ok: true })
               }
               return json({ ok: true })
@@ -1030,6 +1880,7 @@ async function bind(native, api, initialThread) {
         }
         if (item === 'pin') {
           if (req.method !== 'POST') return json({ message: 'Method not allowed' }, 405)
+          if (row.agent !== api.harness || row.info.parentID) return json({ message: '请选择当前助手的主会话' }, 400)
           const input = await bodyOf(req, 8192)
           if (typeof input?.pinned !== 'boolean') badRequest('无效的置顶状态')
           return json(await resolvePin(row, input.pinned))
@@ -1046,10 +1897,12 @@ async function bind(native, api, initialThread) {
           const input = await bodyOf(req, 8192)
           const idle = Number(input?.idle)
           if (Number.isFinite(idle) && idle > 0) {
-            await gatewayRequest(
+            const completed = timeOf(row.raw.completedAt)
+            const reply = await gatewayRequest(
               '/api/threads/' + encodeURIComponent(row.thread) + '/read',
-              { completedAt: Math.trunc(idle) }, 'POST',
+              { completedAt: completed && completed <= idle ? completed : Math.trunc(idle) }, 'POST',
             )
+            if (reply.readThrough > 0) live.markViewed(row, reply.readThrough)
           }
           return json({ ok: true })
         }
@@ -1064,16 +1917,44 @@ async function bind(native, api, initialThread) {
           updateKnownThread(row.thread, { projectPath: input.directory })
           return json(result ?? { ok: true })
         }
-        if (item === 'permission' || item === 'form') {
+        if (item === 'form' && decodedId === undefined && req.method === 'GET') {
+          live.select(row)
+          return json({ data: await live.readForms(row) })
+        }
+        if (item === 'form' && decodedId !== undefined && req.method === 'DELETE')
+          return json({ message: '提问需要作答' }, 409)
+        if (item === 'permission' && decodedId === undefined) {
+          if (req.method !== 'GET') return json({ message: 'Method not allowed' }, 405)
+          return json({ data: await live.readPermissions?.(row) ?? [] })
+        }
+        if (item === 'form') {
           if (req.method !== 'GET') return json({ message: 'Method not allowed' }, 405)
           return json({ data: [] })
         }
         return json({ message: 'Not found' }, 404)
       }
 
-      if (cmc && req.method !== 'GET') return json({ message: '该操作不适用于 CMC 会话' }, 405)
+      if (cmc && req.method !== 'GET') return json({ message: '该操作不适用于当前会话' }, 405)
+      if (route === '/api/experimental/job' && req.method === 'GET') {
+        const requested = query.get('sessionID') ?? query.get('sessionId')
+        if (collaboration && (!requested || nativeId(requested))) return json(await readNative(req.url))
+        const targetSid = requested && requested.startsWith('ses_cmc') ? requested
+          : lastThread ? sessionId(lastThread) : undefined
+        return json({ data: await live.activeJobs(targetSid, findRow) })
+      }
+      if (!collaboration && req.method === 'GET' && (route === '/api/model' || route === '/api/provider') && foreignBoundModels.size) {
+        try {
+          const payload = await readNative(req.url)
+          const entries = await foreignBoundEntries()
+          return json(route === '/api/model' ? supplementModelList(payload, entries) : supplementProviderList(payload, entries))
+        } catch { /* Fall through to the native relay below. */ }
+      }
       const merge = req.method === 'GET' && ['/api/project', '/api/session', '/api/session/active'].includes(route)
-      if (!cmc && !merge) return relay(native, req, res)
+      if (!cmc && !merge) {
+        const service = await native.ensure()
+        req.headers.authorization = service.auth
+        return relay(service, req, res)
+      }
       if (route === '/api/project') return json([...(await index()).projects.values()])
       if (route === '/api/session/active') {
         const active = await readNative(req.url)
@@ -1086,37 +1967,81 @@ async function bind(native, api, initialThread) {
         return json(active && typeof active === 'object' && !Array.isArray(active) && active.data !== undefined
           ? { ...active, data: target } : { data: target })
       }
-      if (route === '/api/session') return json(await sessionList(req, query))
+      if (route === '/api/session') {
+        try { return json(await sessionList(req, query)) }
+        catch (error) {
+          if (!collaboration || query.get('parentID')?.startsWith('ses_cmc') || query.has('cursor')) throw error
+          return json(await readNative(req.url))
+        }
+      }
       return json({ message: 'Not found' }, 404)
     } catch (error) {
       const status = Number(error?.statusCode ?? error?.status)
       if (Number.isInteger(status) && status >= 400 && status <= 599)
         return json({ message: error?.message || '操作失败' }, status)
-      json({ message: '无法读取 CMC 网关' }, 502)
+      json({ message: '无法读取服务数据' }, 502)
     }
-  })
+  }
   const sockets = new Set()
-  server.on('connection', socket => {
+  function upgrade(req, socket, head) {
     sockets.add(socket)
     socket.on('close', () => sockets.delete(socket))
-  })
-  server.on('upgrade', (req, socket, head) => {
     // OpenCode PTYs exchange Basic auth for a single-use ticket before upgrading.
     // Relay the ticket unchanged; only the native service can validate it.
     const ticket = /^\/api\/(?:experimental\/persistent-pty|pty)\/[^/?]+\/connect\?/.test(req.url)
       && new URLSearchParams(req.url.split('?')[1]).get('ticket')
     if ((!authorized(req) && !ticket) || req.url.startsWith('/api/session/ses_cmc')) return socket.destroy()
-    relay(native, req, socket, head)
-  })
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
+    void native.ensure().then(service => {
+      req.headers.authorization = service.auth
+      relay(service, req, socket, head)
+    }).catch(() => socket.destroy())
+  }
+  function matchesCatalog(models) {
+    return models?.length && models.every(m =>
+      m.providerID === 'cmc-' + api.harness || m.providerID === 'tencent-cmc-' + api.harness)
+  }
+  let warmed = false
   return {
-    url: 'http://127.0.0.1:' + server.address().port,
-    password: native.password, selected: selected?.info.id,
-    close() {
-      live.close()
-      server.close()
+    harness: api.harness, collaboration,
+    async ready() {
+      // The CLI serves an empty catalog while its plugins register. Warm it
+      // before the desktop takes its first snapshot after a harness switch.
+      if (warmed) return
+      const until = Date.now() + 10000
+      do {
+        // CMC registers its providers together after its request hooks. The
+        // global plugin list also waits for unrelated OpenCode extensions.
+        const { data } = await readNative('/api/model')
+        if (collaboration ? data?.length && (await readNative('/api/plugin')).data?.some(
+          p => p.id === 'cmc.collaboration' && p.state?.status === 'active') : matchesCatalog(data)) {
+          warmed = true
+          return
+        }
+        await new Promise(resolve => setTimeout(resolve, 150))
+      } while (Date.now() < until)
+      throw Object.assign(new Error(harnesses.get(api.harness) + ' 模型列表未就绪，请重试'), { statusCode: 503 })
+    },
+    selected: selected?.info.id,
+    lastThread: () => lastThread,
+    async resume() {
+      // Check the parked CLI is alive before retiring the active one.
+      const { data } = await readNative('/api/model', 1200)
+      if (!matchesCatalog(data)) throw new Error('助手模型目录已失效')
+      invalidate()
+    },
+    resumeSessionId,
+    handle, upgrade,
+    disconnect() {
+      for (const res of responses) res.destroy()
+      responses.clear()
+      for (const res of streams) res.destroy()
+      streams.clear()
       for (const socket of sockets) socket.destroy()
+    },
+    close() {
+      this.disconnect()
+      collaboration?.close()
+      live.close()
       native.close()
     },
   }
@@ -1124,15 +2049,11 @@ async function bind(native, api, initialThread) {
 
 async function startBridge() {
   const { values } = parseArgs({ options: { harness: { type: 'string' }, thread: { type: 'string' } } })
-  const profile = path.join(root, 'dist', 'profile')
-  const last = path.join(profile, 'harness')
-  const harness = values.harness || (fs.existsSync(last) ? fs.readFileSync(last, 'utf8').trim() : 'codex')
+  const harness = values.harness || 'codex'
   const api = gateway(harness)
   const bridge = await serve(api, values.thread)
   process.stdin.once('end', () => bridge.close())
   process.stdin.resume()
-  fs.mkdirSync(profile, { recursive: true })
-  if (values.harness) fs.writeFileSync(last, harness)
   process.stdout.write([bridge.url, bridge.password, harness, bridge.selected].filter(Boolean).join('\t') + '\n')
 }
 

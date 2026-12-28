@@ -13,7 +13,7 @@ import {AssistantModelCatalog} from '../dist/services/assistantModelCatalog.js';
 import {AgentSessions,subagentWriteTargets,subagentWriteBlocked} from '../dist/services/agentSessions.js';
 import {subagentMcpServers,subagentMcpEnabled} from '../dist/services/harnessAcp.js';
 import {writeRemoteAutoApproval} from '../dist/services/remoteApprovalSettings.js';
-import {buildSubagentTaskText} from '../dist/services/subagentPrompt.js';
+import {buildSubagentTaskText,withQuestionChannel} from '../dist/services/subagentPrompt.js';
 import {renderSubagentRole} from '../dist/services/subagentRoles.js';
 
 // Keep every shared-state lookup (cross-harness sqlite, server.json) inside a
@@ -317,11 +317,20 @@ test('subagent task text states the real scope and keeps the task verbatim',()=>
 
   const followup={round:'followup',taskText,projectPath:home,policy:{version:1,approval:'full',source:'test',readOnly:true,writablePaths:[]}};
   const narrow=buildSubagentTaskText(followup);
-  assert.ok(narrow.startsWith('继续同一子任务：沿用原子会话与模型'),'followup keeps a fixed short prefix');
+  assert.ok(narrow.startsWith('继续同一子任务：以本轮权限为准。'),'followup keeps a fixed short prefix');
   assert.ok(narrow.includes('以本轮权限为准'),'followup uses current authority');
   assert.ok(narrow.includes('只读'),'narrowed read-only round states the restriction');
-  assert.ok(!narrow.includes('角色：审阅者'),'normal followup relies on the existing conversation');
-  assert.ok(buildSubagentTaskText({...followup,roleContext:'角色：审阅者'}).includes('角色：审阅者'),'a recovery can restore the selected role context');
+  assert.ok(!buildSubagentTaskText({...followup,roleContext:'角色：审阅者',parentContext:'旧交接'}).includes('角色：审阅者'),'normal followup relies on the existing conversation');
+  const recovery=buildSubagentTaskText({...followup,restore:true,roleContext:'角色：审阅者'});
+  assert.ok(recovery.includes('角色：审阅者'),'a recovery can restore the selected role context');
+  assert.equal(scoped.split('\n\n')[0],full.split('\n\n')[0]);
+  assert.equal(scoped.split('\n\n')[0],recovery.split('\n\n')[0]);
+  const native=withQuestionChannel(scoped,'zcode',false,false);
+  assert.equal(native.split('\n\n')[0],scoped.split('\n\n')[0]);
+  assert.ok(native.includes('[ask_parent]'));
+  assert.ok(withQuestionChannel(recovery,'pi',false,false).includes('cross_harness_ask_parent'));
+  assert.ok(!withQuestionChannel(recovery,'zcode',true,false).includes('[ask_parent]'));
+  assert.equal(withQuestionChannel(narrow,'zcode',false,false),narrow);
   for(const section of ['只做分工，不再委派','保留其他人的改动','验证：实际检查及结果','未验：缺口或阻塞','进展：','已授权的批次/工作流/Peer']){
     assert.ok(!narrow.includes(section),'a completed turn already has the common collaboration rules');
     assert.ok(buildSubagentTaskText({...followup,restore:true}).includes(section),'recovery restores the original collaboration rules');

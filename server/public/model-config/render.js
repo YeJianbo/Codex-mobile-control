@@ -434,7 +434,7 @@ export function mountModelConfig(container) {
     const wrap = el('div');
     if (!groups.length) {
       wrap.append(card([cardHead({ title: HARNESS_LABELS[harness] }),
-        el('p', { class: 'muted', text: state.harnessError || '未读取到该助手账号。' }),
+        el('p', { class: 'muted', text: state.harnessError || '未读取到该助手的供应商配置。' }),
         el('button', { class: 'button secondary compact', type: 'button', onclick: () => void refresh() }, '重试')]));
       return wrap;
     }
@@ -485,7 +485,7 @@ export function mountModelConfig(container) {
           model: modelInput.value.trim(), apiMode, apiKey: keyInput.value,
           captured: store.fingerprint(harness, { kind: 'account' }),
         });
-        entry.notice = '已保存并回读确认：账号配置已生效';
+        entry.notice = '已保存并回读确认：供应商与默认模型已生效';
         fields.apiKey = ''; keyInput.value = '';
         await store.load(harness, { refresh: true });
       } catch (error) { entry.error = outcomeText(error); }
@@ -540,8 +540,8 @@ export function mountModelConfig(container) {
       el('div', { class: 'button-row' },
         el('button', { class: 'button secondary compact', type: 'button', disabled: entry.busy, onclick: fetchModels }, '获取模型'),
         el('button', { class: 'button secondary compact', type: 'button', disabled: entry.busy, onclick: test }, '测试连接'),
-        el('button', { class: 'button compact', type: 'button', disabled: entry.busy, onclick: save }, entry.busy ? '保存中…' : '保存账号')),
-      el('p', { class: 'muted mc9-field-note', text: '模型级显示名/窗口/最大输出由 ' + HARNESS_LABELS[harness] + ' 的桌面配置管理（' + (account.configPath || '原生配置文件') + '），此处账号块只写端点、协议、默认模型与密钥。' }),
+        el('button', { class: 'button compact', type: 'button', disabled: entry.busy, onclick: save }, entry.busy ? '保存中…' : '保存配置')),
+      el('p', { class: 'muted mc9-field-note', text: '模型级显示名/窗口/最大输出由 ' + HARNESS_LABELS[harness] + ' 的桌面配置管理（' + (account.configPath || '原生配置文件') + '），此处统一维护端点、协议、默认模型与密钥。' }),
       rows.length ? el('div', { class: 'mc9-rows' }, ...rows) : null,
     ]);
   }
@@ -605,23 +605,40 @@ export function mountModelConfig(container) {
   /* ---------------- read-only harnesses ---------------- */
 
   function readOnlyGuide(harness) {
-    if (harness === 'zcode') return 'ZCode 的供应商、模型能力（上下文/最大输出/档位）与账号由 ZCode 桌面端管理，网关只读展示；请打开 ZCode 桌面端修改。';
-    if (harness === 'claude') return 'Claude Code 的账号与桌面混合路由由电脑端「服务配置」与 ZCode 桌面端管理，此处只读展示当前目录。';
-    return '该助手的模型能力由其本机配置管理，网关只读展示；编辑请使用对应桌面端。';
+    if (harness === 'zcode') return 'ZCode 的供应商、模型能力（上下文/最大输出/档位）与登录状态由 ZCode 桌面端管理，网关只读展示。';
+    if (harness === 'claude') return 'Claude Code 的官方登录账号与中转配置档统一在手机端「Claude Code」入口或本机 CC Switch 管理，此处只读展示当前配置档与目录。';
+    if (harness === 'pi') return 'Pi 的供应商、模型与 ChatGPT 授权统一在下方「Pi 供应商与模型」区块维护，此处展示实时目录。';
+    if (harness === 'acp') return '自定义 ACP 助手的可执行文件与启动参数统一在「自定义 ACP 助手」区块维护，此处展示实时目录。';
+    if (harness === 'antigravity') return 'Antigravity（AGY）的 CLI / 桌面双账号、额度与分流在手机端「AGY / Antigravity」或后台管理中切换，此处展示实时目录。';
+    return '该助手的供应商与模型能力由其本机配置管理，网关只读展示。';
+  }
+
+  function jumpToSection(id) {
+    const target = document.getElementById(id);
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   function renderReadOnlyHarness(harness) {
     const groups = store.harnessGroups(harness);
     const wrap = el('div');
     wrap.append(el('p', { class: 'mc9-guide muted' }, readOnlyGuide(harness)));
+    if (harness === 'pi' && document.getElementById('sec-pi-providers')) {
+      wrap.append(el('div', { class: 'button-row' },
+        el('button', { class: 'button secondary compact', type: 'button', onclick: () => jumpToSection('sec-pi-providers') }, '管理 Pi 供应商与 ChatGPT 授权')));
+    }
+    if (harness === 'acp' && document.getElementById('customAcpSettings')) {
+      wrap.append(el('div', { class: 'button-row' },
+        el('button', { class: 'button secondary compact', type: 'button', onclick: () => jumpToSection('customAcpSettings') }, '管理自定义 ACP 助手')));
+    }
     if (harness === 'claude' && Array.isArray(store.state.harnesses?.apps?.claude?.profiles)) {
       const profiles = store.state.harnesses.apps.claude.profiles || [];
       const profileRows = profiles.slice(0, 12).map((profile) => el('div', { class: 'mc9-row mc9-row-static' },
         el('span', { class: 'mc9-row-title' }, profile.name || profile.id),
-        el('span', { class: 'mc9-row-id muted', text: [profile.source, profile.category].filter(Boolean).join(' · ') }),
+        el('span', { class: 'mc9-row-id muted', text: profile.source || '本机' }),
+        profile.category === 'official' ? badge('官方登录', 'mc9-badge-soft') : badge('中转服务', 'mc9-badge-soft'),
         profile.selectedInCCSwitch ? badge('CC Switch 当前', 'mc9-badge-soft') : null));
       wrap.append(card([
-        cardHead({ title: 'Claude 配置档', badges: [badge(profiles.length + ' 个', 'mc9-badge-soft')] }),
+        cardHead({ title: 'Claude Code 配置档', badges: [badge(profiles.length + ' 个', 'mc9-badge-soft')] }),
         el('div', { class: 'mc9-rows' }, ...profileRows),
       ]));
     }

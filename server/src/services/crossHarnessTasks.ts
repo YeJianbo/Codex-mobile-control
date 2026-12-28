@@ -15,6 +15,7 @@ import {rustAdmission,rustBatchPlan,rustRead,rustSubmit,rustTerminal,rustTermina
 import {readTaskIndex,readTaskListing,projectQueueListing,projectPersistedListing,projectNativeListing,type TaskListingPeer as ListingPeer,type TaskListingRemote as ListingRemote,type TaskListingMail as ListingMail,type TaskListingRoundHeader as RoundHeader,type TaskListingItem,type TaskListingProjectionContext,type TaskListingQuery} from './crossHarnessTaskListing.js';
 import {gatewayPolicy} from './gatewayPolicy.js';
 import {SubagentContextBoard} from './subagentContextBoard.js';
+import {rustReadSync} from './rustSync.js';
 import {peerProofChildPattern} from './peerProofStore.js';
 import type {EcnuSample} from './quotaService.js';
 import {defaultPiDispatch,type PiBackoff,piFailureKind,isEcnuMax,deepseekModel,museModel,ecnuOffPeak,ecnuMaxModel,ecnuMaxSlots,generalModelFamily,buildConcurrencyStatus,evaluateConcurrency,getConcurrencyStatusProvider,normalizeConcurrencyPolicy,setConcurrencyStatusProvider,type ActiveTaskRef,type ConcurrencyPolicyInput,type ConcurrencyStatus,type QueuedTaskRef,type ResolvedConcurrencyPolicy} from './concurrencyScheduler.js';
@@ -29,11 +30,19 @@ import {evaluateDagReadiness,type DagNodeInput,type DagNodeStatus,type DagReadin
 // Shared task/round/permission shapes for the unified subagent layer. This
 // service owns them; adapters and catalogs only read these types.
 export type CrossHarnessAccessMode='read'|'write';
-// Scheduling estimate only. Polls, tool output, approvals and receipt delivery
-// do not indicate another request to the model.
-export const cacheWindowMs=5*60_000;
+// Local reuse estimates, based on the Dec 26–28 request gaps. Providers may
+// evict earlier or keep the prefix longer. Only activity in a model round
+// contributes to these windows.
+export const cacheHotWindowMs=5*60_000;
+export function cacheReuseWindowMs(model:string){
+  if(/^codex::(?:[^/]+\/)?gpt-6\.(?:3-astra|2-sol|1-terra)(?:$|[-.])/i.test(model))return 30*60_000;
+  const helium=/^antigravity::(?:.*[-/])?helium(?:$|[-.])/i.test(model);
+  const glm=/^zcode::(?:[^/]+\/)?glm[-.]/i.test(model);
+  if(generalModelFamily(model)||helium||glm)return 15*60_000;
+  return cacheHotWindowMs;
+}
 const modelActivityTypes=new Set(['message.delta','reasoning.summary','tool.started']);
-export type Task={reuse?:{lastModelAt?:string;cacheRemainingSec?:number;idleSinceModelSec?:number;contextTokens?:number;cacheHitPct?:number;lastActivityAt?:string;lastRoundAt?:string};piAuto?:number|null;id:string;parentId:string;projectPath:string;model:string;effort:string|null;execution?:'direct'|'native-schedule';childId:string|null;accessMode:string;writablePaths:string|null;taskPolicy?:string|null;roleContext?:string|null;name?:string|null;createdAt:string;hidden:number;workflowRunId?:string|null;workflowNodeId?:string|null};
+export type Task={reuse?:{lastModelAt?:string;cacheRemainingSec?:number;cacheAffinity?:'hot'|'recent'|'unconfirmed';idleSinceModelSec?:number;contextTokens?:number;cacheHitPct?:number;lastActivityAt?:string;lastRoundAt?:string};piAuto?:number|null;id:string;parentId:string;projectPath:string;workstream?:string|null;model:string;effort:string|null;execution?:'direct'|'native-schedule';childId:string|null;accessMode:string;writablePaths:string|null;taskPolicy?:string|null;roleContext?:string|null;name?:string|null;createdAt:string;hidden:number;workflowRunId?:string|null;workflowNodeId?:string|null};
 type PoolCounts=Omit<ConcurrencyStatus,'policy'|'sampledAt'>;
 type GrantPolicyTask=Pick<Task,'projectPath'|'taskPolicy'|'accessMode'|'model'|'writablePaths'>;
 type DispatchRoundHead=Pick<Round,'id'|'taskId'|'requestId'|'queueState'|'dispatchReason'|'batchId'|'createdAt'>;
@@ -158,6 +167,11 @@ export type RemoteMcpTaskPage={tasks:RemoteMcpTaskSummary[];hasMore:boolean;next
 export type HuddleConversationPeer={peerId:string;threadId?:string;threadTitle?:string;name:string;preview:string;createdAt:string;count:number};
 export type HuddleConversationMessage={id:string;direction:'incoming'|'outgoing';text:string;createdAt:string;kind:PeerMessageKind;state:string;replyTo?:string;deliveryState?:string;processedAt?:string|null;repliedAt?:string|null;readAt?:string|null;injectedAt?:string|null};
 export type HuddleConversationsPage={peers:HuddleConversationPeer[];nextCursor?:string}|{messages:HuddleConversationMessage[];nextCursor?:string};
+// User-initiated send inside one authenticated main session's own Huddle
+// conversation. peerId is resolved exactly like HuddleConversationPeer.peerId
+// (participant/task id or its session alias); no Agent proof is involved.
+export type HuddleThreadSendInput={peerId:string;kind:PeerMessageKind;text:string;replyTo?:string;clientRequestId:string};
+export type HuddleThreadSendResult={message:{messageId:string;state:string;deliveryState?:string;autoWake?:boolean;wakePolicy?:string;deliveryHint?:string;kind?:PeerMessageKind;replyTo?:string|null;text?:string;createdAt?:string;direction?:'incoming'|'outgoing'};duplicate:boolean};
 export function completionNotificationId(taskId:string,roundId:string,version:string){
   return 'cross-result-'+createHash('sha256').update(`${taskId}\0${roundId}\0${version}`).digest('hex');
 }
@@ -174,7 +188,7 @@ export function completionNotificationId(taskId:string,roundId:string,version:st
 // per-member notification and still records the batch receipt for read-back.
 export type BatchWakeOn='each'|'all';
 export type BatchDelivery='wait'|'callback'|'passive'|'passive_then_barrier';
-export type BatchMemberInput={taskId?:string;model:string;effort?:string;text:string;execution?:'direct'|'native-schedule';accessMode?:CrossHarnessAccessMode;writablePaths?:string[];approval?:SubagentPolicy['approval'];roleContext?:string;name?:string;fallbackModels?:string[];maxRetries?:number;key?:string;dependsOn?:string[];afterTaskId?:string};
+export type BatchMemberInput={taskId?:string;workstream?:string;model:string;effort?:string;text:string;execution?:'direct'|'native-schedule';accessMode?:CrossHarnessAccessMode;writablePaths?:string[];approval?:SubagentPolicy['approval'];roleContext?:string;name?:string;fallbackModels?:string[];maxRetries?:number;key?:string;dependsOn?:string[];afterTaskId?:string};
 // A dependency resolved once at batch creation to the predecessor's fixed
 // task+round: promotion and the failure cascade read that round only, so a
 // follow-up round on the predecessor can never silently satisfy (or break)
@@ -216,7 +230,7 @@ export type PeerMessageState='queued'|'sending'|'inboxed'|'read'|'delivered'|'fa
 export type PeerMessageKind='ask'|'tell'|'reply';
 type PeerAckPolicy='none'|'received'|'completed';
 type PeerAckStatus='received'|'completed'|'blocked';
-export type PeerSendInput={targetTaskId:string;text:string;kind?:PeerMessageKind;ackPolicy?:PeerAckPolicy;ackStatus?:PeerAckStatus;replyTo?:string;clientRequestId?:string;expiresAt?:string;replaceMessageId?:string};
+export type PeerSendInput={targetTaskId:string;text:string;kind?:PeerMessageKind;ackPolicy?:PeerAckPolicy;ackStatus?:PeerAckStatus;replyTo?:string;clientRequestId?:string;expiresAt?:string;replaceMessageId?:string;rootAskId?:string;parentAskId?:string;budget?:number};
 // Passive unread-inbox projection attached to peer tool returns. Pure read:
 // computing it never marks mail read, never drains the delivery queue and
 // never wakes the recipient. Only non-expired, still-authorized unread rows
@@ -271,7 +285,7 @@ type MailScope=Pick<PeerMessage,'senderTaskId'|'senderChildId'|'targetTaskId'|'t
 export type PeerMailCandidate=MailScope&Pick<PeerMessage,'id'|'kind'|'replyTo'|'injectedAt'|'attempts'>&{
   hintClaim:string|null;wakeTurn:string|null;remindedAt:string|null;
 };
-type PeerMessage={ackPolicy?:PeerAckPolicy|null;ackStatus?:PeerAckStatus|null;id:string;roundId:string;senderTaskId:string;senderChildId:string;targetTaskId:string;targetChildId:string|null;replyTo:string|null;parentId:string;projectPath:string;text:string;fingerprint:string;deliveryPolicy:string;deliveryMode:string;depth:number;state:PeerMessageState;requestId:string|null;error:string|null;attempts:number;createdAt:string;deliveredAt:string|null;failedAt:string|null;completedAt:string|null;resultState:string|null;resultError:string|null;guide:string|null;grantId:string|null;kind:PeerMessageKind;expiresAt:string|null;readAt?:string|null;injectedAt?:string|null;wokenAt?:string|null;repliedAt?:string|null;repliedBy?:string|null;replacedBy?:string|null;processedAt?:string|null;processedBy?:string|null};
+type PeerMessage={ackPolicy?:PeerAckPolicy|null;ackStatus?:PeerAckStatus|null;id:string;roundId:string;senderTaskId:string;senderChildId:string;targetTaskId:string;targetChildId:string|null;replyTo:string|null;parentId:string;projectPath:string;text:string;fingerprint:string;deliveryPolicy:string;deliveryMode:string;depth:number;state:PeerMessageState;requestId:string|null;error:string|null;attempts:number;createdAt:string;deliveredAt:string|null;failedAt:string|null;completedAt:string|null;resultState:string|null;resultError:string|null;guide:string|null;grantId:string|null;kind:PeerMessageKind;expiresAt:string|null;readAt?:string|null;injectedAt?:string|null;wokenAt?:string|null;repliedAt?:string|null;repliedBy?:string|null;replacedBy?:string|null;processedAt?:string|null;processedBy?:string|null;rootAskId?:string|null;chainPath?:string|null;budget?:number|null};
 type PeerSendScope={contact:PeerGrant|null;grants:PeerGrant[];quoteProject:string|null;recentProject:string|null};
 export type PeerGrant={id:string;leftId:string;leftChild:string;leftProject:string;rightId:string;rightChild:string;rightProject:string;maxMessages:number;createdAt:string;revokedAt:string|null;directUntil?:string|null};
 // One row per remote-peer inbox entry. Both directions share this table so a
@@ -284,7 +298,7 @@ type InputUsage={input:number;cached:number};
 type SubmitRow={
   taskId:string;roundId:string;digest:string;command:Submit;auth:DispatchAuth;accessMode:CrossHarnessAccessMode;
   previousRound?:string;previousVersion?:string;cacheUntilMs?:number;localPi?:boolean;dispatchReason?:string;label?:string|null;roleContext?:string;tokenBase?:number|null;usageBase?:InputUsage;autoTask?:boolean;
-  key?:string|null;afterTaskId?:string|null;deps?:BatchResolvedDep[];handoff?:(BatchResolvedDep&{label:string})[];
+  workstream?:string;key?:string|null;afterTaskId?:string|null;deps?:BatchResolvedDep[];handoff?:(BatchResolvedDep&{label:string})[];
   depReason?:string;leaseReason?:string;
 };
 type DispatchOptions={peerMail?:boolean;workflowMail?:{claim:string;count:number};deadlineMs?:number;acceptEarly?:boolean;notifyParent?:boolean;dispatchAuth?:DispatchAuth};
@@ -320,13 +334,13 @@ type Port={
   liveSession?:(childId:string)=>LivePeerSession|undefined;
   peerMailArrived?:(childId:string)=>void;
   workflowInputPending?:(childId:string)=>boolean;
-  // Host admission for a non-running live (main) session on the external
-  // Gemini path: recent settled successful turn + connected executor +
-  // main-session identity, verified by the host that owns all three
-  // signals. Absence fails closed; time alone never admits.
+  // The host verifies visible idle main-session identity for mailbox admission.
+  // Wake eligibility is checked separately by the delivery worker.
   idleMainSessions?:(projectPath:string)=>Array<{sessionId:string;name?:string;harness:string;updatedAt:string}>;
   idleMainAdmitted?:(sessionId:string,projectPath:string)=>boolean;
   grantedIdleMain?:(sessionId:string)=>Promise<boolean>;
+  /** Resolves an active Huddle room's dynamic seat policy for live enforcement (narrow-only). */
+  seatPolicy?:(agentId:string,projectPath:string)=>Promise<SubagentPolicy|undefined>|SubagentPolicy|undefined;
   directMainAllowed?:(sessionId:string)=>boolean;
   connected?:(threadId:string)=>boolean;
   activity?:(threadId:string)=>Promise<'running'|'idle'|'unknown'>;
@@ -408,15 +422,11 @@ export const huddleSettingsSchema=z.object({
   autoRead:z.boolean(),
 }).strict();
 type HuddleSettings=z.infer<typeof huddleSettingsSchema>;
+type TaskStartupState={settingsPayload?:string|null;piBackoff?:PiBackoff[];ecnu?:{failedAt:number;recoveredAt:number}|null};
 // Internal direct-contact marker; it is not an admission expiry or a message TTL.
 const directIdleMs=24*60*60_000;
 const peerMaxTtlMs=7*24*60*60_000;
-// Recent-success window for a non-running live (main) session: only the
-// external Gemini huddle path may queue into one, and only when the host
-// (Port.idleMainAdmitted) re-verifies the same admission it used for
-// discovery — a settled successful turn this fresh, a still-connected
-// executor and main-session identity. Historical sessions stay unreachable,
-// matching the running-only peerLiveTargets projection used everywhere else.
+// Recent activity orders idle discovery and supplies cross-project contact evidence.
 export const idleLivePresenceWindowMs=30*60_000;
 const peerMonitorIntervalMs=5_000;
 const peerLaneSize=8;
@@ -616,6 +626,15 @@ export class CrossHarnessTasks {
   private queueDrainAgain=false;
   readonly huddle=new HuddleSubagents();
   private readonly mailWriter:HuddleMailWriter;
+  static async open(file:string,port:Port){
+    const tasks=new CrossHarnessTasks(file,port);
+    // Followup recovery can synchronously inspect tasks before start() may
+    // dispatch anything. Publish the store only after its settings are ready.
+    try{
+      if(tasks.hasDatabase)await tasks.prepareDatabase();
+      return tasks;
+    }catch(error){await tasks.close();throw error;}
+  }
   constructor(private readonly file:string,private readonly port:Port,options?:ConcurrencyPolicyInput|{concurrency?:ConcurrencyPolicyInput;concurrencyPolicy?:ConcurrencyPolicyInput}){
     this.hasDatabase=existsSync(file);this.peerProofs=new HostPeerProofIssuer(file);
     this.mailWriter=new HuddleMailWriter(file);
@@ -629,6 +648,11 @@ export class CrossHarnessTasks {
   private database(){
     if(this.closed)throw Error('子任务服务已关闭');
     if(this.db)return this.db;
+    const db=this.openDatabase();
+    try{return this.installDatabase(db);}
+    finally{if(this.db!==db)db.close();}
+  }
+  private openDatabase(){
     mkdirSync(path.dirname(this.file),{recursive:true});
     const db=new DatabaseSync(this.file);
     try{
@@ -639,9 +663,21 @@ export class CrossHarnessTasks {
       try{if(db.isTransaction)db.exec('ROLLBACK');}finally{db.close();}
       throw error;
     }
+    return db;
+  }
+  private installDatabase(db:DatabaseSync,initial?:TaskStartupState){
+    if(this.file!==':memory:'){
+      const boot=initial??rustReadSync<TaskStartupState>('task_grants_read',{file:this.file,action:'startupState'});
+      if(boot?.settingsPayload)this.settings=huddleSettingsSchema.parse(JSON.parse(String(boot.settingsPayload)));
+      this.piBackoff.clear();
+      for(const row of boot?.piBackoff??[])this.piBackoff.set(row.model,row);
+      this.ecnuFailureAt=boot?.ecnu?.failedAt??0;
+      this.ecnuRecoveredAt=boot?.ecnu?.recoveredAt??0;
+    }else{
+      const row=db.prepare('SELECT payload FROM huddle_settings WHERE id=1').get();
+      if(row)this.settings=huddleSettingsSchema.parse(JSON.parse(String(row.payload)));
+    }
     this.hasDatabase=true;this.db=db;
-    const row=db.prepare('SELECT payload FROM huddle_settings WHERE id=1').get();
-    if(row)this.settings=huddleSettingsSchema.parse(JSON.parse(String(row.payload)));
     this.loadPersistedConcurrencyPolicy();
     return db;
   }
@@ -658,7 +694,7 @@ export class CrossHarnessTasks {
       CREATE TABLE IF NOT EXISTS subagent_guidance(taskId TEXT NOT NULL,id TEXT NOT NULL,roundId TEXT NOT NULL,digest TEXT NOT NULL,delivery TEXT NOT NULL,PRIMARY KEY(taskId,id));
       CREATE TABLE IF NOT EXISTS pending_stops(roundId TEXT PRIMARY KEY,taskId TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_claims(directory TEXT NOT NULL,taskId TEXT NOT NULL UNIQUE,mode TEXT NOT NULL DEFAULT 'write',PRIMARY KEY(directory,taskId));
-      CREATE TABLE IF NOT EXISTS peer_messages(id TEXT PRIMARY KEY,roundId TEXT NOT NULL UNIQUE,senderTaskId TEXT NOT NULL,senderChildId TEXT NOT NULL,targetTaskId TEXT NOT NULL,targetChildId TEXT,replyTo TEXT,parentId TEXT NOT NULL,projectPath TEXT NOT NULL,text TEXT NOT NULL,fingerprint TEXT NOT NULL,deliveryPolicy TEXT NOT NULL,depth INTEGER NOT NULL,state TEXT NOT NULL,requestId TEXT,error TEXT,attempts INTEGER NOT NULL DEFAULT 0,createdAt TEXT NOT NULL,deliveredAt TEXT,failedAt TEXT,completedAt TEXT,resultState TEXT,resultError TEXT,clientRequestId TEXT,guide TEXT,deliveryMode TEXT NOT NULL DEFAULT 'followup',readAt TEXT,kind TEXT NOT NULL DEFAULT 'tell',expiresAt TEXT);
+      CREATE TABLE IF NOT EXISTS peer_messages(id TEXT PRIMARY KEY,roundId TEXT NOT NULL UNIQUE,senderTaskId TEXT NOT NULL,senderChildId TEXT NOT NULL,targetTaskId TEXT NOT NULL,targetChildId TEXT,replyTo TEXT,parentId TEXT NOT NULL,projectPath TEXT NOT NULL,text TEXT NOT NULL,fingerprint TEXT NOT NULL,deliveryPolicy TEXT NOT NULL,depth INTEGER NOT NULL,state TEXT NOT NULL,requestId TEXT,error TEXT,attempts INTEGER NOT NULL DEFAULT 0,createdAt TEXT NOT NULL,deliveredAt TEXT,failedAt TEXT,completedAt TEXT,resultState TEXT,resultError TEXT,clientRequestId TEXT,guide TEXT,deliveryMode TEXT NOT NULL DEFAULT 'followup',readAt TEXT,kind TEXT NOT NULL DEFAULT 'tell',expiresAt TEXT,rootAskId TEXT,chainPath TEXT,budget INTEGER DEFAULT 16);
       CREATE INDEX IF NOT EXISTS peer_messages_target ON peer_messages(targetTaskId,createdAt);
       CREATE INDEX IF NOT EXISTS peer_history_sender ON peer_messages(senderChildId,senderTaskId);
       CREATE INDEX IF NOT EXISTS peer_history_target ON peer_messages(targetChildId,targetTaskId);
@@ -687,10 +723,12 @@ export class CrossHarnessTasks {
       CREATE TABLE IF NOT EXISTS ecnu_dispatch_state(id INTEGER PRIMARY KEY CHECK(id=1),failedAt INTEGER NOT NULL,recoveredAt INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS huddle_settings(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS concurrency_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL,updatedAt TEXT NOT NULL);`);
-    for(const row of db.prepare('SELECT * FROM pi_dispatch_backoff').all() as unknown as PiBackoff[])this.piBackoff.set(row.model,row);
-    const ecnu=db.prepare('SELECT failedAt,recoveredAt FROM ecnu_dispatch_state WHERE id=1').get() as {failedAt:number;recoveredAt:number}|undefined;
-    this.ecnuFailureAt=ecnu?.failedAt??0;
-    this.ecnuRecoveredAt=ecnu?.recoveredAt??0;
+    if(this.file===':memory:'){
+      for(const row of db.prepare('SELECT * FROM pi_dispatch_backoff').all() as unknown as PiBackoff[])this.piBackoff.set(row.model,row);
+      const ecnu=db.prepare('SELECT failedAt,recoveredAt FROM ecnu_dispatch_state WHERE id=1').get() as {failedAt:number;recoveredAt:number}|undefined;
+      this.ecnuFailureAt=ecnu?.failedAt??0;
+      this.ecnuRecoveredAt=ecnu?.recoveredAt??0;
+    }
     // Remote-originated work carries the concrete local sender for outbound
     // drops. Migrate older rows, then key idempotency by that real sender.
     const geminiColumns=db.prepare('PRAGMA table_info(gemini_peer_messages)').all() as {name:string}[];
@@ -725,6 +763,9 @@ export class CrossHarnessTasks {
     }
     if(!peerColumns.some(column=>column.name==='kind'))db.exec("ALTER TABLE peer_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'tell'");
     if(!peerColumns.some(column=>column.name==='expiresAt'))db.exec('ALTER TABLE peer_messages ADD COLUMN expiresAt TEXT');
+    if(!peerColumns.some(column=>column.name==='rootAskId'))db.exec('ALTER TABLE peer_messages ADD COLUMN rootAskId TEXT');
+    if(!peerColumns.some(column=>column.name==='chainPath'))db.exec('ALTER TABLE peer_messages ADD COLUMN chainPath TEXT');
+    if(!peerColumns.some(column=>column.name==='budget'))db.exec('ALTER TABLE peer_messages ADD COLUMN budget INTEGER DEFAULT 16');
     // Historical mailbox rows stayed 'queued' forever (until read), so a
     // bidirectional pair exhausted its 6-message transport slot permanently.
     // A mailbox row is readable from insert, so migrate queued mailbox rows
@@ -849,6 +890,8 @@ export class CrossHarnessTasks {
     if(!taskColumns.some(column=>column.name==='taskPolicy'))db.exec('ALTER TABLE tasks ADD COLUMN taskPolicy TEXT');
     if(!taskColumns.some(column=>column.name==='roleContext'))db.exec('ALTER TABLE tasks ADD COLUMN roleContext TEXT');
     if(!taskColumns.some(column=>column.name==='name'))db.exec('ALTER TABLE tasks ADD COLUMN name TEXT');
+    if(!taskColumns.some(column=>column.name==='workstream'))db.exec('ALTER TABLE tasks ADD COLUMN workstream TEXT');
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS tasks_workspace_workstream ON tasks(parentId,projectPath,workstream) WHERE hidden=0 AND workstream IS NOT NULL');
     if(!taskColumns.some(column=>column.name==='execution'))db.exec("ALTER TABLE tasks ADD COLUMN execution TEXT NOT NULL DEFAULT 'direct'");
     // A workflow step's task row records which run and node it stands for, so the
     // run projection never has to infer an owner from a title or a prefix.
@@ -907,10 +950,20 @@ export class CrossHarnessTasks {
   start(){
     if(!this.hasDatabase||this.closed)return;
     if(this.startup)return this.startup;
-    this.database();
     void warmTaskReader().catch(()=>{});
-    this.startup=this.restoreQueue().finally(()=>{this.startup=undefined;});
+    this.startup=this.prepareDatabase().then(()=>this.closed?undefined:this.restoreQueue()).finally(()=>{this.startup=undefined;});
     return this.startup;
+  }
+  private async prepareDatabase(){
+    if(!this.db&&this.file!==':memory:'){
+      const db=this.openDatabase();
+      try{
+        const boot=await rustRead<TaskStartupState>('task_grants_read',{file:this.file,action:'startupState'});
+        if(this.closed)return;
+        // A synchronous lookup may have initialized the store during the read.
+        if(!this.db)this.installDatabase(db,boot);
+      }finally{if(this.db!==db)db.close();}
+    }else this.database();
   }
   private async restoreQueue(){
     type Recovery={queued:boolean;pending:{roundId:string;taskId:string}[];leases:Pick<Task,'id'|'projectPath'|'writablePaths'|'name'>[]};
@@ -1401,11 +1454,12 @@ export class CrossHarnessTasks {
     }
     if(!allowed||this.closed)return;
     this.withdrawTaskNotifications(task,new Set([id]),previousIds,claim.withdrawals);
-    this.notifyProgress(task.parentId);
+    if(!parentQuestion)this.notifyProgress(task.parentId);
     if(!parentQuestion&&delivery&&delivery!=='callback')return;
     const completion:CrossHarnessCompletion={id,taskId:task.id,roundId:round.id,parentId:task.parentId,childId:task.childId,model:task.model,state,result:'',error:reason,version:completionResultVersion(state,'',reason),urgency:'urgent',...(parentQuestion?{parentQuestion}:{})};
     try{
       await this.port.notifyParent(completion);
+      if(parentQuestion)this.notifyProgress(task.parentId);
       this.recordWakeMetric('delivered',{parentThreadId:task.parentId,batchId:round.batchId??null,taskId:task.id},`delivered:${id}`);
     }catch{
       // The callback never accepted the notice: release the claim so the
@@ -2048,6 +2102,10 @@ export class CrossHarnessTasks {
   }
   private async effectivePolicy(parentId:string,project:string,request:{accessMode?:CrossHarnessAccessMode;writablePaths?:string[];approval?:SubagentPolicy['approval']},previous?:Task){
     let parent=await this.port.policy?.(parentId,project)??defaultDelegationPolicy();
+    if(this.port.seatPolicy){
+      const seatPolicy=await Promise.resolve(this.port.seatPolicy(parentId,project)).catch(()=>undefined);
+      if(seatPolicy)parent=intersectSubagentPolicies(parent,seatPolicy);
+    }
     for(const ancestor of this.ancestorChain(parentId))parent=intersectSubagentPolicies(parent,this.storedPolicy(ancestor));
     if(previous)parent=intersectSubagentPolicies(parent,this.storedPolicy(previous));
     return narrowSubagentPolicy(parent,project,{readOnly:request.accessMode===undefined?undefined:request.accessMode==='read',writablePaths:request.writablePaths,approval:request.approval});
@@ -2408,7 +2466,7 @@ export class CrossHarnessTasks {
     // no child session, no events to read. Its snapshot is the queue fact
     // itself (state 'queued' with reason/position), cancelled likewise.
     if(round.queueState==='queued'||round.queueState==='cancelled'){
-      const member=this.batchMemberRowByRound(round.id);
+      const member=await this.batchMemberRowByRound(round.id);
       return projectQueueListing(task,round,rounds,{
         queueReason:round.queueReason,queuePosition:round.queueState==='queued'?this.liveQueuePosition(round.id):undefined,
         queuedAt:round.queuedAt||round.createdAt,batchId:round.batchId,key:member?.key,
@@ -2912,6 +2970,19 @@ export class CrossHarnessTasks {
       return rows;
     });
   }
+  hasPendingSubagentsForParent(parentId:string):boolean{
+    if(!parentId)return false;
+    try{
+      const db=this.database();
+      if(db.prepare('SELECT 1 FROM directory_claims c JOIN tasks t ON t.id=c.taskId WHERE t.parentId=? LIMIT 1').get(parentId))return true;
+      return Boolean(db.prepare(`SELECT 1 FROM rounds r JOIN tasks t ON t.id=r.taskId
+        WHERE t.parentId=?
+          AND r.completion IS NULL
+          AND COALESCE(r.localState,'') NOT IN ('failed','interrupted','cancelled','completed')
+          AND COALESCE(r.queueState,'') NOT IN ('cancelled','failed')
+        LIMIT 1`).get(parentId));
+    }catch{return false;}
+  }
   private activeTaskRefs(): (ActiveTaskRef&{taskId:string})[]{
     return this.database().prepare('SELECT t.id AS taskId,t.parentId,t.model,t.childId FROM directory_claims c JOIN tasks t ON t.id=c.taskId').all() as unknown as (ActiveTaskRef&{taskId:string})[];
   }
@@ -3053,7 +3124,7 @@ export class CrossHarnessTasks {
   // Resolve permissions and live provider state on the host. Send a single
   // snapshot for all picks, including the slots reserved by explicit members.
   private async autoDispatch(parentId:string,time:number,sample:EcnuSample|undefined,candidates:AutoDispatchCandidate[],
-    requests:{model?:string;policy:SubagentPolicy;execution?:'direct'|'native-schedule';effort?:string;piOnly?:boolean;previous?:string;cacheUntilMs?:number}[],
+    requests:{model?:string;policy:SubagentPolicy;execution?:'direct'|'native-schedule';effort?:string;piOnly?:boolean;previous?:string;cacheHotUntilMs?:number;cacheUntilMs?:number}[],
     options:DispatchOptions){
     this.loadPersistedConcurrencyPolicy();
     const active=await this.readActiveTasks();
@@ -3069,13 +3140,13 @@ export class CrossHarnessTasks {
         (block.kind==='quota'||block.kind==='rate')&&generalModelFamily(block.model)===family);
       return shared?[]:[{model,family,supportedEfforts}];
     }).sort((a,b)=>a.model.localeCompare(b.model));
-    const members=requests.map(({model,policy,execution,effort='max',piOnly,previous,cacheUntilMs})=>{
+    const members=requests.map(({model,policy,execution,effort='max',piOnly,previous,cacheHotUntilMs,cacheUntilMs})=>{
       const allowed=(['pi','zcode'] as const).filter(agent=>{
         if(model||piOnly&&agent!=='pi')return false;
         if(execution==='native-schedule'&&(agent!=='zcode'||policy.approval!=='full'||policy.readOnly||policy.writablePaths!==null))return false;
         try{assertSubagentCapability(agent,policy);return true;}catch{return false;}
       });
-      return {model,family:isEcnuMax(model)?ecnuMaxModel:model?generalModelFamily(model):undefined,effort,allowed,previous,cacheUntilMs};
+      return {model,family:isEcnuMax(model)?ecnuMaxModel:model?generalModelFamily(model):undefined,effort,allowed,previous,cacheHotUntilMs,cacheUntilMs};
     });
     const result=await rustRead<{choices:(AutoDispatchChoice|null)[]}|{unavailable:number}>('scheduler',{
       mode:'auto_dispatch',parentId,nowMs:Date.now(),policy:this.admissionPolicy(),tariff,ecnuMaxModel,ecnuMaxSlots,
@@ -3199,9 +3270,11 @@ export class CrossHarnessTasks {
     return typeof result.changes==='number'?result.changes:0;
   }
   private async queueCancelDependent(roundId:string,queueReason:string,localError:string,stoppedAt:string|null):Promise<number>{
-    return Number(this.database().prepare(`UPDATE rounds SET queueState='cancelled',queueReason=?,localError=?,localState='cancelled',
+    if(this.file===':memory:')return Number(this.database().prepare(`UPDATE rounds SET queueState='cancelled',queueReason=?,localError=?,localState='cancelled',
       parentStopAt=?,progressSeen=CASE WHEN ? IS NOT NULL THEN 'cancelled' ELSE progressSeen END
       WHERE id=? AND queueState='queued'`).run(queueReason,localError,stoppedAt,stoppedAt,roundId).changes);
+    const result=await this.queueWrite('queueWriteCancelDependent',{roundId,queueReason,localError,stoppedAt});
+    return typeof result.changes==='number'?result.changes:0;
   }
   private async fenceAdmission(round:PromotionRound,token:string,undo:boolean){
     if(this.file===':memory:'){this.fenceAdmissionLocal(round,token,undo);return;}
@@ -3521,10 +3594,7 @@ export class CrossHarnessTasks {
   },options:DispatchOptions){
     const {rows,parentId,projectPath,batchId}=plan;
     const first=rows[0],mail=options.workflowMail;
-    const check=()=>{
-      if(this.closed)throw Error('调度服务已关闭');
-      assertDispatchOpen(options);
-      if(mail&&!this.workflowWakeReady(first.command.threadId!,mail))throw Error('工作流收信条件已变化');
+    const rowsBusy=()=>{
       // The last persisted turn can be terminal while the host already owns
       // a new turn. Repeat this check just before writing to the Rust pipe.
       for(const row of rows){
@@ -3533,11 +3603,26 @@ export class CrossHarnessTasks {
           throw Error('子任务仍在运行或正在停止，请先查看当前状态');
       }
     };
-    check();
+    const check=async()=>{
+      if(this.closed)throw Error('调度服务已关闭');
+      assertDispatchOpen(options);
+      if(mail&&!await this.workflowWakeReady(first.command.threadId!,mail))throw Error('工作流收信条件已变化');
+      rowsBusy();
+    };
+    // Runs inside sendNext immediately before the frame is written, so it must
+    // stay synchronous: only host facts readable without a pipe round trip.
+    // The mail claim itself is re-validated inside the Rust write transaction.
+    const beforeSend=()=>{
+      if(this.closed)throw Error('调度服务已关闭');
+      assertDispatchOpen(options);
+      if(mail&&!this.workflowWakeOpen(first.command.threadId!))throw Error('工作流收信条件已变化');
+      rowsBusy();
+    };
+    await check();
     let runningEcnu:string[]=[];
     if(rows.some(row=>isEcnuMax(row.command.model))){
       runningEcnu=await this.port.runningEcnu?.()??[];
-      check();
+      await check();
     }
     // The schema is opened and migrated by the owning gateway before a
     // sidecar can write. No synchronous transaction spans the pipe wait.
@@ -3548,7 +3633,7 @@ export class CrossHarnessTasks {
       result=await rustSubmit({...plan,withdraw:!!this.port.suppressNotification,nowMs:Date.now(),kind:'submit',file:this.file,directory:this.directoryKey(projectPath),
         createdAt:new Date().toISOString(),notifyParent:options.notifyParent===false?-1:1,
         deadlineMs:options.deadlineMs,followup:plan.previousRound!==undefined,workflowMail:!!mail,mailCount:mail?.count,mailClaim:mail?.claim,
-        policy:this.admissionPolicy(),ecnuMaxSlots,runningEcnu},check,mail?undefined:this.file);
+        policy:this.admissionPolicy(),ecnuMaxSlots,runningEcnu},beforeSend,mail?undefined:this.file);
     }finally{
       for(const row of rows)this.dispatching.delete(row.command.requestId);
     }
@@ -3734,22 +3819,25 @@ export class CrossHarnessTasks {
     if(input.maxRetries===undefined&&['pi','zcode'].includes(modelAgent(task.model)))auth.maxRetries=1;
     const seen=Date.parse(('rounds' in snapshot?snapshot.reuse?.lastModelAt:snapshot.lastModelAt)??'');
     const now=Date.now();
-    const cacheUntilMs=seen<=now&&seen+cacheWindowMs>now&&(!input.model||input.model==='auto'||input.model===task.model)
-      &&(input.effort===undefined||input.effort===task.effort)?seen+cacheWindowMs:undefined;
-    return {task,localPi,policy,auth,accessMode,autoTask,auto,previousRound,previousVersion:facts?.version,cacheUntilMs,childId:snapshotChildId,restore:snapshot.state!=='completed'};
+    const previousModel=(!input.model||input.model==='auto'||input.model===task.model)
+      &&(input.effort===undefined||input.effort===task.effort)?task.model:undefined;
+    const windowEnd=seen+cacheReuseWindowMs(task.model);
+    const cacheUntilMs=previousModel&&seen<=now&&windowEnd>now?windowEnd:undefined;
+    const cacheHotUntilMs=cacheUntilMs!==undefined?seen+cacheHotWindowMs:undefined;
+    return {task,localPi,policy,auth,accessMode,autoTask,auto,previousRound,previousVersion:facts?.version,previousModel,cacheHotUntilMs,cacheUntilMs,childId:snapshotChildId,restore:snapshot.state!=='completed'};
   }
   async followup(taskId:string,input:FollowupRoundInput,options:DispatchOptions={}){
     const task=this.task(taskId);if(!task)throw Error('子任务不存在');
     const digest=fingerprint({taskId,...input});
     const [previous]=await this.submissionHeads([input.id]);
     if(previous){if(previous.taskId!==taskId||previous.fingerprint!==digest)throw Error('请求 ID 已用于其他任务');return options.acceptEarly?this.acceptedRound(previous.taskId):this.inspect(taskId);}
-    const {localPi,policy,auth,accessMode,autoTask,auto,previousRound,cacheUntilMs,childId,restore}=await this.prepareFollowup(task,input,options);
+    const {localPi,policy,auth,accessMode,autoTask,auto,previousRound,previousModel,cacheHotUntilMs,cacheUntilMs,childId,restore}=await this.prepareFollowup(task,input,options);
     const dispatchTime=Date.now();
     const [candidates,sample]=auto?await Promise.all([this.autoCandidates(['pi']),ecnuOffPeak(dispatchTime)?this.port.ecnuDispatchSample?.():undefined]):[];
     await this.refreshClaims(taskId);
     assertDispatchOpen(options);
     const choice=candidates?(await this.autoDispatch(task.parentId,dispatchTime,sample,candidates,[
-      {policy,effort:input.effort??task.effort??undefined,piOnly:true,previous:task.model,cacheUntilMs},
+      {policy,effort:input.effort??task.effort??undefined,piOnly:true,previous:previousModel,cacheHotUntilMs,cacheUntilMs},
     ],options))[0]:undefined;
     const model=choice?.model??input.model??task.model;
     const effort=input.effort??task.effort??(auto?'max':undefined);
@@ -3799,6 +3887,10 @@ export class CrossHarnessTasks {
     return this.database().prepare('SELECT id,fingerprint,delivery FROM batches WHERE parentId=? AND clientRequestId=?').get(parentId,clientRequestId) as Header|undefined;
   }
   private batchMembers(batchId:string){
+    this.database();
+    if(this.file!==':memory:'){
+      return (rustReadSync<{rows?:BatchMemberRow[]}>('task_grants_read',{file:this.file,action:'batchMembers',batchId})?.rows??[]) as BatchMemberRow[];
+    }
     return this.database().prepare('SELECT * FROM batch_members WHERE batchId=? ORDER BY ordinal').all(batchId) as BatchMemberRow[];
   }
   // Batch dependency inputs (key/dependsOn/afterTaskId) are an additive
@@ -3837,9 +3929,16 @@ export class CrossHarnessTasks {
         .map(dep=>({key:typeof dep.key==='string'?dep.key:null,taskId:dep.taskId,roundId:dep.roundId}));
     }catch{return [];}
   }
-  private batchMemberRowByRound(roundId:string):BatchMemberRow|undefined{
+  private async batchMemberRowByRound(roundId:string):Promise<BatchMemberRow|undefined>{
     if(!this.hasDatabase||this.closed)return undefined;
-    try{return this.database().prepare('SELECT * FROM batch_members WHERE roundId=?').get(roundId) as BatchMemberRow|undefined;}catch{return undefined;}
+    try{
+      if(this.file!==':memory:'){
+        // Runs on the resident reader: the completion monitor inspects queued
+        // rounds every 5s and a one-shot process here stalled the event loop.
+        return (await rustRead<{row?:BatchMemberRow|null}>('task_grants_read',{file:this.file,action:'batchMemberByRound',roundId}))?.row??undefined;
+      }
+      return this.database().prepare('SELECT * FROM batch_members WHERE roundId=?').get(roundId) as BatchMemberRow|undefined;
+    }catch{return undefined;}
   }
   private batchDagNodeId(row:BatchMemberRow){return row.key||row.taskId;}
   // Fixed-round status in dagScheduler vocabulary. A queued predecessor is
@@ -4091,8 +4190,13 @@ export class CrossHarnessTasks {
     if(!Array.isArray(requested)||!requested.length)throw Error('批次至少需要一个成员任务');
     if(requested.length>maxBatchMembers)throw Error(`单个批次最多 ${maxBatchMembers} 个成员任务`);
     const batchAuth=this.normalizeDispatchAuth({fallbackModels:input.fallbackModels,maxRetries:input.maxRetries});
-    const reuseIds=new Set<string>();
+    const reuseIds=new Set<string>(),workstreams=new Set<string>();
     for(const member of requested){
+      if(member.workstream!==undefined){
+        if(member.taskId!==undefined||!/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}$/.test(member.workstream))throw Error('工作线标识无效，不能与 taskId 同时指定');
+        if(workstreams.has(member.workstream))throw Error('同一批内把同一工作线的步骤合并到一个成员');
+        workstreams.add(member.workstream);
+      }
       if(member.taskId===undefined)continue;
       if(typeof member.taskId!=='string'||!member.taskId.trim()||member.taskId!==member.taskId.trim()||member.taskId.length>256)throw Error('批次续派 taskId 无效');
       if(reuseIds.has(member.taskId))throw Error('同一任务不能在一批中续派两次');
@@ -4105,8 +4209,8 @@ export class CrossHarnessTasks {
     // fingerprint shape, so a pre-upgrade batch still replays as duplicate.
     const usesDeps=memberKeys.some(Boolean)||memberDependsOn.some(deps=>deps.length>0)||memberAfterTaskIds.some(Boolean);
     const digest=usesDeps
-      ?fingerprint({parentId,projectPath,parentContext:input.parentContext,wakeOn,delivery,fallbackModels:input.fallbackModels??null,maxRetries:input.maxRetries??null,tasks:requested.map((member,ordinal)=>({taskId:member.taskId,model:member.model,effort:member.effort??null,text:member.text,execution:member.execution??'direct',accessMode:member.accessMode??null,writablePaths:member.writablePaths??null,approval:member.approval??null,roleContext:member.roleContext??null,name:member.name??null,fallbackModels:member.fallbackModels??null,maxRetries:member.maxRetries??null,key:memberKeys[ordinal],dependsOn:memberDependsOn[ordinal],afterTaskId:memberAfterTaskIds[ordinal]}))})
-      :fingerprint({parentId,projectPath,parentContext:input.parentContext,wakeOn,delivery,fallbackModels:input.fallbackModels??null,maxRetries:input.maxRetries??null,tasks:requested.map(member=>({taskId:member.taskId,model:member.model,effort:member.effort??null,text:member.text,execution:member.execution??'direct',accessMode:member.accessMode??null,writablePaths:member.writablePaths??null,approval:member.approval??null,roleContext:member.roleContext??null,name:member.name??null,fallbackModels:member.fallbackModels??null,maxRetries:member.maxRetries??null}))});
+      ?fingerprint({parentId,projectPath,parentContext:input.parentContext,wakeOn,delivery,fallbackModels:input.fallbackModels??null,maxRetries:input.maxRetries??null,tasks:requested.map((member,ordinal)=>({taskId:member.taskId,model:member.model,effort:member.effort??null,text:member.text,execution:member.execution??'direct',accessMode:member.accessMode??null,writablePaths:member.writablePaths??null,approval:member.approval??null,roleContext:member.roleContext??null,name:member.name??null,...(member.workstream!==undefined?{workstream:member.workstream}:{}),fallbackModels:member.fallbackModels??null,maxRetries:member.maxRetries??null,key:memberKeys[ordinal],dependsOn:memberDependsOn[ordinal],afterTaskId:memberAfterTaskIds[ordinal]}))})
+      :fingerprint({parentId,projectPath,parentContext:input.parentContext,wakeOn,delivery,fallbackModels:input.fallbackModels??null,maxRetries:input.maxRetries??null,tasks:requested.map(member=>({taskId:member.taskId,model:member.model,effort:member.effort??null,text:member.text,execution:member.execution??'direct',accessMode:member.accessMode??null,writablePaths:member.writablePaths??null,approval:member.approval??null,roleContext:member.roleContext??null,name:member.name??null,...(member.workstream!==undefined?{workstream:member.workstream}:{}),fallbackModels:member.fallbackModels??null,maxRetries:member.maxRetries??null}))});
     if(existing){
       if(existing.fingerprint!==digest)throw Error('批次 clientRequestId 已用于其他派发参数');
       return {...await this.batchSnapshot(existing.id,parentId),duplicate:true};
@@ -4123,8 +4227,23 @@ export class CrossHarnessTasks {
   }
   private async startNewBatch(input:BatchStartInput&{wakeOn:BatchWakeOn;delivery:BatchDelivery},options:DispatchOptions,
     digest:string,batchAuth:DispatchAuth,memberKeys:(string|null)[],memberDependsOn:string[][],memberAfterTaskIds:(string|null)[]):Promise<BatchSnapshot>{
-    const {id,parentId,projectPath,wakeOn,delivery,tasks:requested}=input;
-    this.database();
+    const {id,parentId,projectPath,wakeOn,delivery}=input;
+    const db=this.database();
+    const owner=input.tasks.some(member=>member.workstream!==undefined)?db.prepare(
+      'SELECT id,model,effort,roleContext,execution FROM tasks WHERE parentId=? AND projectPath=? AND workstream=? AND hidden=0'
+    ):undefined;
+    const resolvedIds=new Set(input.tasks.flatMap(member=>member.taskId?[member.taskId]:[]));
+    const requested=input.tasks.map(member=>{
+      if(!owner||member.workstream===undefined)return member;
+      const existing=owner.get(parentId,projectPath,member.workstream) as Pick<Task,'id'|'model'|'effort'|'roleContext'|'execution'>|undefined;
+      if(!existing)return member;
+      if(resolvedIds.has(existing.id))throw Error('同一批内把同一工作线的步骤合并到一个成员');
+      if((member.model!==undefined&&member.model!==existing.model)||(member.effort!==undefined&&member.effort!==existing.effort)||
+         (member.roleContext!==undefined&&member.roleContext!==existing.roleContext)||(member.execution!==undefined&&member.execution!==(existing.execution??'direct')))
+        throw Error('工作线已有执行者；沿用现有配置，或用 taskId 指定支持的调整');
+      resolvedIds.add(existing.id);
+      return {...member,taskId:existing.id,model:undefined,effort:undefined,roleContext:undefined,execution:undefined};
+    });
     const plan=await rustBatchPlan<{taskId:string;roundId:string;previous?:Task&{previousRound:string;persistedTerminal?:PreparedFollowupFacts};deps:BatchResolvedDep[]}>({
       kind:'batchPlan',file:this.file,batchId:id,parentId,projectPath,
       members:requested.map((m,i)=>({taskId:m.taskId,key:memberKeys[i],dependsOn:memberDependsOn[i],afterTaskId:memberAfterTaskIds[i]}))
@@ -4156,7 +4275,7 @@ export class CrossHarnessTasks {
     assertDispatchOpen(options);
     const choices=candidates?await this.autoDispatch(parentId,dispatchTime,sample,candidates,requested.map((request,i)=>({
       model:models[i],policy:policies[i],execution:request.execution,effort:request.effort??followups[i]?.task.effort??undefined,
-      piOnly:!!followups[i],previous:followups[i]?.task.model,cacheUntilMs:followups[i]?.cacheUntilMs,
+      piOnly:!!followups[i],previous:followups[i]?.previousModel,cacheHotUntilMs:followups[i]?.cacheHotUntilMs,cacheUntilMs:followups[i]?.cacheUntilMs,
     })),options):undefined;
     for(const [ordinal,request] of requested.entries()){
       const follow=followups[ordinal];
@@ -4236,7 +4355,7 @@ export class CrossHarnessTasks {
         return {roundId:plan.roundId,taskId:plan.taskId,digest:plan.digest,command:plan.command,accessMode:plan.accessMode,
           ...(follow?{previousRound:follow.previousRound,previousVersion:follow.previousVersion,cacheUntilMs:plan.member.model===follow.task.model?follow.cacheUntilMs:undefined,localPi:follow.localPi,autoTask:follow.autoTask,tokenBase,usageBase:this.inputUsage(follow.childId)}:{}),
           auth:plan.auth,dispatchReason:plan.dispatchReason,label:plan.label,roleContext:plan.member.roleContext,
-          key:plan.key,afterTaskId:plan.afterTaskId,deps:plan.deps,handoff,depReason,leaseReason};
+          workstream:plan.member.workstream,key:plan.key,afterTaskId:plan.afterTaskId,deps:plan.deps,handoff,depReason,leaseReason};
       });
       result=await this.commitSubmission({parentId,projectPath,batchId:id,batchDigest:digest,wakeOn,delivery:nestedStep?'wait':delivery,rows},options);
     }catch(error){
@@ -4406,6 +4525,9 @@ export class CrossHarnessTasks {
   // not read member results, the global queue, or start a new dispatch.
   batchBinding(batchId:string,parentId:string,key:string,taskId?:string){
     if(!this.hasDatabase||this.closed)return undefined;
+    if(this.file!==':memory:'){
+      return (rustReadSync<{row?:{taskId:string;roundId:string}|null}>('task_grants_read',{file:this.file,action:'batchBinding',batchId,parentId,key,taskId:taskId??null})?.row??undefined);
+    }
     return this.database().prepare(`SELECT m.taskId,m.roundId FROM batch_members m
       JOIN batches b ON b.id=m.batchId AND b.parentId=m.parentId
       WHERE m.batchId=? AND m.parentId=? AND (m.key=? OR m.taskId=?)
@@ -4871,6 +4993,9 @@ export class CrossHarnessTasks {
   }
   workflowRunClosed(runId:string){
     if(!this.hasDatabase||this.closed)return false;
+    if(this.file!==':memory:'){
+      return Boolean(rustReadSync<{closed?:boolean}>('task_grants_read',{file:this.file,action:'workflowRunClosed',runId})?.closed);
+    }
     const row=this.database().prepare('SELECT closedAt FROM workflow_runs WHERE runId=?').get(runId) as {closedAt:string|null}|undefined;
     return Boolean(row?.closedAt);
   }
@@ -4881,6 +5006,10 @@ export class CrossHarnessTasks {
   workflowRunGeneration(runId:string):number|undefined{
     if(!this.hasDatabase||this.closed)return undefined;
     try{
+      if(this.file!==':memory:'){
+        const g=rustReadSync<{generation?:number|null}>('task_grants_read',{file:this.file,action:'workflowRunGeneration',runId})?.generation;
+        return typeof g==='number'?g:undefined;
+      }
       const row=this.database().prepare('SELECT generation FROM workflow_runs WHERE runId=?').get(runId) as {generation:number}|undefined;
       return row?row.generation:undefined;
     }catch{return undefined;}
@@ -4950,18 +5079,18 @@ export class CrossHarnessTasks {
   private readLegacyWorkflowCoordinator(input:{workflowId:string;threadId:string;projectPath:string;legacyDbPath?:string}){
     const dbFile=input.legacyDbPath??path.join(codexHome(),'codexmate','local-console','workflow-studio','workflow-studio.sqlite');
     if(!existsSync(dbFile))return undefined;
-    let legacy:DatabaseSync|undefined;
     try{
-      legacy=new DatabaseSync(dbFile,{readOnly:true});
-      const row=legacy.prepare('SELECT project_path,coordinator_thread_id FROM workflows WHERE id=? AND coordinator_thread_id=?')
-        .get(input.workflowId,input.threadId) as {project_path?:string;coordinator_thread_id?:string}|undefined;
-      if(!row?.project_path||row.coordinator_thread_id!==input.threadId)return undefined;
-      if(!this.sameProject(input.projectPath,row.project_path))return undefined;
-      return {projectPath:canonicalPath(row.project_path)};
+      const res=rustReadSync<{found?:boolean;projectPath?:string|null;coordinatorThreadId?:string|null}>('legacy_links',{
+        mode:'legacy_workflow_coordinator',
+        file:dbFile,
+        workflowId:input.workflowId,
+        threadId:input.threadId,
+      });
+      if(!res?.found||!res.projectPath||res.coordinatorThreadId!==input.threadId)return undefined;
+      if(!this.sameProject(input.projectPath,res.projectPath))return undefined;
+      return {projectPath:canonicalPath(res.projectPath)};
     }catch{
       return undefined;
-    }finally{
-      legacy?.close();
     }
   }
   /**
@@ -4974,17 +5103,29 @@ export class CrossHarnessTasks {
     const {workflowId,threadId}=this.workflowCoordinatorIds(input);
     const projectPath=canonicalPath(input.projectPath);
     if(!projectPath)throw Error('工作流规划续接需要提供原项目目录');
-    const db=this.database();
-    if(db.prepare('SELECT 1 FROM tasks WHERE childId=? LIMIT 1').get(threadId!)){
+    this.database();
+    let isChild=false,owned:{workflowId:string;threadId:string;projectPath:string}|undefined,otherOwner:{workflowId:string}|undefined;
+    if(this.file!==':memory:'){
+      const checked=rustReadSync<{isChild?:boolean;owned?:{workflowId:string;threadId:string;projectPath:string}|null;otherOwner?:string|null}>('task_grants_read',{file:this.file,action:'verifyWorkflowCoordinator',workflowId,threadId:threadId!});
+      isChild=checked?.isChild===true;
+      owned=checked?.owned??undefined;
+      otherOwner=checked?.otherOwner?{workflowId:checked.otherOwner}:undefined;
+    }else{
+      const db=this.database();
+      isChild=Boolean(db.prepare('SELECT 1 FROM tasks WHERE childId=? LIMIT 1').get(threadId!));
+      if(!isChild){
+        owned=db.prepare('SELECT workflowId,threadId,projectPath FROM workflow_coordinators WHERE workflowId=?').get(workflowId) as {workflowId:string;threadId:string;projectPath:string}|undefined;
+        if(!owned)otherOwner=db.prepare('SELECT workflowId FROM workflow_coordinators WHERE threadId=?').get(threadId!) as {workflowId:string}|undefined;
+      }
+    }
+    if(isChild){
       throw Error('该会话属于工作流步骤或子代理，不能作为规划协调器');
     }
-    const owned=db.prepare('SELECT workflowId,threadId,projectPath FROM workflow_coordinators WHERE workflowId=?').get(workflowId) as {workflowId:string;threadId:string;projectPath:string}|undefined;
     if(owned){
       if(owned.threadId!==threadId!)throw Error('工作流规划会话不匹配，请重新开始规划');
       if(!this.sameProject(projectPath,owned.projectPath))throw Error('工作流规划项目目录不匹配');
       return {workflowId,threadId:threadId!,projectPath:owned.projectPath,migrated:false};
     }
-    const otherOwner=db.prepare('SELECT workflowId FROM workflow_coordinators WHERE threadId=?').get(threadId!) as {workflowId:string}|undefined;
     if(otherOwner&&otherOwner.workflowId!==workflowId){
       throw Error('该规划会话属于其他工作流');
     }
@@ -5218,6 +5359,10 @@ export class CrossHarnessTasks {
     return this.listPeerGrants();
   }
   listPeerGrants(){
+    this.database();
+    if(this.file!==':memory:'){
+      return (rustReadSync<{rows?:PeerGrant[]}>('task_grants_read',{file:this.file,action:'listPeerGrants'})?.rows??[]) as PeerGrant[];
+    }
     return this.database().prepare('SELECT * FROM peer_grants ORDER BY createdAt DESC LIMIT 100').all() as PeerGrant[];
   }
 
@@ -5257,9 +5402,17 @@ export class CrossHarnessTasks {
     return {grants,contact};
   }
   private activeGrant(id:string){
+    this.database();
+    if(this.file!==':memory:'){
+      return (rustReadSync<{row?:PeerGrant|null}>('task_grants_read',{file:this.file,action:'activeGrant',id})?.row??undefined) as PeerGrant|undefined;
+    }
     return this.database().prepare('SELECT * FROM peer_grants WHERE id=? AND revokedAt IS NULL').get(id) as PeerGrant|undefined;
   }
   private grantsFor(taskId:string){
+    this.database();
+    if(this.file!==':memory:'){
+      return (rustReadSync<{rows?:PeerGrant[]}>('task_grants_read',{file:this.file,action:'grantsFor',taskId})?.rows??[]) as PeerGrant[];
+    }
     return this.database().prepare('SELECT * FROM peer_grants WHERE revokedAt IS NULL AND (leftId=? OR rightId=?) ORDER BY createdAt DESC').all(taskId,taskId) as PeerGrant[];
   }
 
@@ -5436,8 +5589,7 @@ export class CrossHarnessTasks {
           if(seenChildren.has(idle.sessionId))continue;
           seenChildren.add(idle.sessionId);
           candidates.push({entry:{taskId:idle.sessionId,childId:idle.sessionId,name:idle.name??null,agent:idle.harness,
-            kind:'session',scope:'same-project',virtual:false,running:false,canReceive:'mailbox',
-            ...(!['pi','codex'].includes(idle.harness)?{autoWake:false}:{})},
+            kind:'session',scope:'same-project',virtual:false,running:false,canReceive:'mailbox'},
             running:false,workflow:false,crossProject:false,order:order++,overlap:0,updatedAt:idle.updatedAt});
         }
         if(senderDirect){
@@ -5448,8 +5600,7 @@ export class CrossHarnessTasks {
             if(contactRow(sender.id,target.id))continue;
             seenChildren.add(session.sessionId);
             candidates.push({entry:{taskId:session.sessionId,childId:session.sessionId,name:cleanTaskDisplayName(session.name),model:session.model??null,agent:session.agent,
-              kind:'session',scope:'direct',virtual:false,running:false,canReceive:'mailbox',crossProject:true,
-              ...(!['pi','codex'].includes(session.agent||modelAgent(session.model||''))?{autoWake:false}:{})},
+              kind:'session',scope:'direct',virtual:false,running:false,canReceive:'mailbox',crossProject:true},
               running:false,workflow:false,crossProject:true,order:order++,overlap:0,updatedAt:session.updatedAt||''});
           }
         }
@@ -5515,6 +5666,10 @@ export class CrossHarnessTasks {
   private liveProjection(viewer:PeerParticipant|undefined,snapshot?:{tasks:(Task&{displayName?:string|null})[];relations:ReturnType<CrossHarnessTasks['relationIndex']>},scope:'all'|'tasks'='all'):LivePeerTarget[]{
     const out:LivePeerTarget[]=[],seenChildren=new Set<string>();
     const meta:{sortKey:number;updatedAt:string;order:number}[]=[];
+    // One synchronous projection sees one database state: resolve each run's
+    // closed flag once instead of spawning a read per participant.
+    const closedRuns=new Map<string,boolean>();
+    const runClosed=(runId:string)=>{let closed=closedRuns.get(runId);if(closed===undefined){closed=this.workflowRunClosed(runId);closedRuns.set(runId,closed);}return closed;};
     const viewerFiles=viewer?.live?.files||[];
     const viewerRoots=viewer?.kind==='task'?(this.storedPolicy(viewer.task!).writablePaths??[]):[];
     const paths=this.peerPathCache();
@@ -5555,7 +5710,7 @@ export class CrossHarnessTasks {
     };
     const push=(participant:PeerParticipant)=>{
       if(!participant.childId||seenChildren.has(participant.childId))return;
-      if(participant.workflowRunId&&this.workflowRunClosed(participant.workflowRunId))return;
+      if(participant.workflowRunId&&runClosed(participant.workflowRunId))return;
       const sameProject=viewer?sameProj(participant.projectPath):false;
       const visible=scoped(participant,sameProject);if(!visible)return;
       seenChildren.add(participant.childId);
@@ -5591,9 +5746,11 @@ export class CrossHarnessTasks {
       }
     }else{
       const owned=this.port.ownedThreadIds?.();
-      const tasks=(owned
-        ?this.database().prepare('SELECT id,childId FROM tasks WHERE hidden=0 AND childId IN (SELECT value FROM json_each(?))').all(JSON.stringify(owned))
-        :this.database().prepare('SELECT id,childId FROM tasks WHERE hidden=0 AND childId IS NOT NULL').all()) as {id:string;childId:string}[];
+      const tasks=(this.file!==':memory:'
+        ? (rustReadSync<{rows?:{id:string;childId:string}[]}>('task_grants_read',{file:this.file,action:'visibleTasks',...(owned?{owned}:{})})?.rows??[])
+        : (owned
+          ?this.database().prepare('SELECT id,childId FROM tasks WHERE hidden=0 AND childId IN (SELECT value FROM json_each(?))').all(JSON.stringify(owned))
+          :this.database().prepare('SELECT id,childId FROM tasks WHERE hidden=0 AND childId IS NOT NULL').all()) as {id:string;childId:string}[]);
       for(const row of tasks){
         if(!this.port.running(row.childId))continue;
         const task=this.task(row.id);
@@ -5779,16 +5936,19 @@ export class CrossHarnessTasks {
     }
     return {claim,text:plan.text,ids,
       fresh:selected.filter(r=>!r.injectedAt).map(r=>r.id),
+      receiptIds:selected.filter(row=>!row.injectedAt&&row.kind!=='ask').map(row=>row.id),
       turns:selected.flatMap(r=>r.wakeTurn?[r.wakeTurn]:[]),
       uncertain:selected.filter(r=>!r.injectedAt&&(r.hintClaim?.startsWith('native:')||r.attempts||r.wakeTurn?.startsWith('hosted:'))).map(r=>r.id)};
   }
   private validMailClaim(childId:string,claim:string,count:number){
     if(this.closed)return false;
     const now=new Date().toISOString();
-    const rows=this.database().prepare(`SELECT senderTaskId,senderChildId,targetTaskId,targetChildId,parentId,projectPath,grantId
+    const rows=(this.file!==':memory:'
+      ? (rustReadSync<{rows?:MailScope[]}>('task_grants_read',{file:this.file,action:'validMailClaimRows',childId,claim,now})?.rows??[])
+      : this.database().prepare(`SELECT senderTaskId,senderChildId,targetTaskId,targetChildId,parentId,projectPath,grantId
       FROM peer_messages WHERE targetChildId=? AND hintClaim=?
       AND hintUntil>? AND state='inboxed' AND (wokenAt IS NULL OR (kind='ask' AND ackPolicy IS NOT NULL AND remindedAt IS NULL)) AND readAt IS NULL AND (expiresAt IS NULL OR expiresAt>?)`)
-      .all(childId,claim,now,now) as MailScope[];
+      .all(childId,claim,now,now) as MailScope[]);
     return rows.length===count&&this.authorizedMail(childId,rows).length===count;
   }
   async reconcilePiWake(childId:string,claim:string,turns:string[]){
@@ -5804,6 +5964,10 @@ export class CrossHarnessTasks {
     const ok=await this.mailWriter.execute({op:'confirm',childId,claim,holdForWake});
     if(ok&&this.settings.autoRead)this.receiptReaders.set(childId,Date.now());
     return ok;
+  }
+  async confirmNativePeerConsumption(childId:string,ids:string[],at:string){
+    if(!this.closed&&this.settings.autoRead)
+      await this.mailWriter.mailbox({op:'consumedNative',childId,ids,at});
   }
   private async validMailClaimAsync(childId:string,claim:string,count:number){
     if(this.closed)return false;
@@ -5837,8 +6001,8 @@ export class CrossHarnessTasks {
   // Kind/expiry resolution is the gateway's, over the declared input: a
   // replyTo makes a reply (an ask/tell tag on a quoted send is rejected so
   // the chain stays unambiguous), kind=reply without a quote is rejected,
-  // and legacy sends without kind keep tell/reply-by-quote behaviour. Kind
-  // controls idle wake eligibility, never authority to interrupt a peer.
+  // Unquoted messages default to tell. Kind controls idle wake eligibility,
+  // never authority to interrupt a peer.
   private resolvePeerKind(input:{kind?:PeerMessageKind;replyTo?:string;expiresAt?:string}):{kind:PeerMessageKind;expiresAt:string|null}{
     const now=Date.now();
     let expiresAt:string|null=null;
@@ -5873,6 +6037,9 @@ export class CrossHarnessTasks {
   }
   private directContactRow(leftId:string,rightId:string){
     const [left,right]=leftId<rightId?[leftId,rightId]:[rightId,leftId];
+    if(this.file!==':memory:'){
+      return (rustReadSync<{row?:PeerGrant|null}>('task_grants_read',{file:this.file,action:'directContactRow',leftId:left,rightId:right})?.row??undefined) as PeerGrant|undefined;
+    }
     return this.database().prepare('SELECT * FROM peer_grants WHERE leftId=? AND rightId=? ORDER BY rowid DESC LIMIT 1')
       .get(left,right) as PeerGrant|undefined;
   }
@@ -5999,6 +6166,52 @@ export class CrossHarnessTasks {
     if(!target)throw Error('目标子任务不存在');
     return this.sendPeer(this.hostPeerParticipant(target.projectPath,target.workflowRunId),hostPeerParticipantId,input);
   }
+  // User-initiated send inside one authenticated main session's own Huddle
+  // conversation. The HTTP route already verified an authenticated local user
+  // manages that thread, so no Agent session proof is minted or accepted.
+  // The sender stays that session's own mailbox (same reference and ACL as
+  // its conversation reads), so sendPeer keeps the ordinary same-project
+  // scope, reply binding, limits, idempotency and real receipt. Subagent or
+  // non-main senders, other owners' subagents and other workspaces are
+  // refused before a row is written.
+  private userThreadPeerSender(threadId:string){
+    if(this.closed)throw Object.assign(Error('网关已关闭，消息未投递'),{statusCode:503});
+    const sender=this.participantByChild(threadId);
+    if(!sender||sender.kind!=='live'||sender.id!==threadId||sender.childId!==threadId||
+      sender.workflowRunId||sender.live?.hidden||!this.directMain(sender))
+      throw Object.assign(Error('仅普通主会话可以发送会话内 Huddle 消息'),{statusCode:403});
+    return sender;
+  }
+  async userThreadPeerTargets(threadId:string){
+    this.userThreadPeerSender(threadId);
+    const entries=await this.peerTargets(threadId,{limit:500});
+    const sender=this.userThreadPeerSender(threadId);
+    const peers:{peerId:string;name:string}[]=[];
+    for(const entry of entries){
+      if(entry.kind!=='session'||entry.scope!=='same-project'||typeof entry.taskId!=='string')continue;
+      const target=this.participantById(entry.taskId);
+      if(!target||!this.directMain(target)||target.live?.agent==='host'||!this.sameProject(sender.projectPath,target.projectPath))continue;
+      peers.push({peerId:target.id,name:cleanTaskDisplayName(target.name)||target.id});
+      if(peers.length===100)break;
+    }
+    return peers;
+  }
+  async peerSendFromUserThread(threadId:string,input:HuddleThreadSendInput):Promise<HuddleThreadSendResult>{
+    const sender=this.userThreadPeerSender(threadId);
+    const target=this.participantById(input.peerId);
+    if(!target||target.id===geminiVirtualPeerId||target.childId.startsWith(geminiRemoteParentPrefix))
+      throw Object.assign(Error('目标会话不存在'),{statusCode:404});
+    if(target.id===hostPeerParticipantId||target.live?.agent==='host')
+      throw Object.assign(Error('不能向该目标发送会话内 Huddle 消息'),{statusCode:403});
+    if(target.kind==='live'&&(target.workflowRunId||!this.directMain(target)))
+      throw Object.assign(Error('目标不是可直达的主会话'),{statusCode:403});
+    if(target.kind==='task'&&target.parentId!==sender.childId)
+      throw Object.assign(Error('只能联系当前会话负责的目标'),{statusCode:403});
+    if(!this.sameProject(target.projectPath,sender.projectPath))
+      throw Object.assign(Error('只能联系当前会话所在工作区内的目标'),{statusCode:403});
+    return this.sendPeer(sender,threadId,{targetTaskId:target.id,kind:input.kind,text:input.text,
+      ...(input.replyTo?{replyTo:input.replyTo}:{}),clientRequestId:input.clientRequestId});
+  }
   async externalMailPreviewsAsync(){
     if(!this.hasDatabase||this.closed)return [];
     this.database();
@@ -6012,9 +6225,11 @@ export class CrossHarnessTasks {
   }
   externalMailPreviews(){
     if(!this.hasDatabase||this.closed)return [];
-    const rows=this.database().prepare(`SELECT id,senderTaskId,senderChildId,targetChildId,projectPath,substr(text,1,340) AS text,state
+    const rows=(this.file!==':memory:'
+      ? (rustReadSync<{rows?:PeerMessage[]}>('task_grants_read',{file:this.file,action:'externalMailPreviewRows'})?.rows??[])
+      : this.database().prepare(`SELECT id,senderTaskId,senderChildId,targetChildId,projectPath,substr(text,1,340) AS text,state
       FROM peer_messages WHERE senderTaskId GLOB 'gemini-remote:*' OR targetTaskId GLOB 'gemini-remote:*'
-      ORDER BY createdAt DESC,rowid DESC LIMIT 60`).all() as PeerMessage[];
+      ORDER BY createdAt DESC,rowid DESC LIMIT 60`).all() as PeerMessage[]);
     return rows.map(row=>{
       const incoming=row.senderTaskId.startsWith(geminiRemoteParentPrefix);
       return {sessionId:incoming?row.targetChildId:row.senderChildId,workspace:row.projectPath,
@@ -6048,7 +6263,8 @@ export class CrossHarnessTasks {
     let guide='guide' in message?message.guide:undefined;
     // The mailbox is authoritative. An urgent hint never creates a new turn
     // and is never replayed after restart or an uncertain transport result.
-    if(urgent&&!duplicate&&target.live?.running&&target.live?.canSteer&&this.port.steer){
+    const wakePolicy = 'wakePolicy' in message ? (message as { wakePolicy?: string }).wakePolicy : undefined;
+    if (urgent && !duplicate && target.live?.running && target.live?.canSteer && this.port.steer) {
       const binding={id:message.messageId,parent:parentId,child:target.childId};
       const claim=await this.mailWriter.mailbox<{ok:boolean}>({op:'claimGuide',...binding});
       if(claim.ok){
@@ -6058,8 +6274,17 @@ export class CrossHarnessTasks {
         }catch{guide='failed';}
         await this.mailWriter.mailbox({op:'finishGuide',...binding,guide});
       }
+    } else if (!duplicate && target.kind === 'live' && !target.live?.running && target.childId && wakePolicy !== 'passive') {
+      // Non-running workspace session: trigger HuddleDelivery wake check after enqueue.
+      this.port.peerMailArrived?.(target.childId);
     }
-    return {message_id:message.messageId,state:message.state,duplicate,guide};
+    return {
+      message_id:message.messageId,
+      state:message.state,
+      duplicate,
+      guide,
+      ...(wakePolicy ? { wakePolicy } : {}),
+    };
   }
   async huddleExternalMessages(parentId:string,projectPath:string,opts:{limit:number;afterMessageId?:string;unreadOnly?:boolean;readMessageIds?:string[]}){
     const id=this.geminiPeerParent(parentId),project=this.geminiPeerProject(projectPath);
@@ -6180,7 +6405,7 @@ export class CrossHarnessTasks {
     // stored value only bounds any later followup-shaped handling. A host
     // message keeps the target's own policy exactly (the host holds no
     // sender scope to narrow by, and the delegation default would widen it).
-    const deliveryPolicy=sender.id===hostPeerParticipantId&&target.kind==='task'
+    let deliveryPolicy=sender.id===hostPeerParticipantId&&target.kind==='task'
       ?this.storedPolicy(target.task!)
       :sender.kind==='task'&&target.kind==='task'
       // Cross-parent in-project pairs are message-only communication: the
@@ -6189,10 +6414,15 @@ export class CrossHarnessTasks {
       // intersection unchanged.
       ?intersectSubagentPolicies(this.storedPolicy(target.task!),(grant||(!sameParent&&!workflowPeer))?{...this.storedPolicy(sender.task!),writablePaths:null}:this.storedPolicy(sender.task!))
       :sender.kind==='task'?{...this.storedPolicy(sender.task!),writablePaths:null}:defaultDelegationPolicy();
+    if(target.childId&&this.port.seatPolicy){
+      const seatPolicy=await Promise.resolve(this.port.seatPolicy(target.childId,target.projectPath)).catch(()=>undefined);
+      if(seatPolicy)deliveryPolicy=intersectSubagentPolicies(deliveryPolicy,seatPolicy);
+    }
     const stamp=new Date().toISOString();
     const row:PeerMessage={ackPolicy,ackStatus:input.ackStatus,id:randomUUID(),roundId,senderTaskId:sender.id,senderChildId,targetTaskId:target.id,targetChildId:target.childId,replyTo:input.replyTo??null,parentId:sender.parentId,projectPath:target.projectPath,text,fingerprint:digest,deliveryPolicy:JSON.stringify(deliveryPolicy),deliveryMode,depth:0,state:deliveryMode==='mailbox'?'inboxed':'queued',requestId:null,error:null,attempts:0,createdAt:stamp,deliveredAt:deliveryMode==='mailbox'?stamp:null,failedAt:null,completedAt:null,resultState:null,resultError:null,guide:null,grantId:grant?.id??null,kind:peerKind,expiresAt:peerExpiresAt,readAt:null};
     const result=await this.mailWriter.send<PeerMessage>({
-      op:'send',row:{...row,clientRequestId:input.clientRequestId},sender:this.sendBinding(sender),target:this.sendBinding(target),
+      op:'send',row:{...row,clientRequestId:input.clientRequestId,rootAskId:input.rootAskId??null,budget:input.budget??null},sender:this.sendBinding(sender),target:this.sendBinding(target),
+      rootAskId:input.rootAskId,parentAskId:input.parentAskId,budget:input.budget,
       quoteProject,idleDenied,grant,offer:!!offer&&!existingGrant,replace:input.replaceMessageId,
       workflowScope:sender.workflowRunId?(sender.kind==='task'?sender.parentId:this.workflowRunScope(sender.workflowRunId)):undefined,
       senderHinted:targetTask?.parentId===senderChildId&&!!this.idleTaskAsk(row,targetTask)
@@ -6323,7 +6553,10 @@ export class CrossHarnessTasks {
     if(id.startsWith('workflow:')){
       const rest=id.slice('workflow:'.length),split=rest.indexOf(':');
       if(split>0){
-        const row=this.database().prepare('SELECT * FROM tasks WHERE workflowRunId=? AND workflowNodeId=? ORDER BY rowid DESC LIMIT 1').get(rest.slice(0,split),rest.slice(split+1)) as Task|undefined;
+        const runId=rest.slice(0,split),nodeId=rest.slice(split+1);
+        const row=(this.file!==':memory:'
+          ? (rustReadSync<{row?:Task|null}>('task_grants_read',{file:this.file,action:'workflowNodeTask',runId,nodeId})?.row??undefined)
+          : (this.database().prepare('SELECT * FROM tasks WHERE workflowRunId=? AND workflowNodeId=? ORDER BY rowid DESC LIMIT 1').get(runId,nodeId) as Task|undefined));
         if(row)return this.participantOfTask(row);
       }
     }
@@ -6601,9 +6834,19 @@ export class CrossHarnessTasks {
     if(!error)return {action:'pending'};
     return /仍在运行|状态未确认|并发上限/.test(error)?{action:'queued'}:{action:'failed',error};
   }
-  private workflowWakeReady(childId:string,mail:NonNullable<DispatchOptions['workflowMail']>){
+  // Host facts that decide whether a workflow node may still be woken. Kept
+  // synchronous so the same predicate guards the awaited pre-check and the
+  // synchronous beforeSend boundary right before the pipe write.
+  private workflowWakeOpen(childId:string){
     return !this.closed&&!this.port.running(childId)&&!this.port.pendingApprovals?.(childId)&&
-      !this.port.workflowInputPending?.(childId)&&this.validMailClaim(childId,mail.claim,mail.count);
+      !this.port.workflowInputPending?.(childId);
+  }
+  private async workflowWakeReady(childId:string,mail:NonNullable<DispatchOptions['workflowMail']>){
+    // The claim scope is read asynchronously; the host can start a turn or
+    // park input meanwhile, so the open facts are checked again after it.
+    if(!this.workflowWakeOpen(childId))return false;
+    if(!await this.validMailClaimAsync(childId,mail.claim,mail.count))return false;
+    return this.workflowWakeOpen(childId);
   }
   private async wakeWorkflowAsks(taskId:string){
     const task=this.task(taskId),childId=task?.childId;
@@ -6640,7 +6883,11 @@ export class CrossHarnessTasks {
     if(!sender||sender.childId!==row.senderChildId)return fail('发送方子任务已不存在或绑定已改变');
     if(row.grantId&&!this.matchesGrant(this.activeGrant(row.grantId),sender,this.participantOfTask(target)))
       return fail('跨项目通信授权已撤销或子任务范围已改变');
-    const policy=JSON.parse(row.deliveryPolicy) as SubagentPolicy;
+    let policy=JSON.parse(row.deliveryPolicy) as SubagentPolicy;
+    if(this.port.seatPolicy){
+      const liveSeatPolicy=await Promise.resolve(this.port.seatPolicy(target.childId,target.projectPath)).catch(()=>undefined);
+      if(liveSeatPolicy)policy=intersectSubagentPolicies(policy,liveSeatPolicy);
+    }
     const envelope=(member:{id:string;kind?:string|null;replyTo?:string|null},text:string)=>[
       row.senderTaskId===hostPeerParticipantId?'来自人类操作者（协作台群聊）':`来自 ${sender.name||row.senderTaskId}（${row.senderTaskId}）`,
       `消息编号：${member.id}`,
@@ -6866,6 +7113,9 @@ export class CrossHarnessTasks {
   }
   private geminiPeerRow(roundId:string){
     if(!this.hasDatabase||this.closed)return undefined;
+    if(this.file!==':memory:'){
+      return (rustReadSync<{row?:GeminiPeerMessage|null}>('task_grants_read',{file:this.file,action:'geminiPeerRow',roundId})?.row??undefined);
+    }
     return this.database().prepare("SELECT * FROM gemini_peer_messages WHERE direction='inbound' AND roundId=?").get(roundId) as GeminiPeerMessage|undefined;
   }
   // Remote work uses the target's own inherited policy intersected with the
@@ -7042,7 +7292,7 @@ export class CrossHarnessTasks {
             // Claim the single wake immediately before submitting, after all
             // asynchronous checks. A lost host response cannot start it again.
             const child=current.threadId!;
-            if(!this.workflowWakeReady(child,workflowMail))throw Error('工作流收信条件已变化');
+            if(!await this.workflowWakeReady(child,workflowMail))throw Error('工作流收信条件已变化');
             const stamp=new Date().toISOString();
             const reserved=await this.dispatchWrite('dispatchWorkflowClaim',{childId:child,claim:workflowMail.claim,count:workflowMail.count,wakeTurn:current.requestId,now:stamp});
             if(reserved.status!=='claimed')throw Error('工作流收信记录已变化');
@@ -7253,13 +7503,19 @@ export class CrossHarnessTasks {
     const task=this.task(taskId);
     if(!task||task.parentId!==parentId)throw Error('子任务不存在或不属于当前会话');
     const db=this.database(),digest=fingerprint({roundId,text});
-    const replay=()=>{
-      const row=db.prepare('SELECT digest,delivery FROM subagent_guidance WHERE taskId=? AND id=?').get(taskId,id);
-      if(!row)return;
+    type Guidance={digest:string;delivery:string};
+    let row:Guidance|null|undefined;
+    if(this.file===':memory:'){
+      row=db.prepare('SELECT digest,delivery FROM subagent_guidance WHERE taskId=? AND id=?').get(taskId,id) as Guidance|undefined;
+    }else{
+      const replay=await rustRead<{row:Guidance|null}>('task_grants_read',{file:this.file,action:'subagentGuidance',taskId,id});
+      if(replay?.row===undefined)throw Object.assign(Error('读取子任务引导记录失败'),{statusCode:503});
+      row=replay.row;
+    }
+    if(row){
       if(row.digest!==digest)throw Error('请求 ID 已用于其他指令');
       return {parentId,taskId,roundId,id,delivery:row.delivery,duplicate:true};
-    };
-    const existing=replay();if(existing)return existing;
+    }
     if(!this.port.steer||task.execution==='native-schedule')throw Error('该通道不支持运行中引导');
     if(task.hidden||this.latestRoundId(taskId)!==roundId)throw Error('子任务当前轮次已变化');
     const snapshot=await this.inspect(taskId);

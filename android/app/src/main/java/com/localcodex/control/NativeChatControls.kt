@@ -103,7 +103,7 @@ internal fun Modifier.nativeChatTextClick(enabled:Boolean=true,onClick:()->Unit)
     if(endedAt.isBlank())return
     var menu by remember(endedAt){mutableStateOf(false)}
     Box{
-        IconButton(onClick={menu=!menu},modifier=Modifier.size(32.dp)){
+        IconButton(onClick={menu=!menu},modifier=Modifier.size(48.dp)){
             ModernIcon(R.drawable.ic_lucide_ellipsis,if(menu)"关闭过程菜单" else "过程菜单",Modifier.size(16.dp),NativeMuted)
         }
         ModernDropdown(menu,{menu=false},192.dp,edgeMargin=20.dp){

@@ -4,23 +4,46 @@ import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import http from 'node:http'
 import { createInterface } from 'node:readline'
-import os from 'node:os'
+import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 
 // Same lease as packages/cli/src/services/standalone.ts. Closing stdin also
 // stops this server if the launcher exits without running its cleanup hook.
-export async function startNative(harness) {
-  const cli = path.join(os.homedir(), '.codex', 'tools', 'harnesses', 'opencode', 'opencode.exe')
+export function nativeService(harness, cli = path.join(import.meta.dirname, 'dist', 'native', 'opencode.exe'), collaboration) {
   const password = randomBytes(32).toString('base64url')
   const auth = 'Basic ' + Buffer.from('opencode:' + password).toString('base64')
+  let started, closed
+  return {
+    password, auth,
+    ensure() {
+      if (closed) throw new Error('OpenCode 窗口已关闭')
+      return started ??= startNative(harness, cli, password, auth, collaboration?.()).catch(error => {
+        started = undefined
+        throw error
+      })
+    },
+    close() {
+      closed = true
+      void started?.then(native => native.close(), () => {})
+    },
+  }
+}
+
+async function startNative(harness, cli, password, auth, collaboration) {
   const inline = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}')
-  const plugins = [...(inline.plugins ?? []), { package: path.join(import.meta.dirname, 'provider'), options: { harness } }]
+  const direct = harness === 'opencode'
+  const plugins = [...(inline.plugins ?? [])]
+  if (!direct) plugins.push({ package: path.join(import.meta.dirname, 'provider'), options: { harness } })
+  else if (collaboration) plugins.push({ package: path.join(import.meta.dirname, 'native-tools'), options: collaboration })
   const profile = path.join(import.meta.dirname, 'dist', 'profile', harness)
+  await mkdir(profile, { recursive: true })
   const child = spawn(cli, ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'], {
     env: {
       ...process.env, OPENCODE_PASSWORD: password,
-      XDG_DATA_HOME: path.join(profile, 'data'), XDG_STATE_HOME: path.join(profile, 'state'),
-      XDG_CACHE_HOME: path.join(profile, 'cache'), XDG_CONFIG_HOME: path.join(profile, 'config'),
+      ...(!direct && {
+        XDG_DATA_HOME: path.join(profile, 'data'), XDG_STATE_HOME: path.join(profile, 'state'),
+        XDG_CACHE_HOME: path.join(profile, 'cache'), XDG_CONFIG_HOME: path.join(profile, 'config'),
+      }),
       OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inline, plugins }),
     }, windowsHide: true,
     stdio: ['pipe', 'pipe', 'inherit'],

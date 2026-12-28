@@ -33,6 +33,8 @@ mod batch_members;
 mod catalog;
 #[path = "../claude.rs"]
 mod claude;
+#[path = "../codex_automations.rs"]
+mod codex_automations;
 #[path = "../codex_goal.rs"]
 mod codex_goal;
 #[path = "../claude_desktop.rs"]
@@ -67,8 +69,19 @@ mod huddle_bus;
 mod huddle_delivery;
 #[path = "../huddle_conversations.rs"]
 mod huddle_conversations;
+#[path = "../zcode_sqlite.rs"]
+mod zcode_sqlite;
+#[path = "../legacy_links.rs"]
+mod legacy_links;
+#[path = "../handoff_continue.rs"]
+mod handoff_continue;
+#[path = "../channels_store.rs"]
+mod channels_store;
 #[path = "../opencode.rs"]
 mod opencode;
+#[allow(dead_code)]
+#[path = "../peer_proofs.rs"]
+mod peer_proofs;
 #[path = "../pi_branch_entries.rs"]
 mod pi_branch_entries;
 #[path = "../pi_session_read.rs"]
@@ -107,6 +120,8 @@ mod task_notices;
 mod task_listing;
 #[path = "../task_peers.rs"]
 mod task_peers;
+#[path = "../task_grants_read.rs"]
+mod task_grants_read;
 #[path = "../task_pool.rs"]
 mod task_pool;
 #[path = "../task_promotion.rs"]
@@ -133,6 +148,16 @@ mod workspace_directory;
 mod project_roots;
 #[path = "../workspace_diff.rs"]
 mod workspace_diff;
+#[path = "../external_usage_scan.rs"]
+mod external_usage_scan;
+#[path = "../external_usage_summary.rs"]
+mod external_usage_summary;
+#[path = "../external_usage_speed.rs"]
+mod external_usage_speed;
+#[path = "../research_and_opencode_activity.rs"]
+mod research_and_opencode_activity;
+#[path = "../codex_analytics_summary.rs"]
+mod codex_analytics_summary;
 #[path = "../usage.rs"]
 mod usage;
 #[path = "../usage_calendar.rs"]
@@ -408,6 +433,11 @@ fn dispatch(req: &Value) -> Result<Value, String> {
         Some("session_files") => thread_index::inventory(input),
         Some("thread_index") => thread_index::run(input),
         Some("calendar") => usage_calendar::run(input),
+        Some("external_usage_summary") => external_usage_summary::run(input),
+        Some("external_usage_scan") => external_usage_scan::run(input),
+        Some("external_usage_speed") => external_usage_speed::run(input),
+        Some("research_and_opencode_activity") => research_and_opencode_activity::run(input),
+        Some("codex_analytics_summary") => codex_analytics_summary::run(input),
         Some("activity") => activity::run(input),
         Some("quota_trend") => quota_trend::run(input),
         Some("mobile_statistics") => mobile_statistics::run(input),
@@ -419,6 +449,14 @@ fn dispatch(req: &Value) -> Result<Value, String> {
         Some("scheduler") => scheduler::run(input),
         Some("runtime_revision") => host_revision::runtime_revision(input),
         Some("desktop_unread") => desktop_index::desktop_unread(input),
+        Some("codex_automations") => codex_automations::run(input),
+        Some("pi_usage_total") => pi_tokens::usage_total(input),
+        Some("peer_proof_check") => peer_proofs::check_file(input),
+        Some("zcode_sqlite") => zcode_sqlite::read_run(input),
+        Some("legacy_links") => legacy_links::run(input),
+        Some("handoff_continue_get") => handoff_continue::read_record(input),
+        Some("channels_store") => channels_store::read(input),
+        Some("task_grants_read") => task_grants_read::run(input),
         _ => Err("unknown op".into()),
     }
 }
@@ -531,6 +569,10 @@ fn handle(line: &str, mut out: &mut dyn Write) -> io::Result<()> {
     {
         write_row_chunks(&mut out, id, |emit| {
             sidebar_state::run(&req["input"], req["op"].as_str().unwrap(), Some(emit))
+        })
+    } else if req["streamRows"] == true && req["op"] == "external_usage_scan" {
+        write_row_chunks(&mut out, id, |emit| {
+            external_usage_scan::stream(&req["input"], emit)
         })
     } else if req["streamRows"] == true && req["op"] == "claude" {
         write_row_chunks(&mut out, id, |emit| claude::stream(&req["input"], emit))

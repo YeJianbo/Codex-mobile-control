@@ -2,6 +2,7 @@ import {rustCount} from './rustTransport.js';
 import {HuddleMailWriter} from './huddleSubagents.js';
 import {threadAgent} from './agentProtocol.js';
 import {rustRead,rustDeviceWrite,rustSidebarWrite,rustUploadWrite,rustFollowup} from './rustRead.js';
+import {rustReadSync,rustWriteSync} from './rustSync.js';
 import {gatewayThreadRowBase} from './harnessReader.js';
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -760,11 +761,39 @@ export class StateStore {
   // explicit deletion or a confirmed retention record ends ownership.
   parentRetired(id:string){
     if(!this.hiddenThreads.has(id))return false;
-    return this.retiredChild(id)||!!this.requireDb().prepare('SELECT 1 FROM deleted_parents WHERE id=?').get(id);
+    if(this.retiredChild(id))return true;
+    const db=this.requireDb(),file=db.location();
+    if(file){
+      const result=rustReadSync<{deleted?:boolean}>('retention_inventory',{action:'parentDeleted',file,id});
+      return result?.deleted===true;
+    }
+    return !!db.prepare('SELECT 1 FROM deleted_parents WHERE id=?').get(id);
   }
   /** Exact lookup of an existing stored or transient thread, for trusted internal workflow checks only. */
   findStoredThread(id: string): ThreadRecord | undefined {
-    if (this.db?.prepare('SELECT 1 FROM archived_threads WHERE id=? LIMIT 1').get(id)) return undefined;
+    const db = this.db;
+    const file = db?.location();
+    if (file) {
+      if (rustReadSync<{archived?: boolean}>('sidebar_state', {file, action: 'is_archived', id})?.archived) return undefined;
+    } else if (db?.prepare('SELECT 1 FROM archived_threads WHERE id=? LIMIT 1').get(id)) {
+      return undefined;
+    }
+    return this.storedThreadRecord(id);
+  }
+  /** Same lookup on the resident reader; the hourly retention sweep calls it per candidate. */
+  async findStoredThreadAsync(id: string): Promise<ThreadRecord | undefined> {
+    const db = this.db;
+    const file = db?.location();
+    if (file) {
+      const archived = await rustRead<{archived?: boolean}>('sidebar_state', {file, action: 'is_archived', id});
+      if (archived === undefined) throw Error('读取会话归档状态未得到结果');
+      if (archived.archived) return undefined;
+    } else if (db?.prepare('SELECT 1 FROM archived_threads WHERE id=? LIMIT 1').get(id)) {
+      return undefined;
+    }
+    return this.storedThreadRecord(id);
+  }
+  private storedThreadRecord(id: string): ThreadRecord | undefined {
     const transient = this.transientThreads.get(id)?.thread;
     if (transient) return transient;
     if (this.db) {
@@ -779,7 +808,14 @@ export class StateStore {
   // reversible (restoreThread) and keeps history/events addressable by id.
   hideThread(id: string): void {
     this.hiddenThreads.add(id);this.threadsSnapshot=null;
-    runSqliteWriteSync('stateStore.hideThread',()=>this.requireDb().prepare("INSERT OR IGNORE INTO hidden_threads (id) VALUES (?)").run(id));
+    const db=this.requireDb(),file=db.location();
+    if(file){
+      const raw=rustWriteSync(['--sidebar'],{id:1,input:{file,action:'hideThread',id}});
+      const parsed=JSON.parse(raw) as {value?:{status?:string}};
+      if(parsed.value?.status!=='ok')throw Object.assign(new Error('隐藏会话写入未确认，请检查 cmc-write 和 state.sqlite'),{statusCode:503});
+      return;
+    }
+    runSqliteWriteSync('stateStore.hideThread',()=>db.prepare("INSERT OR IGNORE INTO hidden_threads (id) VALUES (?)").run(id));
   }
 
   get events(): GatewayEvent[] {
@@ -835,7 +871,10 @@ export class StateStore {
   refreshApproval(id:string):void {
     // AgentHost commits approvals on its own connection before publishing the
     // notification. Refresh only that row; never rewrite its settled decision.
-    const row=this.requireDb().prepare('SELECT * FROM approvals WHERE id=?').get(id) as ApprovalRow|undefined;
+    const db=this.requireDb(),file=db.location();
+    const row=file
+      ? (rustReadSync<{row?:ApprovalRow|null}>('sidebar_state',{file,action:'refresh_approval',id})?.row??undefined)
+      : (db.prepare('SELECT * FROM approvals WHERE id=?').get(id) as ApprovalRow|undefined);
     if(!row)return;
     const approval=rowToApproval(row),index=this.state.approvals.findIndex(item=>item.id===id);
     if(index<0)this.state.approvals.push(approval);else this.state.approvals[index]=approval;
@@ -1236,11 +1275,29 @@ export class StateStore {
   }
 
   retentionDays(){
-    return Number(this.requireDb().prepare('SELECT days FROM child_retention WHERE id=1').get()?.days??7);
+    const db=this.requireDb(),file=db.location();
+    if(file){
+      const result=rustReadSync<{days?:number}>('retention_inventory',{action:'retentionDays',file});
+      return Number(result?.days??7);
+    }
+    return Number(db.prepare('SELECT days FROM child_retention WHERE id=1').get()?.days??7);
+  }
+  /** Resident-reader variant: the hourly retention sweep re-reads this per candidate. */
+  async retentionDaysAsync():Promise<number>{
+    const db=this.requireDb(),file=db.location();
+    if(file){
+      const result=await rustRead<{days?:number}>('retention_inventory',{action:'retentionDays',file});
+      if(result===undefined)throw Error('读取子代理保留天数未得到结果');
+      return Number(result.days??7);
+    }
+    return Number(db.prepare('SELECT days FROM child_retention WHERE id=1').get()?.days??7);
   }
   async setRetentionDays(days:number){
     const db=this.requireDb();
-    await runSqliteWrite('retention.settings',()=>db.prepare('INSERT OR REPLACE INTO child_retention VALUES(1,?)').run(days),{db});
+    const result=await rustSidebarWrite({file:db.location(),action:'setRetentionDays',days});
+    if(this.db!==db||result?.status!=='ok'){
+      throw Object.assign(new Error('保留天数写入未确认，请检查 cmc-write 和 state.sqlite'),{statusCode:503});
+    }
   }
   retiredChild(id:string){
     return !!this.sessionUsage?.retired(id);
@@ -1522,8 +1579,20 @@ export class StateStore {
     return event.type==='message.delta'||event.type==='reasoning.summary'||event.type==='tool.output';
   }
 
+  async readHostCursor(scope:string):Promise<HostEventCursor|null>{
+    const file=this.requireDb().location();
+    if(!file)return this.hostCursor(scope);
+    const result=await rustRead<{row:HostEventCursor|null}>('sidebar_state',{file,action:'host_cursor',scope});
+    if(!result)throw Error('Host cursor read unavailable');
+    return result.row;
+  }
+
   hostCursor(scope:string):HostEventCursor|null{
-    return this.requireDb().prepare('SELECT scope,host_id AS hostId,seq FROM host_event_cursors WHERE scope=?').get(scope) as HostEventCursor|undefined??null;
+    const db=this.requireDb(),file=db.location();
+    if(file){
+      return rustReadSync<{row?:HostEventCursor|null}>('sidebar_state',{file,action:'host_cursor',scope})?.row??null;
+    }
+    return db.prepare('SELECT scope,host_id AS hostId,seq FROM host_event_cursors WHERE scope=?').get(scope) as HostEventCursor|undefined??null;
   }
 
   private hostCursorKey(scope:string,hostId:string){return `${scope}\u0000${hostId}`;}

@@ -28,7 +28,7 @@ const SURFACES = [
   { id: 'all', label: '全部', actions: ['all-refresh'] },
   { id: 'codex', label: 'Codex', actions: ['codex-login'] },
   { id: 'agy', label: 'AGY', actions: ['agy-save-current', 'agy-import', 'agy-refresh'] },
-  { id: 'claude', label: 'Claude Code', actions: ['claude-import'] },
+  { id: 'claude', label: 'Claude Code', actions: ['claude-import', 'claude-refresh'] },
   { id: 'zcode', label: 'ZCode', actions: [] },
   { id: 'opencode', label: 'OpenCode', actions: [] },
   { id: 'ecnu', label: 'ECNU', actions: [] },
@@ -41,6 +41,7 @@ const ACTION_LABELS = {
   'agy-import': '从 Tools 导入',
   'agy-refresh': '刷新 AGY 额度',
   'claude-import': '保存当前配置',
+  'claude-refresh': '读取 CLI 额度',
 };
 
 const CATEGORY = {
@@ -287,12 +288,16 @@ function agyView() {
   };
 }
 
+function visibleClaudeProfiles(payload) {
+  return (payload?.externalProfiles || []).filter((profile) => profile.cliOnly || !/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/]|$)/i.test(profile.baseUrl || ''));
+}
+
 function claudeView() {
   const payload = raw.claude || {};
   const current = payload.current || {};
   const src = sourceOf('claude');
-  const reason = src?.accounts?.[0]?.reason || current.usageReason;
-  const LOCAL_RELAY = /^https?:\/\/(127\.0\.0\.1|localhost)/i;
+  const quota = src?.accounts?.find((item) => item.active);
+  const reason = quota?.reason || current.usageReason;
 
   const headCard = current.configured ? {
     key: 'claude-current',
@@ -302,20 +307,18 @@ function claudeView() {
     sub: [current.authMethod, current.baseUrl].filter(Boolean).join(' · '),
     active: true,
     badges: [{ text: '当前生效', tone: 'cli' }],
-    windows: compactWindows(src?.accounts?.[0]?.windows),
+    windows: compactWindows(quota?.windows),
     meta: [
       current.model ? `模型：${current.model}` : '',
-      current.hasKey ? '密钥已配置' : '未配置密钥',
+      quota?.updatedAt ? `采样于 ${formatRelativeTime(quota.updatedAt)}` : '',
     ].filter(Boolean).join(' · '),
-    metaTone: current.hasKey ? '' : 'warn',
-    quotaLink: current.usageAvailable ? { source: 'claude', account: src?.accounts?.[0]?.id || '' } : null,
+    quotaLink: current.usageAvailable ? { source: 'claude', account: quota?.id || '' } : null,
     configTarget: 'claude',
     actions: [],
   } : null;
 
   const needle = claudeFilter.trim().toLowerCase();
-  const profiles = (payload.externalProfiles || [])
-    .filter((p) => !LOCAL_RELAY.test(p.baseUrl || ''))
+  const profiles = visibleClaudeProfiles(payload)
     .filter((p) => !needle || [p.name, p.baseUrl, p.model, CATEGORY[p.category]].join(' ').toLowerCase().includes(needle))
     .map((profile) => {
       const active = profile.id === payload.selectedId;
@@ -334,12 +337,10 @@ function claudeView() {
 
   return {
     headCard,
-    totalProfiles: (payload.externalProfiles || []).filter((p) => !LOCAL_RELAY.test(p.baseUrl || '')).length,
+    totalProfiles: visibleClaudeProfiles(payload).length,
     items: profiles,
-    status: current.configured
-      ? reason || (current.usageAvailable ? '官方额度可用' : '当前配置正常运行')
-      : '尚未配置 Claude Code',
-    statusTone: current.configured ? (current.usageAvailable ? 'ok' : 'neutral') : 'warn',
+    status: current.configured ? reason : '尚未配置 Claude Code',
+    statusTone: !current.configured || quota?.stale ? 'warn' : 'neutral',
   };
 }
 
@@ -384,7 +385,7 @@ function countOfSurface(id) {
   if (id === 'codex') return codexView().items.length;
   if (id === 'agy') return agyView().items.length;
   if (id === 'claude') {
-    const ext = (raw.claude?.externalProfiles || []).filter((p) => !/^https?:\/\/(127\.0\.0\.1|localhost)/i.test(p.baseUrl || '')).length;
+    const ext = visibleClaudeProfiles(raw.claude).length;
     return ext + (raw.claude?.current?.configured ? 1 : 0);
   }
   return sourceOf(id)?.accounts?.length || 0;
@@ -537,7 +538,7 @@ function updateToolbar() {
       .map((name) => `<button type="button" class="acct-btn ${name === 'all-refresh' ? 'is-primary' : ''}" data-act="${esc(name)}" ${busy ? 'disabled' : ''}>${esc(name === 'all-refresh' && busy === 'all-refresh' ? '刷新中…' : ACTION_LABELS[name] || name)}</button>`)
       .join('');
     const historyBtn = `<button type="button" class="acct-btn" data-open-history="${esc(surface === 'all' ? 'codex' : surface)}">额度记录与预热</button>`;
-    const reloadBtn = surface === 'all' ? '' : `<button type="button" class="acct-btn" data-act="reload" ${busy ? 'disabled' : ''}>${busy === 'load' ? '读取中…' : '刷新'}</button>`;
+    const reloadBtn = surface === 'all' || surface === 'claude' ? '' : `<button type="button" class="acct-btn" data-act="reload" ${busy ? 'disabled' : ''}>${busy === 'load' ? '读取中…' : '刷新'}</button>`;
     bar.innerHTML = `${historyBtn}${actions}${reloadBtn}`;
   }
 
@@ -682,10 +683,12 @@ function renderPanelBody() {
   }
 
   panel.replaceChildren();
-  const banner = document.createElement('div');
-  banner.className = `acct-status is-${data.statusTone || 'ok'}`;
-  banner.textContent = data.status;
-  panel.append(banner);
+  if (data.status) {
+    const banner = document.createElement('div');
+    banner.className = `acct-status is-${data.statusTone || 'ok'}`;
+    banner.textContent = data.status;
+    panel.append(banner);
+  }
 
   if (surface === 'all') {
     if (!data.items.length) {
@@ -1029,6 +1032,10 @@ async function performAction(name, meta = {}) {
       });
       if (result?.isolation) syncIsolationDraft(result, true);
       statusNotice = { text: result?.message || '已保存 AGY 双账号隔离设置', tone: 'ok' };
+    } else if (name === 'claude-refresh') {
+      const result = await api('/api/claude-accounts/refresh', { id: 'current' });
+      invalidateQuotasCache();
+      statusNotice = { text: result.message, tone: result.sample?.status === 'ok' ? 'ok' : 'warn' };
     } else if (name === 'claude-import') {
       const label = raw.claude?.current?.serviceHost || raw.claude?.current?.model || 'Claude 配置快照';
       await api('/api/claude-accounts/import-current', { name: label });
@@ -1077,7 +1084,7 @@ function renderConfigDialog() {
   if (target === 'claude') {
     const claude = configModalState.claude || raw.claude || {};
     const cur = claude.current || {};
-    const profiles = (claude.externalProfiles || []).filter((p) => !/^https?:\/\/(127\.0\.0\.1|localhost)/i.test(p.baseUrl || ''));
+    const profiles = visibleClaudeProfiles(claude);
     const activeClaudeProfileId = configModalState.harnesses?.apps?.claude?.activeId || claude.selectedId;
     const profileRows = profiles.length
       ? profiles.map((p) => {
@@ -1102,7 +1109,7 @@ function renderConfigDialog() {
           <div><dt>当前配置名称</dt><dd>${esc(cur.name || (cur.configured ? '自定义配置' : '未配置'))}</dd></div>
           <div><dt>默认模型</dt><dd>${esc(cur.model || '未指定')}</dd></div>
           <div><dt>服务地址</dt><dd>${esc(cur.baseUrl || '官方默认')}</dd></div>
-          <div><dt>密钥状态</dt><dd>${cur.hasKey ? '已配置密钥' : '未配置密钥'}</dd></div>
+          <div><dt>认证方式</dt><dd>${esc(cur.authMethod || '未登录')}</dd></div>
         </dl>
       </section>
       <section class="acct-config-box">
@@ -1112,7 +1119,7 @@ function renderConfigDialog() {
       <div class="acct-config-actions">
         <div class="acct-field-row">
           <button type="button" class="acct-btn" data-cfg-action="claude-import" ${configModalState.busy ? 'disabled' : ''}>保存当前为新档案</button>
-          <button type="button" class="acct-btn is-ghost" data-cfg-action="refresh-source" data-source="claude" ${configModalState.busy ? 'disabled' : ''}>刷新 Claude 额度</button>
+          <button type="button" class="acct-btn is-ghost" data-cfg-action="refresh-source" data-source="claude" ${configModalState.busy ? 'disabled' : ''}>读取 CLI 额度</button>
         </div>
         <a class="acct-btn is-ghost" href="#modelAccounts?harness=claude" data-cfg-link>打开模型与中继页</a>
       </div>`;

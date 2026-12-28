@@ -73,7 +73,7 @@ internal fun nativeGlassPolicy(mode:NativeGlassMode,supported:Boolean=Build.VERS
     }
     val frosted=kind==NativeGlassKind.SHEET||kind==NativeGlassKind.MENU
     val edge=remember(light,kind,material.edgeDp){
-        if(kind==NativeGlassKind.INSET||frosted)BorderStroke(material.edgeDp.dp,Brush.verticalGradient(
+        if(kind==NativeGlassKind.INSET||kind==NativeGlassKind.SHEET)BorderStroke(material.edgeDp.dp,Brush.verticalGradient(
             if(light)listOf(Color.White.copy(alpha=if(frosted).82f else .55f),Color.Black.copy(alpha=.045f),Color.Black.copy(alpha=.09f))
             else listOf(Color.White.copy(alpha=.30f),Color.White.copy(alpha=.075f),Color.Black.copy(alpha=.20f))))
         else BorderStroke(1.1.dp,Brush.verticalGradient(listOf(
@@ -84,14 +84,14 @@ internal fun nativeGlassPolicy(mode:NativeGlassMode,supported:Boolean=Build.VERS
     val samples=kind==NativeGlassKind.PANEL||kind==NativeGlassKind.DOCK||frosted
     val backdrop=LocalNativeGlassBackdrop.current.takeIf{mode.samplesBackdrop&&samples}
     val nestedBackdrop=rememberNativeGlassBackdrop(if(samples)mode else NativeGlassMode.OFF)
-    val tint=material.opacity(kind,light).let{if(kind==NativeGlassKind.MENU)it.coerceAtLeast(.84f) else it}
+    val tint=material.opacity(kind,light).let{if(kind==NativeGlassKind.MENU)it.coerceAtLeast(if(light).66f else .62f) else it}
     // Surface's opaque backing would cover the sampled scene, so tint is drawn inside its clip.
     CompositionLocalProvider(LocalNativeGlassBackdrop provides (nestedBackdrop?:LocalNativeGlassBackdrop.current)){
     // The menu edge separates it from the chat without a shadow inside the blur.
     val overlayShadow=if(kind==NativeGlassKind.SHEET)Modifier.shadow(material.shadowDp.dp,shape,clip=false,
         ambientColor=Color.Black.copy(alpha=if(light).08f else .20f),
         spotColor=Color.Black.copy(alpha=if(light).10f else .26f)) else Modifier
-    Surface(modifier.then(overlayShadow),shape,Color.Transparent,border=if(kind==NativeGlassKind.MENU)border?:edge else edge,elevation=0.dp){
+    Surface(modifier.then(overlayShadow),shape,Color.Transparent,border=border?:edge,elevation=0.dp){
         Box(propagateMinConstraints=true) {
             // Children may sample this material, but must never be recorded in
             // their own source. Capturing the whole Surface creates a RenderNode
@@ -99,9 +99,9 @@ internal fun nativeGlassPolicy(mode:NativeGlassMode,supported:Boolean=Build.VERS
             Box(Modifier.matchParentSize().clipToBounds().nativeGlassSource(nestedBackdrop)){
                 Box(Modifier.matchParentSize().nativeGaussianBackdrop(backdrop,shape,liquid=true,frosted=frosted))
                 Box(Modifier.matchParentSize().background(color.copy(alpha=tint))){
-                if(kind!=NativeGlassKind.MENU)Box(Modifier.matchParentSize()
+                Box(Modifier.matchParentSize()
                     .drawWithCache{
-                        val sheen=Brush.verticalGradient(listOf(Color.White.copy(alpha=.045f),Color.Transparent),
+                        val sheen=Brush.verticalGradient(listOf(Color.White.copy(alpha=.05f),Color.Transparent),
                             endY=size.minDimension.coerceAtLeast(1f))
                         val outline=shape.createOutline(size,layoutDirection,this)
                         val corner=(outline as? Outline.Rounded)?.roundRect?.topLeftCornerRadius?.x?:0f

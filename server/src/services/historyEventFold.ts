@@ -1,3 +1,5 @@
+import {gatewayPolicy} from './gatewayPolicy.js';
+
 type DeltaEvent={
   type:string;threadId?:string;turnId?:string;itemId?:string;phase?:string;
   text?:string;textComplete?:boolean;textSnapshot?:boolean;detailsDeferred?:boolean;
@@ -207,11 +209,11 @@ export function filterUncoveredRecentEvents<T>(recent:T[],complete:T[]):T[]{
         else text+=chunk;
         candidates.push(index);
         const timed=Boolean(boundAt&&curr.createdAt&&curr.createdAt<=boundAt);
-        if(text&&(mergedText===text||mergedText.endsWith(text)||(timed&&mergedText.includes(text)))){
-          coverCount=candidates.length;
-        }else if(!sawSnapshot&&!mergedText.includes(text)){
-          break;
-        }
+        const suffix=mergedText.endsWith(text);
+        const contained=suffix||((timed||!sawSnapshot)&&mergedText.includes(text));
+        const action=gatewayPolicy.history_tail_action(+!!text,+suffix,+contained,+timed,+sawSnapshot);
+        if(action===1)coverCount=candidates.length;
+        else if(action===2)break;
       }
       for(let i=0;i<coverCount;i++)covered.add(candidates[i]);
     }

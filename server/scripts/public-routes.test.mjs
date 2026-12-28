@@ -24,19 +24,21 @@ test('public API admits mobile chat, approvals, uploads and workspace files',()=
     ['GET','/api/network/openai'],['PUT','/api/network/openai/node'],['POST','/api/network/openai/test'],
     ['POST','/api/threads/t/queue'],['POST','/api/threads/t/queue/q/move'],['POST','/api/threads/t/queue/q/restore'],['POST','/api/threads/t/queue/q/restore/complete'],['POST','/api/threads/t/queue/q/send-now'],['POST','/api/threads/t/compact'],['PATCH','/api/threads/t/goal'],['POST','/api/threads/t/goal/continue'],
     ['POST','/api/approvals/a/resolve'],['POST','/api/uploads/images'],
+    ['POST','/api/projects'],['GET','/api/config/project-roots'],
+    ['GET','/api/mobile-management/statistics/request-retention'],['POST','/api/mobile-management/statistics/request-retention'],
     ['PUT','/api/projects/p/file?path=src%2Fmain.kt'],
     ['GET','/raw/projects/p/file?path=README.md'],
   ])assert.equal(allowed(method,url),true,`${method} ${url}`);
 });
 
-test('public API excludes the console, terminal, settings and project creation',()=>{
+test('public API excludes the console, terminal, sensitive settings and root changes',()=>{
   for(const [method,url] of [
     ['POST','/api/threads/t/huddle/conversations'],['DELETE','/api/threads/t/huddle/conversations'],['GET','/api/threads/t/huddle/settings'],['GET','/api/huddle/conversations'],
     ['GET','/console'],['GET','/console/assets/console.js'],['GET','/api/threads/t/goal/continue'],['PATCH','/api/threads/t/goal/continue'],
     ['POST','/api/network/openai'],['GET','/api/network/openai/node'],['PUT','/api/network/openai/test'],['PUT','/api/network/other/node'],
     ['POST','/api/threads/search'],['PATCH','/api/threads/search'],['POST','/api/sidebar/pins'],['GET','/api/threads/t/queue/q/restore'],['DELETE','/api/threads/t/queue/q/restore/complete'],['POST','/api/threads/t/queue/q/restore/delete'],
     ['POST','/api/projects/p/terminal/run'],['GET','/api/terminal/history'],
-    ['POST','/api/projects'],['PUT','/api/config/https'],
+    ['DELETE','/api/projects'],['POST','/api/config/project-roots'],['DELETE','/api/config/project-roots'],['PUT','/api/config/https'],
     ['POST','/api/diagnostics/performance'],
     ['PUT','/api/settings/user/raw'],['POST','/api/codex/restart'],
     ['POST','/api/agents/health'],['GET','/api/local-console/backend/restart'],['PUT','/api/local-console/backend/restart-preview'],

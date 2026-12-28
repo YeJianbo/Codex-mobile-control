@@ -423,6 +423,30 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       assert.equal(ownList.json.devices.length, 1);
       assert.equal(ownList.json.devices[0].id, scenario.deviceId);
 
+      const retry = await req('PUT', '/api/settings/capacity-retry', opts({ body: { enabled: false } }));
+      assert.equal(retry.status, scenario.cert ? 200 : 403, scenario.name);
+      if (scenario.cert) {
+        const select = await req('POST', '/api/projects', opts({ body: { path: projectDir } }));
+        assert.equal(select.status, 200, scenario.name);
+        const create = await req('POST', '/api/projects', opts({ body: {
+          path: path.join(projectDir, scenario.name), create: true,
+        } }));
+        assert.equal(create.status, 200, scenario.name);
+        const remove = await req('DELETE', '/api/config/project-roots?path=' + encodeURIComponent(create.json.project.path), { token: adminToken });
+        assert.equal(remove.status, 200);
+      }
+      // Invalid payloads must reach validation only after the signed-device check.
+      for (const target of [
+        '/api/automations', '/api/mobile-management/sessions/change', '/api/mobile-management/sessions/delete-preview',
+        '/api/mobile-management/assistant/tasks', '/api/mobile-management/assistant/tasks/example1/approve',
+        '/api/mobile-management/statistics/index', '/api/mobile-management/statistics/quota/auto',
+        '/api/mobile-management/statistics/subagent-retention', '/api/mobile-management/statistics/request-retention',
+        '/api/mobile-management/maintenance/diagnose',
+      ]) {
+        const invalid = await req('POST', target, opts({ body: { ids: [] } }));
+        assert.equal(invalid.status, scenario.cert ? 400 : 403, target + ' ' + scenario.name);
+      }
+
       // All privilege-expanding / cross-device writes are 403 for paired device.
       const otherDeviceId = scenario.deviceId === deviceA.id ? deviceB.id : deviceA.id;
       for (const [method, target, body] of [
@@ -430,9 +454,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         ['POST', '/api/pair/start'],
         ['DELETE', `/api/devices/${otherDeviceId}`],
         ['DELETE', '/api/devices/nonexistent-probe'],
+        ['GET', '/api/mobile-management/pi/providers'],
+        ['POST', '/api/mobile-management/maintenance/repair', {}],
         ['PUT', '/api/settings/remote-approval', { desktopAutoApprove: true }],
         ['PUT', '/api/settings/harness-access', { agents: { claude: false } }],
-        ['PUT', '/api/settings/capacity-retry', { enabled: true }],
         ['PUT', '/api/settings/public-access/password', { password: 'hijacked-password' }],
         ['PUT', '/api/settings/public-access/config', { publicUrl: 'https://evil.example.test' }],
         ['POST', '/api/config/project-roots', { path: candidateProjectDir }],

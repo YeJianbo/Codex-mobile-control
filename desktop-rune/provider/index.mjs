@@ -1,5 +1,6 @@
-import { attachment, gateway, modelRef, reasoning } from '../gateway.mjs'
+import { attachment, gateway, modelFamily, modelRef, reasoning } from '../gateway.mjs'
 import { toolEvents } from '../events.mjs'
+import { modelDisplayName, modelProviderName } from '../scope.mjs'
 
 function userText(messages) {
   const message = messages.findLast(m => m.role === 'user')
@@ -8,10 +9,19 @@ function userText(messages) {
   return message.content.filter(p => p.type === 'text').map(p => p.text).join('\n').trim()
 }
 
-function promptAttachment(part) {
-  if (part?.data instanceof URL) return attachment({ ...part, data: part.data.href })
-  if (part?.url instanceof URL) return attachment({ ...part, url: part.url.href })
-  return attachment(part)
+export function promptAttachment(part) {
+  try {
+    if (part?.data instanceof URL) return attachment({ ...part, data: part.data.href })
+    if (part?.url instanceof URL) return attachment({ ...part, url: part.url.href })
+    return attachment(part)
+  } catch (error) {
+    const uri = part?.data instanceof URL ? part.data.href
+      : part?.url instanceof URL ? part.url.href
+        : typeof part?.url === 'string' ? part.url
+          : typeof part?.data === 'string' ? part.data : ''
+    if (/^https?:\/\//i.test(uri)) throw new Error('无法读取该链接附件，请直接附加文件内容')
+    throw error
+  }
 }
 
 function modelInputs(m) {
@@ -38,12 +48,13 @@ function modelCost(m) {
 
 function modelRegistration(m, packageName, providerID) {
   const id = modelRef(m).id
+  const name = modelDisplayName(m, id)
   const input = modelInputs(m)
   const output = Array.isArray(m.outputModalities)
     ? m.outputModalities.filter(value => typeof value === 'string')
     : ['text']
   return {
-    id, modelID: id, providerID, name: m.displayName || id, type: 'chat', package: packageName,
+    id, modelID: id, providerID, name, family: modelFamily(id), type: 'chat', package: packageName,
     capabilities: {
       // CMC harnesses execute their tools inside the gateway. OpenCode must not
       // execute provider-emitted tool calls a second time.
@@ -52,7 +63,9 @@ function modelRegistration(m, packageName, providerID) {
       output: output.length ? output : ['text'],
     },
     limit: {
-      context: Number.isFinite(m.contextWindow) && m.contextWindow > 0 ? m.contextWindow : 0,
+      // A reported 0 context blocks OpenCode's context meter entirely, so a
+      // missing window falls back to a positive safe default instead.
+      context: Number.isFinite(m.contextWindow) && m.contextWindow > 0 ? m.contextWindow : 200000,
       output: Number.isFinite(m.maxOutputTokens) && m.maxOutputTokens > 0 ? m.maxOutputTokens : 0,
     },
     time: { released: 0 },
@@ -142,7 +155,7 @@ function usageForTurn(before, after, freshThread) {
 function abortReason(signal) {
   return signal.reason instanceof Error
     ? signal.reason
-    : Object.assign(new Error(typeof signal.reason === 'string' && signal.reason ? signal.reason : 'CMC 已取消'), { name: 'AbortError' })
+    : Object.assign(new Error(typeof signal.reason === 'string' && signal.reason ? signal.reason : '操作已取消'), { name: 'AbortError' })
 }
 
 function noRetry(error) {
@@ -156,7 +169,7 @@ function language(ctx, api, entry, providerID, modelId) {
   if (!entry) throw new Error('模型已不在当前可用列表，请刷新模型列表')
   return {
     specificationVersion: 'v3', provider: providerID, modelId, supportedUrls: {},
-    async doGenerate() { throw new Error('CMC 仅处理交互会话') },
+    async doGenerate() { throw new Error('仅支持交互式会话调用') },
     async doStream({ prompt, headers, abortSignal }) {
       if (headers?.['x-cmc-kind'] !== 'primary' || !headers['x-cmc-session']) throw new Error('缺少 OpenCode 主会话标识')
       const text = userText(prompt)
@@ -166,7 +179,7 @@ function language(ctx, api, entry, providerID, modelId) {
       const effort = reasoning(entry, headers['x-cmc-effort'])
       if (headers['x-cmc-agent'] === 'plan' && entry.supportsPlanMode === false)
         throw new Error('该助手不支持 Plan 模式')
-      const key = ['thread', headers['x-cmc-session'], providerID].join(':')
+      const key = ['thread', headers['x-cmc-session'], 'cmc-' + entry.harness].join(':')
       const stored = await ctx.storage.get(key)
       const threadId = typeof stored === 'string' && stored ? stored : undefined
       const freshThread = !threadId
@@ -231,25 +244,15 @@ function language(ctx, api, entry, providerID, modelId) {
 }
 
 export async function register(ctx, api) {
-  await ctx.provider.transform(editor => {
-    for (const { provider } of editor.list()) editor.remove(provider.id)
-  })
   const groups = new Map()
   for (const m of await api.models()) {
     if (!m.harness || !m.model || /(?:embedding|rerank)/i.test(m.model)) continue
-    if (!groups.has(m.harness)) groups.set(m.harness, new Map())
-    groups.get(m.harness).set(modelRef(m).id, m)
+    const { providerID, id } = modelRef(m)
+    if (!groups.has(providerID)) groups.set(providerID, new Map())
+    groups.get(providerID).set(id, m)
   }
-  for (const [name, entries] of groups) {
-    const providerID = 'cmc-' + name
+  for (const [providerID, entries] of groups) {
     const filter = { providerID }
-    const pkg = 'aisdk:' + providerID
-    await ctx.provider.transform(editor => {
-      editor.add({
-        info: { id: providerID, name: 'CMC · ' + name, activation: 'enabled', package: pkg },
-        models: [...entries].map(([id, m]) => modelRegistration(m, pkg, providerID)),
-      })
-    })
     const languageModel = id => language(ctx, api, entries.get(id), providerID, id)
     await ctx.aisdk.hook('sdk', event => { event.sdk = { languageModel } }, filter)
     await ctx.aisdk.hook('language', event => { event.language = languageModel(event.model.id) }, filter)
@@ -260,10 +263,22 @@ export async function register(ctx, api) {
       if (event.model.variant) event.headers['x-cmc-effort'] = event.model.variant
     }, filter)
     await ctx.session.hook('title', event => {
-      event.result = userText(event.messages).slice(0, 60) || 'CMC'
+      event.result = userText(event.messages).slice(0, 60) || '新会话'
     }, filter)
     await ctx.session.hook('retry', event => { event.decision = { retry: false } }, filter)
   }
+  await ctx.provider.transform(editor => {
+    for (const { provider } of editor.list()) editor.remove(provider.id)
+    for (const [providerID, entries] of groups) {
+      const harness = entries.values().next().value.harness
+      const name = providerID.startsWith('tencent-cmc-') ? '腾讯混元' : modelProviderName(harness)
+      const pkg = 'aisdk:' + providerID
+      editor.add({
+        info: { id: providerID, name, activation: 'enabled', package: pkg },
+        models: [...entries].map(([id, m]) => modelRegistration(m, pkg, providerID)),
+      })
+    }
+  })
 }
 
 export default {

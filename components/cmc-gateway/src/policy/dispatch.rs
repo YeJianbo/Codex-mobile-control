@@ -15,6 +15,30 @@ const IN_FLIGHT: i32 = 2;
 const AFTER_EFFECT: i32 = 3;
 const UNCONFIRMED: i32 = 4;
 
+#[no_mangle]
+pub extern "C" fn dispatch_backoff(attempt: f64, base: f64, cap: f64) -> f64 {
+    // IEEE-754 powers of two are exact through exponent 1023. Keep the
+    // original multiplication order, including zero times infinity.
+    let factor = if attempt >= 1024.0 {
+        f64::INFINITY
+    } else {
+        f64::from_bits(((attempt as u64) + 1023) << 52)
+    };
+    let delay = base * factor;
+    if delay.is_nan() || cap.is_nan() {
+        f64::NAN
+    } else {
+        cap.min(delay)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn dispatch_retry_after(value: f64, bare: i32, cap: f64) -> f64 {
+    // Only bare numeric Retry-After values use the seconds/ms convention.
+    let ms = if bare != 0 && value < 1000.0 { value * 1000.0 } else { value };
+    if ms.is_nan() { ms } else if ms < 0.0 { 0.0 } else { cap.min(ms) }
+}
+
 // 0 classify failure, 1 observe the original request, 2 surface the error,
 // 3 proven before submission. A transport error cannot overrule a receipt.
 #[no_mangle]

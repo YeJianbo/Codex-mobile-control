@@ -1,6 +1,7 @@
 import fs from 'node:fs';import path from 'node:path';import {DatabaseSync} from 'node:sqlite';import {Worker} from 'node:worker_threads';
 import {calendarRange,normalizeAnalyticsTier} from './analytics-core.mjs';import {tokenSpeedStats} from './token-speed.mjs';import {groupSpeedByModel} from './speed-groups.mjs';
 import {readRetentionDays,retentionCutoff} from './request-retention.mjs';
+import {readUsageProjection,usageReaderInstalled} from './usage-reader.mjs';
 
 export function nativeSpeedDb(file){const db=new DatabaseSync(file);db.exec(`PRAGMA journal_mode=WAL;PRAGMA journal_size_limit=16777216;PRAGMA busy_timeout=1000;
 CREATE TABLE IF NOT EXISTS items(session TEXT,item TEXT,turn_id TEXT,model TEXT,start_ms INTEGER,end_ms INTEGER,tokens INTEGER,characters INTEGER,reason TEXT,PRIMARY KEY(session,item));
@@ -153,6 +154,36 @@ export class NativeSpeedService{
     const modelGroups=groupSpeedByModel(stats.groups);
     const result={...stats,modelGroups,scope:'codex-native-history',definition:'visible-text-estimate',encoding:'o200k_base',source:'native',coverage:{...stats.coverage,available:this.progress.available!==false},progress:this.progress,filters:{...stats.filters,source:'native'}};
     return remember(key,result);
+  }
+  async summaryAsync(range='week',bounds={},filters={},compact=false){
+    const now=Date.now(),{since,until}=calendarRange(range,now,bounds);
+    const version=this.db.prepare('PRAGMA data_version').get().data_version,changes=this.db.prepare('SELECT total_changes() n').get().n;
+    const cutoff=retentionCutoff(readRetentionDays(this.dir),now);
+    const key=JSON.stringify([range,bounds,since,filters.model||'all',cutoff]),revision=version+':'+changes;
+    const cached=this.summaryCache.get(key);
+    if(cached?.revision===revision&&now-cached.at<300000)return compact?modelSpeedGroups(cached.result):{...cached.result,coverage:{...cached.result.coverage,available:this.progress.available!==false},progress:this.progress};
+    const compactKey=key+':summary';
+    const compactCached=compact?this.summaryCache.get(compactKey):null;
+    if(compactCached?.revision===revision&&now-compactCached.at<300000)return compactCached.result;
+    if(usageReaderInstalled&&fs.existsSync(this.file)){
+      try{
+        const reply=await readUsageProjection('external_usage_speed',{
+          mode:'native',file:this.file,since,until,cutoff,model:filters.model||'all',compact,
+        });
+        const valid=reply&&typeof reply==='object'&&(compact?Array.isArray(reply.groups):(reply.totals&&Array.isArray(reply.modelGroups)&&Array.isArray(reply.groups)));
+        if(valid){
+          const remember=(cacheKey,result)=>{
+            if(!this.summaryCache.has(cacheKey)&&this.summaryCache.size>=16)this.summaryCache.delete(this.summaryCache.keys().next().value);
+            this.summaryCache.set(cacheKey,{at:now,revision,result});
+            return result;
+          };
+          if(compact)return remember(compactKey,reply);
+          const result={...reply,coverage:{...reply.coverage,available:this.progress.available!==false},progress:this.progress};
+          return remember(key,result);
+        }
+      }catch{}
+    }
+    return this.summary(range,bounds,filters,compact);
   }
   close(){this.closed=true;this.worker?.postMessage('cancel');this.db.close();}
 }

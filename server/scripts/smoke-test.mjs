@@ -1320,7 +1320,7 @@ function mockThread(id, cwd) {
     id,
     sessionId: id,
     forkedFromId: null,
-    preview: "Mock thread",
+    preview: "",
     ephemeral: false,
     modelProvider: "mock",
     createdAt: now,
@@ -1334,7 +1334,7 @@ function mockThread(id, cwd) {
     agentNickname: null,
     agentRole: null,
     gitInfo: null,
-    name: "Mock thread",
+    name: null,
     turns: [],
   };
 }

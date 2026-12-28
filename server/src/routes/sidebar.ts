@@ -11,7 +11,7 @@ import { isCloudThread } from '../services/cloudThreads.js';
 import type { CrossHarnessTasks } from '../services/crossHarnessTasks.js';
 import type { SidebarDeltaCache } from '../services/sidebarDelta.js';
 import type { SidebarStatusCache } from '../services/sidebarStatus.js';
-import { addProject, listProjects } from '../services/projects.js';
+import { addProject, canonicalProjectPath, listProjects } from '../services/projects.js';
 import { permitProjectRoots } from './workspace.js';
 import { desktopPinnedThreads, desktopSidebar } from '../services/desktopSidebar.js';
 import { agyDesktopSessions, agySessionHarness } from '../services/agyDesktopSessions.js';
@@ -20,8 +20,10 @@ import { buildSidebarThreadsResponse, nativeSidebarAgents, normalizeProjectPath,
 import { listThreadsWithCodexHistory, listThreadsWithSources, readCodexThreadCompletion, readRecentSearchEvents } from '../services/codexSessions.js';
 import { withThreadReadState } from '../services/threadReadState.js';
 import { codexGoalSnapshot } from '../services/codexGoalSnapshot.js';
+import type { GatewayGoalsService } from '../services/gatewayGoals.js';
 import { historyCompression } from '../services/historyCompression.js';
-import { isSanitizableSystemError, requireAdmin } from './roleAuth.js';
+import { getGatewayIdentity, isSanitizableSystemError, isSignedPairedDevice, requireAdmin } from './roleAuth.js';
+import path from 'node:path';
 import { replyDirectReadPermit } from './auth.js';
 
 // Sidebar caches and the view revision still live in index.ts next to the
@@ -104,8 +106,17 @@ export function sidebarHarnessFor(store: StateStore, id: string): string {
 export function registerProjectCreationRoutes(app: FastifyInstance, deps: { config: ServerConfig; hub: EventHub }): void {
   const { config, hub } = deps;
   app.post('/api/projects', async (request, reply) => {
-    if (!await requireAdmin(request, reply, { message: '需要管理员权限才能添加项目目录' })) return;
     const body = addProjectSchema.parse(request.body);
+    // Paired devices can create an empty workspace beside or inside a configured project.
+    // addProject uses non-recursive mkdir, so an existing directory cannot be enrolled this way.
+    const parent = path.dirname(path.resolve(body.path));
+    const pairedCreate = body.create && getGatewayIdentity(request)?.deviceId && path.isAbsolute(body.path)
+      && config.projectRoots.some(root => !path.relative(root, parent) || !path.relative(path.dirname(path.resolve(root)), parent));
+    // Re-selecting an already registered project stays idempotent; adding a new
+    // arbitrary root still requires an administrator.
+    const registeredProject = !body.create && isSignedPairedDevice(getGatewayIdentity(request)) && path.isAbsolute(body.path)
+      && config.projectRoots.some(root => canonicalProjectPath(root).toLowerCase() === canonicalProjectPath(body.path).toLowerCase());
+    if (!pairedCreate && !registeredProject && !await requireAdmin(request, reply, { message: '需要管理员权限才能添加项目目录' })) return;
     try {
       const project = await addProject(config, body.path, body.create);
       hub.publish({ type: 'project.changed', project });
@@ -125,13 +136,14 @@ export interface ThreadListRouteDeps {
   cloudSnapshots: CloudSnapshots;
   sidebar: SidebarState;
   hub: EventHub;
+  gatewayGoals?: GatewayGoalsService;
   crossHarnessTasks: () => CrossHarnessTasks | undefined;
   currentThreadStatus: (id: string, events: Parameters<SessionManager['currentThreadStatus']>[1]) => Promise<string>;
   assertCrossHarnessLocal: (request: FastifyRequest) => void;
 }
 
 export function registerThreadListRoutes(app: FastifyInstance, deps: ThreadListRouteDeps): void {
-  const { store, sessions, cloudThreads, cloudSnapshots, sidebar, hub, currentThreadStatus, assertCrossHarnessLocal } = deps;
+  const { store, sessions, cloudThreads, cloudSnapshots, sidebar, hub, gatewayGoals, currentThreadStatus, assertCrossHarnessLocal } = deps;
   const crossHarnessTasks = deps.crossHarnessTasks;
 
   const sidebarHarness = (id: string) => sidebarHarnessFor(store, id);
@@ -165,11 +177,18 @@ export function registerThreadListRoutes(app: FastifyInstance, deps: ThreadListR
       terminalStates: ids => crossHarnessTasks()?.sidebarTerminalStates(ids),
       readStatus: thread => sidebar.statuses.read(thread, async () => currentThreadStatus(thread.id, store.recentEventsForThread(thread.id))),
       withReadState: threads => withThreadReadState(threads, store),
-      readGoals: () => codexGoalSnapshot.goals(),
+      readGoals: () => {
+        const base = codexGoalSnapshot.goals();
+        const extra = gatewayGoals?.activePublicGoals();
+        if (!extra?.size) return base;
+        const merged = new Map(base);
+        for (const [id, goal] of extra) merged.set(id, goal);
+        return merged;
+      },
       deltaCache: sidebar.deltas,
       linksRevision: () => crossHarnessTasks()?.sidebarLinksRevision(),
       goalsRevision: () => codexGoalSnapshot.snapshot(),
-      viewRevision: () => [sidebar.revision(), sidebar.statuses.revision, sidebar.statuses.recheckRevision(), store.sidebarReadStateRevision()].join(':'),
+      viewRevision: () => [sidebar.revision(), sidebar.statuses.revision, sidebar.statuses.recheckRevision(), store.sidebarReadStateRevision(), gatewayGoals?.revision() ?? 0].join(':'),
     });
     if (!activity || !Array.isArray(result.threads)) return result;
     const running = result.threads.filter(thread => thread.status === 'running');

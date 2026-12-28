@@ -55,13 +55,14 @@ function open(file){
    CREATE TABLE IF NOT EXISTS agy_archived_files(file TEXT PRIMARY KEY,ranges TEXT) WITHOUT ROWID;
    CREATE TABLE IF NOT EXISTS agy_session_totals(file TEXT PRIMARY KEY COLLATE NOCASE,
     input INTEGER,cached INTEGER,output INTEGER,reasoning INTEGER,maxContext INTEGER) WITHOUT ROWID;
-   CREATE TABLE IF NOT EXISTS agy_archived_ids(id BLOB PRIMARY KEY) WITHOUT ROWID;`);
+   CREATE TABLE IF NOT EXISTS agy_archived_ids(id BLOB PRIMARY KEY) WITHOUT ROWID;
+   CREATE TABLE IF NOT EXISTS agy_mutations(rev INTEGER PRIMARY KEY AUTOINCREMENT,min_time REAL,max_time REAL);`);
  return db;
 }
 function messageKey(r){
  return createHash('sha256').update(JSON.stringify([r.model,r.messageId])).digest().subarray(0,16);
 }
-function rotateAgy(db,cutoff){
+function rotateAgy(db,cutoff,touch=()=>{}){
  if(!db.prepare('SELECT 1 FROM usage WHERE time<? LIMIT 1').get(cutoff))return;
  const remember=db.prepare('INSERT OR IGNORE INTO agy_archived_ids VALUES(?)');
  const add=db.prepare(`INSERT INTO agy_hourly VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
@@ -72,6 +73,7 @@ function rotateAgy(db,cutoff){
   ON CONFLICT DO UPDATE SET input=input+excluded.input,cached=cached+excluded.cached,output=output+excluded.output,
   reasoning=reasoning+excluded.reasoning,maxContext=max(maxContext,excluded.maxContext)`);
  function archive(row){
+  touch(row.time);
   const r=JSON.parse(row.data),count=r.messageId?remember.run(messageKey(r)).changes:1;
   const input=r.input||0,cached=r.cached||0,write=r.cacheWrite||0;
   if(count)session.run(row.file,input+cached+write,cached,r.output||0,r.reasoning||0,input+cached+write+(r.output||0));
@@ -121,8 +123,13 @@ export function indexAgy(file,roots){
   const cutoff=retentionCutoff(readRetentionDays(path.dirname(path.dirname(file))));
   const archived=db.prepare('SELECT ranges FROM agy_archived_files WHERE file=?');
   const known=db.prepare('SELECT 1 FROM agy_archived_ids WHERE id=?');
+  const usageTime=db.prepare('SELECT time FROM usage WHERE file=? AND idx=?');
+  // Mutations record the time span of every committed usage change so readers
+  // can keep their cached summaries when a commit touched another range.
+  let mutationMin=Infinity,mutationMax=-Infinity;
+  const touch=time=>{const value=Number(time);if(!Number.isFinite(value))return;if(value<mutationMin)mutationMin=value;if(value>mutationMax)mutationMax=value;};
   db.exec('BEGIN IMMEDIATE');
-  rotateAgy(db,cutoff);
+  rotateAgy(db,cutoff,touch);
   for(const root of roots){
    if(!fs.existsSync(root))continue;
    for(const name of fs.readdirSync(root)){
@@ -151,42 +158,60 @@ export function indexAgy(file,roots){
        if(value&&!value.time){for(const idx of value.indices){const step=source.prepare('SELECT metadata FROM steps WHERE idx=?').get(idx);if(step?.metadata){value.time=stepTime(step.metadata);if(value.time)break;}}}
        if(value&&!(value.time>0)){skipped++;pending=true;continue;}
        const mirror=value?.messageId&&known.get(messageKey(value));
-       changed+=value&&!mirror?put.run(target,row.idx,value.time,JSON.stringify(value)).changes:drop.run(target,row.idx).changes;
+       const oldTime=usageTime.get(target,row.idx)?.time;
+       let moved;
+       if(value&&!mirror){moved=put.run(target,row.idx,value.time,JSON.stringify(value)).changes;if(moved){touch(value.time);if(oldTime!=null)touch(oldTime);}}
+       else {moved=drop.run(target,row.idx).changes;if(moved&&oldTime!=null)touch(oldTime);}
+       changed+=moved;
        putDigest.run(target,row.idx,digest);
       }catch{skipped++;pending=true;}
      }
-     for(const idx of missing){changed+=drop.run(target,idx).changes;dropDigest.run(target,idx);}
+     for(const idx of missing){
+      const oldTime=usageTime.get(target,idx)?.time;
+      const moved=drop.run(target,idx).changes;
+      if(moved){changed+=moved;if(oldTime!=null)touch(oldTime);}
+      dropDigest.run(target,idx);
+     }
      putFile.run(target,pending?'pending:'+signature:signature);db.exec('RELEASE conversation');saving=false;scanned++;
     }catch{if(saving)db.exec('ROLLBACK TO conversation; RELEASE conversation');errors++;}
     finally{source?.close();}
    }
   }
-  rotateAgy(db,cutoff);
+  rotateAgy(db,cutoff,touch);
+  if(mutationMin<=mutationMax)db.prepare('INSERT INTO agy_mutations(min_time,max_time) VALUES(?,?)').run(mutationMin,mutationMax);
   db.exec('COMMIT');return {scanned,errors,skipped,decoded,unchanged,changed};
  }finally{db.close();}
 }
 export class AgyUsage{constructor(dir,{roots,now=()=>Date.now()}={}){fs.mkdirSync(dir,{recursive:true});this.file=path.join(dir,'agy-usage.sqlite');this.db=open(this.file);this.roots=roots||['antigravity-cli','antigravity'].map(n=>path.join(process.env.USERPROFILE||'', '.gemini',n,'conversations'));this.now=now;this.summaryCache=new Map();this.last=0;this.progress={running:false};}refresh(){if(this.worker||Date.now()-this.last<60000)return;this.last=Date.now();this.progress={running:true};this.worker=new Worker(new URL(import.meta.url),{workerData:{file:this.file,roots:this.roots},resourceLimits:{maxOldGenerationSizeMb:96}});this.worker.on('message',m=>this.progress={...m,running:false,at:Date.now()});this.worker.on('error',()=>this.progress={running:false,error:'AGY 用量索引失败，请稍后重试'});this.worker.on('exit',()=>{this.worker=null;this.progress.running=false;});}summary(range='week',bounds={}){this.refresh();return this.readSummary(range,bounds);}
 readSummary(range='week',bounds={},at=this.now()){
  this.summaryCache??=new Map();
+ const {since,until}=calendarRange(range,at,bounds);
+ const key=JSON.stringify([range,bounds,new Date(at).setHours(0,0,0,0),pricingVersion(at)]);
  const version=this.db.prepare('PRAGMA data_version').get().data_version;
- const key=JSON.stringify([range,bounds,version,new Date(at).setHours(0,0,0,0),pricingVersion(at)]),cached=this.summaryCache.get(key);
- if(cached&&this.now()-cached.at<300000)return {...cached.result,progress:this.progress};
- const {since,until}=calendarRange(range,at,bounds),groups=new Map(),daily=new Map(),seen=new Set(),models=new Map(),hours=new Map();
+ const hit=this.summaryCache.get(key);
+ const revision=()=>this.db.prepare('SELECT COALESCE(MAX(rev),0) v FROM agy_mutations').get().v;
+ if(hit&&this.now()-hit.at<300000){
+  if(hit.version===version)return {...hit.result,progress:this.progress};
+  const rev=revision();
+  if(hit.rev===rev){hit.version=version;return {...hit.result,progress:this.progress};}
+  const changed=this.db.prepare('SELECT min_time,max_time FROM agy_mutations WHERE rev>?').all(hit.rev);
+  if(!changed.some(row=>row.max_time>=since&&row.min_time<=until)){
+   hit.version=version;hit.rev=rev;
+   return {...hit.result,progress:this.progress};
+  }
+ }
+ const baseRev=revision();
+ const groups=new Map(),daily=new Map(),seen=new Set(),models=new Map(),hours=new Map();
  const rates=agyRates(at);
  let duplicates=0;
- // One statement keeps the two halves on the same snapshot during rotation.
- for(const row of this.db.prepare(`SELECT json_object('time',time,'model',model,'displayModel',displayModel,
-   'input',input,'cached',cached,'cacheWrite',cacheWrite,'output',output,'reasoning',reasoning) data,
-   requests,duplicates,large FROM agy_hourly WHERE time>=? AND time<=?
-  UNION ALL SELECT data,1,0,NULL FROM usage WHERE time>=? AND time<=?`).iterate(since,until,since,until)){
-  const r=JSON.parse(row.data);
-  duplicates+=row.duplicates;
-  if(!row.requests)continue;
+ const add=(r,rowRequests,rowDuplicates,rowLarge)=>{
+  duplicates+=rowDuplicates;
+  if(!rowRequests)return;
   // Length-prefixed keys avoid per-row JSON.stringify allocation while
   // staying collision-free for arbitrary model/messageId strings.
   if(r.messageId){
    const id=(r.model||'').length+':'+r.model+r.messageId;
-   if(seen.has(id)){duplicates++;continue;}
+   if(seen.has(id)){duplicates++;return;}
    seen.add(id);
   }
   const modelKey=(r.model||'').length+':'+r.model+r.displayModel;
@@ -201,19 +226,29 @@ readSummary(range='week',bounds={},at=this.now()){
   const dayKey=hour+'\0'+label;
   const day=daily.get(dayKey)||{date:hour.slice(0,-3),hour,model:label,input:0,cached:0,cacheWrite:0,output:0,reasoning:0,requests:0};
   const group=groups.get(label)||{model:label,input:0,cached:0,cacheWrite:0,output:0,reasoning:0,requests:0,usd:0,unpriced:0,partial:0,long:0,writeAssumptions:0};
-  const input=Number(r.input)||0,cached=Number(r.cached)||0,cacheWrite=Number(r.cacheWrite)||0,output=Number(r.output)||0,reasoning=Number(r.reasoning)||0;
-  day.input+=input;day.cached+=cached;day.cacheWrite+=cacheWrite;day.output+=output;day.reasoning+=reasoning;
-  group.input+=input;group.cached+=cached;group.cacheWrite+=cacheWrite;group.output+=output;group.reasoning+=reasoning;
-  day.requests+=row.requests;group.requests+=row.requests;
-  const price=agyPriceWithRate(r,model.rate,row.large===null?undefined:!!row.large);
-  if(price){group.usd+=price.usd;group.partial+=Number(price.partial)*row.requests;group.long+=Number(price.long)*row.requests;group.writeAssumptions+=Number(price.writeAssumption)*row.requests;}
-  else group.unpriced+=row.requests;
+  const input=Number(r.input)||0,rowCached=Number(r.cached)||0,cacheWrite=Number(r.cacheWrite)||0,output=Number(r.output)||0,reasoning=Number(r.reasoning)||0;
+  day.input+=input;day.cached+=rowCached;day.cacheWrite+=cacheWrite;day.output+=output;day.reasoning+=reasoning;
+  group.input+=input;group.cached+=rowCached;group.cacheWrite+=cacheWrite;group.output+=output;group.reasoning+=reasoning;
+  day.requests+=rowRequests;group.requests+=rowRequests;
+  const price=agyPriceWithRate(r,model.rate,rowLarge===null?undefined:!!rowLarge);
+  if(price){group.usd+=price.usd;group.partial+=Number(price.partial)*rowRequests;group.long+=Number(price.long)*rowRequests;group.writeAssumptions+=Number(price.writeAssumption)*rowRequests;}
+  else group.unpriced+=rowRequests;
   daily.set(dayKey,day);groups.set(label,group);
- }
+ };
+ // Read archived rows as columns (no JSON round trip) and live rows from their
+ // stored payload, in the archive-to-live order the previous UNION kept.
+ // Both reads share one transaction snapshot so rotation cannot move a row
+ // between them and count it twice or drop it.
+ this.db.exec('BEGIN');
+ try{
+  for(const row of this.db.prepare(`SELECT time,model,displayModel,input,cached,cacheWrite,output,reasoning,requests,duplicates,large FROM agy_hourly WHERE time>=? AND time<=?`).iterate(since,until))add(row,row.requests,row.duplicates,row.large);
+  for(const row of this.db.prepare(`SELECT data FROM usage WHERE time>=? AND time<=?`).iterate(since,until))add(JSON.parse(row.data),1,0,null);
+  this.db.exec('COMMIT');
+ }catch(error){try{this.db.exec('ROLLBACK');}catch{}throw error;}
  const rows=[...groups.values()],totals={input:0,cached:0,cacheWrite:0,output:0,reasoning:0,requests:0,usd:0,unpriced:0,partial:0};
  for(const row of rows)for(const field of Object.keys(totals))totals[field]+=row[field];
  const result={range,since,until,totals,modelSeries:[...daily.values()],groups:rows.sort((a,b)=>b.input+b.cached+b.output-a.input-a.cached-a.output),duplicates,progress:this.progress,rates,date:PRICE_DATE,sources:[GEMINI_PRICE_SOURCE,'https://platform.claude.com/docs/en/about-claude/pricing']};
- this.summaryCache.set(key,{at:this.now(),result});
+ this.summaryCache.delete(key);this.summaryCache.set(key,{at:this.now(),result,version,rev:baseRev});
  if(this.summaryCache.size>12)this.summaryCache.delete(this.summaryCache.keys().next().value);
  return result;
 }

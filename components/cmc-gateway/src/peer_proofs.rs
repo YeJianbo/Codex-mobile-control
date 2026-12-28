@@ -96,6 +96,32 @@ pub fn check(db: &Connection, input: &Value) -> rusqlite::Result<Value> {
     Ok(serde_json::json!({"issued":issued,"valid":valid}))
 }
 
+pub fn check_file(input: &Value) -> Result<Value, String> {
+    use rusqlite::OpenFlags;
+    let file = input
+        .get("file")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing file".to_string())?;
+    if !std::path::Path::new(file).is_file() {
+        return Ok(serde_json::json!({"issued": false, "valid": false}));
+    }
+    let db = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "proof database unavailable".to_string())?;
+    let _ = db.busy_timeout(std::time::Duration::from_millis(100));
+    let has_table: bool = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_proofs'")
+        .and_then(|mut s| s.exists([]))
+        .unwrap_or(false);
+    if !has_table {
+        return Ok(serde_json::json!({"issued": false, "valid": false}));
+    }
+    check(&db, input).map_err(|_| "proof check failed".to_string())
+}
+
 pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_millis(100))?;

@@ -97,6 +97,16 @@ function enhanceClaudeEditor(section){
 // Keep each harness's existing controls together without rebuilding their forms
 // or replacing the event handlers installed by the main console.
 let selectedHarness='codex';
+let appliedQueryHarness='';
+function syncHarnessHash(key){
+  const parts=currentHashParts();
+  if(parts.route!=='modelAccounts')return;
+  const params=new URLSearchParams(parts.params);
+  if(params.get('harness')===key)return;
+  params.set('harness',key);
+  const next='#'+parts.route+'?'+params.toString();
+  if(location.hash!==next)history.replaceState(history.state,'',next);
+}
 function mountDesktopMixedRoute(pane){
   const panel=document.createElement('section');panel.className='panel desktop-mixed-route';
   panel.innerHTML='<div class="panel-head"><div><h3>混合供应商</h3><small class="muted" data-mixed-description>正在读取配置…</small></div><div class="desktop-mixed-actions"><button type="button" data-mixed-edit disabled>编辑</button><button type="button" data-mixed-switch data-action="harness-switch" data-app="claude-desktop" data-id="local:claude-desktop-mixed" disabled>切换</button></div></div><form data-mixed-form hidden><div data-mixed-rows></div><div class="desktop-mixed-actions"><button type="button" data-mixed-cancel>取消</button><button type="submit" class="primary">保存</button></div></form><small data-mixed-status role="status" aria-live="polite"></small>';
@@ -173,11 +183,14 @@ function mountHarnessWorkspace(){
   if(!main)return;
   const existingWorkspace=main.querySelector('[data-harness-workspace]');
   if(existingWorkspace){
-    if(queryHarness){
+    if(queryHarness&&queryHarness!==appliedQueryHarness){
       const pick=existingWorkspace.querySelector('[data-harness-choice]')||main.querySelector('[data-harness-choice]');
-      if(pick&&[...pick.options].some(o=>o.value===queryHarness)&&pick.value!==queryHarness){
-        pick.value=queryHarness;
-        pick.dispatchEvent(new Event('change',{bubbles:true}));
+      if(pick&&[...pick.options].some(o=>o.value===queryHarness)){
+        appliedQueryHarness=queryHarness;
+        if(pick.value!==queryHarness){
+          pick.value=queryHarness;
+          pick.dispatchEvent(new Event('change',{bubbles:true}));
+        }
       }
     }
     return;
@@ -226,7 +239,7 @@ function mountHarnessWorkspace(){
     const index=key=>{const i=order.indexOf(key);return i<0?order.length:i;};
     return index(a.key)-index(b.key);
   });
-  if(queryHarness&&groups.has(queryHarness))selectedHarness=queryHarness;
+  if(queryHarness&&queryHarness!==appliedQueryHarness&&groups.has(queryHarness)){selectedHarness=queryHarness;appliedQueryHarness=queryHarness;}
   if(!groups.has(selectedHarness))selectedHarness=ordered[0].key;
   for(const group of ordered){
     if(!group.nodes.length)continue;
@@ -238,7 +251,9 @@ function mountHarnessWorkspace(){
   let refreshDesktop;
   function select(key){
     selectedHarness=key;
+    appliedQueryHarness=key;
     harnessPick.value=key;
+    syncHarnessHash(key);
     for(const pane of content.children)pane.hidden=pane.dataset.harnessPane!==key;
     if(key==='claude-desktop')void refreshDesktop?.();
   }
@@ -246,7 +261,7 @@ function mountHarnessWorkspace(){
   if(groups.has('claude')&&groups.has('claude-desktop')){
     const desktop=groups.get('claude-desktop').nodes[0];
     const head=desktop?.querySelector('.panel-head');
-    if(head){const edit=document.createElement('button');edit.type='button';edit.textContent='管理配置';edit.addEventListener('click',()=>select('claude'));head.append(edit);}
+    if(head){const edit=document.createElement('button');edit.type='button';edit.textContent='管理共用供应商';edit.title='前往 Claude Code 管理共用的供应商列表';edit.addEventListener('click',()=>select('claude'));head.append(edit);}
     const desktopPane=content.querySelector('[data-harness-pane="claude-desktop"]');
     const refreshMixed=mountDesktopMixedRoute(desktopPane),refreshCodexBridge=mountCodexClaudeBridge(desktopPane);
     refreshDesktop=()=>{void refreshMixed();void refreshCodexBridge();};

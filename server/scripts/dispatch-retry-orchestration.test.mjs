@@ -13,6 +13,21 @@ import {OrchestrationMetricsTracker} from '../src/services/orchestrationMetrics.
 
 // --- P1-1: dispatch retry policy ---
 
+test('dispatch WASM matches JS backoff and Retry-After units at boundaries',()=>{
+  for(const attempt of [-1,0,1.5,5,31,64,1023,1024,1e12,NaN,Infinity]){
+    for(const baseMs of [0,.25,1500,Number.MIN_VALUE]){
+      const retries=Number.isFinite(attempt)&&attempt>=0?Math.floor(attempt):0;
+      assert.equal(exponentialBackoffMs(attempt,{baseMs,maxMs:30000}),Math.min(30000,baseMs*2**retries));
+    }
+  }
+  for(const value of [0,.001,1,299.9,301,999.9,1000,1001,300001]){
+    const expected=Math.min(300000,value>=1000?value:value*1000);
+    assert.equal(parseRetryAfterMs({retryAfter:value}),expected);
+    assert.equal(parseRetryAfterMs({retryAfter:String(value)}),expected);
+    assert.equal(parseRetryAfterMs({retryAfterMs:value,retryAfter:1}),Math.min(300000,value));
+  }
+});
+
 test('before-submit Client not started retries the same channel', () => {
   const decision = decideDispatchRecovery({
     phase: 'before_submit',

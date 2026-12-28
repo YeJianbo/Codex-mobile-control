@@ -19,6 +19,11 @@ use vncfree::rfb::{shared_monitor, MONITORS};
 use vncfree::{blob, cut_text_msg, debug, rd, read_clipboard, u16r, u32r, u8r, vnc_des};
 use vncfree::{Res, Screen, PIXEL_FORMAT};
 
+#[path = "../../../cmc-gateway/src/device_proof.rs"]
+mod device_proof;
+#[path = "server/elevated_input.rs"]
+mod elevated_input;
+
 mod dxgi {
     //! Screen capture through Desktop Duplication.
     //!
@@ -305,11 +310,8 @@ mod win {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::*;
-    use windows_sys::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::HiDpi::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -947,68 +949,6 @@ mod win {
         PRESSED.get_or_init(|| Mutex::new(PressedState::default()))
     }
 
-    fn token_integrity(process: HANDLE) -> Option<u32> {
-        unsafe {
-            let mut token: HANDLE = null_mut();
-            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 { return None; }
-            let mut needed = 0u32;
-            GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut needed);
-            let mut buf = vec![0u8; needed as usize];
-            let ok = if needed > 0 {
-                GetTokenInformation(token, TokenIntegrityLevel, buf.as_mut_ptr().cast(), needed, &mut needed)
-            } else { 0 };
-            CloseHandle(token);
-            if ok == 0 || buf.len() < size_of::<TOKEN_MANDATORY_LABEL>() { return None; }
-            let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
-            if label.Label.Sid.is_null() { return None; }
-            let count = *GetSidSubAuthorityCount(label.Label.Sid);
-            if count == 0 { return None; }
-            Some(*GetSidSubAuthority(label.Label.Sid, (count as u32) - 1))
-        }
-    }
-
-    fn process_integrity(pid: u32) -> Option<u32> {
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() { return None; }
-            let integrity = token_integrity(process);
-            CloseHandle(process);
-            integrity
-        }
-    }
-
-    fn foreground_higher_integrity() -> bool {
-        static CACHE: OnceLock<Mutex<(usize, Option<bool>, Instant)>> = OnceLock::new();
-        let hwnd = unsafe { GetForegroundWindow() } as usize;
-        let cache = CACHE.get_or_init(|| {
-            let now = Instant::now();
-            Mutex::new((0, None, now.checked_sub(Duration::from_secs(10)).unwrap_or(now)))
-        });
-        let mut guard = match cache.lock() { Ok(g) => g, Err(_) => return false };
-        let now = Instant::now();
-        if guard.0 == hwnd && now.duration_since(guard.2) < Duration::from_secs(2) {
-            return guard.1.unwrap_or(false);
-        }
-        let higher = if hwnd == 0 { false } else {
-            unsafe {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd as HWND, &mut pid);
-                if pid == 0 { false } else {
-                    match (token_integrity(GetCurrentProcess()), process_integrity(pid)) {
-                        (Some(mine), Some(theirs)) => theirs > mine,
-                        // A foreground process we are not allowed to inspect is
-                        // treated as higher integrity; failing closed keeps UIPI
-                        // protected windows from silently swallowing input.
-                        (Some(_), None) => true,
-                        _ => false,
-                    }
-                }
-            }
-        };
-        *guard = (hwnd, Some(higher), now);
-        higher
-    }
-
     fn send_raw(inputs: &[INPUT]) -> bool {
         unsafe {
             SetLastError(0);
@@ -1018,12 +958,6 @@ mod win {
     }
 
     fn send(inputs: &[INPUT]) -> bool {
-        // UIPI can silently swallow SendInput even when it reports success; the
-        // foreground token integrity is the reliable check ahead of injection.
-        if foreground_higher_integrity() {
-            INPUT_BLOCKED.store(true, Ordering::Release);
-            return false;
-        }
         let ok = send_raw(inputs);
         if ok {
             INPUT_BLOCKED.store(false, Ordering::Release);
@@ -1196,8 +1130,9 @@ mod win {
             i.r#type = INPUT_KEYBOARD;
             i.Anonymous.ki.wVk = vk;
             i.Anonymous.ki.dwFlags = if down { 0 } else { KEYEVENTF_KEYUP };
-            track_key(vk, down);
-            send(&[i]);
+            if send(&[i]) {
+                track_key(vk, down);
+            }
             return;
         }
         // Printable but unmapped: type the character itself through
@@ -1223,28 +1158,19 @@ mod win {
     /// its 0..65535 range maps onto the *logical* desktop, so on a 200% display every
     /// coordinate lands at half the intended position. SetPhysicalCursorPos takes
     /// physical pixels directly and still raises the usual mouse-move messages.
-    pub fn move_pointer(x: u16, y: u16, ox: i32, oy: i32) {
-        if foreground_higher_integrity() {
-            INPUT_BLOCKED.store(true, Ordering::Release);
-            return;
-        }
+    pub fn move_pointer(x: u16, y: u16, ox: i32, oy: i32) -> bool {
         unsafe {
             // The client's coordinates are relative to the shared region, which does
             // not start at the desktop's origin when a monitor sits left of the
             // primary - there, x=0 is a negative desktop coordinate.
-            if SetPhysicalCursorPos(ox + x as i32, oy + y as i32) == 0 {
-                if GetLastError() == ERROR_ACCESS_DENIED || foreground_higher_integrity() {
-                    INPUT_BLOCKED.store(true, Ordering::Release);
-                }
-            } else {
-                INPUT_BLOCKED.store(false, Ordering::Release);
-            }
+            SetPhysicalCursorPos(ox + x as i32, oy + y as i32) != 0
         }
     }
 
-    pub fn buttons(_prev: u8, now: u8) {
+    pub fn buttons(prev: u8, now: u8, moved: bool) {
+        let changed = prev ^ now;
+        if changed == 0 { return; }
         let Ok(mut state) = pressed().lock() else { return; };
-        let prev = state.buttons;
         // Bits 0-2 are left/middle/right; 3-4 are the wheel, which RFB models as a
         // button being clicked rather than as a scroll message.
         for (bit, down, up) in [
@@ -1252,16 +1178,21 @@ mod win {
             (1, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             (2, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         ] {
-            let (was, is) = (prev & (1 << bit) != 0, now & (1 << bit) != 0);
-            if was != is {
-                let mut i: INPUT = unsafe { zeroed() };
-                i.r#type = INPUT_MOUSE;
-                i.Anonymous.mi.dwFlags = if is { down } else { up };
-                send(&[i]);
+            let flag = 1 << bit;
+            if changed & flag == 0 { continue; }
+            let is = now & flag != 0;
+            // If Windows could not position the pointer, avoid pressing at the
+            // previous position. Still release a button that we already pressed.
+            if (is && !moved) || (!is && state.buttons & flag == 0) { continue; }
+            let mut i: INPUT = unsafe { zeroed() };
+            i.r#type = INPUT_MOUSE;
+            i.Anonymous.mi.dwFlags = if is { down } else { up };
+            if send(&[i]) {
+                if is { state.buttons |= flag; } else { state.buttons &= !flag; }
             }
         }
         for (bit, delta) in [(3u8, 120i32), (4, -120)] {
-            if now & (1 << bit) != 0 && prev & (1 << bit) == 0 {
+            if moved && now & (1 << bit) != 0 && prev & (1 << bit) == 0 {
                 let mut i: INPUT = unsafe { zeroed() };
                 i.r#type = INPUT_MOUSE;
                 i.Anonymous.mi.mouseData = delta as u32;
@@ -1269,7 +1200,6 @@ mod win {
                 send(&[i]);
             }
         }
-        state.buttons = now & 0x07;
     }
 
     #[cfg(test)]
@@ -1976,7 +1906,16 @@ struct Shared {
 static FROM_GUI: AtomicBool = AtomicBool::new(false);
 
 fn main() {
-    if let Err(e) = run() {
+    let mut args = std::env::args().skip(1);
+    let result = if args.next().as_deref() == Some(elevated_input::BROKER_ARG) {
+        match (args.next(), args.next()) {
+            (Some(sid), None) => elevated_input::run_broker(&sid),
+            _ => Err("invalid administrator input broker parameters".into()),
+        }
+    } else {
+        run()
+    };
+    if let Err(e) = result {
         eprintln!("error: {e}");
         if FROM_GUI.load(Ordering::Relaxed) {
             vncfree::gui::alert("vncfree-server", &e.to_string());
@@ -2089,6 +2028,9 @@ fn run() -> Res<()> {
     // Shared by every connection, because the point is to remember an address across
     // the connections it keeps opening.
     let guard = Arc::new(Guard::default());
+    if std::env::var("VNC_CMC_CONTROL").as_deref() == Ok("1") {
+        elevated_input::start_control();
+    }
 
     for stream in listener.incoming() {
         let stream = stream?;
@@ -2658,8 +2600,11 @@ fn read_client(tcp: &mut impl Read, shared: &Arc<Shared>) -> Res<()> {
                 if sym == 0xffe1 || sym == 0xffe2 {
                     shift_held = down;
                 }
-                win::inject_key_shifted(sym, down, shift_held);
-                shared.set_input_blocked(win::input_blocked());
+                let blocked = elevated_input::key(sym, down, shift_held).unwrap_or_else(|| {
+                    win::inject_key_shifted(sym, down, shift_held);
+                    win::input_blocked()
+                });
+                shared.set_input_blocked(blocked);
             }
             5 => {
                 let now = u8r(tcp)?;
@@ -2671,10 +2616,13 @@ fn read_client(tcp: &mut impl Read, shared: &Arc<Shared>) -> Res<()> {
                 let sy = scaled_size(h, shared.scale);
                 let x = (usize::from(x).min(sx - 1) * w.saturating_sub(1) / sx.saturating_sub(1).max(1)) as u16;
                 let y = (usize::from(y).min(sy - 1) * h.saturating_sub(1) / sy.saturating_sub(1).max(1)) as u16;
-                win::move_pointer(x, y, ox, oy);
-                win::buttons(mask, now);
+                let blocked = elevated_input::pointer(now, x, y, ox, oy).unwrap_or_else(|| {
+                    let moved = win::move_pointer(x, y, ox, oy);
+                    win::buttons(mask, now, moved);
+                    !moved || win::input_blocked()
+                });
                 mask = now;
-                shared.set_input_blocked(win::input_blocked());
+                shared.set_input_blocked(blocked);
             }
             6 => {
                 blob(tcp, 3)?;
@@ -2939,6 +2887,7 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
                 // Leaving the normal desktop with keys/buttons held must release
                 // them instead of leaving a stuck modifier or drag on resume.
                 win::release_all();
+                elevated_input::release();
             }
             shared.paused.store(true, Ordering::Release);
             if paused && !full {

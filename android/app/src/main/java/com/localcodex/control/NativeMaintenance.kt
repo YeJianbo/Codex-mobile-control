@@ -367,11 +367,12 @@ private data class HarnessRenderState(val entries:List<HarnessEntry>,val loaded:
 
 @Composable private fun NativeHarnessManagementContent(state:HarnessRenderState,back:()->Unit,refresh:()->Unit,onSwitch:(HarnessEntry,HarnessProfileEntry)->Unit){
     val enabled=state.connected&&!state.busy
-    NativeManagementPage("切换服务配置","",back,modifier=Modifier.testTag("nativeHarnessManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
+    val dedicatedEntries=setOf("codex","claude","pi","opencode","hermes")
+    NativeManagementPage("其他 CLI 与桌面配置","",back,modifier=Modifier.testTag("nativeHarnessManagement"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=enabled)}){
         LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp)),verticalArrangement=Arrangement.spacedBy(12.dp)){
             item{ManagementFeedback(state.connected,state.busy,state.error,state.message)}
             if(state.loaded&&!state.sourceAvailable)item{Text("未发现 CC Switch 数据库，仍显示工作台保存的配置。",fontSize=12.sp)}
-            items(state.entries.filter{it.id!="codex"},key={it.id}){app->DashboardCard(Modifier.testTag("harnessManagement:${app.id}")){
+            items(state.entries.filter{it.id !in dedicatedEntries},key={it.id}){app->DashboardCard(Modifier.testTag("harnessManagement:${app.id}")){
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){Text(app.name,Modifier.weight(1f),fontWeight=FontWeight.SemiBold);Text(when{app.mode=="1p"->"官方模式";app.external->"外部配置";app.activeId.isNotBlank()->"已识别当前配置";else->"未识别"},fontSize=11.sp)}
                     if(app.profiles.isEmpty())Text("没有该工具的供应商配置",fontSize=13.sp)
                     app.profiles.forEach{profile->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){

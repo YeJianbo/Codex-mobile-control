@@ -1,11 +1,40 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import os from 'node:os';import {parse} from 'smol-toml';
 import {atomicWrite,validModels} from './catalog.mjs';import {json} from './store.mjs';import {WindowsProcesses} from './windows-processes.mjs';
 import {tailRows} from './usage.mjs';
+const DIAGNOSE_SNAPSHOT_TTL_MS=10000;
+const DIAGNOSE_SNAPSHOT_MAX_AGE_MS=30000;
+const DIAGNOSE_SNAPSHOT_RETRY_MS=5000;
 export class Maintenance {
-  constructor(store,{listener,metrics={},processAdapter=new WindowsProcesses(),fetchImpl=fetch}={}){this.store=store;this.listener=listener;this.metrics=metrics;this.processAdapter=processAdapter;this.fetch=fetchImpl;this.plans=new Map();}
+  constructor(store,{listener,metrics={},processAdapter=new WindowsProcesses(),fetchImpl=fetch}={}){this.store=store;this.listener=listener;this.metrics=metrics;this.processAdapter=processAdapter;this.fetch=fetchImpl;this.plans=new Map();this._snapshotCache=null;this._snapshotPending=null;this._snapshotRetryAt=0;}
+  processSnapshot({fresh=false}={}){
+    const now=Date.now();
+    if(!fresh&&this._snapshotCache){
+      const cache=this._snapshotCache;
+      if(cache.expires>now)return Promise.resolve(cache.value);
+      if(now<cache.staleUntil){
+        if(now>=this._snapshotRetryAt){this._snapshotRetryAt=now+DIAGNOSE_SNAPSHOT_RETRY_MS;this.refreshProcessSnapshot().catch(()=>{});}
+        return Promise.resolve(cache.value);
+      }
+    }
+    return this.refreshProcessSnapshot();
+  }
+  refreshProcessSnapshot(){
+    if(this._snapshotPending)return this._snapshotPending;
+    const pending=(async()=>{
+      const value=await this.processAdapter.snapshot();
+      const now=Date.now();
+      this._snapshotCache={expires:now+DIAGNOSE_SNAPSHOT_TTL_MS,staleUntil:now+DIAGNOSE_SNAPSHOT_MAX_AGE_MS,value};
+      this._snapshotRetryAt=0;
+      return value;
+    })().finally(()=>{if(this._snapshotPending===pending)this._snapshotPending=null;});
+    this._snapshotPending=pending;
+    return pending;
+  }
   plan(value){for(const [key,p]of this.plans)if(p.expires<Date.now())this.plans.delete(key);const id=crypto.randomUUID();this.plans.set(id,{...value,expires:Date.now()+300000});return id;}
   consume(id,kind){const p=this.plans.get(id);if(!p||p.kind!==kind||p.expires<Date.now())throw new Error('预览已过期，请重新预览');this.plans.delete(id);return p;}
-  async diagnose(){const checks=[];const add=(code,status,title,detail,repair=null)=>checks.push({code,status,title,detail,repair});let c;
+  async diagnose({fresh=true}={}){const checks=[];const add=(code,status,title,detail,repair=null)=>checks.push({code,status,title,detail,repair});let c;
+    const gatewayPromise=this.listener?this.listener.status().then(value=>({value}),error=>({error})):null;
+    const snapshotPromise=this.processSnapshot({fresh}).then(value=>({value}),error=>({error}));
     try{c=parse(fs.readFileSync(this.store.config,'utf8'));add('CONFIG_SYNTAX','ok','配置语法','TOML 可解析');}catch{add('CONFIG_SYNTAX','error','配置语法','配置不存在或 TOML 无效，请从备份恢复');}
     const ownCatalogs=[this.store.catalog,path.join(this.store.dir,'official-model-catalog.json')];
     if(c){const provider=c.model_provider||'openai';add('PROVIDER',provider==='openai'||c.model_providers?.[provider]?'ok':'error','模型提供商',provider);
@@ -17,8 +46,8 @@ export class Maintenance {
     try{const claims=JSON.parse(Buffer.from(auth.tokens.access_token.split('.')[1],'base64url'));if(Number.isFinite(claims.exp)&&claims.exp*1000<Date.now())add('AUTH_EXPIRED','warning','令牌有效期','访问令牌已过期，请通过 Codex 刷新登录');}catch{}
     add('MEMORY',os.freemem()<1024**3?'warning':'ok','物理内存',`${(os.freemem()/1024**3).toFixed(1)} / ${(os.totalmem()/1024**3).toFixed(1)} GB 可用`);
     const registry=json(path.join(this.store.home,'accounts/registry.json'));if(Array.isArray(registry?.items)){const missing=registry.items.filter(i=>!i.snapshotPath||!fs.existsSync(i.snapshotPath));add('ACCOUNT_INDEX',missing.length?'warning':'ok','账号索引',missing.length?`${missing.length} 个引用的快照不存在`:`${registry.items.length} 个账号引用有效`,missing.length?'account-index':null);}else add('ACCOUNT_INDEX','warning','账号索引','账号索引不存在或格式异常');
-    if(this.listener){const gateway=await this.listener.status();add('GATEWAY',gateway.running?'ok':'warning','后台监听',gateway.running?'后台网关响应正常':'网关未运行或无法验证');}
-    let processes=[];try{const s=await this.processAdapter.snapshot();processes=s.targets.map(p=>({id:p.id,name:p.name,memoryMB:p.memoryMB}));add('DESKTOP','ok','桌面进程',`${processes.length} 个桌面及子进程`);if(s.processes.some(p=>p.name==='AiMaMi.exe')&&c?.model_provider==='aimami_local')add('COMPETING_WRITER','warning','并行配置管理器','AiMaMi 仍在运行，可能重新写入配置');}catch(e){add('DESKTOP','warning','桌面进程',e.message);}
+    if(this.listener){const gateway=await gatewayPromise;if(gateway.error)throw gateway.error;const status=gateway.value;add('GATEWAY',status.running?'ok':'warning','后台监听',status.running?'后台网关响应正常':'网关未运行或无法验证');}
+    let processes=[];try{const snapshot=await snapshotPromise;if(snapshot.error)throw snapshot.error;const s=snapshot.value;processes=s.targets.map(p=>({id:p.id,name:p.name,memoryMB:p.memoryMB}));add('DESKTOP','ok','桌面进程',`${processes.length} 个桌面及子进程`);if(s.processes.some(p=>p.name==='AiMaMi.exe')&&c?.model_provider==='aimami_local')add('COMPETING_WRITER','warning','并行配置管理器','AiMaMi 仍在运行，可能重新写入配置');}catch(e){add('DESKTOP','warning','桌面进程',e.message);}
     return {at:new Date().toISOString(),checks,processes,summary:{errors:checks.filter(c=>c.status==='error').length,warnings:checks.filter(c=>c.status==='warning').length},runtime:{platform:process.platform,node:process.version,memoryMB:Math.round(process.memoryUsage().rss/1048576)},localRequests:{requests:this.metrics.requests||0,errors:this.metrics.errors||0}};
   }
   async repairPreview(){const d=await this.diagnose();const actions=d.checks.filter(c=>c.repair).map(c=>({id:c.repair,title:c.title,detail:c.detail}));return {planId:this.plan({kind:'repair',actions}),actions};}
@@ -50,6 +79,6 @@ export class Maintenance {
     },delayMs);
     return {accepted:true,id:operation.id,action:operation.action};
   }
-  async exportReport(){const d=await this.diagnose();const gatewayEvents=tailRows(path.join(this.store.dir,'gateway-logs/gateway.log'),65536).slice(-50).map(e=>({time:e.time,level:e.level,method:e.req?.method,endpoint:typeof e.req?.url==='string'?e.req.url.split('?')[0].split('/').slice(0,3).join('/'):undefined,status:e.res?.statusCode,durationMs:e.responseTime}));const modelEvents=this.store.events().slice(0,20).map(e=>({at:e.at,status:e.status,code:e.code,count:e.count}));const redact=v=>{if(typeof v==='string')return v.replaceAll(this.store.home,'<CODEX_HOME>').replaceAll(os.homedir(),'<USER_HOME>').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'<EMAIL>').replace(/Bearer\s+\S+/gi,'Bearer <REDACTED>').replace(/\bsk-[\w-]+/g,'<REDACTED>');if(Array.isArray(v))return v.map(redact);if(v&&typeof v==='object')return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,redact(x)]));return v;};return redact({schemaVersion:1,...d,processes:d.processes.map(p=>({name:p.name,memoryMB:p.memoryMB})),gatewayEvents,modelEvents,scope:'Local diagnostics and operational event summaries; no credentials or conversation bodies'});}
-  async sendReport(destination){let url;try{url=new URL(destination);}catch{throw new Error('请输入诊断接收地址');}if(url.protocol!=='https:'||url.username||url.password||url.hash||url.search)throw new Error('接收地址必须是无凭据和查询参数的 HTTPS 地址');const report=await this.exportReport();const r=await this.fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(report),redirect:'error',signal:AbortSignal.timeout(15000)});if(!r.ok)throw new Error(`诊断接收端 HTTP ${r.status}`);return {sent:true,status:r.status};}
+  async exportReport({fresh=false}={}){const d=await this.diagnose({fresh});const gatewayEvents=tailRows(path.join(this.store.dir,'gateway-logs/gateway.log'),65536).slice(-50).map(e=>({time:e.time,level:e.level,method:e.req?.method,endpoint:typeof e.req?.url==='string'?e.req.url.split('?')[0].split('/').slice(0,3).join('/'):undefined,status:e.res?.statusCode,durationMs:e.responseTime}));const modelEvents=this.store.events().slice(0,20).map(e=>({at:e.at,status:e.status,code:e.code,count:e.count}));const redact=v=>{if(typeof v==='string')return v.replaceAll(this.store.home,'<CODEX_HOME>').replaceAll(os.homedir(),'<USER_HOME>').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'<EMAIL>').replace(/Bearer\s+\S+/gi,'Bearer <REDACTED>').replace(/\bsk-[\w-]+/g,'<REDACTED>');if(Array.isArray(v))return v.map(redact);if(v&&typeof v==='object')return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,redact(x)]));return v;};return redact({schemaVersion:1,...d,processes:d.processes.map(p=>({name:p.name,memoryMB:p.memoryMB})),gatewayEvents,modelEvents,scope:'Local diagnostics and operational event summaries; no credentials or conversation bodies'});}
+  async sendReport(destination){let url;try{url=new URL(destination);}catch{throw new Error('请输入诊断接收地址');}if(url.protocol!=='https:'||url.username||url.password||url.hash||url.search)throw new Error('接收地址必须是无凭据和查询参数的 HTTPS 地址');const report=await this.exportReport({fresh:true});const r=await this.fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(report),redirect:'error',signal:AbortSignal.timeout(15000)});if(!r.ok)throw new Error(`诊断接收端 HTTP ${r.status}`);return {sent:true,status:r.status};}
 }

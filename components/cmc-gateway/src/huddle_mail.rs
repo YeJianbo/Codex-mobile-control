@@ -236,19 +236,21 @@ fn process_read(conn: &Connection, req: &ReadRequest) -> Result<JsonValue, Fail>
                 "SELECT COUNT(*), COALESCE(MAX(injectedAt IS NULL),0), \
                  MIN(CASE WHEN hintUntil IS NOT NULL AND {hint_until} > {NOW_MS} THEN {hint_until} END), \
                  MIN(CASE WHEN kind='ask' AND remindedAt IS NULL AND (wakeTurn IS NULL OR wokenAt IS NOT NULL) THEN {injected} END), \
-                 {NOW_MS} \
+                 {NOW_MS}, COALESCE(MAX(kind IN ('ask','reply') AND injectedAt IS NULL \
+                     AND wakeTurn IS NULL AND (hintClaim IS NULL OR {hint_until}<={NOW_MS})),0) \
                  FROM peer_messages WHERE targetChildId=? AND {pending}",
                 hint_until = ms_of("hintUntil"),
                 injected = ms_of("injectedAt"),
                 pending = pending_sql(),
                 NOW_MS = NOW_MS,
             );
-            let (n, fresh, until_ms, unanswered_ms, now_ms): (
+            let (n, fresh, until_ms, unanswered_ms, now_ms, waiting): (
                 i64,
                 i64,
                 Option<i64>,
                 Option<i64>,
                 i64,
+                bool,
             ) = conn
                 .query_row(&sql, params![child], |row| {
                     Ok((
@@ -257,6 +259,7 @@ fn process_read(conn: &Connection, req: &ReadRequest) -> Result<JsonValue, Fail>
                         row.get::<_, Option<i64>>(2)?,
                         row.get::<_, Option<i64>>(3)?,
                         row.get::<_, i64>(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 })
                 .map_err(|e| fail_of(&e))?;
@@ -269,10 +272,14 @@ fn process_read(conn: &Connection, req: &ReadRequest) -> Result<JsonValue, Fail>
                 let remind_at = unanswered.checked_add(reminder_ms).ok_or(Fail::Invalid)?;
                 schedule.insert("remindAt".to_string(), json!(remind_at));
             }
-            if let Some(until) = until_ms {
-                // Only an active (future) lease arms the next timer; an
-                // expired lease must not spin the scheduler at the floor.
-                schedule.insert("delay".to_string(), json!((until - now_ms + 50).max(50)));
+            // DevriesL/huddle 79723e6 src/hub.rs run_target_worker: wake on
+            // status changes or recheck after one second. Only unclaimed
+            // requests need this fallback, never reminders or pooled tells.
+            let lease = until_ms.map(|until| (until - now_ms + 50).max(50));
+            if waiting {
+                schedule.insert("delay".to_string(), json!(lease.unwrap_or(1000).min(1000)));
+            } else if let Some(delay) = lease {
+                schedule.insert("delay".to_string(), json!(delay));
             }
             Ok(json!({ "schedule": schedule }))
         }
@@ -684,6 +691,29 @@ fn handle_line(conn: &Connection, line: &str) -> String {
     if input["op"] == "receiptReaders" {
         return match receipt_readers(conn) {
             Ok(ids) => json!({"ids":ids}).to_string(),
+            Err(err) => fail_of(&err).reply(),
+        };
+    }
+    if input["op"] == "consumedNative" {
+        let (Some(child), Some(at), Some(ids)) = (
+            input["childId"].as_str(), input["at"].as_str(), input["ids"].as_array(),
+        ) else {
+            return Fail::Invalid.reply();
+        };
+        if ids.is_empty() || ids.len() > 64 || !ids.iter().all(|id| id.as_str().is_some_and(|id| !id.is_empty())) {
+            return Fail::Invalid.reply();
+        }
+        return match conn.execute(
+            "UPDATE peer_messages SET state='read',readAt=?2
+             WHERE targetChildId=?1 AND id IN (SELECT value FROM json_each(?3))
+               AND state='inboxed' AND deliveryMode='mailbox' AND kind IN ('tell','reply')
+               AND readAt IS NULL AND injectedAt IS NOT NULL AND hintClaim IS NULL
+               AND (wakeTurn IS NULL OR wokenAt IS NOT NULL)
+               AND (expiresAt IS NULL OR expiresAt>?2)
+               AND (grantId IS NULL OR EXISTS(SELECT 1 FROM peer_grants g WHERE g.id=peer_messages.grantId AND g.revokedAt IS NULL))",
+            params![child, at, input["ids"].to_string()],
+        ) {
+            Ok(changed) => json!({"ok":true,"changed":changed}).to_string(),
             Err(err) => fail_of(&err).reply(),
         };
     }

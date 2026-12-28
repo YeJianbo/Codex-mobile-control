@@ -147,6 +147,113 @@ fn normalize_ack(row: &mut Value, is_virtual: bool) -> Result<()> {
     Ok(())
 }
 
+const DEFAULT_ASK_BUDGET: i64 = 16;
+const MAX_ASK_BUDGET: i64 = 64;
+
+/// Mirror of `policy::huddle::huddle_next_budget`: halving decay, floor at 0.
+fn next_ask_budget(parent_budget: i64) -> i64 {
+    if parent_budget <= 0 {
+        0
+    } else {
+        parent_budget / 2
+    }
+}
+
+fn parse_chain_path(raw: Option<&str>) -> Vec<String> {
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+}
+
+/// Dynamic ask-tree loop guard and halving budget enforcement executed inside
+/// the writer transaction. Replies along `replyTo` inherit their parent ask's
+/// metadata without halving or loop-rejecting so answering A->B back to A is
+/// never mistaken for a forwarding cycle.
+fn enforce_ask_chain(db: &Connection, req: &Value, row: &mut Value) -> Result<()> {
+    let sender = row["senderTaskId"].as_str().unwrap_or_default().to_owned();
+    let target = row["targetTaskId"].as_str().unwrap_or_default().to_owned();
+    let msg_id = row["id"].as_str().unwrap_or_default().to_owned();
+    let kind = row["kind"].as_str().unwrap_or("tell").to_owned();
+    let reply_to = row["replyTo"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let req_root = row["rootAskId"]
+        .as_str()
+        .or_else(|| req["rootAskId"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let parent_ask_id = req["parentAskId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| if kind != "reply" { req_root.clone() } else { None });
+
+    if kind == "reply" {
+        if let Some(qid) = reply_to.as_deref() {
+            let inherited: Option<(Option<String>, Option<String>, Option<i64>)> = db
+                .query_row(
+                    "SELECT rootAskId, chainPath, budget FROM peer_messages WHERE id=?1",
+                    params![qid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((root, chain, budget)) = inherited {
+                row["rootAskId"] = root.map(Value::String).unwrap_or_else(|| json!(qid));
+                row["chainPath"] = chain
+                    .map(Value::String)
+                    .unwrap_or_else(|| json!(serde_json::to_string(&vec![target.clone()]).unwrap_or_else(|_| "[]".into())));
+                row["budget"] = json!(budget.unwrap_or(DEFAULT_ASK_BUDGET));
+                return Ok(());
+            }
+        }
+    }
+
+    if let Some(ancestor_id) = parent_ask_id.as_deref() {
+        let ancestor: Option<(String, Option<String>, Option<String>, Option<i64>)> = db
+            .query_row(
+                "SELECT senderTaskId, rootAskId, chainPath, budget FROM peer_messages WHERE id=?1",
+                params![ancestor_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((anc_sender, anc_root, anc_chain, anc_budget)) = ancestor else {
+            return reject("引用的来源提问不存在，无法校验提问链");
+        };
+        let mut chain = parse_chain_path(anc_chain.as_deref());
+        if chain.is_empty() && !anc_sender.is_empty() {
+            chain.push(anc_sender);
+        }
+        if !target.is_empty() && chain.iter().any(|node| node == &target) {
+            return reject("检测到多跳提问成环，已拦截");
+        }
+        let next_budget = next_ask_budget(anc_budget.unwrap_or(DEFAULT_ASK_BUDGET));
+        if next_budget <= 0 {
+            return reject("跨节点提问额度已耗尽，请交由父会话汇总");
+        }
+        if !sender.is_empty() && !chain.iter().any(|node| node == &sender) {
+            chain.push(sender.clone());
+        }
+        let root_id = anc_root.unwrap_or_else(|| ancestor_id.to_owned());
+        row["rootAskId"] = json!(root_id);
+        row["chainPath"] = json!(serde_json::to_string(&chain).unwrap_or_else(|_| "[]".into()));
+        row["budget"] = json!(next_budget);
+        return Ok(());
+    }
+
+    // Fresh root ask/tell: server initializes rootAskId, chainPath and clamped budget.
+    let initial_budget = row["budget"]
+        .as_i64()
+        .or_else(|| req["budget"].as_i64())
+        .unwrap_or(DEFAULT_ASK_BUDGET)
+        .clamp(1, MAX_ASK_BUDGET);
+    let chain = if sender.is_empty() {
+        Vec::new()
+    } else {
+        vec![sender]
+    };
+    row["rootAskId"] = json!(if msg_id.is_empty() { None::<&str> } else { Some(msg_id.as_str()) });
+    row["chainPath"] = json!(serde_json::to_string(&chain).unwrap_or_else(|_| "[]".into()));
+    row["budget"] = json!(initial_budget);
+    Ok(())
+}
+
 fn quote(db: &Connection, req: &Value, row: &mut Value, now: &str) -> Result<()> {
     let host = row["senderTaskId"] == "host";
     let mut answer_idle = false;
@@ -283,22 +390,24 @@ fn send(conn: &Connection, mut req: Value) -> Result<Value> {
         }
     }
     quote(&db, &req, &mut row, &now)?;
+    enforce_ask_chain(&db, &req, &mut row)?;
     limits(&db, &req, &row)?;
     if !grant.is_null() {
         peer_send_grant::apply(&db, &mut row, &grant, offer, &now)?
     }
     peer_send_marks::apply(&db, &row, req["replace"].as_str(), &now)?;
     let text = |key: &str| row[key].as_str();
+    let budget = row["budget"].as_i64().unwrap_or(DEFAULT_ASK_BUDGET);
     db.execute("INSERT INTO peer_messages(id,roundId,senderTaskId,senderChildId,targetTaskId,targetChildId,
         replyTo,parentId,projectPath,text,fingerprint,deliveryPolicy,deliveryMode,depth,state,createdAt,
-        deliveredAt,clientRequestId,grantId,kind,expiresAt,senderHintedAt,ackPolicy,ackStatus)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        deliveredAt,clientRequestId,grantId,kind,expiresAt,senderHintedAt,ackPolicy,ackStatus,rootAskId,chainPath,budget)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![text("id"),text("roundId"),text("senderTaskId"),text("senderChildId"),text("targetTaskId"),text("targetChildId"),
         text("replyTo"),text("parentId"),text("projectPath"),text("text"),text("fingerprint"),text("deliveryPolicy"),text("deliveryMode"),
         row["depth"].as_i64(),text("state"),now,(row["deliveryMode"]=="mailbox").then_some(&now),text("clientRequestId"),text("grantId"),text("kind"),text("expiresAt"),
-        (req["senderHinted"]==true).then_some(&now),text("ackPolicy"),text("ackStatus")])?;
+        (req["senderHinted"]==true).then_some(&now),text("ackPolicy"),text("ackStatus"),text("rootAskId"),text("chainPath"),budget])?;
     db.commit()?;
-    let mut result = json!({"duplicate":false,"depth":row["depth"],"createdAt":now,"expiresAt":row["expiresAt"],"grantId":row["grantId"]});
+    let mut result = json!({"duplicate":false,"depth":row["depth"],"createdAt":now,"expiresAt":row["expiresAt"],"grantId":row["grantId"],"rootAskId":row["rootAskId"],"chainPath":row["chainPath"],"budget":budget});
     if let Some(policy) = text("ackPolicy") {
         result["ackPolicy"] = json!(policy);
     }

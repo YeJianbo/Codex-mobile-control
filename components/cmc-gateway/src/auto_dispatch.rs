@@ -19,7 +19,21 @@ struct Member {
     effort: String,
     allowed: Vec<String>,
     previous: Option<String>,
+    cache_hot_until: Option<i64>,
     cache_until: Option<i64>,
+}
+
+impl Member {
+    fn cache_priority(&self, now: i64) -> Option<(u8, i64)> {
+        self.previous.as_ref()?;
+        let until = self.cache_until.filter(|&until| until > now)?;
+        let hot_until = self.cache_hot_until.unwrap_or(until);
+        Some(if hot_until > now {
+            (0, hot_until)
+        } else {
+            (1, until)
+        })
+    }
 }
 
 struct Counts {
@@ -247,6 +261,7 @@ pub fn run(input: &Value) -> Result<Value, String> {
         let effort = optional_text(entry, "effort")?.unwrap_or_else(|| "max".to_string());
         let allowed = string_array(entry, "allowed")?;
         let previous = optional_text(entry, "previous")?;
+        let cache_hot_until = optional_i64(entry, "cacheHotUntilMs")?;
         let cache_until = optional_i64(entry, "cacheUntilMs")?;
         members.push(Member {
             model,
@@ -254,6 +269,7 @@ pub fn run(input: &Value) -> Result<Value, String> {
             effort,
             allowed,
             previous,
+            cache_hot_until,
             cache_until,
         });
     }
@@ -282,22 +298,15 @@ pub fn run(input: &Value) -> Result<Value, String> {
         .map(|(index, _)| index)
         .collect();
     order.sort_by_key(|&index| {
-        let member = &members[index];
-        match member.cache_until {
-            Some(until) if until > now_ms => (0u8, until, index),
-            _ => (1u8, 0i64, index),
-        }
+        let (priority, until) = members[index].cache_priority(now_ms).unwrap_or((2, 0));
+        (priority, until, index)
     });
 
     for index in order {
         let member = &members[index];
-        let cache_valid = member.cache_until.is_some_and(|until| until > now_ms);
-        let previous = if cache_valid {
-            member.previous.as_deref()
-        } else {
-            None
-        };
-        let mut chosen: Option<(&Candidate, [i64; 8])> = None;
+        let cache = member.cache_priority(now_ms);
+        let previous = member.previous.as_deref();
+        let mut chosen: Option<(&Candidate, [i64; 9])> = None;
         for candidate in &candidates {
             if !member
                 .allowed
@@ -330,7 +339,7 @@ pub fn run(input: &Value) -> Result<Value, String> {
             let admitted = !blocked && !ecnu_blocked;
             let order = [
                 penalty(!admitted),
-                penalty(previous != Some(candidate.model.as_str())),
+                penalty(cache.is_none() || previous != Some(candidate.model.as_str())),
                 penalty(candidate.family != ecnu_max_model),
                 counts
                     .by_family
@@ -338,6 +347,9 @@ pub fn run(input: &Value) -> Result<Value, String> {
                     .copied()
                     .unwrap_or(0) as i64,
                 penalty(candidate.family != tariff_model),
+                // Outside the estimated window, continuity can still break
+                // ties without overriding quota, tariff or family balancing.
+                penalty(previous != Some(candidate.model.as_str())),
                 counts
                     .by_harness
                     .get(&candidate.agent)
@@ -369,7 +381,14 @@ pub fn run(input: &Value) -> Result<Value, String> {
             true,
             &ecnu_max_model,
         );
-        let reason = if candidate.family == ecnu_max_model {
+        let reused = cache.filter(|_| previous == Some(candidate.model.as_str()));
+        let reason = if let Some((priority, _)) = reused {
+            if priority == 0 {
+                "cache_hot_resume"
+            } else {
+                "cache_recent_resume"
+            }
+        } else if candidate.family == ecnu_max_model {
             "ecnu_off_peak"
         } else if candidate.family == tariff_model {
             tariff_reason.as_str()

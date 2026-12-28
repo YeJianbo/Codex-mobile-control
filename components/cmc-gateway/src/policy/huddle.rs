@@ -336,3 +336,58 @@ pub extern "C" fn huddle_contact_ready(
         0
     }
 }
+
+/// Halving budget for derived cross-node asks (e.g. 16 -> 8 -> 4 -> 2 -> 1 -> 0).
+/// Callers reject forwarding when the returned budget is <= 0.
+#[no_mangle]
+pub extern "C" fn huddle_next_budget(parent_budget: i32) -> i32 {
+    if parent_budget <= 0 {
+        0
+    } else {
+        parent_budget / 2
+    }
+}
+
+/// Blind-round unlock gate: returns 1 only when there is at least one
+/// participant and every participant has submitted an answer.
+#[no_mangle]
+pub extern "C" fn huddle_blind_reveal_ready(total_participants: i32, submitted_count: i32) -> i32 {
+    if total_participants > 0 && submitted_count >= total_participants {
+        1
+    } else {
+        0
+    }
+}
+
+/// Room auto-review trigger gate: returns 1 only when there is at least one
+/// task, every task is done, and no review cycle has been claimed yet.
+#[no_mangle]
+pub extern "C" fn huddle_room_review_ready(
+    total_tasks: i32,
+    done_tasks: i32,
+    already_reviewing: i32,
+) -> i32 {
+    if total_tasks > 0 && done_tasks >= total_tasks && already_reviewing == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Batch approval scope gate. `requested_scope`: 0 = once, 1 = turn, 2 = group.
+/// Dangerous commands or out-of-bounds paths always force `once` (0).
+#[no_mangle]
+pub extern "C" fn huddle_approval_scope_allowed(
+    requested_scope: i32,
+    is_dangerous_cmd: i32,
+    is_out_of_bounds: i32,
+) -> i32 {
+    if is_dangerous_cmd != 0 || is_out_of_bounds != 0 {
+        return 0;
+    }
+    match requested_scope {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    }
+}

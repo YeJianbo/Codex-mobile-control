@@ -8,7 +8,7 @@ import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {DatabaseSync} from 'node:sqlite';
 import {AgentSessions} from '../src/services/agentSessions.ts';
-import {agyDesktopModelSelection,agyDesktopSummarySelection,agyDesktopTurnSelection,agyDesktopSessions,watchAgyDesktopSessions} from '../src/services/agyDesktopSessions.ts';
+import {agyDesktopModelSelection,agyDesktopPageSelection,agyDesktopSummarySelection,agyDesktopTurnSelection,agyDesktopSessions,watchAgyDesktopSessions} from '../src/services/agyDesktopSessions.ts';
 import {findDesktopConfig,findDesktopPickerModel} from '../src/services/agyDesktopSend.ts';
 
 const fixtureExecutable=async()=>({command:'agy',source:'path'});
@@ -44,6 +44,41 @@ test('桌面轨迹变化会发布模型和档位并写入会话状态',async()=>
     assert.equal(change?.toEffort,'high');
     assert.equal(change?.thinkingLevel,'high');
     assert.equal(metadata.get(id).effort,'high');
+  }finally{await close();}
+});
+
+test('AGY 使用目录别名，并在活动回合保留已接收的模型选择',async t=>{
+  assert.deepEqual(agyDesktopModelSelection('gemini-4-helium'),{model:'antigravity::desktop/gemini-helium',base:'gemini-helium',effort:''});
+  assert.deepEqual(agyDesktopSummarySelection({modelLabel:'Gemini Hydrogen (Medium)'}),{model:'antigravity::desktop/gemini-4-hydrogen',base:'gemini-4-hydrogen',effort:'medium'});
+  const id='antigravity-12345678-1234-4321-1234-123456789abc';
+  const thread={id,title:'desktop',status:'idle',projectPath:''};
+  const events=[];
+  const metadata={model:'antigravity::desktop/gemini-helium',effort:'medium'};
+  const store={threads:[thread],isThreadHidden:()=>false,upsertThread:async input=>Object.assign(thread,input),sidebarAgentMeta:async()=>new Map([[id,metadata]]),mergeAgentMetaBatch:async updates=>{for(const {model,effort} of updates)Object.assign(metadata,{model,effort});}};
+  let revision='initial',status='idle',model='gemini-4-helium',modelLabel='Gemini Helium (Medium)';
+  const sessions={listAsync:async()=>[{revision,thread:{...thread,status}}],summaryAsync:async()=>({model,modelLabel})};
+  t.mock.timers.enable({apis:['setInterval']});
+  const close=watchAgyDesktopSessions(store,{publish:event=>events.push(event)},()=>false,sessions);
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  const tick=async()=>{t.mock.timers.tick(5000);await settle();};
+  try{
+    await settle();
+    revision='started';status='running';model='gemini-4-hydrogen';modelLabel='Gemini Hydrogen (Medium)';
+    await tick();
+    assert.deepEqual(agyDesktopPageSelection({model,modelLabel},metadata),metadata);
+    assert.equal(metadata.model,'antigravity::desktop/gemini-helium');
+    assert.equal(events.filter(e=>e.type==='model.changed').length,0);
+    metadata.model='antigravity::desktop/gemini-4-hydrogen';
+    status='idle';model='gemini-4-helium';modelLabel='Gemini Helium (Medium)';
+    await tick();
+    assert.equal(metadata.model,'antigravity::desktop/gemini-4-hydrogen','a canceled selection leaves the accepted preference intact');
+    assert.equal(events.filter(e=>e.type==='model.changed').length,0);
+    revision='new-native-model';model='gemini-hydrogen';modelLabel='Gemini Hydrogen (Low)';
+    await tick();
+    const changes=events.filter(e=>e.type==='model.changed');
+    assert.equal(changes.length,1);
+    assert.equal(changes[0].toModel,'antigravity::desktop/gemini-4-hydrogen');
+    assert.equal(metadata.effort,'low');
   }finally{await close();}
 });
 
@@ -223,6 +258,7 @@ test('桌面无思考强度模型可正常通过档位校验进入发送链路',
   try{
     await home.markDesktop(desktopId.slice('antigravity-'.length));
     await manager.validate('antigravity::desktop/gemini-pro-orchestrator',desktopId);
+    await assert.rejects(manager.handle({type:'turn.start',threadId:desktopId,model:'antigravity::desktop/gemini-pro-orchestrator-unknown',text:'hi',permission:'full'}),/不在可用目录中/);
     // Reaches agyDesktopMetadata (and stops at mock host without a real language_server),
     // proving the effort check did not reject an effort-less desktop model.
     await assert.rejects(manager.handle({type:'turn.start',threadId:desktopId,model:'antigravity::desktop/gemini-pro-orchestrator',text:'hi',permission:'full'}),/AGY 桌面端暂不可达/);
@@ -318,7 +354,7 @@ test('轨迹模型 id 与展示名合成为模型+档位，不把别的模型的
   assert.equal(agyDesktopSummarySelection({model:'gemini-pro-orchestrator',modelLabel:'Orchestrator (Carbon)'}).effort,'');
 });
 
-test('原生轨迹的模型 id 与展示名分别读入摘要（真实字段 19/21）',async()=>{
+test('原生轨迹模型摘要跳过取消的生成，并分别读取模型 id 和展示名',async()=>{
   const home=await withNativeHome();
   const session='cccc3333-4444-5555-6666-777777777777';
   const field=(tag,payload)=>{
@@ -326,13 +362,16 @@ test('原生轨迹的模型 id 与展示名分别读入摘要（真实字段 19/
     return Buffer.concat([encode(tag<<3|2),encode(payload.length),payload]);
   };
   const blob=field(1,Buffer.concat([field(19,Buffer.from('gemini-4-hydrogen')),field(21,Buffer.from('Gemini 4 Hydrogen (High)'))]));
+  const canceled=Buffer.concat([field(1,field(21,Buffer.from('Gemini Helium (Medium)'))),field(5,Buffer.from('canceled'))]);
   await home.markDesktop(session);
   const dir=path.join(process.env.USERPROFILE,'.gemini','antigravity','conversations');
   await fs.mkdir(dir,{recursive:true});
   const db=new DatabaseSync(path.join(dir,session+'.db'));
   try{
     db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)');
-    db.prepare('INSERT INTO gen_metadata(idx,data) VALUES (1,?)').run(blob);
+    const insert=db.prepare('INSERT INTO gen_metadata(idx,data) VALUES (?,?)');
+    insert.run(1,blob);
+    insert.run(2,canceled);
   }finally{db.close();}
   try{
     const summary=await agyDesktopSessions.summaryAsync('antigravity-'+session);

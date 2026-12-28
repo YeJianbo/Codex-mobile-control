@@ -28,7 +28,9 @@ export function isLocalDesktopSocket(request:IncomingMessage){
   const loopback=address==='::1'||(version===4&&address.startsWith('127.'));
   return loopback||('encrypted' in request.socket&&request.socket.encrypted===true);
 }
-type Session={id:string;password:string;port:number;owner:string;peer:string;child:ChildProcess;timer:NodeJS.Timeout;used:boolean;createdAt:number;inputBlocked:boolean;disconnect?:()=>void};
+type AdministratorState='unavailable'|'active';
+export type DesktopDeviceProof={certificate:string;target:string;time:string;nonce:string;signature:string};
+type Session={id:string;password:string;port:number;owner:string;peer:string;child:ChildProcess;timer:NodeJS.Timeout;used:boolean;createdAt:number;inputBlocked:boolean;administrator:AdministratorState;disconnect?:()=>void};
 const INPUT_BLOCKED_STATUS='[status] input-blocked';
 const INPUT_OK_STATUS='[status] input-ok';
 // Two water marks for the Windows -> phone direction. Above HIGH the TCP source is
@@ -89,9 +91,9 @@ export class DesktopControl {
     if(this.closing)throw Error('远程桌面服务已关闭');
     const password=randomBytes(6).toString('base64url');
     const env={...process.env};for(const key of Object.keys(env))if(key.toUpperCase().startsWith('VNC_'))delete env[key];
-    Object.assign(env,{VNC_BIND:`127.0.0.1:${port}`,VNC_PASSWORD:password,VNC_TLS:'off',VNC_STATE:'off',VNC_SCALE:String(scale)});
-    const child=spawn(fileURLToPath(new URL('./vncfree-server.exe',import.meta.url)),[],{windowsHide:true,env,stdio:['ignore','ignore','pipe']});
-    const session:Session={id:randomUUID(),password,port,owner,peer:normalizedPeer,child,used:false,createdAt:Date.now(),inputBlocked:false,timer:setTimeout(()=>{},1)};
+    Object.assign(env,{VNC_BIND:`127.0.0.1:${port}`,VNC_PASSWORD:password,VNC_TLS:'off',VNC_STATE:'off',VNC_SCALE:String(scale),VNC_CMC_CONTROL:'1'});
+    const child=spawn(fileURLToPath(new URL('./vncfree-server.exe',import.meta.url)),[],{windowsHide:true,env,stdio:['pipe','ignore','pipe']});
+    const session:Session={id:randomUUID(),password,port,owner,peer:normalizedPeer,child,used:false,createdAt:Date.now(),inputBlocked:false,administrator:'unavailable',timer:setTimeout(()=>{},1)};
     // The VNC server reports UIPI/higher-integrity input blocking on stderr; drain
     // it continuously so the pipe never fills and the phone can show the hint.
     let statusBuffer='';
@@ -103,10 +105,15 @@ export class DesktopControl {
         const line=statusBuffer.slice(0,newline).trim();statusBuffer=statusBuffer.slice(newline+1);
         if(line===INPUT_BLOCKED_STATUS)session.inputBlocked=true;
         else if(line===INPUT_OK_STATUS)session.inputBlocked=false;
+        else if(line==='[status] admin-active'){
+          session.administrator='active';
+          session.inputBlocked=false;
+        }else if(line==='[status] admin-unavailable')session.administrator='unavailable';
         newline=statusBuffer.indexOf('\n');
       }
     });
     child.stderr?.resume();
+    child.stdin?.on('error',()=>{session.administrator='unavailable';});
     clearTimeout(session.timer);session.timer=setTimeout(()=>this.remove(session),30000);session.timer.unref();this.sessions.set(session.id,session);
     let failed:Error|undefined;child.once('error',error=>{failed=error;this.remove(session)});child.once('exit',()=>this.remove(session));
     try{
@@ -121,13 +128,14 @@ export class DesktopControl {
     }catch(error){this.remove(session);throw error;}
     }finally{this.creating--;}
   }
-  attach(id:string,owner:string,peer:string,ws:WebSocket,authorized:()=>boolean){
+  attach(id:string,owner:string,peer:string,ws:WebSocket,authorized:()=>boolean,deviceProof?:DesktopDeviceProof){
     const session=this.sessions.get(id);
     // The upgrade already authenticated the same device token/certificate; a
     // dual-stack phone may legitimately switch IPv4/IPv6 between create/attach,
     // so require only the same owners and a local private peer.
     if(!session||session.used||session.owner!==owner||!isPrivatePeer(peer)){ws.close(1008,'invalid_session');return;}
     session.used=true;clearTimeout(session.timer);
+    session.child.stdin?.end(deviceProof?JSON.stringify({proofId:0,method:'GET',...deviceProof}):undefined);
     // Pointer packets are 6 bytes; Nagle would hold them up behind previous
     // writes and add up to ~40ms of drag latency.
     const tcp=createConnection({host:'127.0.0.1',port:session.port,noDelay:true});
@@ -159,10 +167,11 @@ export class DesktopControl {
     ws.on('message',(data,binary)=>{if(!binary||!authorized()||!this.sessions.has(session.id))return close();const bytes=Array.isArray(data)?Buffer.concat(data):Buffer.isBuffer(data)?data:Buffer.from(data);if(!tcp.write(bytes))ws.pause();});
     tcp.on('drain',()=>{if(!stopped)ws.resume();});ws.on('error',close);ws.on('close',close);
   }
+
   sessionStatus(id:string,owner:string){
     const session=this.sessions.get(id);
     if(!session||!session.used||session.owner!==owner)return null;
-    return {inputBlocked:session.inputBlocked};
+    return {inputBlocked:session.inputBlocked,administrator:session.administrator};
   }
   close(){this.closing=true;for(const session of [...this.sessions.values()])this.remove(session);}
 }
@@ -174,6 +183,7 @@ export function registerDesktopControl(app:FastifyInstance,desktop:DesktopContro
     const scale=raw===undefined?100:Number(raw) as 50|75|100;
     return reply.header('Cache-Control','no-store').send(await desktop.create(token(request),request.raw.socket.remoteAddress||'',scale));
   });
+
   app.get('/api/desktop/session/status',async(request,reply)=>{
     if(!isLocalDesktopSocket(request.raw))return reply.code(403).send({error:'远程桌面仅支持内网连接'});
     const id=(request.query as {id?:string}).id||'';

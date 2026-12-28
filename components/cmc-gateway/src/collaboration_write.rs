@@ -13,6 +13,24 @@ use rusqlite::{
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
+fn ensure_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS collaboration_artifacts (
+            scope_key TEXT NOT NULL, artifact_id TEXT NOT NULL,
+            revision INTEGER NOT NULL, scope_revision INTEGER NOT NULL,
+            producer_task_id TEXT NOT NULL, summary TEXT NOT NULL,
+            files_json TEXT NOT NULL, contracts_json TEXT NOT NULL,
+            verification_json TEXT, remaining_json TEXT,
+            breaking INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            PRIMARY KEY (scope_key, artifact_id, revision));
+         CREATE INDEX IF NOT EXISTS collaboration_artifacts_scope_revision
+            ON collaboration_artifacts(scope_key, scope_revision);
+         CREATE INDEX IF NOT EXISTS collaboration_artifacts_scope_artifact
+            ON collaboration_artifacts(scope_key, artifact_id, revision DESC);",
+    )
+}
+
 fn same_string_set(a: &[String], b: &[String]) -> bool {
     let left: BTreeSet<&str> = a.iter().map(String::as_str).collect();
     let right: BTreeSet<&str> = b.iter().map(String::as_str).collect();
@@ -107,6 +125,7 @@ fn publish(db: &Connection, input: &Value) -> rusqlite::Result<Value> {
     };
 
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    ensure_schema(&tx)?;
     let previous: Option<(i64, String)> = tx
         .query_row(
             "SELECT revision, contracts_json FROM collaboration_artifacts
@@ -258,6 +277,7 @@ fn prune(db: &Connection, input: &Value) -> rusqlite::Result<Value> {
     }
 
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    ensure_schema(&tx)?;
     let mut deleted = 0usize;
     if let Some(keep) = keep_revisions {
         let count = match scope_key {
@@ -320,6 +340,9 @@ fn prune(db: &Connection, input: &Value) -> rusqlite::Result<Value> {
 }
 
 pub fn run(db: &Connection, input: &Value) -> rusqlite::Result<Value> {
+    if matches!(input["action"].as_str(), Some("publish" | "prune")) {
+        db.pragma_update(None, "journal_mode", "WAL")?;
+    }
     match input["action"].as_str() {
         Some("publish") => publish(db, input),
         Some("prune") => prune(db, input),

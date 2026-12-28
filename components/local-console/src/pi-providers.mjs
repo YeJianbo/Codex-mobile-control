@@ -10,7 +10,7 @@
 // these wire quirks are missing, which is far harder to diagnose than an error.
 
 import fs from 'node:fs/promises';
-import {readFileSync} from 'node:fs';
+import {readFileSync, statSync} from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
@@ -314,6 +314,65 @@ function providerView(id, provider) {
   };
 }
 
+const BUILTIN_FREE_CACHE_TTL_MS = 60_000;
+const BUILTIN_FREE_GATEWAY_TIMEOUT_MS = 2500;
+let builtinFreeCache = null;
+let builtinFreePending = null;
+let builtinFreeVersion = 0;
+
+function invalidateBuiltinFreeCache() {
+  builtinFreeVersion++;
+  builtinFreeCache = null;
+  builtinFreePending = null;
+}
+
+function configStamp() {
+  try {
+    const stat = statSync(configFile());
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch (error) {
+    return error.code === 'ENOENT' ? 'missing' : `error:${error.code}`;
+  }
+}
+
+function freeModelView(providerId, model) {
+  const id = String(model?.id ?? '');
+  return {
+    id,
+    name: String(model?.name || id),
+    provider: String(providerId),
+    ...(Number.isFinite(model?.contextWindow) ? {contextWindow: model.contextWindow} : {}),
+    reasoning: model?.reasoning === true,
+    input: Array.isArray(model?.input) && model.input.includes('image') ? ['text', 'image'] : ['text'],
+  };
+}
+
+async function loadBuiltinFreeModels() {
+  const providers = await piProviders.list();
+  const declared = providers.flatMap((provider) => provider.models
+    .filter((model) => /-free$/i.test(String(model?.id ?? '')))
+    .map((model) => freeModelView(provider.id, model)));
+  if (declared.length) return {models: declared, message: `已找到 ${declared.length} 个 Pi 内置免费模型`};
+  // Older gateways still mark built-in free entries on the bounded catalog.
+  // Never request a full refresh here: it waits for Pi's native directory worker.
+  const body = await gatewayGetJson('/api/models?agents=all&partial=1', BUILTIN_FREE_GATEWAY_TIMEOUT_MS);
+  const models = (Array.isArray(body?.models) ? body.models : [])
+    .filter((model) => String(model?.model ?? '').startsWith('pi::') && model?.free === true)
+    .map((model) => {
+      const rest = String(model.model).slice('pi::'.length);
+      const slash = rest.indexOf('/');
+      return freeModelView(slash > 0 ? rest.slice(0, slash) : '', {
+        id: slash > 0 ? rest.slice(slash + 1) : rest,
+        name: String(model.shortName ?? model.displayName ?? rest),
+        contextWindow: model.contextWindow,
+        reasoning: Array.isArray(model.supportedReasoningEfforts) && model.supportedReasoningEfforts.length > 0,
+        input: Array.isArray(model.input) ? model.input : [],
+      });
+    });
+  if (!models.length) throw Error('网关没有返回 Pi 免费模型');
+  return {models, message: `已找到 ${models.length} 个 Pi 内置免费模型`};
+}
+
 export const piProviders = {
   async list() {
     const config = await readConfig();
@@ -325,6 +384,7 @@ export const piProviders = {
     const config = await readConfig();
     config.providers[id] = toProviderEntry(input, config.providers[id], id);
     await writeConfig(config);
+    invalidateBuiltinFreeCache();
     return this.list();
   },
 
@@ -334,6 +394,7 @@ export const piProviders = {
     if (!config.providers[id]) throw Error('供应商不存在');
     delete config.providers[id];
     await writeConfig(config);
+    invalidateBuiltinFreeCache();
     return this.list();
   },
 
@@ -348,31 +409,33 @@ export const piProviders = {
    * Pi ships provider catalogs of its own (opencode, opencode-go) and several of
    * those entries are free: they need no key and no local configuration. They
    * cannot simply be "used" from this console — Pi resolves them internally — but
-   * copying the entry into models.json makes one selectable here too, and the
-   * gateway's own catalog already filters to exactly these free entries.
+   * copying the entry into models.json makes one selectable here too. Declared
+   * `-free` entries are read locally; only an empty local catalog asks the
+   * gateway's bounded partial catalog for built-in free flags.
    *
    * @returns {Promise<{models:{id:string,name:string,provider:string,contextWindow?:number,reasoning:boolean,input:string[]}[], message:string}>}
    */
   async builtinFreeModels() {
-    // The gateway owns the Pi RPC pool; asking it avoids spawning a second Pi
-    // process just to read a catalog this console cannot keep in sync anyway.
-    const body = await gatewayGetJson('/api/models?agents=all&refresh=1', 180000);
-    const models = (Array.isArray(body?.models) ? body.models : [])
-      .filter((model) => String(model?.model ?? '').startsWith('pi::') && model?.free === true)
-      .map((model) => {
-        const rest = String(model.model).slice('pi::'.length);
-        const slash = rest.indexOf('/');
-        return {
-          id: slash > 0 ? rest.slice(slash + 1) : rest,
-          name: String(model.shortName ?? model.displayName ?? rest),
-          provider: slash > 0 ? rest.slice(0, slash) : '',
-          ...(Number.isFinite(model.contextWindow) ? {contextWindow: model.contextWindow} : {}),
-          reasoning: Array.isArray(model.supportedReasoningEfforts) && model.supportedReasoningEfforts.length > 0,
-          input: Array.isArray(model.input) && model.input.includes('image') ? ['text', 'image'] : ['text'],
-        };
-      });
-    if (!models.length) throw Error('网关没有返回 Pi 免费模型');
-    return {models, message: `已找到 ${models.length} 个 Pi 内置免费模型`};
+    const stamp = configStamp();
+    if (builtinFreeCache && builtinFreeCache.stamp === stamp && Date.now() - builtinFreeCache.at < BUILTIN_FREE_CACHE_TTL_MS) {
+      return structuredClone(builtinFreeCache.value);
+    }
+    const version = builtinFreeVersion;
+    if (builtinFreePending && builtinFreePending.version === version && builtinFreePending.stamp === stamp) {
+      return structuredClone(await builtinFreePending.promise);
+    }
+    const promise = (async () => {
+      const value = await loadBuiltinFreeModels();
+      if (builtinFreeVersion === version && stamp === configStamp()) {
+        builtinFreeCache = {at: Date.now(), stamp, value};
+      }
+      return value;
+    })();
+    const entry = {version, stamp, promise};
+    builtinFreePending = entry;
+    const settle = () => { if (builtinFreePending === entry) builtinFreePending = null; };
+    promise.then(settle, settle);
+    return structuredClone(await promise);
   },
 
   /**

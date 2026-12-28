@@ -31,11 +31,11 @@ type ClientMessage=Request|Hello|Ack;
 
 // The gateway and desktop sidecars control multiple hosts, even when started
 // from a scoped worker's shell. Keep independently supplied allowlists.
-export function clearInheritedAgentHostScope(){
-  const scope=process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE;
-  const agents=process.env.CODEX_MOBILE_CONTROL_AGENTS;
-  if(scope&&(agents===baseHostScope(scope)||agents==='none'))delete process.env.CODEX_MOBILE_CONTROL_AGENTS;
-  delete process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE;
+export function clearInheritedAgentHostScope(env:NodeJS.ProcessEnv=process.env){
+  const scope=env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE;
+  const agents=env.CODEX_MOBILE_CONTROL_AGENTS;
+  if(scope&&(agents===baseHostScope(scope)||agents==='none'))delete env.CODEX_MOBILE_CONTROL_AGENTS;
+  delete env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE;
 }
 
 export function agentHostInfoPath(scope=process.env.CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE||''){
@@ -71,7 +71,7 @@ const revisionReady=(async()=>{
   // only; adapters, policies, permissions and dynamic deps stay versioned.
   const extension=import.meta.url.endsWith('.ts')?'ts':'js';
   const exclude=[
-    ...['cross-harness-mcp.mjs','public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs']
+    ...['cross-harness-mcp.mjs','claude-desktop-peer-mcp.mjs','public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs']
       .map(name=>path.join(roots[1],name)),
     ...['index','routes/crossHandoff','routes/crossHarnessTasks','routes/gatewaySettings','routes/geminiWebAdvisor',
       'routes/huddle','routes/modelDirectory','routes/network','routes/shell','routes/sidebar','routes/threadReading',
@@ -291,9 +291,9 @@ export class AgentHostClient{
   piMaxSessions?:number;
   private remoteGeminiPolicyRevision?:string;
   runningIds=new Set<string>();
-  constructor(events:(event:unknown,meta?:AgentHostEventMeta)=>void,running:(ids:string[])=>void,created:(requestId:string|undefined,threadId:string)=>void,private readonly onDisconnect?:()=>void,private readonly scope='',private readonly onReady?:()=>void,private readonly resume?:HostEventCursor|null){
+  constructor(events:(event:unknown,meta?:AgentHostEventMeta)=>void,running:(ids:string[])=>void,created:(requestId:string|undefined,threadId:string)=>void,private readonly onDisconnect?:()=>void,private readonly scope='',private readonly onReady?:()=>void,private resume?:HostEventCursor|null|(()=>Promise<HostEventCursor|null>)){
     this.events=events;this.running=running;this.created=created;
-    if(resume){this.hostId=resume.hostId;this.appliedSeq=this.lastAck=resume.seq;}
+    if(resume&&typeof resume!=='function'){this.hostId=resume.hostId;this.appliedSeq=this.lastAck=resume.seq;}
   }
   get connected(){return this.ready;}
   get outdated(){return this.version!==packageVersion()||this.revision!==runtimeRevision;}
@@ -377,6 +377,12 @@ export class AgentHostClient{
       return this.ensure(false,firstMethod,freshTurn);
     }
     this.connecting=(async()=>{
+      // Load once under the connection lock. Reconnects keep the live ACK.
+      if(typeof this.resume==='function'){
+        const cursor=await this.resume();
+        this.resume=cursor;
+        if(cursor){this.hostId=cursor.hostId;this.appliedSeq=this.lastAck=cursor.seq;}
+      }
       let info=await readAgentHostInfoAsync(this.scope);
       if(info&&alive(info.pid)){
         try{await this.attach(info);return;}
@@ -452,14 +458,17 @@ export class AgentHostClient{
       const existing=await readAgentHostInfoAsync(this.scope);
       if(existing&&alive(existing.pid)&&await endpointAlive(existing))return existing;
       await fsp.rm(file,{force:true});
-      const enabled=process.env.CODEX_MOBILE_CONTROL_AGENTS;
+      const env={...process.env};
+      // A direct primary prewarm can run in a worker shell before gateway startup.
+      const agent=baseHostScope(this.scope);
+      if(!agent||agent==='primary')clearInheritedAgentHostScope(env);
+      const enabled=env.CODEX_MOBILE_CONTROL_AGENTS;
       const directory=path.dirname(fileURLToPath(import.meta.url)),args=[path.join(directory,'..',this.scope==='codex'?'codexHost.js':'agentHost.js')];
       if(this.scope==='zcode'&&(firstMethod==='models'||firstMethod==='pickerCatalog'||firstMethod==='backends'))args.push('--zcode-catalog');
       // Native clients such as Pi spawn their own console children. Give the
       // host a hidden console to inherit instead of only hiding the host itself.
       const command=process.platform==='win32'?path.join(directory,'hidden-console-launcher.exe'):process.execPath;
-      const agent=baseHostScope(this.scope);
-      const child=spawn(command,process.platform==='win32'?['--background',process.execPath,...args]:args,{detached:true,stdio:'ignore',windowsHide:true,env:{...process.env,...await hostTransportEnv(this.scope!=='codex'),CODEX_MOBILE_CONTROL_AGENT_HOST:'1',CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE:this.scope,
+      const child=spawn(command,process.platform==='win32'?['--background',process.execPath,...args]:args,{detached:true,stdio:'ignore',windowsHide:true,env:{...env,...await hostTransportEnv(this.scope!=='codex'),CODEX_MOBILE_CONTROL_AGENT_HOST:'1',CODEX_MOBILE_CONTROL_AGENT_HOST_SCOPE:this.scope,
         ...(agent&&!['subagents','gemini','primary'].includes(agent)?{CODEX_MOBILE_CONTROL_AGENTS:!enabled||enabled.split(',').includes(agent)?agent:'none'}:{})}});
       // A missing launcher (dev layout) must not crash the whole gateway with an
       // unhandled 'error' event; the wait loop below reports the timeout and the
@@ -743,7 +752,16 @@ export class AgentHostClient{
     const id=String(++this.nextId);
     this.noteActivity();
     return new Promise<unknown>((resolve,reject)=>{
-      this.waiting.set(id,{resolve,reject});
+      if(method==='models'||method==='pickerCatalog'){
+        const timer=setTimeout(()=>{
+          if(this.waiting.delete(id)){
+            console.warn('[model directory]',{source:method,status:'timeout',ms:90000});
+            reject(Error('Model catalog RPC timed out'));
+          }
+        },90000);
+        timer.unref();
+        this.waiting.set(id,{resolve:value=>{clearTimeout(timer);resolve(value);},reject:error=>{clearTimeout(timer);reject(error);}});
+      }else this.waiting.set(id,{resolve,reject});
       socket.write(JSON.stringify({type:'request',id,method,params})+'\n');
     });
   }

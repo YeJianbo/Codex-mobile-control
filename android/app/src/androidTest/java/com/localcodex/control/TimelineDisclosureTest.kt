@@ -89,6 +89,51 @@ class TimelineDisclosureTest {
         }
     }
 
+    @Test fun agyDesktopLateModelReportPreservesManualSelection(){
+        val app=ApplicationProvider.getApplicationContext<Application>()
+        Assume.assumeTrue(app.packageName.endsWith(".remotecheck"))
+        val thread="antigravity-model-"+System.nanoTime()
+        val helium="antigravity::desktop/gemini-4-helium"
+        val hydrogen="antigravity::desktop/gemini-4-hydrogen"
+        val catalog=listOf(hydrogen,helium).joinToString(","){id->
+            """{"model":"$id","displayName":"$id","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]}"""
+        }
+        val socket=AtomicReference<WebSocket>()
+        MockWebServer().use{server->
+            server.dispatcher=object:Dispatcher(){
+                override fun dispatch(request:RecordedRequest):MockResponse{
+                    fun json(body:String)=MockResponse().setHeader("Content-Type","application/json").setBody(body)
+                    return when(request.requestUrl!!.encodedPath){
+                        "/health"->json("""{"ok":true,"protocolVersion":1,"minAndroidProtocolVersion":1}""")
+                        "/ws"->MockResponse().withWebSocketUpgrade(object:WebSocketListener(){
+                            override fun onOpen(webSocket:WebSocket,response:Response){socket.set(webSocket);webSocket.send("""{"type":"connected"}""")}
+                        })
+                        "/api/models"->json("""{"models":[$catalog]}""")
+                        "/api/threads"->json("""{"threads":[{"id":"$thread","title":"AGY","harness":"agy-desktop","status":"idle"}]}""")
+                        "/api/threads/$thread/events"->json("""{"status":"idle","settings":{"model":"antigravity::desktop/gemini-hydrogen","effort":"medium"},"events":[]}""")
+                        "/api/approvals"->json("""{"approvals":[]}""")
+                        else->json("{}")
+                    }
+                }
+            }
+            server.start()
+            val vm=NativeViewModel(app)
+            try{
+                val address=server.url("/").toString().trimEnd('/')
+                ui.runOnUiThread{vm.connect(address,"fixture")}
+                ui.waitUntil(20000){vm.state.connected&&vm.state.threads.any{it.id==thread}&&vm.state.models.any{it.id==helium}&&socket.get()!=null}
+                ui.runOnUiThread{vm.openThread(vm.state.threads.first{it.id==thread})}
+                ui.waitUntil(10000){!vm.state.loadingHistory&&vm.state.model==hydrogen}
+                ui.runOnUiThread{vm.chooseModel(helium);vm.effort("high")}
+                socket.get().send("""{"type":"model.changed","threadId":"$thread","eventId":"late","fromModel":"antigravity::desktop/gemini-hydrogen","toModel":"$hydrogen","toEffort":"medium"}""")
+                socket.get().send("""{"type":"thread.title.updated","threadId":"$thread","title":"received"}""")
+                ui.waitUntil(10000){vm.state.threads.any{it.id==thread&&it.title=="received"}}
+                assertEquals(helium,vm.state.model)
+                assertEquals("high",vm.state.effort)
+            }finally{ui.runOnUiThread{vm.disconnect()}}
+        }
+    }
+
     @Test fun desktopTaskStatusStaysVisibleAfterAReplyUntilNativeWorkEnds(){
         val app=ApplicationProvider.getApplicationContext<Application>()
         Assume.assumeTrue(app.packageName.endsWith(".remotecheck"))

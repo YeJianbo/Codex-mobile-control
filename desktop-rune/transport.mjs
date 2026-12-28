@@ -70,7 +70,6 @@ export function sendTurn(connect, input = {}, request) {
     let threadNotified = false
     const seen = new Set()
     const parts = new Map()
-    let lastKey
     let emittedAny = false
     const localAbort = new AbortController()
     const confirmDeadline = Date.now() + CONFIRM_MS
@@ -118,21 +117,22 @@ export function sendTurn(connect, input = {}, request) {
       }
     }
 
-    function emitText(text) {
+    function emitText(text, phase, key) {
       if (!text || finished) return
       emittedAny = true
-      try { input.onText?.(text) }
+      try { input.onText?.(text, phase, key) }
       catch (error) { finish(error) }
     }
 
     function applyDelta(e) {
       const key = e.itemId ?? e.phase ?? ''
-      const previous = parts.get(key)?.text ?? ''
+      const prior = parts.get(key)
+      const previous = prior?.text ?? ''
+      const phase = e.phase ?? prior?.phase
       const next = e.textComplete || e.textSnapshot ? e.text : previous + e.text
       const delta = next.startsWith(previous) ? next.slice(previous.length) : '\n' + next
-      if (delta) emitText((!previous && parts.size ? '\n\n' : '') + delta)
-      parts.set(key, { text: next, phase: e.phase })
-      lastKey = key
+      if (delta) emitText((!previous && parts.size ? '\n\n' : '') + delta, phase, key)
+      parts.set(key, { text: next, phase, key })
     }
 
     // History folds consecutive deltas into one event whose eventId belongs to
@@ -141,27 +141,27 @@ export function sendTurn(connect, input = {}, request) {
       const key = e.itemId ?? e.phase ?? ''
       const text = e.text
       if (typeof text !== 'string' || !text) return
-      const previous = parts.get(key)?.text ?? ''
+      const prior = parts.get(key)
+      const previous = prior?.text ?? ''
+      const phase = e.phase ?? prior?.phase
       if (text === previous) return
       if (previous && previous.startsWith(text)) return
       if (text.startsWith(previous)) {
         const missing = text.slice(previous.length)
-        if (missing) emitText((!previous && parts.size ? '\n\n' : '') + missing)
-        parts.set(key, { text, phase: e.phase })
-        lastKey = key
+        if (missing) emitText((!previous && parts.size ? '\n\n' : '') + missing, phase, key)
+        parts.set(key, { text, phase, key })
         return
       }
       if ([...parts.values()].some(part => part.text === text)) return
-      emitText('\n' + text)
-      parts.set(key, { text, phase: e.phase })
-      lastKey = key
+      emitText('\n' + text, phase, key)
+      parts.set(key, { text, phase, key })
     }
 
     // Some harnesses finish with the final reply only on turn.completed (or a
     // longer snapshot there). Emit only the part that was not streamed yet.
     function supplementFinal(text) {
       if (typeof text !== 'string' || !text) return
-      const entries = [...parts.values()]
+      const entries = [...parts.values()].filter(entry => entry.phase !== 'commentary')
       if (entries.some(entry => entry.text === text || (entry.text && entry.text.endsWith(text)))) return
       let prefixEntry
       for (const entry of entries) {
@@ -170,13 +170,13 @@ export function sendTurn(connect, input = {}, request) {
       }
       if (prefixEntry) {
         const missing = text.slice(prefixEntry.text.length)
-        if (missing) emitText(missing)
+        if (missing) emitText(missing, prefixEntry.phase ?? 'final_answer', prefixEntry.key)
         prefixEntry.text = text
         return
       }
       if (entries.some(entry => entry.text.includes(text))) return
       const separator = parts.size > 0 && emittedAny ? '\n\n' : ''
-      emitText(separator + text)
+      emitText(separator + text, 'final_answer', 'final_answer')
     }
 
     function handleCompleted(e) {
@@ -191,7 +191,7 @@ export function sendTurn(connect, input = {}, request) {
       try { input.onEvent?.(e) }
       catch (error) { return finish(error) }
       if (finished) return
-      if (e.type === 'approval.requested') {
+      if (e.type === 'approval.requested' && !input.handlesQuestion?.(e)) {
         try { input.onText?.('\n待处理请求，请打开 /cmc-approvals。\n') }
         catch (error) { return finish(error) }
         if (finished) return
@@ -544,6 +544,7 @@ export function sendTurn(connect, input = {}, request) {
           accepted = true
           queued = false
           clearTimeout(confirmTimer); confirmTimer = null
+          input.onSteered?.()
           return
         }
         if (e.type === 'thread.started') return

@@ -16,7 +16,7 @@ const LOCAL_COLUMNS: &str = "id,roundId,senderTaskId,senderChildId,targetTaskId,
 targetChildId,replyTo,parentId,projectPath,grantId,text,depth,state,error,\
 createdAt,deliveredAt,completedAt,resultState,resultError,guide,deliveryMode,\
 readAt,kind,expiresAt,injectedAt,wokenAt,repliedAt,repliedBy,replacedBy,processedAt,\
-processedBy,ackPolicy,ackStatus";
+processedBy,ackPolicy,ackStatus,rootAskId,chainPath,budget";
 
 // Fields read by `peerViewGemini`; `direction` is the remote/local marker.
 const GEMINI_COLUMNS: &str = "id,direction,taskId,senderTaskId,senderChildId,\

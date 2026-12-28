@@ -2,6 +2,7 @@
 // never hold up unrelated commands for their entire duration.
 import {createServer,type Server,type Socket} from 'node:net';
 import {randomBytes} from 'node:crypto';
+import {gatewayPolicy} from './gatewayPolicy.js';
 import {freemem,tmpdir,totalmem} from 'node:os';
 import path from 'node:path';
 import {unlink} from 'node:fs/promises';
@@ -58,20 +59,21 @@ async function startBroker():Promise<PiShellLeaseService>{
     if(!waiters.length){lowSince=undefined;return;}
     const now=performance.now();
     const low=freemem()<reserve;
-    if(low){
-      lowSince??=now;
-      if(now-lowSince>=15000){
-        for(const connection of waiters.splice(0)){
-          connection.phase='closed';
-          connection.socket.end(JSON.stringify({op:'error',error:'本机可用内存持续不足，未启动命令'})+'\n');
-        }
-        lowSince=undefined;
-        return;
+    if (low) lowSince ??= now;
+    else lowSince = undefined;
+    const lowElapsed = low ? now - lowSince! : 0;
+    const action = gatewayPolicy.pi_shell_action(low ? 1 : 0, lowElapsed, nextStart, now, startSpacingMs);
+    if (action === 2) {
+      for (const connection of waiters.splice(0)) {
+        connection.phase = 'closed';
+        connection.socket.end(JSON.stringify({op: 'error', error: '本机可用内存持续不足，未启动命令'}) + '\n');
       }
-    }else lowSince=undefined;
-    const wait=low?1000:nextStart-now-2*startSpacingMs;
-    if(wait>0){
-      timer=setTimeout(()=>{timer=undefined;pump();},wait);
+      lowSince = undefined;
+      return;
+    }
+    if (action === 1) {
+      const wait = gatewayPolicy.pi_shell_wait_ms(low ? 1 : 0, nextStart, now, startSpacingMs);
+      timer = setTimeout(() => { timer = undefined; pump(); }, Math.max(1, wait));
       timer.unref?.();
       return;
     }

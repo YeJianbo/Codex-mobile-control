@@ -33,9 +33,7 @@ fn string_list(input: &Value, key: &str) -> Result<Vec<String>, String> {
         .ok_or_else(|| "huddle delivery input invalid".to_string())
 }
 
-/// Codex sessions: our exact `/root/huddle` agent_message envelope in the
-/// thread transcript. Ordinary mentions and tool logs never match.
-fn codex_recorded(input: &Value) -> Result<Value, String> {
+fn codex_tail(input: &Value) -> Result<(Vec<String>, String), String> {
     let invalid = || "huddle delivery history unavailable".to_string();
     let path = input["path"].as_str().ok_or_else(invalid)?;
     let id = input["threadId"].as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?;
@@ -44,43 +42,110 @@ fn codex_recorded(input: &Value) -> Result<Value, String> {
         return Err(invalid());
     }
     let ids = string_list(input, "ids")?;
-    let text = tail_text(path)?;
-    let mut found: Vec<String> = Vec::new();
-    for line in text.split('\n') {
-        if !line.contains("/root/huddle") || line.encode_utf16().count() > MAX_LINE_UTF16 {
-            continue;
-        }
-        let Ok(item) = serde_json::from_str::<Value>(line) else { continue };
-        let mail = &item["payload"];
-        if item["type"] != "response_item" || mail["type"] != "agent_message" || mail["author"] != "/root/huddle" {
-            continue;
-        }
-        let Some(injected) = mail["content"][0]["text"].as_str() else { continue };
-        // peer_mail::quoted escapes newlines. Only the single header or a
-        // header after a batch separator can identify a delivered message.
-        let mut header = true;
-        for part in injected.lines() {
-            if header {
-                let line = part.strip_prefix("待答 ").unwrap_or(part);
-                if let Some((kind, rest)) = line.split_once(" id=") {
-                    if let Some((key, tail)) = rest.split_once(' ') {
-                        let mid = match kind {
-                            "ask" | "reply" | "tell" if tail.starts_with("from=") => Some(key),
-                            "tell" => key.strip_suffix(':'),
-                            _ => None,
-                        };
-                        if let Some(id) = mid.and_then(|mid| ids.iter().find(|id| id.as_str() == mid)) {
-                            if !found.contains(id) {
-                                found.push(id.clone());
-                            }
+    Ok((ids, tail_text(path)?))
+}
+
+fn codex_mail(item: &Value, ids: &[String], found: &mut Vec<String>) {
+    let mail = &item["payload"];
+    if item["type"] != "response_item" || mail["type"] != "agent_message" || mail["author"] != "/root/huddle" {
+        return;
+    }
+    let Some(injected) = mail["content"][0]["text"].as_str() else { return };
+    // Only envelope headers identify mail. Quoted content escapes newlines.
+    let mut header = true;
+    for part in injected.lines() {
+        if header {
+            let line = part.strip_prefix("待答 ").unwrap_or(part);
+            if let Some((kind, rest)) = line.split_once(" id=") {
+                if let Some((key, tail)) = rest.split_once(' ') {
+                    let mid = match kind {
+                        "ask" | "reply" | "tell" if tail.starts_with("from=") => Some(key),
+                        "tell" => key.strip_suffix(':'),
+                        _ => None,
+                    };
+                    if let Some(id) = mid.and_then(|mid| ids.iter().find(|id| id.as_str() == mid)) {
+                        if !found.contains(id) {
+                            found.push(id.clone());
                         }
                     }
                 }
             }
-            header = part.starts_with("--- huddle ") && part.ends_with(" ---");
+        }
+        header = part.starts_with("--- huddle ") && part.ends_with(" ---");
+    }
+}
+
+fn codex_recorded(input: &Value) -> Result<Value, String> {
+    let (ids, text) = codex_tail(input)?;
+    let mut found = Vec::new();
+    for line in text.lines() {
+        if line.contains("/root/huddle") && line.encode_utf16().count() <= MAX_LINE_UTF16 {
+            if let Ok(item) = serde_json::from_str::<Value>(line) {
+                codex_mail(&item, &ids, &mut found);
+            }
         }
     }
     Ok(json!({"recorded": found}))
+}
+
+// On a running Codex turn the host drains injected items into the input
+// before sampling. Require the persisted context boundary, model output
+// and its usage record. A tool result from the earlier sample is not proof.
+fn codex_consumed(input: &Value) -> Result<Value, String> {
+    let (ids, text) = codex_tail(input)?;
+    Ok(json!({"receipts":codex_consumption(&text, &ids)}))
+}
+
+fn codex_consumption(text: &str, ids: &[String]) -> Vec<Value> {
+    let mut pending = Vec::new();
+    let mut sampling = Vec::new();
+    let mut output_at = None;
+    let mut receipts = Vec::new();
+    for line in text.lines() {
+        // Large output and world-state lines can contain useful boundaries.
+        // The enclosing transcript read is already capped at 512 KiB.
+        let Ok(item) = serde_json::from_str::<Value>(line) else { continue };
+        let payload = &item["payload"];
+        match item["type"].as_str() {
+            Some("event_msg") if matches!(payload["type"].as_str(),
+                Some("task_started" | "task_complete" | "turn_aborted" | "thread_rolled_back")) => {
+                pending.clear();
+                sampling.clear();
+                output_at = None;
+            }
+            Some("compacted") => {
+                pending.clear();
+                sampling.clear();
+                output_at = None;
+            }
+            Some("world_state") => {
+                sampling.append(&mut pending);
+                output_at = None;
+            }
+            Some("response_item") if payload["type"] == "agent_message" => {
+                if line.encode_utf16().count() <= MAX_LINE_UTF16 {
+                    codex_mail(&item, ids, &mut pending);
+                }
+            }
+            Some("response_item") if !sampling.is_empty() && (
+                matches!(payload["type"].as_str(), Some("function_call" | "custom_tool_call"))
+                || payload["type"] == "message" && payload["role"] == "assistant"
+            ) => {
+                if output_at.is_none() {
+                    output_at = item["timestamp"].as_str().map(str::to_string);
+                }
+            }
+            Some("token_usage_record") if payload["turn_id"].as_str().is_some_and(|id| !id.is_empty())
+                && payload["response_id"].as_str().is_some_and(|id| !id.is_empty())
+                && payload["usage"].is_object() => {
+                if let Some(at) = output_at.take() {
+                    receipts.push(json!({"ids":std::mem::take(&mut sampling),"at":at}));
+                }
+            }
+            _ => {}
+        }
+    }
+    receipts
 }
 
 /// Pi sessions: exact `cmc-huddle` custom-message receipts for claims whose
@@ -152,9 +217,42 @@ fn wake_dedup(input: &Value) -> Result<Value, String> {
 pub fn run(input: &Value) -> Result<Value, String> {
     match input["action"].as_str() {
         Some("codex_recorded") => codex_recorded(input),
+        Some("codex_consumed") => codex_consumed(input),
         Some("pi_receipts") => pi_receipts(input),
         Some("idle_turn") => idle_turn(input),
         Some("wake_dedup") => wake_dedup(input),
         _ => Err("unknown huddle delivery action".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_reads_only_mail_used_by_a_completed_sample() {
+        let time = "2026-12-26T02:44:19.688Z";
+        let mail = |id| json!({"type":"response_item","payload":{
+            "type":"agent_message","author":"/root/huddle",
+            "content":[{"text":format!("tell id={id} from=/root/peer")}],
+        }});
+        let output = json!({"type":"response_item","timestamp":time,"payload":{"type":"custom_tool_call"}});
+        let usage = json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{}}});
+        let context = json!({"type":"world_state","payload":{"full":false,"state":{}}});
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        let ids = ["first", "second"].map(str::to_string);
+        let emit = |events: &[Value]| events.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+
+        let earlier = [mail("first"), output.clone(), usage.clone()];
+        assert!(codex_consumption(&emit(&earlier), &ids).is_empty());
+
+        let unanswered = [mail("first"), context.clone(), output.clone()];
+        assert!(codex_consumption(&emit(&unanswered), &ids).is_empty());
+
+        let same_turn = [mail("first"), context.clone(), mail("second"), output.clone(), usage.clone()];
+        assert_eq!(codex_consumption(&emit(&same_turn), &ids), [json!({"ids":["first"],"at":time})]);
+
+        let other_turn = [mail("second"), context, end, output, usage];
+        assert!(codex_consumption(&emit(&other_turn), &ids).is_empty());
     }
 }

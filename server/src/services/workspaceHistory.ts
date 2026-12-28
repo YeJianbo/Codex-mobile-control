@@ -98,15 +98,19 @@ class Recording {
     this.before.delete(key);
     // Start the read in the event callback, not when the previous Git write finishes.
     const bytes=contents(this.root,files);
-    this.enqueue(async()=>{
+    this.enqueue(async stage=>{
+      stage('contents');
       const edits=await bytes;
       if(!edits.size)return;
+      stage('check-ignore');
       const result=await execa('git',['check-ignore','-z','--stdin'],{cwd:this.root,input:[...edits.keys()].join('\0')+'\0',reject:false,timeout:5000,env:{LC_ALL:'C'}});
       if(result.exitCode===0)for(const ignored of result.stdout.split('\0'))edits.delete(ignored);
-      else if(result.exitCode!==1&&!result.stderr.includes('not a git repository'))throw Error('check-ignore failed');
+      else if(result.exitCode!==1&&!result.stderr.includes('not a git repository'))throw result;
       if(!edits.size)return;
+      stage('baseline');
       const prior=await baseline;
       if(prior)for(const name of prior.keys())if(!edits.has(name))prior.delete(name);
+      stage('save');
       await this.git.save(meta,edits,prior);
     });
   }
@@ -117,8 +121,10 @@ class Recording {
     this.shellStart=undefined;
     // A shell can touch anything. Reconcile once when the last overlapping shell turn
     // settles; these observations carry no assertion about the author.
-    this.enqueue(async()=>{
+    this.enqueue(async stage=>{
+      stage('deleted');
       const prior=await deleted;
+      stage('ls-files');
       const candidates=await this.paths(['--modified','--others','--directory','--exclude-standard']);
       const touched:string[]=[];
       for(let i=0;i<candidates.length;i+=24){
@@ -130,13 +136,20 @@ class Recording {
         }));
       }
       for(let i=0;i<touched.length;i+=32){
+        stage('shell-contents');
         const files=await contents(this.root,touched.slice(i,i+32));
+        stage('shell-save');
         if(files.size)await this.git.save({createdAt:new Date().toISOString(),source:'unknown'},files);
       }
     });
   }
-  private enqueue(action:()=>Promise<void>){
-    this.writes=this.writes.then(action).catch(error=>console.warn('[huddle history]',error.code??'snapshot failed'));
+  private enqueue(action:(stage:(name:string)=>void)=>Promise<void>){
+    let stage='capture';
+    this.writes=this.writes.then(()=>action(name=>{stage=name;})).catch(error=>{
+      const code=typeof error?.code==='string'&&/^E[A-Z0-9_]{1,30}$/.test(error.code)?error.code:'unknown';
+      console.warn('[huddle history]',{stage,code,exitCode:Number.isInteger(error?.exitCode)?error.exitCode:null,
+        timedOut:error?.timedOut===true||code==='ETIMEDOUT'||error?.name==='TimeoutError'});
+    });
   }
   async close(){clearTimeout(this.expiry);await this.writes;}
 }

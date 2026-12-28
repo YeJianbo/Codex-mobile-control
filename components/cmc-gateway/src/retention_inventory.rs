@@ -283,10 +283,55 @@ fn prune_candidates(input: &Value) -> Result<Value, String> {
 
 pub fn read(input: &Value) -> Result<Value, String> {
     if let Some(action) = input.get("action") {
-        if action.as_str() == Some("pruneCandidates") {
-            return prune_candidates(input);
-        }
-        return Err("invalid retention inventory action".to_string());
+        return match action.as_str() {
+            Some("pruneCandidates") => prune_candidates(input),
+            Some("parentDeleted") => {
+                let file = input
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| "invalid parentDeleted".to_string())?;
+                let id = input
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "invalid parentDeleted".to_string())?;
+                let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|_| "parentDeleted unavailable".to_string())?;
+                db.busy_timeout(std::time::Duration::from_millis(1500))
+                    .map_err(|_| "parentDeleted unavailable".to_string())?;
+                let found: Option<i64> = db
+                    .query_row(
+                        "SELECT 1 FROM deleted_parents WHERE id=?1 LIMIT 1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| "parentDeleted query failed".to_string())?;
+                Ok(json!({"deleted": found.is_some()}))
+            }
+            Some("retentionDays") => {
+                let file = input
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| "invalid retentionDays".to_string())?;
+                let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|_| "retentionDays unavailable".to_string())?;
+                db.busy_timeout(std::time::Duration::from_millis(1500))
+                    .map_err(|_| "retentionDays unavailable".to_string())?;
+                let days: Option<f64> = db
+                    .query_row(
+                        "SELECT days FROM child_retention WHERE id=1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| "retentionDays query failed".to_string())?;
+                Ok(json!({"days": days.unwrap_or(7.0)}))
+            }
+            _ => Err("invalid retention inventory action".to_string()),
+        };
     }
     let state = input
         .get("state")

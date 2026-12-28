@@ -1,5 +1,5 @@
 {
- "generatedAt": "2026-12-20T15:23:30.225Z",
+ "generatedAt": "2026-12-28T03:50:48.593Z",
  "assets": {
   "account-consolidate.js": {
    "contentType": "text/javascript",
@@ -13,8 +13,8 @@
   },
   "accounts-tiles.js": {
    "contentType": "text/javascript",
-   "sha256": "ff3cddb92a2b79a0ab5671c2db5413fcc65b1af6a1a01433dc12225b9a3bae08",
-   "bytes": 71918
+   "sha256": "1679af9646f6145023822aa5ecd74eb1e268d53054850a95e250435f86a9840f",
+   "bytes": 72054
   },
   "app.css": {
    "contentType": "text/css",
@@ -88,8 +88,8 @@
   },
   "harness-rail.js": {
    "contentType": "text/javascript",
-   "sha256": "838541ce0a839b29f8f6a14eeb23d2e0f1e8d8b1efebc996400aa8e3f1c593e8",
-   "bytes": 13408
+   "sha256": "8bb73cf3f4dba68eaea1820ce0280f89846f82f322cdbda462c46c092e3a7a67",
+   "bytes": 13933
   },
   "harness-statistics.js": {
    "contentType": "text/javascript",
@@ -108,8 +108,8 @@
   },
   "harness-tiles.js": {
    "contentType": "text/javascript",
-   "sha256": "3d3397e33a00bfd31c5a3534a298d11e403d06a102a6608a3d429e65530311ef",
-   "bytes": 9795
+   "sha256": "8a0d196a66912e66116690120b7da92767cf738dcf2075cbf241d04357d1b6a9",
+   "bytes": 10083
   },
   "index.html": {
    "contentType": "text/html",
@@ -138,8 +138,8 @@
   },
   "relay-management.js": {
    "contentType": "text/javascript",
-   "sha256": "ec654d42fb98c3b667ceba5368b7124717d849e6e9f658e9ef3526bd4e141755",
-   "bytes": 24557
+   "sha256": "20f8d7b70481192c347aff18a5ead9e525093a7fef0b9add534580fbfeb2929f",
+   "bytes": 25255
   },
   "remote-mcp.css": {
    "contentType": "text/css",

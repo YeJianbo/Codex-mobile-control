@@ -11,7 +11,7 @@ import {permittedPublicRequest} from './public-routes.mjs';
 import {automationRule,nextAutomationAt,zcodeSchedule} from '../src/services/automationSchedule.ts';
 import {HarnessAutomations} from '../src/services/harnessAutomations.ts';
 import {deepseekAutomationView} from '../src/services/deepseekAutomations.ts';
-import {zcodeAutomationSelection,zcodeAutomationView,zcodeFailedDispatches} from '../src/services/zcodeAutomations.ts';
+import {zcodeAutomationSelection,zcodeAutomationView,zcodeFailedDispatchesAsync} from '../src/services/zcodeAutomations.ts';
 import {CommandReceipts} from '../src/services/commandReceipts.ts';
 
 test('calendar times and weekdays serialize to native rules while intervals stay elapsed time',()=>{
@@ -209,34 +209,34 @@ async function withNativeFailure(work){
 
 test('native recovery only accepts an unsubmitted terminal model-selection failure',async()=>{
  await withNativeFailure(async({db,sessions,now,selection,directory})=>{
-  assert.deepEqual(zcodeFailedDispatches(now),[{automationId:'task',runId:'run',prompt:'repair Pi',workspacePath:directory,modelSelection:selection,mode:'yolo'}]);
+  assert.deepEqual(await zcodeFailedDispatchesAsync(now),[{automationId:'task',runId:'run',prompt:'repair Pi',workspacePath:directory,modelSelection:selection,mode:'yolo'}]);
   const task=db.prepare('SELECT * FROM automations').get(),run=db.prepare('SELECT * FROM automation_runs').get();
-  const reject=sql=>{try{db.exec(sql);assert.deepEqual(zcodeFailedDispatches(now),[],sql);}finally{
+  const reject=async sql=>{try{db.exec(sql);assert.deepEqual(await zcodeFailedDispatchesAsync(now),[],sql);}finally{
    db.exec('DELETE FROM automation_runs;DELETE FROM automations');
    db.prepare('INSERT INTO automations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(...Object.values(task));
    db.prepare('INSERT INTO automation_runs VALUES(?,?,?,?,?,?,?,?,?)').run(...Object.values(run));
   }};
-  reject("UPDATE automation_runs SET session_id='already-sent'");
-  reject("UPDATE automation_runs SET dispatch_status='dispatching'");
-  reject("UPDATE automation_runs SET error='abnormal activity blocked'");
-  reject("UPDATE automation_runs SET outcome='completed'");
-  reject("UPDATE automation_runs SET model_selection='{}'");
-  reject("UPDATE automation_runs SET updated_at=updated_at-1200001");
-  reject("UPDATE automations SET running=1");
-  reject("UPDATE automations SET enabled=1");
-  reject("UPDATE automations SET lifecycle_status='paused'");
-  reject("UPDATE automations SET updated_at=updated_at+1000");
-  reject("UPDATE automations SET target_task_id='bound-session'");
-  reject("UPDATE automations SET location_kind='remote'");
-  reject("UPDATE automations SET host_id='remote-host'");
-  reject("UPDATE automations SET bot_delivery_target='{}'");
-  reject("UPDATE automations SET additional_directories='[\"F:/other\"]'");
-  reject("UPDATE automations SET model_selection='{}'");
-  reject("UPDATE automations SET model_selection='not-json'");
-  reject("INSERT INTO automation_runs SELECT 'new-run',automation_id,'dispatched','new-session',NULL,NULL,created_at+1,updated_at,NULL FROM automation_runs");
+  await reject("UPDATE automation_runs SET session_id='already-sent'");
+  await reject("UPDATE automation_runs SET dispatch_status='dispatching'");
+  await reject("UPDATE automation_runs SET error='abnormal activity blocked'");
+  await reject("UPDATE automation_runs SET outcome='completed'");
+  await reject("UPDATE automation_runs SET model_selection='{}'");
+  await reject("UPDATE automation_runs SET updated_at=updated_at-1200001");
+  await reject("UPDATE automations SET running=1");
+  await reject("UPDATE automations SET enabled=1");
+  await reject("UPDATE automations SET lifecycle_status='paused'");
+  await reject("UPDATE automations SET updated_at=updated_at+1000");
+  await reject("UPDATE automations SET target_task_id='bound-session'");
+  await reject("UPDATE automations SET location_kind='remote'");
+  await reject("UPDATE automations SET host_id='remote-host'");
+  await reject("UPDATE automations SET bot_delivery_target='{}'");
+  await reject("UPDATE automations SET additional_directories='[\"F:/other\"]'");
+  await reject("UPDATE automations SET model_selection='{}'");
+  await reject("UPDATE automations SET model_selection='not-json'");
+  await reject("INSERT INTO automation_runs SELECT 'new-run',automation_id,'dispatched','new-session',NULL,NULL,created_at+1,updated_at,NULL FROM automation_runs");
   sessions.prepare('INSERT INTO session VALUES(?,?)').run('manual',directory);
   sessions.prepare('INSERT INTO input_history VALUES(?,?,?)').run('manual',now,'repair Pi\nmanual continuation');
-  assert.deepEqual(zcodeFailedDispatches(now),[],'a manual alternate-channel send prevents a duplicate');
+  assert.deepEqual(await zcodeFailedDispatchesAsync(now),[],'a manual alternate-channel send prevents a duplicate');
   assert.equal(db.prepare('SELECT dispatch_status FROM automation_runs').get().dispatch_status,'failed_to_dispatch','native evidence remains unchanged');
  });
 });

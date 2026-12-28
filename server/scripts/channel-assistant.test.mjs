@@ -48,13 +48,13 @@ test('channel route changes create a new thread only for new messages and retain
   const message={id:'failed',chatId:'chat',senderId:'owner',text:'你是？'};
   assert.deepEqual(await connection.receive(message),failed);assert.equal(submitted.length,0);
   await assert.rejects(connection.receive({...message,id:'new'}),/仍在运行/);
-  assert.equal(store.findRequest(account.id,'chat','owner','new'),undefined);
+  assert.equal(await store.findRequestAsync(account.id,'chat','owner','new'),undefined);
   busy=false;
   const a=await connection.receive({...message,id:'new'});
   assert.equal(a.threadId,'gemini');assert.equal(submitted.length,1);
   assert.equal(submitted[0].threadId,undefined);assert.equal(submitted[0].projectPath,'C:/assistant-space');
   assert.equal(store.bindings()[0].threadId,'gemini');assert.equal(store.bindings()[0].id,binding.id);
-  assert.equal(store.findRequest(account.id,'chat','owner','failed').threadId,'official');
+  assert.equal((await store.findRequestAsync(account.id,'chat','owner','failed')).threadId,'official');
   assert.equal(service.isAuthorized(account.id,'owner'),true);
   await connection.receive({...message,id:'new'});assert.equal(submitted.length,1);
   await assert.rejects(connection.receive(message),/原会话/);assert.equal(submitted.length,1);

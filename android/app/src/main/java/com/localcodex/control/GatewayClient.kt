@@ -58,7 +58,15 @@ internal fun nativeCheckFileResponse(response:Response){
     val data=runCatching{JSONObject(response.peekBody(16L*1024).string())}.getOrNull()
     val message=(data?.opt("error") as? String)?.takeIf{it.isNotBlank()}
         ?:(data?.opt("message") as? String)?.takeIf{it.isNotBlank()}
-        ?:"读取失败 (${response.code})"
+        ?:when(response.code){
+            401->"需要重新验证身份后才能读取"
+            403->"没有权限读取该文件"
+            404->"文件不存在或已被移动"
+            413->"文件过大，暂不支持预览"
+            429->"请求过于频繁，请稍后重试"
+            in 500..599->"电脑端暂时无法读取该文件，请稍后重试"
+            else->"读取失败，请稍后重试"
+        }
     throw NativeFileReadException(response.code,data?.optString("kind").orEmpty(),message)
 }
 
@@ -298,7 +306,35 @@ class GatewayClient(
         fun member(row:JSONObject):NativeHuddleMember{
             val filesRow=row.optJSONArray("files")?:row.optJSONArray("changedFiles")
             val initiator=row.optJSONObject("initiator")
-            return NativeHuddleMember(text(row,"agentId"),text(row,"sessionId"),text(row,"taskId"),text(row,"name"),text(row,"charter"),text(row,"doing"),text(row,"doingSource"),text(row,"status"),text(row,"terminalState"),text(row.optJSONObject("activity")?:JSONObject(),"label"),text(row,"currentTask"),(0 until (filesRow?.length()?:0)).map{filesRow!!.getString(it)}.filter{it.isNotBlank()},text(initiator?:JSONObject(),"label"),text(initiator?:JSONObject(),"kind"),row.optJSONArray("externalMail")?.let { mail -> List(mail.length()){mail.optString(it)} } ?: emptyList())
+            return NativeHuddleMember(
+                text(row,"agentId"),
+                text(row,"sessionId"),
+                text(row,"taskId"),
+                text(row,"name"),
+                text(row,"charter"),
+                text(row,"doing"),
+                text(row,"doingSource"),
+                text(row,"status"),
+                text(row,"terminalState"),
+                text(row.optJSONObject("activity")?:JSONObject(),"label"),
+                text(row,"currentTask"),
+                (0 until (filesRow?.length()?:0)).map{filesRow!!.getString(it)}.filter{it.isNotBlank()},
+                text(initiator?:JSONObject(),"label"),
+                text(initiator?:JSONObject(),"kind"),
+                row.optJSONArray("externalMail")?.let { mail -> List(mail.length()){mail.optString(it)} } ?: emptyList(),
+                text(row,"workspace"),
+                text(row,"projectName"),
+                text(row,"groupId"),
+                text(row,"harness"),
+                text(row,"role"),
+                row.optJSONArray("recentActivities")?.let{list->
+                    (0 until list.length()).mapNotNull{i->
+                        val item=list.optJSONObject(i)?:return@mapNotNull null
+                        val label=text(item,"label")
+                        if(label.isBlank())null else NativeHuddleActivity(label,text(item,"status"),text(item,"kind"),text(item,"updatedAt"))
+                    }
+                }?:emptyList(),
+            )
         }
         val members=mutableListOf<NativeHuddleMember>()
         raw.optJSONArray("soloAgents")?.let{rows->for(i in 0 until rows.length())members.add(member(rows.getJSONObject(i)))}

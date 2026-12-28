@@ -17,6 +17,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import okhttp3.*
 import okhttp3.mockwebserver.*
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.*
 import org.junit.runner.RunWith
@@ -936,6 +937,49 @@ class NativeFlowTest {
         Assert.assertEquals("有效 inline 样本不应再读历史",beforeInline,quotaHistoryQueries.size)
     }
 
+    @Test fun allQuotasRefreshKeepsTheVisibleAccountWhileSnapshotIsIncomplete(){
+        ui.onNodeWithContentDescription("展开侧栏").performClick()
+        ui.onNodeWithText("设置").performClick()
+        ui.onNodeWithTag("settings:all-quotas").performScrollTo().performClick()
+        val account=ui.onNodeWithText("额度账号 10")
+        ui.waitUntil(10000){ui.onAllNodesWithText("额度账号 0").fetchSemanticsNodes().isNotEmpty()}
+        ui.onNodeWithTag("allQuotaSources").performScrollToNode(hasText("额度账号 10"))
+        account.assertIsDisplayed()
+        val top=account.fetchSemanticsNode().boundsInRoot.top
+
+        quotaOverviewPending=true
+        ui.onNodeWithContentDescription("刷新全部额度").performClick()
+        ui.waitUntil(10000){quotaOverviewReads.get()>=2}
+        ui.waitForIdle()
+        account.assertIsDisplayed()
+        Assert.assertEquals(top,account.fetchSemanticsNode().boundsInRoot.top,1f)
+
+        quotaOverviewPending=false
+        ui.waitUntil(10000){ui.onAllNodesWithText("新一期额度").fetchSemanticsNodes().isNotEmpty()}
+        account.assertIsDisplayed()
+        Assert.assertEquals(top,account.fetchSemanticsNode().boundsInRoot.top,1f)
+    }
+
+    @Test fun quotaSheetRefreshKeepsTheChartWhileHistoryIsLoading(){
+        val sampleAt=java.time.Instant.now().minusSeconds(60)
+        quotaFixture="""{"quota":{"plan":"pro","windows":[{"name":"Codex","durationMins":10080,"remainingPercent":76}]},"quotaTrend":[]}"""
+        quotaHistoryFixture="""{"points":[{"sourceId":"codex","at":"$sampleAt","windows":[{"key":"10080","label":"7d 额度","durationMins":10080,"remainingPercent":76}]}]}"""
+        ui.runOnUiThread{vm.loadUsage(7)}
+        ui.waitUntil(10000){!vm.state.usageLoading&&vm.state.usageDataDays==7}
+        ui.onNodeWithContentDescription("展开侧栏").performClick()
+        ui.onNodeWithText("账号额度").performClick()
+        ui.waitUntil(10000){ui.onAllNodesWithTag("quota-trend").fetchSemanticsNodes().isNotEmpty()}
+        val refresh=ui.onNodeWithText("刷新用量").performScrollTo().assertIsDisplayed()
+        val top=refresh.fetchSemanticsNode().boundsInRoot.top
+        val priorReads=quotaHistoryQueries.size
+        quotaHistoryDelayMs=2500
+
+        refresh.performClick()
+        ui.waitUntil(10000){quotaHistoryQueries.size>priorReads}
+        ui.onNodeWithTag("quota-trend").assertExists()
+        Assert.assertEquals(top,refresh.fetchSemanticsNode().boundsInRoot.top,1f)
+    }
+
     @Test fun usagePeriodKeepsDataAndPageBoundsDuringDelayedRefresh(){
         ui.runOnUiThread{vm.openThread(vm.state.threads.first());vm.loadUsage()}
         ui.waitUntil(10000){vm.state.usage!=null&&!vm.state.usageLoading}
@@ -1593,6 +1637,7 @@ class NativeFlowTest {
     @Volatile private var stalledUsageThread=""
     private val usageQueries=CopyOnWriteArrayList<String>()
     private val quotaHistoryQueries=CopyOnWriteArrayList<String>()
+    @Volatile private var quotaHistoryDelayMs=0L
     @Volatile private var quotaHistoryFixture="""{"points":[]}"""
     private val sessionRequestQueries=CopyOnWriteArrayList<HttpUrl>()
     @Volatile private var historyDelayMs=0L
@@ -1628,6 +1673,8 @@ class NativeFlowTest {
     @Volatile private var olderDelayMs=0L
     private val historyCounts=CopyOnWriteArrayList<Int>()
     private val consoleActions=CopyOnWriteArrayList<JSONObject>()
+    @Volatile private var quotaOverviewPending=false
+    private val quotaOverviewReads=java.util.concurrent.atomic.AtomicInteger()
     private val consoleQueries=CopyOnWriteArrayList<String>()
     @Volatile private var consoleOffline=false
     @Volatile private var consoleDelayMs=0L
@@ -1970,10 +2017,22 @@ if(m.optString("text").contains("WRITER")){queue="""[{"id":"$id","text":"WRITER 
                 val now=System.currentTimeMillis()
                 return json("""{"quota":{"plan":"pro","stale":false,"windows":[{"name":"Codex","durationMins":10080,"remainingPercent":77,"resetsAt":1900000000}]},"quotaTrend":[{"at":${now-3600000},"name":"Codex","durationMins":300,"remainingPercent":90},{"at":${now-1800000},"name":"Codex","durationMins":10080,"remainingPercent":78},{"at":$now,"name":"Codex","durationMins":10080,"remainingPercent":77}],"tokens":{"total":12345,"input":10000,"cached":5000,"output":2345,"reasoning":345,"last":1200,"contextWindow":128000}}""")
             }
+            if(path=="/api/mobile-management/statistics/quotas/refresh")return json("{}")
+            if(path=="/api/mobile-management/statistics/quotas"){
+                val bySource=r.requestUrl!!.queryParameter("source")=="codex"
+                if(bySource)quotaOverviewReads.incrementAndGet()
+                val pending=bySource&&quotaOverviewPending
+                val accounts=JSONArray()
+                if(!pending)repeat(20){index->
+                    val window=if(bySource)"新一期额度" else "本期额度"
+                    accounts.put(JSONObject("""{"id":"account-$index","label":"额度账号 $index","active":${index==0},"windows":[{"name":"$window","remainingPercent":78}]}"""))
+                }
+                return json("""{"sources":[{"source":"codex","label":"Codex","refreshing":$pending,"accounts":$accounts}]}""")
+            }
             if(path=="/api/mobile-management/statistics/quotas/history"){
                 val query=r.requestUrl!!
                 quotaHistoryQueries.add(listOf(query.queryParameter("source").orEmpty(),query.queryParameter("accountId").orEmpty(),query.queryParameter("days").orEmpty()).joinToString("|"))
-                return json(quotaHistoryFixture)
+                return json(quotaHistoryFixture).setBodyDelay(quotaHistoryDelayMs,java.util.concurrent.TimeUnit.MILLISECONDS)
             }
             if(path=="/api/mobile-management/statistics/tokens"&&testName.methodName=="detailedStatisticsSeparatesHarnessesForTheSameModel"){
                 return json("""{"source":"all","range":"week","totals":{"input":100,"output":20,"total":120,"records":3},"models":[{"id":"shared-model","sources":["codex","zcode"],"input":70,"output":15,"total":85,"records":2},{"id":"gemini-4-hydrogen","sources":["agy"],"input":30,"output":5,"total":35,"records":1}],"modelDetails":[{"id":"shared-model","sources":["codex"],"input":40,"output":10,"total":50,"records":1},{"id":"shared-model","provider":"OpenCode Go","sources":["zcode"],"input":30,"output":5,"total":35,"records":1},{"id":"gemini-4-hydrogen","sources":["agy"],"input":30,"output":5,"total":35,"records":1}]}""")

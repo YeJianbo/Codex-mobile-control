@@ -4,7 +4,7 @@ import {Worker,isMainThread,parentPort,workerData} from 'node:worker_threads';
 // Aggregation and index initialization must not share the HTTP/relay event loop.
 export class AnalyticsQueries{
   // `timeoutMs` is injectable so regression tests can accelerate the deadline.
-  constructor(home,directory,{timeoutMs=60000,idleMs=60000}={}){this.home=home;this.directory=directory;this.timeoutMs=timeoutMs;this.requests=new Map();this.orphaned=new Map();this.inflight=new Map();this.sequence=0;this.progress={running:false};this.paused=false;this.idleMs=idleMs;this.idleTimers=new Map();this.closed=false;}
+  constructor(home,directory,{timeoutMs=60000,idleMs=600000}={}){this.home=home;this.directory=directory;this.timeoutMs=timeoutMs;this.requests=new Map();this.orphaned=new Map();this.inflight=new Map();this.sequence=0;this.progress={running:false};this.paused=false;this.idleMs=idleMs;this.idleTimers=new Map();this.closed=false;}
   // Each lane retires independently. An orphan still owns its worker until
   // the late result or cancellation acknowledgement arrives.
   scheduleIdle(){
@@ -125,7 +125,7 @@ if(!isMainThread&&workerData?.directory){
     };
     const {NativeSpeedService}=await import('./native-speed.mjs');let speed;
     const native=()=>speed??=new NativeSpeedService(workerData.home,dirname(workerData.directory));
-    analytics.nativeSpeedSummary=(range,bounds,filters,compact)=>native().summary(range,bounds,filters,compact);
+    analytics.nativeSpeedSummary=(range,bounds,filters,compact)=>native().summaryAsync(range,bounds,filters,compact);
     analytics.nativeSpeedSession=id=>native().session(id);
     analytics.requestPage=query=>requestRecords().read(query);
     analytics.sessionSpeed=(source,sessionId)=>requestRecords().sessionSpeed(source,sessionId);
@@ -143,7 +143,7 @@ if(!isMainThread&&workerData?.directory){
       if(command?.id===undefined)continue;
       try{
         const previous=analytics.worker;
-        const result=analytics[command.method](...command.args);
+        const result=await (command.method==='summary'&&typeof analytics.summaryAsync==='function'?analytics.summaryAsync(...command.args):analytics[command.method](...command.args));
         if(analytics.worker&&!previous){
           const timer=setInterval(sendProgress,500);
           timer.unref();

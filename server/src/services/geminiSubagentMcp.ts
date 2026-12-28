@@ -83,14 +83,10 @@ export type PeerPort = {
     clientRequestId: string;
   }, projectRoots: string[]) => Promise<unknown>;
 };
-type HuddleOnlineAgent = { sessionId: string; name?: string | null; charter?: string | null; harness?: string };
+type HuddleIdleAgent = { sessionId: string; name?: string | null; charter?: string | null; harness?: string };
 type Ports = {
   huddle?: Pick<AgentBus,'snapshot'> & Pick<CrossHarnessTasks,'huddleExternalSend'|'huddleExternalMessages'> & {
-    // Gemini-only supplement beyond the public snapshot: non-terminal idle
-    // main sessions with recent presence in this workspace. Absent on older
-    // wiring, discovery then stays running-only exactly as before; neither
-    // case ever feeds the public snapshot or its activity counts.
-    onlineAgents?: (projectPath: string) => Promise<HuddleOnlineAgent[]> | HuddleOnlineAgent[];
+    idleAgents?: (projectPath: string, matches: (agent: HuddleIdleAgent) => boolean, limit: number) => Promise<HuddleIdleAgent[]> | HuddleIdleAgent[];
   };
   tasks: ScopedTasks;
   models: () => Promise<CatalogEntry[]>;
@@ -381,7 +377,15 @@ async function createTools(config: RemoteConfig, ports: Ports, loadWorkspaces: (
     const deliver = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
     const huddle=ports.huddle;
     if(huddle){
-      const visible=async(selected:Awaited<ReturnType<typeof workspace>>)=>{
+      const liveRow=(a:AgentNode, project:string)=>({agentId:a.sessionId!,name:a.name?.slice(0,80),project,
+        charter:a.charter?.slice(0,300),doing:a.doing?.slice(0,300),doingSource:a.doingSource,
+        status:a.status,blocked:a.waitingReason,files:a.files?.slice(0,12),harness:a.harness});
+      type VisibleAgent=ReturnType<typeof liveRow>;
+      const idleRow=(a:HuddleIdleAgent,project:string):VisibleAgent=>({
+        agentId:a.sessionId,name:a.name?.slice(0,80),project,charter:a.charter?.slice(0,300),
+        doing:undefined,doingSource:undefined,status:'idle',blocked:undefined,files:undefined,harness:a.harness||'unknown',
+      });
+      const visible=async(selected:Awaited<ReturnType<typeof workspace>>,matches:(agent:VisibleAgent)=>boolean,limit:number)=>{
         const snap=await huddle.snapshot();
         const agents=new Map<string,AgentNode>();
         const directories=new Map<string,boolean>();
@@ -394,43 +398,34 @@ async function createTools(config: RemoteConfig, ports: Ports, loadWorkspaces: (
           if(!directories.get(a.workspace))continue;
           agents.set(a.sessionId,a);
         }
-        const rows=[...agents.values()].map(a=>({agentId:a.sessionId!,name:a.name?.slice(0,80),project:selected.label,
-          charter:a.charter?.slice(0,300),doing:a.doing?.slice(0,300),doingSource:a.doingSource,
-          status:a.status,blocked:a.waitingReason,files:a.files?.slice(0,12),harness:a.harness}));
-        // Idle main sessions that just finished a turn never enter the public
-        // snapshot, so they merge here only. Presence and main-session
-        // identity are the provider's contract; the send path re-checks both
-        // before queueing, and the snapshot above stays authoritative when
-        // the supplement is unavailable.
-        if(huddle.onlineAgents){
-          let online:HuddleOnlineAgent[]=[];
-          try{online=await huddle.onlineAgents(selected.path);}catch{online=[];}
-          const seen=new Set(rows.map(row=>row.agentId));
-          for(const row of online){
-            if(!row?.sessionId||seen.has(row.sessionId))continue;
-            seen.add(row.sessionId);
-            rows.push({agentId:row.sessionId,name:row.name?.slice(0,80)||undefined,project:selected.label,
-              charter:row.charter?.slice(0,300)||undefined,doing:undefined,doingSource:undefined,status:'idle' as const,blocked:undefined,
-              files:undefined,harness:row.harness||'unknown'});
-          }
+        const rows=[...agents.values()].map(a=>liveRow(a,selected.label)).filter(matches).slice(0,limit);
+        if(huddle.idleAgents&&rows.length<limit){
+          const accepts=(row:HuddleIdleAgent)=>!agents.has(row.sessionId)&&matches(idleRow(row,selected.label));
+          // Search inside the authorized workspace before applying the limit.
+          try{
+            const idle=await huddle.idleAgents(selected.path,accepts,limit-rows.length);
+            for(const row of idle)rows.push(idleRow(row,selected.label));
+          }catch{/* The active snapshot can still be returned. */}
         }
         return rows;
       };
-      tool('discover_agents','Find active Huddle agents (including recently idle main sessions) in one approved workspace by name, charter, current work or project.',z.strictObject({
+      tool('discover_agents','Find Huddle agents (active and idle/non-running main sessions) in one approved workspace by name, charter, current work or project.',z.strictObject({
         workspaceId,query:z.string().trim().max(160).default(''),limit:z.number().int().min(1).max(50).default(20),
       }),query,async args=>{
-        const agents=await visible(await workspace(args.workspaceId));
-        return {agents:agents.filter(a=>[a.name,a.charter,a.doing,a.project,a.agentId].some(v=>v?.toLowerCase().includes(args.query.toLowerCase()))).slice(0,args.limit)};
+        const query=args.query.toLowerCase();
+        const agents=await visible(await workspace(args.workspaceId),
+          a=>[a.name,a.charter,a.doing,a.project,a.agentId].some(v=>v?.toLowerCase().includes(query)),args.limit);
+        return {agents};
       });
-      tool('huddle_send','Queue a tell, ask or reply to an active agent by ID or unique name. Reuse message_id for retries. Only urgent corrections may notify a busy agent.',z.strictObject({
+      tool('huddle_send','Queue a tell, ask or reply to an active or idle/non-running workspace session by ID or unique name (kind=ask may wake an idle session). Reuse message_id for retries. Only urgent corrections may notify a busy agent.',z.strictObject({
         workspaceId,agentId:z.string().trim().min(1).max(256).optional(),name:z.string().trim().min(1).max(80).optional(),
         kind:z.enum(['tell','ask','reply']),replyTo:z.string().uuid().optional(),message_id:requestId,
         text:z.string().trim().min(1).max(1800),urgentCorrection:z.boolean().default(false),
       }),deliver,async args=>{
         const selected=await workspace(args.workspaceId);
         if(Boolean(args.agentId)===Boolean(args.name)||Boolean(args.replyTo)!==(args.kind==='reply'))throw Error('Provide exactly one agentId or name, and replyTo only for replies.');
-        const matches=(await visible(selected)).filter(a=>args.agentId?a.agentId===args.agentId:a.name===args.name);
-        if(matches.length!==1)throw Error('No unique active agent. Use discover_agents and specify the agentId.');
+        const matches=await visible(selected,a=>args.agentId?a.agentId===args.agentId:a.name===args.name,2);
+        if(matches.length!==1)throw Error('No unique workspace agent. Use discover_agents and specify the agentId.');
         return huddle.huddleExternalSend(selected.parentId,selected.path,{targetTaskId:matches[0].agentId,text:args.text,
           kind:args.kind,replyTo:args.replyTo,clientRequestId:args.message_id},args.urgentCorrection&&selected.access==='write');
       });

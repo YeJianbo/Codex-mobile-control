@@ -216,7 +216,9 @@ test('ZCode process exit rejects pending RPC immediately',async()=>{
  const pending=client.request('session/resume',{sessionId:'missing'});child.exit({exitCode:7});await assert.rejects(pending,/退出 \(7\)/);
 });
 
-test('ZCode promotes a guide its native queue admits instead of leaving it for the turn end',async t=>{
+for(const noPreempt of [false,true])test(noPreempt
+ ?'ZCode leaves peer guidance queued without preempting the current turn'
+ :'ZCode reports a guide after the native queue accepts sendQueuedNow',async t=>{
  fixture(t);let child,queued=false,promoted=false,markReady,markRead;
  const ready=new Promise(resolve=>markReady=resolve),read=new Promise(resolve=>markRead=resolve);
  const launch=()=>child=processMock(({id,method,params},emit)=>{
@@ -241,8 +243,9 @@ test('ZCode promotes a guide its native queue admits instead of leaving it for t
  const run=zcodeRun({executable:{command:process.execPath,args:['fixture.cjs'],source:'configured'},cwd:process.cwd(),session:'sess_existing',model:'account%3Abigmodel-start-plan/GLM-5.3',prompt:'fixture',approve:async()=>true,ask:async()=>null},launch);
  const output=[];run.stdout.on('data',data=>output.push(...data.toString().trim().split('\n').map(JSON.parse)));
  t.after(()=>run.kill());await ready;
- assert.equal(await run.steer('调整方向',[{absolutePath:'/fixture/photo.png',mime:'image/png',name:'photo.png',size:68}]),'queue');
- assert(promoted,'a queued guide must be promoted with sendQueuedNow');
+ const delivery=await run.steer('调整方向',[{absolutePath:'/fixture/photo.png',mime:'image/png',name:'photo.png',size:68}],undefined,undefined,undefined,{noPreempt});
+ assert.equal(promoted,!noPreempt);
+ assert.equal(delivery,noPreempt?'queue':'guide');
  assert.deepEqual(child.requests.find(row=>row.method==='v4/command').params.payload.attachments,[{ref:'/fixture/photo.png',mime:'image/png',fileName:'photo.png',bytes:68}]);
  child.emit({method:'session/event',params:{sessionId:'sess_existing',type:'turn.completed',payload:{response:'第一轮',resultType:'success'}}});
  await read;await new Promise(resolve=>setImmediate(resolve));
@@ -414,6 +417,39 @@ test('a background Bash job holds the run until its notification turn settles',a
  assert.equal(output.find(row=>row.type==='result').result,'后续状态：后台任务已完成，退出码 0。');
 });
 
+test('an async native Agent keeps the approval handler after the parent turn completes',async t=>{
+ fixture(t);fastTerminalRecheck(t);let child,reads=0,approvals=0;
+ const sid='sess_existing',agentId='agent_11111111-1111-4111-8111-111111111111';
+ let jobs=[{taskId:agentId,toolCallId:'call_agent',toolName:'Agent',taskKind:'subagent',status:'running'}];
+ const launch=()=>child=processMock(({id,method,params},emit)=>{
+  if(method==='session/read'){
+   reads++;
+   emit({id,result:{projection:{status:'idle',backgroundJobs:jobs}}});
+   return;
+  }
+  if(!method)return;
+  emit({id,result:method==='session/usage'?usage:{accepted:true}});
+  if(method!=='session/send')return;
+  emit({method:'session/event',params:{sessionId:sid,type:'tool.updated',turnId:'turn-1',seq:1,payload:{
+   toolCallId:'call_agent',toolName:'Agent',result:{content:[{type:'text',text:`Async agent launched successfully.\nagentId: ${agentId}`}]},
+  }}});
+  emit({method:'session/event',params:{sessionId:sid,type:'turn.completed',turnId:'turn-1',seq:2,payload:{response:'已派发'}}});
+ });
+ const run=zcodeRun({executable:{command:'fixture',source:'configured'},cwd:process.cwd(),session:sid,model:'account/GLM-5.3',prompt:'fixture',
+  approve:async()=>{approvals++;return true;},ask:async()=>null},launch);
+ t.after(()=>run.kill());const output=collectOutput(run);
+ await waitFor(()=>reads>=8||output.some(row=>row.type==='result'));
+ assert.equal(output.some(row=>row.type==='result'),false,'a live native child must outlast the residual activity timeout');
+ child.emit({id:'native-agent-permission',method:'interaction/requestPermission',params:{sessionId:sid,toolName:'Edit',input:{}}});
+ await waitFor(()=>child.requests.some(row=>row.id==='native-agent-permission'));
+ assert.equal(approvals,1);
+ assert.deepEqual(child.requests.find(row=>row.id==='native-agent-permission').result,{decision:'allow'});
+ jobs=[{...jobs[0],status:'completed'}];
+ bgNotification(child,sid,'turn-2',3,agentId,'子代理已完成');
+ assert.equal((await run).exitCode,0);
+ assert.equal(output.find(row=>row.type==='result').result,'子代理已完成');
+});
+
 test('multiple owned background jobs relay through their notification turns',async t=>{
  fixture(t);fastTerminalRecheck(t);let child,reads=0;
  let jobs=[
@@ -510,7 +546,7 @@ test('ZCode snapshots replace cumulative totals and keep context separate',()=>{
  assert.equal(zcodeSessionTokens({input_tokens:140,output_tokens:30,total_tokens:170},second).total,170);
 });
 
-test('native request metering retains timing, failures and stable history across refresh and deletion',t=>{
+test('native request metering retains timing, failures and stable history across refresh and deletion',async t=>{
  const home=fixture(t),folder=path.join(home,'.zcode','cli','db');fs.mkdirSync(folder,{recursive:true});
  const dbFile=path.join(folder,'db.sqlite'),db=new DatabaseSync(dbFile),now=Date.now();
  db.exec('CREATE TABLE model_usage(id TEXT,session_id TEXT,model_id TEXT,provider_id TEXT,status TEXT,started_at INTEGER,duration_ms INTEGER,time_to_first_token_ms INTEGER,input_tokens INTEGER,output_tokens INTEGER,reasoning_tokens INTEGER,cache_read_input_tokens INTEGER,error_code TEXT)');
@@ -522,8 +558,15 @@ test('native request metering retains timing, failures and stable history across
  assert.equal(requestRecord(raw.rows[1],{source:'zcode'}).failed,true);
  assert.equal(row.failed,false);assert.equal(row.errorCode,null);
  const history=new ExternalUsage(home,{dir:path.join(home,'history'),refreshMs:0});
- const first=history.zcode('year'),second=history.zcode('year');assert.equal(first.totals.requests,2);assert.equal(second.totals.requests,2);assert.equal(second.totals.input,100);
- fs.unlinkSync(dbFile);assert.equal(history.zcode('year').totals.requests,2);
+ const refreshed=async()=>{
+  await history.zcode('year');
+  await history.backgroundRefreshes.get('zcode');
+  const summary=await history.zcode('year');
+  await history.backgroundRefreshes.get('zcode');
+  return summary;
+ };
+ const first=await refreshed(),second=await refreshed();assert.equal(first.totals.requests,2);assert.equal(second.totals.requests,2);assert.equal(second.totals.input,100);
+ fs.unlinkSync(dbFile);assert.equal((await refreshed()).totals.requests,2);
 });
 
 test('ZCode joins streamed tool inputs, omitted-input lifecycle events and structured results',()=>{
@@ -646,7 +689,10 @@ test('shared turns reuse a session without spawning proxies and rebind approvals
  }
  assert.equal(sockets.length,1);assert.deepEqual(decisions,['allow','deny']);
  assert(outputs[0].includes('turn-1'));assert(!outputs[0].includes('turn-2'));assert(outputs[1].includes('turn-2'));assert(!outputs[1].includes('turn-1'));
- for(const method of ['provider/updateAccountConfig','session/resume','session/subscribe'])assert.equal(calls.filter(row=>row.method===method).length,1,method);
+ assert.equal(calls.filter(row=>row.method==='provider/updateAccountConfig').length,1);
+ // bridge/lease release drops the subscription, even on a reused socket.
+ for(const method of ['session/resume','session/subscribe'])assert.equal(calls.filter(row=>row.method===method).length,2,method);
+ assert(calls.some(row=>row.method==='bridge/lease'&&row.params.action==='release'&&row.params.sessionId===options.session));
  assert.equal(calls.filter(row=>row.method==='session/setMode').length,2,'reapply permission mode even for a warm session');
  // A different session must have its own subscription and interactive owner.
  const other=zcodeRun({...options,session:'sess_isolated',approve:async()=>true});other.stdout.resume();assert.equal((await other).exitCode,0);assert.equal(sockets.length,2);
@@ -762,6 +808,8 @@ test('the general subagent descriptor still binds ordinary tasks',async t=>{
  const servers=child.requests.find(request=>request.method==='session/create').params.mcpServers;
  assert.equal(servers.length,1);
  assert.equal(servers[0].name,'codex-mobile-control-subagents');
- assert.match(servers[0].args[0],/cross-harness-mcp\.mjs$/);
+ assert.equal(path.basename(servers[0].command),process.platform==='win32'?'cmc-mcp-stdio.exe':'cmc-mcp-stdio');
+ assert.deepEqual(servers[0].args,[process.execPath,'--gateway']);
+ assert.equal(servers[0].isolation,'session');
  assert.deepEqual(servers[0].env,[{name:'CODEX_MOBILE_CONTROL_PARENT_THREAD_ID',value:'zcode-parent'}]);
 });

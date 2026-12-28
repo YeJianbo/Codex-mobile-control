@@ -30,6 +30,13 @@ import java.util.Locale
 internal data class QuotaOverviewWindow(val name:String,val remaining:Double,val resetsAt:String,val estimate:JSONObject?=null,val detail:String="",val poolId:String="",val group:String="",val description:String="",val window:String="")
 internal data class QuotaOverviewAccount(val id:String,val label:String,val active:Boolean,val plan:String,val updatedAt:String,val stale:Boolean,val configured:Boolean,val reason:String,val windows:List<QuotaOverviewWindow>,val credits:JSONObject?=null,val usageLabel:String="")
 internal data class QuotaOverviewSource(val id:String,val label:String,val accounts:List<QuotaOverviewAccount> = emptyList(),val refreshing:Boolean=false,val error:String="",val supported:Boolean=true,val refreshable:Boolean=true)
+
+private fun QuotaOverviewSource.keepAccountsWhileRefreshing(previous:QuotaOverviewSource?):QuotaOverviewSource{
+    if(previous==null||previous.accounts.isEmpty()||!supported)return this
+    // A pending snapshot can be empty or incomplete. Removing rows here
+    // invalidates the LazyColumn's visible account key and clamps its scroll.
+    return if(refreshing||error.isNotBlank()&&accounts.isEmpty())copy(accounts=previous.accounts) else this
+}
 private fun JSONObject.quotaText(key:String)=optString(key).takeUnless{it=="null"}.orEmpty()
 private fun quotaOverviewTime(value:String)=try{Instant.parse(value).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("MM-dd HH:mm",Locale.ROOT))}catch(_:Exception){"未读取"}
 private fun isExpiredQuotaTime(value:String)=if(value.isBlank())false else try{!Instant.parse(value).isAfter(Instant.now())}catch(_:Exception){false}
@@ -121,13 +128,16 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
         reading=reading+"catalog";catalogError=""
         try{
             val revisionsAtRead=revisions
+            val sourcesAtRead=sources.associateBy{it.id}
             val result=vm.managementRequest("/api/mobile-management/statistics/quotas?source=all")
             val snapshot=withContext(Dispatchers.Default){
                 val rows=result.getJSONArray("sources")
                 (0 until rows.length()).map{index->parseQuotaOverview(rows.getJSONObject(index))}
             }
             sources=snapshot.map{source->
-                if(revisions[source.id]!=revisionsAtRead[source.id])sources.find{it.id==source.id}?:source else source
+                val current=sources.find{it.id==source.id}
+                if(current!=null&&(revisions[source.id]!=revisionsAtRead[source.id]||current!==sourcesAtRead[source.id]||source.id in reading))current
+                else source.keepAccountsWhileRefreshing(current)
             }
         }catch(error:CancellationException){throw error}
         catch(error:Exception){catalogError=error.message?:"额度来源读取失败"}
@@ -151,7 +161,7 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
                     val row=result.optJSONArray("sources")?.optJSONObject(0)?:error("额度响应不完整")
                     val parsed=parseQuotaOverview(row)
                     require(parsed.id==id){"额度来源不匹配"}
-                    sources=sources.map{if(it.id==id)parsed else it}
+                    sources=sources.map{if(it.id==id)parsed.keepAccountsWhileRefreshing(it) else it}
                     if(!parsed.refreshing)break
                     delay(2000)
                 }while(true)
@@ -177,9 +187,10 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
 @Composable private fun QuotaHistorySheet(vm:NativeViewModel,target:QuotaHistoryTarget,connected:Boolean,close:()->Unit){
     var days by rememberSaveable(target.sourceId,target.accountId){mutableIntStateOf(7)}
     var selectedSeries by rememberSaveable(target.sourceId,target.accountId){mutableStateOf("all")}
-    var loading by remember(target.sourceId,target.accountId,days){mutableStateOf(true)}
-    var error by remember(target.sourceId,target.accountId,days){mutableStateOf("")}
-    var payload by remember(target.sourceId,target.accountId,days){mutableStateOf<QuotaHistoryPayload?>(null)}
+    var loading by remember(target.sourceId,target.accountId){mutableStateOf(true)}
+    var error by remember(target.sourceId,target.accountId){mutableStateOf("")}
+    var payload by remember(target.sourceId,target.accountId){mutableStateOf<QuotaHistoryPayload?>(null)}
+    var payloadDays by remember(target.sourceId,target.accountId){mutableIntStateOf(days)}
     LaunchedEffect(vm,connected,target.sourceId,target.accountId,days){
         if(!connected){loading=false;error="连接电脑后查看变化表";return@LaunchedEffect}
         loading=true;error=""
@@ -187,6 +198,7 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
             val accountParam=if(target.accountId.isNotBlank())"&accountId=${android.net.Uri.encode(target.accountId)}" else ""
             val response=vm.managementRequest("/api/mobile-management/statistics/quotas/history?source=${android.net.Uri.encode(target.sourceId)}&days=$days$accountParam")
             payload=parseQuotaHistoryPayload(response)
+            payloadDays=days
         }catch(e:CancellationException){throw e}
         catch(e:Exception){error=e.message?.take(240).orEmpty().ifBlank{"额度变化表读取失败"}}
         finally{loading=false}
@@ -197,7 +209,7 @@ internal data class QuotaHistoryTarget(val sourceId:String,val sourceLabel:Strin
             StatisticsTabStrip(listOf("1" to "近 24 小时","7" to "近 7 天","30" to "近 30 天","90" to "近 90 天"),days.toString(),{days=it.toInt();selectedSeries="all"})
             if(loading)NativeRunningTitle("正在读取额度变化表",rememberNativeRunningPulse(true),fontSize=12.sp)
             if(error.isNotBlank())Text(error,fontSize=12.sp,color=MaterialTheme.colors.error)
-            payload?.let{QuotaHistoryBody(it,days,selectedSeries){selectedSeries=it}}
+            payload?.let{QuotaHistoryBody(it,payloadDays,selectedSeries){selectedSeries=it}}
         }
     }
 }

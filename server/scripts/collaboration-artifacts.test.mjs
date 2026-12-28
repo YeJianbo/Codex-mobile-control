@@ -154,6 +154,26 @@ test('ArtifactRegistry persists to a file path and reopens', (t) => {
   reader.close();
 });
 
+test('a fresh file supports Rust reads and first publish without opening a local database', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'artifacts-rust-'));
+  const file = path.join(dir, 'artifacts.sqlite');
+  const registry = new ArtifactRegistry(file, {now: fixedNow});
+  t.after(async () => {
+    await registry.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  assert.equal(await registry.getAsync('batch:b1', 'handoff-e'), undefined);
+  await registry.publishAsync(baseArtifact());
+  assert.equal((await registry.getAsync('batch:b1', 'handoff-e')).revision, 1);
+  assert.equal(registry.localDb, undefined);
+  const db = new DatabaseSync(file, {readOnly: true});
+  try {
+    assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+    assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='index' AND name LIKE 'collaboration_artifacts_scope_%'").get().n, 2);
+  } finally { db.close(); }
+  assert.equal(registry.get('batch:b1', 'handoff-e').revision, 1);
+});
+
 test('ArtifactRegistry accepts an externally owned DatabaseSync without closing it', () => {
   const external = new DatabaseSync(':memory:');
   const first = new ArtifactRegistry(external, { now: fixedNow });

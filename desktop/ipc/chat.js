@@ -78,6 +78,11 @@ const CHAT_API_ALLOWLIST = [
   // checks. Group and agent ids may carry workflow:<run>:<node> colons.
   /^\/api\/console-management\/huddle\/state$/,
   /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/events\?limit=\d{1,3}(?:&cursor=(?:[A-Za-z0-9:_.-]|%[0-9A-Fa-f]{2}){1,200})?$/,
+  // Agent Hive room reads (split-work board, blind rounds, seat policies,
+  // pending proposals, and scoped approval rules): fixed shapes, GET only.
+  /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/(?:tasks|blind-rounds|policies)$/,
+  /^\/api\/console-management\/huddle\/proposals(?:\?status=(?:pending|approved|rejected))?$/,
+  /^\/api\/console-management\/huddle\/approval-rules(?:\?groupId=(?:[A-Za-z0-9:_-]|%3A){1,200})?$/,
   // @cmc/huddle cross-handoff receipts by client-known requestId only;
   // the POST create goes through CROSS_HANDOFF_ROUTE below with strict
   // body checks. Both stay loopback-only enforced server-side.
@@ -236,6 +241,13 @@ const HUDDLE_GROUPS_ROUTE = /^\/api\/console-management\/huddle\/groups$/;
 const HUDDLE_GROUP_ROUTE = /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}$/;
 const HUDDLE_MEMBERS_ROUTE = /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/members$/;
 const HUDDLE_MESSAGE_ROUTE = /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/message$/;
+const HUDDLE_TASKS_ROUTE = /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/tasks$/;
+const HUDDLE_TASK_CLAIM_ROUTE = /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/tasks\/[A-Za-z0-9_-]{1,128}\/claim$/;
+const HUDDLE_TASK_COMPLETE_ROUTE = /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/tasks\/[A-Za-z0-9_-]{1,128}\/complete$/;
+const HUDDLE_BLIND_ROUNDS_ROUTE = /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/blind-rounds$/;
+const HUDDLE_SEAT_POLICY_ROUTE = /^\/api\/console-management\/huddle\/groups\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/members\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/policy$/;
+const HUDDLE_PROPOSAL_DECIDE_ROUTE = /^\/api\/console-management\/huddle\/proposals\/[A-Za-z0-9_-]{1,160}\/decide$/;
+const HUDDLE_APPROVAL_RULE_ROUTE = /^\/api\/console-management\/huddle\/approval-rules\/[A-Za-z0-9_-]{1,160}$/;
 const HUDDLE_DIRECT_MESSAGE_ROUTE = /^\/api\/console-management\/huddle\/direct-message$/;
 const HUDDLE_ROLE_ROUTE = /^\/api\/console-management\/huddle\/agents\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/role$/;
 const HUDDLE_RESPOND_ROUTE = /^\/api\/console-management\/huddle\/interactions\/(?:[A-Za-z0-9:_-]|%3A){1,200}\/respond$/;
@@ -635,12 +647,75 @@ function registerChatIpc({
     if (method === 'POST' && HUDDLE_MESSAGE_ROUTE.test(target)) {
       const validId = (value) => typeof value === 'string' && /^[A-Za-z0-9:_-]{1,200}$/.test(value);
       const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
-      const shapeOk = keys.length === 3 && keys.includes('toAgentId') && keys.includes('text') && keys.includes('requestId')
-        && validId(body.toAgentId)
+      const allowedKeys = new Set(['toAgentId', 'mentions', 'text', 'requestId', 'replyTo', 'rootAskId', 'parentAskId']);
+      const mentionsOk = body?.mentions === undefined || (Array.isArray(body.mentions) && body.mentions.length <= 16 && body.mentions.every(validId));
+      const shapeOk = keys.length >= 2 && keys.every((k) => allowedKeys.has(k))
+        && (body.toAgentId === undefined || validId(body.toAgentId))
+        && mentionsOk
+        && (body.replyTo === undefined || validId(body.replyTo))
+        && (body.rootAskId === undefined || validId(body.rootAskId))
+        && (body.parentAskId === undefined || validId(body.parentAskId))
         && typeof body.text === 'string' && body.text.trim().length >= 1 && body.text.length <= 8000
         && typeof body.requestId === 'string' && /^[\w-]{8,160}$/.test(body.requestId);
       if (!shapeOk || JSON.stringify(body).length > 256 * 1024) throw Error('协作台消息请求格式无效');
       return gatewayRequest(method, target, body);
+    }
+    if (method === 'POST' && HUDDLE_TASKS_ROUTE.test(target)) {
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const shapeOk = keys.length === 1 && keys[0] === 'tasks' && Array.isArray(body.tasks)
+        && body.tasks.length >= 1 && body.tasks.length <= 64
+        && body.tasks.every((t) => t && typeof t === 'object' && !Array.isArray(t)
+          && Object.keys(t).every((k) => k === 'taskId' || k === 'title' || k === 'files')
+          && (t.taskId === undefined || (typeof t.taskId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(t.taskId)))
+          && typeof t.title === 'string' && t.title.trim().length >= 1 && t.title.length <= 200
+          && (t.files === undefined || (Array.isArray(t.files) && t.files.length <= 64 && t.files.every((f) => typeof f === 'string' && f.length <= 512))));
+      if (!shapeOk || JSON.stringify(body).length > 256 * 1024) throw Error('看板任务请求格式无效');
+      return gatewayRequest(method, target, body);
+    }
+    if (method === 'POST' && HUDDLE_TASK_CLAIM_ROUTE.test(target)) {
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const shapeOk = keys.includes('assigneeAgentId')
+        && keys.every((k) => ['assigneeAgentId', 'expectedRevision', 'files'].includes(k))
+        && typeof body.assigneeAgentId === 'string' && /^[A-Za-z0-9:_-]{1,200}$/.test(body.assigneeAgentId)
+        && (body.expectedRevision === undefined || (Number.isInteger(body.expectedRevision) && body.expectedRevision >= 1))
+        && (body.files === undefined || (Array.isArray(body.files) && body.files.length <= 64 && body.files.every((f) => typeof f === 'string' && f.length <= 512)));
+      if (!shapeOk || JSON.stringify(body).length > 256 * 1024) throw Error('认领任务请求格式无效');
+      return gatewayRequest(method, target, body);
+    }
+    if (method === 'POST' && HUDDLE_TASK_COMPLETE_ROUTE.test(target)) {
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const shapeOk = keys.every((k) => ['expectedRevision', 'files', 'status'].includes(k))
+        && (body.expectedRevision === undefined || (Number.isInteger(body.expectedRevision) && body.expectedRevision >= 1))
+        && (body.status === undefined || ['done', 'closed', 'open'].includes(body.status))
+        && (body.files === undefined || (Array.isArray(body.files) && body.files.length <= 64 && body.files.every((f) => typeof f === 'string' && f.length <= 512)));
+      if (!shapeOk || JSON.stringify(body).length > 256 * 1024) throw Error('结项任务请求格式无效');
+      return gatewayRequest(method, target, body);
+    }
+    if (method === 'POST' && HUDDLE_BLIND_ROUNDS_ROUTE.test(target)) {
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const shapeOk = keys.includes('prompt')
+        && keys.every((k) => k === 'prompt' || k === 'participantIds')
+        && typeof body.prompt === 'string' && body.prompt.trim().length >= 1 && body.prompt.length <= 8000
+        && (body.participantIds === undefined || (Array.isArray(body.participantIds) && body.participantIds.length <= 16 && body.participantIds.every((id) => typeof id === 'string' && /^[A-Za-z0-9:_-]{1,200}$/.test(id))));
+      if (!shapeOk || JSON.stringify(body).length > 256 * 1024) throw Error('盲答轮次请求格式无效');
+      return gatewayRequest(method, target, body);
+    }
+    if (method === 'PATCH' && HUDDLE_SEAT_POLICY_ROUTE.test(target)) {
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const shapeOk = keys.length === 1 && keys[0] === 'tier' && ['ask', 'plan', 'readonly', 'auto_edit', 'full'].includes(body.tier);
+      if (!shapeOk) throw Error('席位权限请求格式无效');
+      return gatewayRequest(method, target, body);
+    }
+    if (method === 'POST' && HUDDLE_PROPOSAL_DECIDE_ROUTE.test(target)) {
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      const shapeOk = keys.length === 1 && keys[0] === 'decision' && ['approved', 'rejected'].includes(body.decision);
+      if (!shapeOk) throw Error('建房提案审批请求格式无效');
+      return gatewayRequest(method, target, body);
+    }
+    if (method === 'DELETE' && HUDDLE_APPROVAL_RULE_ROUTE.test(target)) {
+      const empty = body === undefined || body === null || (typeof body === 'object' && !Array.isArray(body) && Object.keys(body).length === 0);
+      if (!empty) throw Error('撤销审批规则请求格式无效');
+      return gatewayRequest(method, target);
     }
     if (method === 'POST' && HUDDLE_DIRECT_MESSAGE_ROUTE.test(target)) {
       const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
@@ -690,14 +765,20 @@ function registerChatIpc({
     }
     if (method === 'POST' && HUDDLE_RESPOND_ROUTE.test(target)) {
       const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
-      const shapeOk = keys.length === 1 && (
-        (keys[0] === 'decision' && ['accept', 'decline'].includes(body.decision))
-        || (keys[0] === 'answers' && body.answers && typeof body.answers === 'object' && !Array.isArray(body.answers)
+      const decisionKeysOk = keys.includes('decision')
+        && keys.every((k) => ['decision', 'scope', 'isDangerous', 'isOutOfBounds', 'pattern'].includes(k))
+        && ['accept', 'decline'].includes(body.decision)
+        && (body.scope === undefined || ['once', 'turn', 'group'].includes(body.scope))
+        && (body.isDangerous === undefined || typeof body.isDangerous === 'boolean')
+        && (body.isOutOfBounds === undefined || typeof body.isOutOfBounds === 'boolean')
+        && (body.pattern === undefined || (typeof body.pattern === 'string' && body.pattern.length <= 200));
+      const shapeOk = decisionKeysOk
+        || (keys.length === 1 && keys[0] === 'answers' && body.answers && typeof body.answers === 'object' && !Array.isArray(body.answers)
           && Object.keys(body.answers).length >= 1 && Object.keys(body.answers).length <= 32
           && Object.entries(body.answers).every(([key, value]) => key.length >= 1 && key.length <= 200
             && value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1
             && Array.isArray(value.answers) && value.answers.length === 1
-            && typeof value.answers[0] === 'string' && value.answers[0].trim().length >= 1 && value.answers[0].length <= 20000)));
+            && typeof value.answers[0] === 'string' && value.answers[0].trim().length >= 1 && value.answers[0].length <= 20000));
       if (!shapeOk || JSON.stringify(body).length > 256 * 1024) throw Error('协作台审批请求格式无效');
       return gatewayRequest(method, target, body);
     }

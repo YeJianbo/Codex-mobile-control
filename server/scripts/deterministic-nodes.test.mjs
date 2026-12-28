@@ -316,6 +316,22 @@ test('barrier modes: all_success / all_settled / any_success, missing = blocked'
 
 // --- condition -------------------------------------------------------------------------
 
+test('numeric condition matches JS comparisons for all bound combinations', async () => {
+  for (const actual of [-Infinity, -1, 0, 1, 2, Infinity, NaN]) {
+    const upstreamResults = new Map([['build', fakeResult('build', {exitCode: actual})]]);
+    for (let mask = 1; mask < 16; mask++) {
+      const bounds = Object.fromEntries(['gt', 'gte', 'lt', 'lte']
+        .flatMap((key, i) => mask & (1 << i) ? [[key, i < 2 ? 0 : 1]] : []));
+      const expected = (!(mask & 1) || actual > 0) && (!(mask & 2) || actual >= 0)
+        && (!(mask & 4) || actual < 1) && (!(mask & 8) || actual <= 1);
+      const result = await runDeterministicNode({
+        id: 'range', type: 'condition', condition: {upstreamId: 'build', field: 'exitCode', ...bounds},
+      }, {upstreamResults});
+      assert.equal(result.conditionMatched, expected, `actual=${actual} mask=${mask}`);
+    }
+  }
+});
+
 test('condition routes by exit code and by dotted field matching', async () => {
   const build = fakeResult('build', { exitCode: 3, status: 'failed', success: false });
   const diffLike = fakeResult('changes', {

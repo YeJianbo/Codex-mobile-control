@@ -5,6 +5,37 @@ import org.junit.Test
 import org.json.JSONObject
 
 class NativeModelIdentityTest {
+    @Test fun desktopReportsKeepRealChangesAndEffortButDropAliases(){
+        val helium="antigravity::desktop/gemini-4-helium"
+        val hydrogen="antigravity::desktop/gemini-4-hydrogen"
+        val first=ChatEvent(type="model.changed",threadId="t",turnId="one",fromModel=helium,toModel=hydrogen,fromEffort="high",toEffort="medium")
+        val alias=first.copy(fromModel="antigravity::desktop/gemini-hydrogen",fromEffort="medium")
+        assertTrue(foldNativeModelChanges(listOf(alias)).isEmpty())
+        val effort=foldNativeModelChanges(listOf(alias.copy(fromEffort="high"))).single()
+        assertEquals("high",effort.fromEffort)
+        assertEquals("medium",effort.toEffort)
+        assertTrue(nativeTimeline(listOf(effort),"t",running=false).any{it.event.type=="model.changed"})
+        val second=first.copy(turnId="two",fromModel=hydrogen,toModel=helium,fromEffort="medium")
+        assertEquals(2,foldNativeModelChanges(listOf(first,second)).size)
+        val other=first.copy(fromModel="zcode::A",toModel="zcode::B")
+        val back=other.copy(fromModel=other.toModel,toModel=other.fromModel)
+        assertEquals(listOf(other,back),foldNativeModelChanges(listOf(other,back)))
+    }
+
+    @Test fun agyDesktopAliasesResolveOnlyWithinTheDesktopCatalog(){
+        val prefix="antigravity::desktop/"
+        val helium=NativeModel(prefix+"gemini-helium","Gemini Helium",listOf("medium","high"),"medium")
+        val hydrogen=helium.copy(id=prefix+"gemini-4-hydrogen",name="Gemini Hydrogen")
+        val catalog=listOf(helium,hydrogen)
+        assertEquals(helium,nativeResolveModel(catalog,prefix+"gemini-4-helium"))
+        assertEquals(hydrogen,nativeResolveModel(catalog,prefix+"gemini-hydrogen"))
+        assertTrue(nativeSameModelId(helium.id,prefix+"gemini-4-helium-tiered"))
+        assertFalse(nativeSameModelId(helium.id,hydrogen.id))
+        assertFalse(nativeSameModelId(prefix+"gemini-3.8-flash",prefix+"gemini-4-flash"))
+        assertNull(nativeResolveModel(catalog,"antigravity::gemini-helium"))
+        assertNull(nativeResolveModel(catalog,"antigravity::acp/gemini-helium"))
+    }
+
     @Test fun modelChangeCarriesDesktopReasoningEffort(){
         val event=JSONObject("""{"type":"model.changed","threadId":"t","fromModel":"antigravity::desktop/gemini-4-hydrogen","toModel":"antigravity::desktop/gemini-4-argon","fromEffort":"medium","toEffort":"high","thinkingLevel":"high","text":"switch"}""")
         val parsed=event.toChatEvent()

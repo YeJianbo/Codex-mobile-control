@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {protect} from './store.mjs';
-import {fetchClaudeUsage} from './claude-oauth-usage.mjs';
+import {readClaudeCliUsage} from './claude-cli-usage.mjs';
 import {HarnessProfiles} from './harness-profiles.mjs';
 
 const AUTH_KEYS=['ANTHROPIC_AUTH_TOKEN','ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','CLAUDE_CODE_OAUTH_TOKEN'];
@@ -34,9 +34,8 @@ function effective(snapshot){
   if(env.ANTHROPIC_AUTH_TOKEN||env.ANTHROPIC_API_KEY||snapshot.legacyApiKey)return {kind:'api',available:false,reason:'当前使用 API Key 或认证令牌，未发现可读取订阅额度的 Claude OAuth 登录'};
   const accessToken=env.CLAUDE_CODE_OAUTH_TOKEN||snapshot.oauth?.accessToken;
   if(!accessToken)return {kind:'none',available:false,reason:'未发现可读取 Claude 订阅额度的 OAuth 凭据'};
-  if(!env.CLAUDE_CODE_OAUTH_TOKEN&&snapshot.oauth.expiresAt&&snapshot.oauth.expiresAt<=Date.now())return {kind:'oauth',available:false,reason:'Claude OAuth 登录已过期，请在 Claude Code 重新登录后重新导入'};
-  if(!env.CLAUDE_CODE_OAUTH_TOKEN&&snapshot.oauth.scopes&&!snapshot.oauth.scopes.includes('user:profile'))return {kind:'oauth',available:false,reason:'Claude OAuth 缺少 user:profile 权限，不能读取订阅额度'};
-  return {kind:'oauth',available:true,accessToken};
+  if(env.CLAUDE_CODE_OAUTH_TOKEN)return {kind:'oauth',available:false,reason:'环境变量登录无法关联本机 CLI 额度'};
+  return {kind:'oauth',available:true};
 }
 function same(a,b){return JSON.stringify(a?.env)===JSON.stringify(b?.env)&&a?.model===b?.model&&a?.oauth?.accessToken===b?.oauth?.accessToken&&a?.legacyApiKey===b?.legacyApiKey;}
 // An unsaved CLI login can change outside this app. A secret-derived owner key
@@ -44,12 +43,12 @@ function same(a,b){return JSON.stringify(a?.env)===JSON.stringify(b?.env)&&a?.mo
 function owner(snapshot){return 'local-'+crypto.createHash('sha256').update(JSON.stringify([snapshot.oauth?.refreshToken||snapshot.oauth?.accessToken||null,snapshot.env,snapshot.legacyApiKey])).digest('hex');}
 
 export class ClaudeAccountManager{
-  constructor({dir,claudeHome=process.env.CLAUDE_CONFIG_DIR||path.join(os.homedir(),'.claude'),userHome=os.homedir(),environment=process.env,seal=value=>protect(value),unseal=value=>protect(value,true),fetchUsage=fetchClaudeUsage,harnessProfiles}={}){
-    this.dir=dir||path.join(environment.CODEX_HOME||path.join(userHome,'.codex'),'codexmate','local-console');this.claudeHome=claudeHome;this.globalFile=path.resolve(claudeHome)===path.resolve(path.join(userHome,'.claude'))?path.join(userHome,'.claude.json'):path.join(claudeHome,'.claude.json');this.environment=environment;this.file=path.join(this.dir,'claude-accounts.json');this.historyFile=path.join(this.dir,'claude-usage-history.json');this.seal=seal;this.unseal=unseal;this.fetchUsage=fetchUsage;this.harnessProfiles=harnessProfiles||new HarnessProfiles({home:userHome,storeDir:this.dir});this.pending=Promise.resolve();this.cooldown=new Map();
+  constructor({dir,claudeHome=process.env.CLAUDE_CONFIG_DIR||path.join(os.homedir(),'.claude'),userHome=os.homedir(),environment=process.env,seal=value=>protect(value),unseal=value=>protect(value,true),harnessProfiles}={}){
+    this.dir=dir||path.join(environment.CODEX_HOME||path.join(userHome,'.codex'),'codexmate','local-console');this.claudeHome=claudeHome;this.globalFile=path.resolve(claudeHome)===path.resolve(path.join(userHome,'.claude'))?path.join(userHome,'.claude.json'):path.join(claudeHome,'.claude.json');this.environment=environment;this.file=path.join(this.dir,'claude-accounts.json');this.historyFile=path.join(this.dir,'claude-usage-history.json');this.seal=seal;this.unseal=unseal;this.harnessProfiles=harnessProfiles||new HarnessProfiles({home:userHome,storeDir:this.dir});this.pending=Promise.resolve();
   }
   state(){const state=read(this.file);return {version:1,selectedId:state.selectedId||null,items:Array.isArray(state.items)?state.items:[]};}
-  native(){
-    const settings=read(path.join(this.claudeHome,'settings.json')),credentials=read(path.join(this.claudeHome,'.credentials.json')),global=read(this.globalFile);
+  native(global=read(this.globalFile)){
+    const settings=read(path.join(this.claudeHome,'settings.json')),credentials=read(path.join(this.claudeHome,'.credentials.json'));
     const env={...(settings.env||{})};for(const key of AUTH_KEYS)if(this.environment[key])env[key]=this.environment[key];
     try{return normalize({credentials,settings:{env,model:settings.model},oauthAccount:global.oauthAccount,legacyApiKey:global.primaryApiKey});}
     catch(error){if(error.message==='未发现 Claude OAuth、API Key 或认证令牌')return null;throw error;}
@@ -57,18 +56,26 @@ export class ClaudeAccountManager{
   history(){const value=read(this.historyFile);return Array.isArray(value.points)?value.points:[];}
   describe(snapshot){const value=effective(snapshot);let host=null;try{host=snapshot.env.ANTHROPIC_BASE_URL?new URL(snapshot.env.ANTHROPIC_BASE_URL).host:'api.anthropic.com';}catch{}return {configured:true,identity:value.kind==='oauth'?snapshot.identity:null,authMethod:value.kind==='oauth'?'Claude OAuth':value.kind==='token'?'中转令牌':'API Key / 认证令牌',serviceHost:host,baseUrl:snapshot.env.ANTHROPIC_BASE_URL||'https://api.anthropic.com',model:snapshot.model||snapshot.env.ANTHROPIC_MODEL||null,modelRoles:Object.fromEntries(['sonnet','opus','haiku'].map(role=>[role,snapshot.env['ANTHROPIC_DEFAULT_'+role.toUpperCase()+'_MODEL']||null])),hasKey:!!(snapshot.env.ANTHROPIC_AUTH_TOKEN||snapshot.env.ANTHROPIC_API_KEY||snapshot.legacyApiKey),authType:snapshot.env.ANTHROPIC_API_KEY||snapshot.legacyApiKey?'apiKey':'authToken',usageAvailable:value.available,usageReason:value.reason||null,plan:text(snapshot.oauth?.subscriptionType),expiresAt:snapshot.oauth?.expiresAt?new Date(snapshot.oauth.expiresAt).toISOString():null};}
   async list(){
-    const state=this.state(),points=this.history();let current=null,currentError=null;
-    try{const snapshot=this.native();current=snapshot?{id:'current',name:'当前 Claude 配置',...this.describe(snapshot)}:{id:'current',name:'当前 Claude 配置',configured:false,usageAvailable:false,usageReason:'本机未发现 Claude 登录凭据，请先在 Claude Code 登录'};}
-    catch(error){currentError=error.message;current={id:'current',name:'当前 Claude 配置',configured:false,usageAvailable:false,usageReason:currentError};}
-    const native=current?.configured?this.native():null;
+    const state=this.state(),points=this.history();
+    let native=null,currentUsage=null;
+    let current={id:'current',name:'当前 Claude 配置',configured:false,usageAvailable:false,usageReason:'本机未发现 Claude 登录'};
+    try{
+      const global=read(this.globalFile);
+      native=this.native(global);
+      if(native)Object.assign(current,this.describe(native));
+      if(current.usageAvailable){
+        currentUsage=readClaudeCliUsage(global,native.oauthAccount?.accountUuid);
+        if(!currentUsage)current.usageReason='Claude CLI 尚无额度记录';
+      }
+    }catch(error){current.usageReason=error.message;}
     const items=await Promise.all(state.items.map(async item=>{try{const snapshot=JSON.parse(await this.unseal(item.secret)),active=native&&same(native,snapshot);return {id:item.id,name:item.name,createdAt:item.createdAt,updatedAt:item.updatedAt,active:!!active,...this.describe(snapshot)};}catch{return {id:item.id,name:item.name,configured:false,usageAvailable:false,usageReason:'无法解密此账号，请使用保存时的 Windows 用户重新导入'};}}));
     const active=items.find(item=>item.active);if(active)current.savedId=active.id;
     const selectedId=state.selectedId&&items.some(item=>item.id===state.selectedId)?state.selectedId:'current';
     const selected=selectedId==='current'?current:items.find(item=>item.id===selectedId);
     const ownerId=selectedId==='current'?(active?.id||(native?owner(native):'no-login')):selectedId;
     const history=points.filter(point=>point.accountId===ownerId).slice(-720),latest=history.at(-1)||null;
-    let externalProfiles=[];try{externalProfiles=this.harnessProfiles.rows('claude').map(row=>{let settings={};try{settings=JSON.parse(row.settings_config);}catch{}return {id:row.id,name:text(row.name),category:row.category,baseUrl:text(settings.env?.ANTHROPIC_BASE_URL),model:text(settings.model)||text(settings.env?.ANTHROPIC_MODEL)};});}catch{}
-    return {app:'claude',name:'Claude Code',current,currentAccountId:active?.id||(native?owner(native):null),items,externalProfiles,selectedId,selected,latest,history,canSwitch:!AUTH_KEYS.some(key=>!!this.environment[key]),switchReason:AUTH_KEYS.some(key=>!!this.environment[key])?'Claude 认证被当前进程环境变量覆盖，请先在启动环境中移除对应变量再切换':null,source:{name:'CodexBar · MIT',url:'https://github.com/steipete/CodexBar'}};
+    let externalProfiles=[];try{externalProfiles=this.harnessProfiles.rows('claude').map(row=>{let settings={};try{settings=JSON.parse(row.settings_config);}catch{}return {id:row.id,name:text(row.name),category:row.category,baseUrl:text(settings.env?.ANTHROPIC_BASE_URL),model:text(settings.model)||text(settings.env?.ANTHROPIC_MODEL),...(row.cliOnly?{cliOnly:true}:{})};});}catch{}
+    return {app:'claude',name:'Claude Code',current,currentUsage,currentAccountId:active?.id||(native?owner(native):null),items,externalProfiles,selectedId,selected,latest,history,canSwitch:!AUTH_KEYS.some(key=>!!this.environment[key]),switchReason:AUTH_KEYS.some(key=>!!this.environment[key])?'Claude 认证被当前进程环境变量覆盖，请先在启动环境中移除对应变量再切换':null,source:{name:'Claude Code CLI'}};
   }
   act(action,input={}){const operation=this.pending.then(()=>this.perform(action,input));this.pending=operation.catch(()=>{});return operation;}
   async perform(action,input){
@@ -84,18 +91,27 @@ export class ClaudeAccountManager{
       for(const item of state.items){let stored;try{stored=JSON.parse(await this.unseal(item.secret));}catch{continue;}if(same(snapshot,stored)){item.name=name;item.secret=await this.seal(JSON.stringify(snapshot));item.updatedAt=new Date().toISOString();state.selectedId=item.id;write(this.file,state);return {...await this.list(),message:'已更新 Claude 账号快照'};}}
       const at=new Date().toISOString(),item={id:crypto.randomUUID(),name,createdAt:at,updatedAt:at,secret:await this.seal(JSON.stringify(snapshot))};state.items.push(item);state.selectedId=item.id;write(this.file,state);const oldOwner=owner(snapshot),points=this.history();if(points.some(point=>point.accountId===oldOwner))write(this.historyFile,{version:1,points:points.map(point=>point.accountId===oldOwner?{...point,accountId:item.id}:point)});return {...await this.list(),message:'Claude 账号已导入，当前登录未改变'};
     }
-    if(action==='refresh')return this.refresh(input.id);
+    if(action==='refresh')return this.saveCliUsage(input.id);
     if(action==='switch')return this.switch(input.id);
     throw new Error('不支持的 Claude 账号操作');
   }
-  async refresh(id){
-    const state=this.state();id=id||state.selectedId||'current';let snapshot,accountId=id;
-    if(id==='current'){snapshot=this.native();if(snapshot){accountId=owner(snapshot);for(const item of state.items){try{if(same(snapshot,JSON.parse(await this.unseal(item.secret)))){accountId=item.id;break;}}catch{}}}else accountId='no-login';}
-    else{const item=state.items.find(item=>item.id===id);if(!item)throw new Error('Claude 账号不存在');try{snapshot=JSON.parse(await this.unseal(item.secret));}catch{throw new Error('无法解密 Claude 账号，请重新导入');}}
-    const at=new Date().toISOString();let point;
-    try{if(!snapshot)throw new Error('本机未发现 Claude 登录凭据');const credential=effective(snapshot);if(!credential.available)throw new Error(credential.reason);if((this.cooldown.get(accountId)||0)>Date.now())throw new Error('Claude 额度接口暂在冷却中，请稍后刷新');const windows=await this.fetchUsage(credential.accessToken);point={accountId,at,status:'ok',windows};}
-    catch(error){if(error.retryAt)this.cooldown.set(accountId,error.retryAt);point={accountId,at,status:'unavailable',reason:error.message,windows:[]};}
-    const points=this.history();points.push(point);write(this.historyFile,{version:1,points:points.slice(-20000)});const result=await this.list();return {...result,sample:point,message:point.status==='ok'?'Claude 额度已刷新并保存历史':point.reason};
+  refresh(id){return this.act('refresh',{id});}
+  async saveCliUsage(id){
+    const state=await this.list();
+    id=id||state.selectedId;
+    if(id!=='current'&&!state.items.some(item=>item.id===id))throw new Error('Claude 账号不存在');
+    const current=id==='current'||id===state.currentAccountId;
+    if(!current||!state.currentUsage){
+      const reason=current?state.current.usageReason:'此账号当前未在 Claude CLI 使用';
+      return {...state,sample:{status:'unavailable',reason,windows:[]},message:reason};
+    }
+    const sample={...state.currentUsage,accountId:state.currentAccountId};
+    const points=this.history();
+    if(!points.some(point=>point.accountId===sample.accountId&&point.at===sample.at&&point.source===sample.source)){
+      points.push(sample);
+      write(this.historyFile,{version:1,points:points.slice(-20000)});
+    }
+    return {...await this.list(),sample,message:'已读取 Claude CLI 额度'};
   }
   async switch(id){
     if(AUTH_KEYS.some(key=>!!this.environment[key]))throw new Error('Claude 认证被当前进程环境变量覆盖，请先移除对应变量再切换');
@@ -107,8 +123,10 @@ export class ClaudeAccountManager{
     if(snapshot.oauth)credentials.claudeAiOauth=snapshot.oauth;else delete credentials.claudeAiOauth;
     if(snapshot.oauthAccount)global.oauthAccount=snapshot.oauthAccount;else delete global.oauthAccount;
     if(snapshot.legacyApiKey)global.primaryApiKey=snapshot.legacyApiKey;else delete global.primaryApiKey;
+    await this.harnessProfiles.preserveClaudeRelay(original[0].data,settings);
     // The backup is encrypted with the same Windows user protection as imported credentials.
     const backup=path.join(this.dir,'claude-account-backups',Date.now()+'-'+crypto.randomUUID()+'.json');write(backup,{at:new Date().toISOString(),secret:await this.seal(JSON.stringify(original))});
+    if(original.some(entry=>entry.exists!==fs.existsSync(entry.file)||JSON.stringify(entry.data)!==JSON.stringify(read(entry.file))))throw Error('Claude 配置已变化，请重新预览');
     try{for(const [index,value] of [settings,credentials,global].entries())write(files[index],value);}
     catch{for(const entry of original){try{if(entry.exists)write(entry.file,entry.data);else if(fs.existsSync(entry.file))fs.unlinkSync(entry.file);}catch{}}throw new Error('写入 Claude 配置失败，已尝试恢复切换前配置');}
     state.selectedId=id;write(this.file,state);return {...await this.list(),message:'Claude 账号已切换；新建 Claude 会话使用此配置，已运行会话请重新打开'};

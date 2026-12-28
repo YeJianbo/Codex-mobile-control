@@ -95,9 +95,13 @@ export function ApprovalCard({ item, disabled, busy, onRespond }: {
       ) : isQuestion ? (
         <p style={styles.note}>该问题缺少结构化题目，暂时无法在此提交回答。</p>
       ) : (
-        <div style={{ display: 'flex', gap: '6px' }}>
-          <button type="button" style={styles.smallButton} disabled={disabled || busy} onClick={() => onRespond(item, { decision: 'accept' })}>允许</button>
-          <button type="button" style={styles.smallButton} disabled={disabled || busy} onClick={() => onRespond(item, { decision: 'decline' })}>拒绝</button>
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+          <button type="button" style={styles.smallButton} disabled={disabled || busy} onClick={() => onRespond(item, { decision: 'accept', scope: 'once' })}>允许</button>
+          <button type="button" style={styles.smallButton} disabled={disabled || busy} onClick={() => onRespond(item, { decision: 'accept', scope: 'turn' })}>批准本轮</button>
+          {item.groupId ? (
+            <button type="button" style={styles.smallButton} disabled={disabled || busy} onClick={() => onRespond(item, { decision: 'accept', scope: 'group' })}>批准本房</button>
+          ) : null}
+          <button type="button" style={styles.smallButton} disabled={disabled || busy} onClick={() => onRespond(item, { decision: 'decline', scope: 'once' })}>拒绝</button>
         </div>
       )}
     </div>

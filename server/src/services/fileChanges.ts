@@ -1,12 +1,24 @@
+import {gatewayPolicy} from './gatewayPolicy.js';
+
 export type FileChangeSummary={path:string;added?:number;removed?:number};
-type EditEvent={type:string;itemId?:string;detail?:string;status?:string;fileChanges?:FileChangeSummary[]};
+type EditEvent={type:string;threadId?:string;turnId?:string;itemId?:string;detail?:string;status?:string;fileChanges?:FileChangeSummary[]};
 export function confirmedToolChanges<T extends EditEvent>(events:readonly T[]):T[]{
-  const pending=new Map<string,string>();
+  const pending=new Map<string,EditEvent>();
   return events.map(event=>{
-    if(event.type==='tool.started'&&event.itemId&&event.detail?.includes('*** Begin Patch'))pending.set(event.itemId,event.detail);
-    const patch=event.itemId?pending.get(event.itemId):undefined;
-    if(event.type!=='tool.completed'||!patch||event.status==='error'||/apply_patch verification failed|Script (?:failed|error)|Failed to find expected|"isError"\s*:\s*true/i.test(event.detail??''))return event;
-    const fileChanges=summarizeFileChanges([{type:'diff.updated',diff:patch}]);
+    if(!event.itemId)return event;
+    if(event.type==='tool.started'){
+      if(event.detail?.includes('*** Begin Patch'))pending.set(event.itemId,event);
+      else pending.delete(event.itemId);
+    }
+    if(event.type!=='tool.completed')return event;
+    const start=pending.get(event.itemId);
+    if(!start)return event;
+    const otherThread=!!(start.threadId&&event.threadId&&start.threadId!==event.threadId);
+    const otherTurn=!!(start.turnId&&event.turnId&&start.turnId!==event.turnId);
+    if(!otherThread&&!otherTurn)pending.delete(event.itemId);
+    const failed=/apply_patch verification failed|Script (?:failed|error)|Failed to find expected|"isError"\s*:\s*true/i.test(event.detail??'');
+    if(!gatewayPolicy.history_confirm_patch(+(event.status==='ok'),+failed,+otherThread,+otherTurn))return event;
+    const fileChanges=summarizeFileChanges([{type:'diff.updated',diff:start.detail}]);
     return {...event,fileChanges};
   });
 }

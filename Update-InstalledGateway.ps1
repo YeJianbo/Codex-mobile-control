@@ -255,7 +255,7 @@ function Assert-GatewayNoBlockingWork([string]$ProbeScript, [string]$HostInfoFil
     # Shared desktop Codex owns its process and turns; reconnecting the gateway does
     # not stop them. Managed CLI turns and other harnesses depend on this gateway.
     $blockingThreads = @($threads | Where-Object {
-        $_.status -eq 'running' -and ($runtime.transport -ne 'desktop' -or $_.id -match '^(claude|antigravity|grok|deepseek|hermes|opencode|zcode|pi|commandcode|acp)-')
+        $_.status -eq 'running' -and ($runtime.transport -ne 'desktop' -or $_.id -match '^(?:claude-(?!desktop-)|antigravity-|grok-|deepseek-|hermes-|opencode-|zcode-|pi-|commandcode-|acp-)')
     })
     if ($blockingThreads.Count -gt 0) {
         # A PID alone can be recycled. Match the installed worker and its
@@ -641,14 +641,16 @@ $entryModules = @(
     'index', 'rustGateway', 'rustGatewayBinary', 'rustRead', 'rustTransport', 'rustReadBinary', 'rustWriteBinary', 'huddleSubagents', 'agentBus', 'shell', 'httpsConfig',
     'gatewayPolicy', 'gatewayPolicyWasm', 'dispatchRetryPolicy', 'subagentPolicy', 'eventHub', 'eventSocketWriter', 'huddleDelivery', 'rustSubagentsBinary', 'agyCli', 'agyTurnResult', 'agySessionTokens',
     'auth', 'roleAuth', 'deviceProof', 'gatewayTransport', 'threadReading', 'threadToolsRoutes', 'modelDirectory', 'stateStore', 'sidebarRoutes', 'sidebarPage', 'nativeSessionAliases', 'zcodeNativeSessions', 'zcodeModelContext', 'agyDesktopSessions',
-    'claudeDesktopSessions', 'agyDesktopSend', 'desktopLocalAgentProviders', 'desktopLocalIpc', 'desktopLocalAgentTransport',
+    'claudeDesktopSessions', 'claudePeerInbox', 'claudeDesktopUi', 'claudeSessionTokens', 'agyDesktopSend', 'desktopLocalAgentProviders', 'desktopLocalIpc', 'desktopLocalAgentTransport',
     'gatewaySettings', 'agentInstructions', 'channelRoutes', 'consoleManagement', 'desktopControl',
     # These exports and their callers switch from synchronous to async together.
     'desktopSidebar', 'codexSessions', 'modelCatalog', 'desktopLocalTransport', 'huddle', 'codexGoals', 'codexGoalSnapshot', 'sessionManager', 'historyWorker', 'historyWorkers', 'uploadStorage', 'fileUploads', 'imageUploads', 'followupQueue', 'geminiWebAdvisor', 'crossHarnessTasks', 'crossHarnessTaskListing', 'crossHarnessTaskRoutes', 'assistantModelCatalog', 'concurrencyScheduler', 'dagScheduler', 'deterministicNodes', 'workflowDagStudio', 'workflowDagStudioRoutes', 'deepseekNativeSessions', 'dshDesktopBridge', 'codexTokenUsage',
     'commandReceipts', 'receiptStore', 'storedThreadHistory', 'rolloutReader', 'subagentRetention', 'piSessionTokens', 'piSessionFork',
     'usage', 'usageRoutes', 'usageTrends', 'mobileStatistics', 'localConsole', 'zcodeDesktopSteer', 'rustEventWriter',
     'workspaceRoutes', 'workspaceFiles', 'workspaceGit', 'projects', 'previewProxy', 'threadOutputFiles', 'sessionTokenLedger',
-    'agentHost', 'agentHostProtocol', 'agentSessions', 'remoteAgentSessions', 'agentExecutable', 'piRpc'
+    'agentHost', 'agentHostProtocol', 'agentSessions', 'remoteAgentSessions', 'agentExecutable', 'agentProtocol', 'agyAcp', 'piRpc',
+    'collaborationArtifacts', 'piShellLeaseBroker', 'sqliteWriteRetry', 'remoteHostFederation', 'piPeerExtension', 'peerProofStore',
+    'rustSync', 'automations', 'crossHandoffContinue', 'zcodeAutomationExecution', 'zcodeAutomations', 'zcodeDesktop', 'zcodeScheduledRun', 'gatewayGoals'
 )
 if ($Modules | Where-Object { $_ -in $entryModules }) {
     $Modules = @($Modules | Where-Object { $_ -notin $entryModules }) + $entryModules
@@ -678,6 +680,8 @@ foreach ($module in $Modules) {
         'rustWriteBinary' { 'dist\services\cmc-write-v2.exe' }
         'channelService' { 'dist\channels\service.js' }
         'channelRoutes' { 'dist\channels\routes.js' }
+        'channelStore' { 'dist\channels\store.js' }
+        'channelQqAccess' { 'dist\channels\qqAccess.js' }
         'threadReading' { 'dist\routes\threadReading.js' }
         'workspaceRoutes' { 'dist\routes\workspace.js' }
         'sidebarRoutes' { 'dist\routes\sidebar.js' }
@@ -868,7 +872,8 @@ console.log(JSON.stringify(Object.entries(lock.packages||{}).filter(([name,p])=>
             'opencode-mobile-policy.mjs', 'opencode-mobile-policy-shared.mjs',
             'zcode-shared-backend.mjs', 'zcode-shared-proxy.mjs', 'zcode-shared-install.mjs', 'zcode-desktop-entry.cjs',
             'cross-harness-mcp.mjs', 'cross-harness-gateway.mjs', 'cross-harness-peer-mcp.mjs', 'cross-harness-panel.mjs', 'cross-harness-panel-launcher.mjs', 'cross-harness-panel-host.mjs',
-            'dsh-bridge-client.mjs', 'dsh-mobile-bridge.mjs'
+            'dsh-bridge-client.mjs', 'dsh-mobile-bridge.mjs',
+            'claude-peer-hook.mjs', 'claude-desktop-peer-mcp.mjs'
         )) {
             $srcScript = Join-Path $source ("scripts\$scriptFile")
             if (-not (Test-Path -LiteralPath $srcScript)) { throw "缺少必需运行脚本：scripts\$scriptFile" }
@@ -928,7 +933,7 @@ console.log(JSON.stringify(Object.entries(lock.packages||{}).filter(([name,p])=>
     if ($LASTEXITCODE -ne 0) { throw 'Staging 主入口语法校验失败，未替换程序。' }
 
     $closureTargets = @((Join-Path $stagingGateway 'dist'))
-    foreach ($scriptName in @('public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs','cross-harness-mcp.mjs','cross-harness-gateway.mjs','cross-harness-peer-mcp.mjs','cross-harness-panel.mjs','cross-harness-panel-launcher.mjs','cross-harness-panel-host.mjs','dsh-bridge-client.mjs','dsh-mobile-bridge.mjs','deepseek-mobile-policy.mjs','opencode-mobile-policy.mjs','opencode-mobile-policy-shared.mjs','zcode-shared-backend.mjs','zcode-shared-proxy.mjs','zcode-shared-install.mjs','zcode-desktop-entry.cjs')) {
+    foreach ($scriptName in @('public-entry.mjs','public-routes.mjs','public-services.mjs','tunnel-relay.mjs','cross-harness-mcp.mjs','cross-harness-gateway.mjs','cross-harness-peer-mcp.mjs','cross-harness-panel.mjs','cross-harness-panel-launcher.mjs','cross-harness-panel-host.mjs','dsh-bridge-client.mjs','dsh-mobile-bridge.mjs','deepseek-mobile-policy.mjs','opencode-mobile-policy.mjs','opencode-mobile-policy-shared.mjs','zcode-shared-backend.mjs','zcode-shared-proxy.mjs','zcode-shared-install.mjs','zcode-desktop-entry.cjs','claude-peer-hook.mjs','claude-desktop-peer-mcp.mjs')) {
         $scriptPath = Join-Path $stagingGateway ("scripts\$scriptName")
         if (Test-Path -LiteralPath $scriptPath) { $closureTargets += $scriptPath }
     }
@@ -952,7 +957,7 @@ const deployedScripts = ['public-entry.mjs','public-routes.mjs','public-services
   'opencode-mobile-policy.mjs','opencode-mobile-policy-shared.mjs','zcode-shared-backend.mjs',
   'zcode-shared-proxy.mjs','zcode-shared-install.mjs','zcode-desktop-entry.cjs','cross-harness-mcp.mjs',
   'cross-harness-gateway.mjs','cross-harness-peer-mcp.mjs','cross-harness-panel.mjs','cross-harness-panel-launcher.mjs','cross-harness-panel-host.mjs',
-  'dsh-bridge-client.mjs','dsh-mobile-bridge.mjs'];
+  'dsh-bridge-client.mjs','dsh-mobile-bridge.mjs','claude-peer-hook.mjs','claude-desktop-peer-mcp.mjs'];
 const roots = [path.join(staging, 'dist'),
   ...deployedScripts.map(name => path.join(staging, 'scripts', name)),
   path.join(staging, 'scripts', 'opencode-mobile-policy-v2'),

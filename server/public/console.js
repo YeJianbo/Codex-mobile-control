@@ -956,6 +956,10 @@ function sendCommand(command) {
   state.ws.send(JSON.stringify(command));
 }
 function receiveEvent(event) {
+  if(event.type==='workflow.thread.changed'){
+    threadWorkflows?.changed(event);
+    return;
+  }
   if(event.type==='thread.read'){
     applyThreadRead(event.threadId,Number(event.readThrough)||0);renderThreads();return;
   }
@@ -1617,8 +1621,9 @@ $('harnessBtn').onclick=()=>{
       const status=agentAvailability(state.backends,state.models,key),available=status.available;
       const row=button('',()=>{dialog.close();run(()=>switchHarness(key));},'harness-option');row.disabled=!available;row.setAttribute('aria-pressed',String(key===state.harness));
       const mark=el('span','harness-mark');mark.dataset.harness=key;mark.setAttribute('aria-hidden','true');
+      const shortReason=!available?(status.reason.includes('公网')?'公网不支持':status.reason.includes('登录')?'需重新登录':status.reason.includes('未检测到')?'未安装':'不可用'):key===state.harness?'当前':'';
       row.title=status.reason;row.setAttribute('aria-label',label+(status.reason?'，'+status.reason:''));
-      row.append(mark,el('span','harness-name',label),el('span','harness-state',!available?(status.reason.includes('公网')?'公网不支持':'不可用'):key===state.harness?'当前':''));list.append(row);
+      row.append(mark,el('span','harness-name',label),el('span','harness-state',shortReason));list.append(row);
     }
   };
   renderList();

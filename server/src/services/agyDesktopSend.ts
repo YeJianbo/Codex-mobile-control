@@ -7,7 +7,7 @@ import type {PickerModel} from './modelCatalog.js';
 import type {DesktopMediaInput} from './imageUploads.js';
 import {agyProcess} from './agyProcess.js';
 import {SubmissionFailure} from './submissionErrors.js';
-import {normalizeAgyModel} from './agySessionTokens.js';
+import {agyBaselineContextWindow,normalizeAgyModel} from './agySessionTokens.js';
 import {agyWorkerCall} from './historyWorkers.js';
 import {rustRead} from './rustRead.js';
 import {agyDesktopContextUsage,type AgyDesktopContextBreakdown} from './agyDesktopContext.js';
@@ -432,7 +432,10 @@ export async function agyDesktopModels(refresh=false):Promise<PickerModel[]>{
     const effort=desktopEffortOf(config.modelId),base=desktopBaseOf(config.modelId);
     const previous=models.get(base);
     if(previous){if(effort&&!previous.supportedReasoningEfforts.some(e=>e.reasoningEffort===effort))previous.supportedReasoningEfforts.push({reasoningEffort:effort});}
-    else models.set(base,{model:`antigravity::desktop/${base}`,displayName:`Antigravity · ${config.label.replace(/\s*\((?:Low|Medium|High|XHigh|Max)\)$/i,'')}`,providerId:'antigravity-desktop',providerName:'Antigravity',supportedReasoningEfforts:effort?[{reasoningEffort:effort}]:[],defaultReasoningEffort:effort,inputModalities:config.supportsImages?['text','image']:['text']});
+    else {
+      const contextWindow=agyBaselineContextWindow(base);
+      models.set(base,{model:`antigravity::desktop/${base}`,displayName:`Antigravity · ${config.label.replace(/\s*\((?:Low|Medium|High|XHigh|Max)\)$/i,'')}`,providerId:'antigravity-desktop',providerName:'Antigravity',supportedReasoningEfforts:effort?[{reasoningEffort:effort}]:[],defaultReasoningEffort:effort,inputModalities:config.supportsImages?['text','image']:['text'],...(contextWindow?{contextWindow}:{})});
+    }
   }
   const order=['low','medium','high','xhigh','max'];
   for(const model of models.values()){

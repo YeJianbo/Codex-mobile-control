@@ -322,7 +322,8 @@ private class DesktopConnection {
                 ensureActive()
                 vm.threadToolRequest("POST","/api/desktop/session?scale=$scale")
             }
-            val tunnel=NativeVncTunnel(vm.desktopGateway(),info.getString("id"));if(!connection.attachTunnel(tunnel))return@LaunchedEffect;tunnel.open()
+            val sessionId=info.getString("id")
+            val tunnel=NativeVncTunnel(vm.desktopGateway(),sessionId);if(!connection.attachTunnel(tunnel))return@LaunchedEffect;tunnel.open()
             // Keep acquisition and freeing in one dispatcher scope: cancellation
             // must not discard a native handle while returning to the UI thread.
             withContext(Dispatchers.IO){
@@ -343,17 +344,19 @@ private class DesktopConnection {
                     var retried=false
                     // A slow status request must not delay refresh or frame timeout detection.
                     launch {
-                        val endpoint="/api/desktop/session/status?id=${android.net.Uri.encode(info.getString("id"))}"
+                        val endpoint="/api/desktop/session/status?id=${android.net.Uri.encode(sessionId)}"
                         delay(1000)
                         while(isActive){
-                            val blocked=try{
-                                withTimeoutOrNull(2000L){vm.desktopGateway().nativeJsonAsync("GET",endpoint).getBoolean("inputBlocked")}
+                            val status=try{
+                                withTimeoutOrNull(2000L){vm.desktopGateway().nativeJsonAsync("GET",endpoint)}
                             }catch(e:CancellationException){throw e}catch(_:Exception){null}
-                            if(blocked!=null){
-                                val notice=if(blocked)"输入未送达电脑：前台窗口权限更高或系统拦截了输入；请切回普通权限窗口，或让网关以管理员身份运行" else ""
-                                withContext(Dispatchers.Main.immediate){
-                                    if(state.notice!=notice)state=state.copy(notice=notice)
+                            if(status!=null)withContext(Dispatchers.Main.immediate){
+                                val notice=when{
+                                    !status.optBoolean("inputBlocked")->""
+                                    status.optString("administrator")=="unavailable"->"电脑端管理员输入不可用"
+                                    else->"Windows 未接收输入"
                                 }
+                                if(state.notice!=notice)state=state.copy(notice=notice)
                             }
                             delay(3000)
                         }

@@ -7,7 +7,7 @@ export function configurePublicAgentAccess(access:Partial<Record<Agent,boolean>>
 export function publicAgentAllowed(agent:Agent){return publicAgentAccess[agent]!==false;}
 import {editedFilePaths,claudeFileChange} from './agentFileChanges.js';
 import {zcodeWorkflowProgressSummary} from './zcodeWorkflowProgress.js';
-export type AgentUpdate={kind:'text'|'reasoning'|'tool'|'output'|'complete'|'session'|'result'|'plan'|'retry'|'retryFailed'|'queue'|'thinking'|'workflow'|'extui';id?:string;text?:string;name?:string;toolName?:string;error?:boolean;usage?:any;files?:string[];diff?:string;snapshot?:boolean;status?:'running'|'ok'|'error';
+export type AgentUpdate={kind:'text'|'reasoning'|'tool'|'output'|'complete'|'session'|'result'|'plan'|'retry'|'retryFailed'|'queue'|'thinking'|'workflow'|'extui';id?:string;text?:string;name?:string;toolName?:string;toolKind?:string;error?:boolean;usage?:any;files?:string[];diff?:string;snapshot?:boolean;status?:'running'|'ok'|'error';
   runId?:string;workflowKind?:string;payload?:unknown;seq?:number;traceId?:string;
   /** queue/thinking carry structured values, not prose, so neither end has to parse text. */
   queue?:{steering:{text:string;id?:string}[];followUp:{text:string;id?:string}[]};level?:string;
@@ -334,7 +334,7 @@ export function agentUpdates(agent:Agent,line:any):AgentUpdate[]{
           ?planEntriesText(block.input?.todos||block.input?.plan||block.input?.entries)
           :'');
       if(checklist)out.push({kind:'plan',id:block.id,text:checklist});
-      out.push({kind:'tool',id:block.id,name:block.name,text:JSON.stringify(block.input||{}),files:editedFilePaths(block.name,block.input)});
+      out.push({kind:'tool',id:block.id,name:block.name,...(typeof block.kind==='string'&&block.kind?{toolKind:block.kind}:{}),text:JSON.stringify(block.input||{}),files:editedFilePaths(block.name,block.input)});
     }
   }
   if(line.type==='user')for(const block of line.message?.content||[])if(block.type==='tool_result'){

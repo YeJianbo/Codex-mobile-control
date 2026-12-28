@@ -3,9 +3,9 @@ import {usageCalendar} from './usage-reader.mjs';
 import {listWorkflowRuns,readWorkflowRun} from './workflows.mjs';
 import {readActivity,readActivityDetail,readPeerGrant} from './activity.mjs';
 import {AppUpdate} from './app-update.mjs';
-import {applyDesktop,setDesktopOfficial} from './claude-desktop.mjs';
+import {applyDesktop,setDesktopOfficial,desktopRoutes} from './claude-desktop.mjs';
 import {mixedDesktopStatus as desktopStatus,desktopMixedActive,desktopRelayPort,applyDesktopMixed,updateDesktopMixedLabels} from './claude-mixed-runtime.mjs';
-import {activateHotBridge,hotBridgeInfo,switchHotProvider} from './claude-mixed-hot-bridge.mjs';
+import {activateHotBridge,hotBridgeInfo,switchHotProvider,syncHotProviderLabels} from './claude-mixed-hot-bridge.mjs';
 import {MIXED_ID,readDesktopMixedRoute,saveDesktopMixedRoute,legacyEcnuHaiku} from './claude-desktop-mixed-route.mjs';
 import {readClaudeContext,saveClaudeContext} from './claude-context-settings.mjs';
 import {CodexClaudeBridge} from './codex-claude-bridge.mjs';
@@ -121,7 +121,7 @@ export function createServer({home,port=Number(process.env.LOCAL_CONSOLE_UI_PORT
   },
   send:async(account,signal)=>{
    metrics.activeRequests++;
-   try{return await sendQuotaWarmup(store,usageService,account,signal,{fetchImpl:upstreamFetch});}
+   try{return await sendQuotaWarmup(store,usageService,account,signal);}
    finally{metrics.activeRequests--;}
   },
  });
@@ -185,7 +185,7 @@ const readModelAccounts=async()=>{
  };
  const agySelection=async body=>{const state=await agyAccounts.list(),target=state.items.find(item=>item.id===body.accountId),destination=state.targets.find(item=>item.id===body.target),missingCli=body.target==='cli'&&!fs.existsSync(agyAccounts.cliFile),current=missingCli?'missing':await agyAccounts.current(body.target),available=!!destination?.available||missingCli;if(!target)throw new Error('AGY 账号不存在');return {view:{id:target.id,accountId:target.id,target:body.target,label:target.email||target.name,from:body.target==='desktop'?state.desktop:state.current,to:target,canSwitch:available&&!target.disabled,message:available?`切换 ${destination?.name||(body.target==='cli'?'AGY CLI':body.target)} 账号`:'此目标尚未完成登录配置'},revision:JSON.stringify([current,(await agyAccounts.vault()).accounts.find(item=>item.id===target.id),body.target])};};
  const claudeSelection=async id=>{const view=await claudeAccounts.act('preview-switch',{id});return {view,revision:JSON.stringify([claudeAccounts.native(),claudeAccounts.state().items.find(item=>item.id===id)])};};
- const harnessSelection=async body=>{if(body.app==='opencode')return opencode.profileSelection(harnessProfiles.profile('opencode',body.id));const state=harnessProfiles.list(),item=state.apps[body.app],mixed=body.app==='claude-desktop'&&body.id===MIXED_ID,config=mixed?readDesktopMixedRoute(store.dir):null,target=mixed?{id:MIXED_ID,name:'混合供应商',category:'custom'}:item?.profiles.find(profile=>profile.id===body.id);if(!target)throw new Error('配置不存在');const desktop=body.app==='claude-desktop'?desktopStatus({dir:store.dir}):null,hot=desktop&&desktopRelayPort()===25820&&target.category!=='official';return {view:{app:body.app,id:body.id,label:target.name,from:item.profiles.find(profile=>profile.id===(desktop?.profileApplied?desktop.providerId:item.activeId))||null,to:target,canSwitch:item.managed&&(!mixed||config.configured),hotSwitch:!!hot,message:mixed&&!config.configured?'请先编辑并保存混合供应商':hot?'新请求使用所选供应商，正在进行的请求继续执行':desktop?'切换后重新打开 Claude Desktop':'切换后新建进程使用此配置'},revision:JSON.stringify([desktop||harnessProfiles.live(body.app),mixed?config:harnessProfiles.profile(body.app,body.id)])};};
+ const harnessSelection=async body=>{if(body.app==='opencode')return opencode.profileSelection(harnessProfiles.profile('opencode',body.id));const state=harnessProfiles.list(),item=state.apps[body.app],mixed=body.app==='claude-desktop'&&body.id===MIXED_ID,config=mixed?readDesktopMixedRoute(store.dir):null,mixedOption={id:MIXED_ID,name:'混合供应商',category:'custom'},target=mixed?mixedOption:item?.profiles.find(profile=>profile.id===body.id);if(!target)throw new Error('配置不存在');const desktop=body.app==='claude-desktop'?desktopStatus({dir:store.dir}):null,fromId=desktop?.profileApplied?desktop.providerId:item.activeId,from=(body.app==='claude-desktop'&&fromId===MIXED_ID?mixedOption:item.profiles.find(profile=>profile.id===fromId))||null,hot=desktop&&desktopRelayPort()===25820&&target.category!=='official';return {view:{app:body.app,id:body.id,label:target.name,from,to:target,canSwitch:item.managed&&(!mixed||config.configured),hotSwitch:!!hot,message:mixed&&!config.configured?'请先编辑并保存混合供应商':hot?'新请求使用所选供应商，正在进行的请求继续执行':desktop?'切换后重新打开 Claude Desktop':'切换后新建进程使用此配置'},revision:JSON.stringify([desktop||harnessProfiles.live(body.app),mixed?config:harnessProfiles.profile(body.app,body.id)])};};
  const harnessAgent=app=>app==='codex'?'codex':app==='claude'?'claude':app==='gemini'?'antigravity':app;
  let agy;const getAgy=()=>agy??=new AgyUsage(path.join(store.dir,'analytics'));
  let analytics;const getAnalytics=()=>analytics??=new AnalyticsQueries(home,path.join(store.dir,'analytics'));
@@ -623,7 +623,11 @@ const readModelAccounts=async()=>{
     else if(pathname==='/api/agy/accounts/isolation'){result=await agyAccounts.updateIsolation(b);invalidateAgy();quotaOverview.invalidate('agy');quotaOverview.refresh('agy');}
     else if(pathname==='/api/claude-accounts/preview-switch')result=await switches.preview('claude:'+b.id,'claude',()=>claudeSelection(b.id));
     else if(pathname==='/api/claude-accounts/switch')result=await switches.apply('claude:'+b.id,'claude',b.planId,()=>claudeSelection(b.id),async()=>{const value=await claudeAccounts.act('switch',b);quotaOverview.invalidate('claude');return value;});
-    else if(/^\/api\/claude-accounts\/(import-current|import|import-cc-switch|select|refresh)$/.test(pathname))result=await claudeAccounts.act(pathname.split('/').at(-1),b);
+    else if(/^\/api\/claude-accounts\/(import-current|import|import-cc-switch|select|refresh)$/.test(pathname)){
+     const action=pathname.split('/').at(-1);
+     result=await claudeAccounts.act(action,b);
+     if(action==='refresh')quotaOverview.invalidate('claude');
+    }
     else if(pathname==='/api/model-accounts/save')result=await modelAccounts.act('save',b);
     else if(pathname==='/api/model-accounts/test')result=b.app==='claude'?await claudeProfileSpeed(harnessProfiles,b):await modelAccounts.act('test',b);
     else if(pathname==='/api/model-accounts/models')result=b.app==='claude'?await claudeProfileModels(harnessProfiles,b):await modelAccounts.act('models',b);
@@ -664,14 +668,14 @@ const readModelAccounts=async()=>{
      const desktop=b.app==='claude'&&b.id?desktopStatus({dir:store.dir}):null;
      result=await harnessProfiles.save(b);
      if(desktop?.mode==='3p'&&desktop.profileApplied&&desktop.providerId===result.id){
-      try{const profile=await harnessProfiles.resolvedProfile('claude-desktop',result.id);if(desktopRelayPort()===25820&&profile.category!=='official'){result.message+='；新请求使用更新后的配置';}else{if(profile.category==='official')setDesktopOfficial({dir:store.dir});else applyDesktop({dir:store.dir,providerId:result.id,resolvedProfile:profile,port:relayPort});result.message+='；Claude Desktop 配置已更新，重新打开后生效';}}
+      try{const profile=await harnessProfiles.resolvedProfile('claude-desktop',result.id);if(desktopRelayPort()===25820&&profile.category!=='official'){syncHotProviderLabels({providerName:profile.name,routes:desktopRoutes(profile.settings.env||{},profile.settings.model||profile.settings.env?.ANTHROPIC_MODEL)});result.message+='；新请求使用更新后的配置';}else{if(profile.category==='official')setDesktopOfficial({dir:store.dir});else applyDesktop({dir:store.dir,providerId:result.id,resolvedProfile:profile,port:relayPort});result.message+='；Claude Desktop 配置已更新，重新打开后生效';}}
       catch(error){throw new Error('配置已保存，但 Claude Desktop 更新失败：'+error.message);}
      }
      }
     }
     else if(pathname==='/api/harnesses/delete'){const desktop=desktopStatus({dir:store.dir});if(b.app==='claude'&&desktop.mode==='3p'&&desktop.profileApplied&&desktop.providerId===b.id)throw Error('Claude Desktop 正在使用此配置，请先切换到其他配置');result=harnessProfiles.delete(b.app,b.id);}
     else if(pathname==='/api/harnesses/switch-preview')result=await switches.preview('harness:'+b.app+':'+b.id,harnessAgent(b.app),()=>harnessSelection(b));
-    else if(pathname==='/api/harnesses/switch')result=await switches.apply('harness:'+b.app+':'+b.id,harnessAgent(b.app),b.planId,()=>harnessSelection(b),async()=>{if(b.app==='claude-desktop'){if(b.id===MIXED_ID){if(desktopRelayPort()===25820){await activateHotBridge({dir:store.dir,profiles:harnessProfiles,ensureRelay:()=>ensureMixedRelay(home)});const status=desktopStatus({dir:store.dir});try{updateDesktopMixedLabels({dir:store.dir});}catch(error){status.warning='路由已切换，显示名称更新失败：'+error.message;}return status;}await ensureMixedRelay(home);return applyDesktopMixed({dir:store.dir});}const profile=await harnessProfiles.resolvedProfile('claude-desktop',b.id);if(profile.category!=='official'&&desktopRelayPort()===25820){switchHotProvider(store.dir,b.id);return desktopStatus({dir:store.dir});}return profile.category==='official'?setDesktopOfficial({dir:store.dir}):applyDesktop({dir:store.dir,providerId:b.id,resolvedProfile:profile,port:relayPort});}return await harnessProfiles.switch(b.app,b.id);});
+    else if(pathname==='/api/harnesses/switch')result=await switches.apply('harness:'+b.app+':'+b.id,harnessAgent(b.app),b.planId,()=>harnessSelection(b),async()=>{if(b.app==='claude-desktop'){if(b.id===MIXED_ID){if(desktopRelayPort()===25820){await activateHotBridge({dir:store.dir,profiles:harnessProfiles,ensureRelay:()=>ensureMixedRelay(home)});const status=desktopStatus({dir:store.dir});try{updateDesktopMixedLabels({dir:store.dir});}catch(error){status.warning='路由已切换，显示名称更新失败：'+error.message;}return status;}await ensureMixedRelay(home);return applyDesktopMixed({dir:store.dir});}const profile=await harnessProfiles.resolvedProfile('claude-desktop',b.id);if(profile.category!=='official'&&desktopRelayPort()===25820){switchHotProvider(store.dir,b.id,{providerName:profile.name,routes:desktopRoutes(profile.settings.env||{},profile.settings.model||profile.settings.env?.ANTHROPIC_MODEL)});return desktopStatus({dir:store.dir});}return profile.category==='official'?setDesktopOfficial({dir:store.dir}):applyDesktop({dir:store.dir,providerId:b.id,resolvedProfile:profile,port:relayPort});}return await harnessProfiles.switch(b.app,b.id);});
     else if(pathname==='/api/gateway/start')result=await listener.ensure();
     else if(pathname==='/api/gateway/autostart'){if(typeof b.enabled!=='boolean')throw new Error('开关值无效');store.data.gatewayAutoStart=b.enabled;store.save();result={enabled:b.enabled};}
     else if(pathname==='/api/providers/import')result=store.importProviders();

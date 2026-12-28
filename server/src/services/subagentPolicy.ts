@@ -199,3 +199,38 @@ export function nativeSubagentAccess(policy:SubagentPolicy){
   const readOnly=(decided&4)!==0;
   return {approvalPolicy:(decided&1)?'never':'on-request',approvalsReviewer:(decided&2)?'auto_review':'user',sandbox:readOnly?'read-only':'danger-full-access',sandboxPolicy:readOnly?{type:'readOnly'}:{type:'dangerFullAccess'}};
 }
+
+export type HiveSeatTier='ask'|'plan'|'readonly'|'auto_edit'|'full';
+export const HIVE_SEAT_TIERS:readonly HiveSeatTier[]=['ask','plan','readonly','auto_edit','full'];
+const seatTierCodes:Record<HiveSeatTier,number>={ask:0,plan:1,readonly:2,auto_edit:3,full:4};
+
+/** Maps a five-tier Hive seat permission to SubagentPolicy via the synchronous WASM policy module. */
+export function seatTierToPolicy(tier:HiveSeatTier,project:string,source='hive-seat'):SubagentPolicy&{planOnly?:boolean}{
+  const code=seatTierCodes[tier];
+  if(code===undefined)throw Error(`无效的席位权限档位：${String(tier)}`);
+  const bits=gatewayPolicy.huddle_seat_tier_policy(code);
+  if(bits<0)throw Error(`无法映射席位权限档位：${tier}`);
+  const approvalCode=bits&3;
+  const approval:SubagentPolicy['approval']=approvalCode===2?'full':approvalCode===1?'auto':'ask';
+  const readOnly=(bits&4)!==0;
+  const planOnly=(bits&8)!==0;
+  const scopedWorkspaceWrite=(bits&16)!==0;
+  const writablePaths=readOnly?[]:scopedWorkspaceWrite?[canonicalPath(project)]:null;
+  return {version:1,approval,source,readOnly,writablePaths,...(planOnly?{planOnly:true}:{})};
+}
+
+/** Fail-closed check: verifies a Harness can actually enforce the requested seat tier. */
+export function validateSeatTierForHarness(agent:Agent,tier:HiveSeatTier,project:string){
+  const policy=seatTierToPolicy(tier,project);
+  assertSubagentCapability(agent,policy);
+  return policy;
+}
+
+export function seatTierCapabilities(agent:Agent,project:string):Record<HiveSeatTier,{supported:boolean;reason?:string}>{
+  const out={} as Record<HiveSeatTier,{supported:boolean;reason?:string}>;
+  for(const tier of HIVE_SEAT_TIERS){
+    try{validateSeatTierForHarness(agent,tier,project);out[tier]={supported:true};}
+    catch(error){out[tier]={supported:false,reason:error instanceof Error?error.message:'当前执行器不支持该档位'};}
+  }
+  return out;
+}

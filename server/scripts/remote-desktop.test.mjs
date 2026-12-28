@@ -14,6 +14,7 @@ test('remote desktop is restricted to direct LAN connections',()=>{
   assert.equal(isLocalDesktopSocket(request('192.168.1.12',{},false)),false);
   assert.equal(isLocalDesktopSocket(request('127.0.0.1',{},false)),true);
   assert.equal(permittedPublicRequest('POST','/api/desktop/session'),false);
+  assert.equal(permittedPublicRequest('POST','/api/desktop/session/administrator'),false);
   assert.equal(permittedPublicRequest('GET','/ws/desktop'),false);
 });
 
@@ -22,10 +23,18 @@ test('VNC server binds loopback and forwards a real RFB handshake through WebSoc
   await once(wss,'listening');
   try{
     const session=await desktop.create('owner','127.0.0.1');
-    wss.on('connection',ws=>desktop.attach(session.id,'owner','127.0.0.1',ws,()=>true));
+    const deviceProof={certificate:'pairing certificate',time:'1',nonce:'bridge-test-nonce',signature:'handshake signature',target:'/ws/desktop?session='+session.id};
+    const live=desktop.sessions.get(session.id);
+    const forward=[];
+    const end=live.child.stdin.end.bind(live.child.stdin);
+    live.child.stdin.end=value=>{forward.push(JSON.parse(value));return end(value);};
+    desktop.attach(session.id,'another phone','127.0.0.1',{close(){}},()=>true,deviceProof);
+    assert.deepEqual(forward,[]);
+    wss.on('connection',ws=>desktop.attach(session.id,'owner','127.0.0.1',ws,()=>true,deviceProof));
     const client=new WebSocket(`ws://127.0.0.1:${wss.address().port}`);
     const [message,binary]=await once(client,'message');
     assert.equal(binary,true);assert.match(message.toString(),/^RFB 003\./);
+    assert.deepEqual(forward,[{proofId:0,method:"GET",...deviceProof}]);
     client.close();await once(client,'close');
   }finally{desktop.close();for(const client of wss.clients)client.terminate();await new Promise(resolve=>wss.close(resolve));}
 });

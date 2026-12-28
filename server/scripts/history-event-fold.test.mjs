@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {coalesceMessageDeltas,filterUncoveredRecentEvents} from '../src/services/historyEventFold.ts';
+import {gatewayPolicy} from '../src/services/gatewayPolicy.ts';
+
+test('missing-head coverage matches JS for suffixes, interior matches and snapshots',()=>{
+  const merged='one two three';
+  for(const text of ['',merged,'three','two','absent'])for(const timed of [false,true])for(const snapshot of [false,true]){
+    const expected=text&&(merged===text||merged.endsWith(text)||(timed&&merged.includes(text)))
+      ?1:!snapshot&&!merged.includes(text)?2:0;
+    assert.equal(gatewayPolicy.history_tail_action(+!!text,+merged.endsWith(text),+merged.includes(text),+timed,+snapshot),expected);
+  }
+});
 
 test('reasoning and message fragments fold only inside their own streamed run',()=>{
   const base={threadId:'pi-1',turnId:'turn-1',itemId:'item-1'};

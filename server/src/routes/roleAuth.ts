@@ -10,6 +10,11 @@ export function getGatewayIdentity(request: FastifyRequest): AuthenticatedIdenti
   return (request as GatewayRequest).gatewayIdentity;
 }
 
+export function readFlightIdentity(request:FastifyRequest){
+  const id=getGatewayIdentity(request);
+  return id?[id.tokenHash,id.deviceId,id.sessionId,id.authSource,id.isAdmin,id.access?.proxy]:undefined;
+}
+
 export function isLoopbackIp(ip: string | undefined): boolean {
   return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
@@ -20,6 +25,55 @@ export type RequireAdminOptions = {
   message?: string;
   localMessage?: string;
 };
+
+// Ordinary controls a signed paired device may use without becoming an admin.
+// Keep these exact method+route pairs: local-only routes, credentials, device
+// management, raw config and approval settings stay admin/local guarded.
+const PAIRED_DEVICE_DAILY_ROUTES: Readonly<Record<string, ReadonlySet<string>>> = {
+  GET: new Set([
+    '/api/mobile-management/maintenance/report',
+  ]),
+  POST: new Set([
+    '/api/mobile-management/sessions/delete-preview',
+    '/api/mobile-management/sessions/change',
+    '/api/mobile-management/assistant/tasks',
+    '/api/mobile-management/assistant/tasks/:id/continue',
+    '/api/mobile-management/assistant/tasks/:id/stop',
+    '/api/mobile-management/assistant/tasks/:id/approve',
+    '/api/mobile-management/statistics/index',
+    '/api/mobile-management/statistics/request-retention',
+    '/api/mobile-management/statistics/subagent-retention',
+    '/api/mobile-management/statistics/quota/auto',
+    '/api/mobile-management/statistics/quota/refresh',
+    '/api/mobile-management/statistics/quotas/refresh',
+    '/api/mobile-management/statistics/quota/warmup',
+    '/api/mobile-management/maintenance/diagnose',
+    '/api/automations',
+    '/api/automations/:id/run',
+  ]),
+  PATCH: new Set(['/api/automations/:id']),
+  DELETE: new Set(['/api/automations/:id']),
+  PUT: new Set(['/api/settings/capacity-retry']),
+};
+
+export function isSignedPairedDevice(identity: AuthenticatedIdentity | undefined): boolean {
+  return Boolean(identity && !identity.isAdmin && identity.deviceId && identity.certificate);
+}
+
+export function isPairedDeviceDailyRoute(request: FastifyRequest): boolean {
+  const routes=PAIRED_DEVICE_DAILY_ROUTES[request.method.toUpperCase()];
+  const route=(request as FastifyRequest & {routeOptions?:{url?:string}}).routeOptions?.url;
+  return Boolean(routes && route && routes.has(route) && isSignedPairedDevice(getGatewayIdentity(request)));
+}
+
+export async function requireAdminOrPairedDevice(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  options: RequireAdminOptions = {},
+): Promise<AuthenticatedIdentity | null> {
+  if (!options.localOnly && isPairedDeviceDailyRoute(request)) return getGatewayIdentity(request)!;
+  return requireAdmin(request, reply, options);
+}
 
 /**
  * 统一的管理员角色检查：仅持有管理员主令牌（isAdmin）的会话允许执行

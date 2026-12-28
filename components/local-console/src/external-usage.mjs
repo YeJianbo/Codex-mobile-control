@@ -73,6 +73,25 @@ function claudeFile(file){
  return {add,finish};
 }
 
+async function rustScanRows(input){
+ if(!usageReaderInstalled)return null;
+ const rows=[];
+ let reply;
+ try{
+  reply=await readUsageProjection('external_usage_scan',input,chunk=>{
+   if(Array.isArray(chunk))for(const row of chunk)rows.push(row);
+  });
+ }catch{return null;}
+ if(!reply||typeof reply!=='object'||!reply.coverage)return null;
+ // Fallback non-streaming response carries rows directly.
+ if(rows.length===0&&Array.isArray(reply.rows)&&reply.rows.length>0)return {rows:reply.rows,coverage:reply.coverage};
+ return {rows,coverage:reply.coverage};
+}
+function piSessionsRoot(home,environment=process.env){
+ const agentDir=environment.PI_CODING_AGENT_DIR||path.join(home,'.pi','agent');
+ let configured;try{configured=JSON.parse(fs.readFileSync(path.join(agentDir,'settings.json'),'utf8')).sessionDir;}catch{}
+ return typeof configured==='string'&&configured.trim()?path.resolve(agentDir,configured):path.join(agentDir,'sessions');
+}
 async function claudeBatch(files){
  const readers=files.map(claudeFile);
  if(!usageReaderInstalled){
@@ -121,7 +140,17 @@ function finish(source,range,bounds,rows,coverage,days){
 function openCodeSourceStamp(home){
  const file=path.join(home,'opencode.db');
  return JSON.stringify([file,file+'-wal'].map(target=>{
-  try{const stat=fs.statSync(target,{bigint:true});return [target,...['ino','size','mtimeNs','ctimeNs'].map(key=>String(stat[key]))];}
+  try{
+   const stat=fs.statSync(target,{bigint:true});
+   if(!target.endsWith('-wal'))return [target,...['ino','size','mtimeNs','ctimeNs'].map(key=>String(stat[key]))];
+   // A WAL's mtime also moves on checkpoint/close touches that add no frames.
+   // Size plus the header salts change whenever frames are appended or the
+   // WAL is reset, so metadata touches no longer force a full projection.
+   let fd,head='';
+   try{fd=fs.openSync(target,'r');const buffer=Buffer.alloc(32);const read=fs.readSync(fd,buffer,0,buffer.length,0);head=buffer.subarray(0,read).toString('base64');}
+   finally{if(fd!==undefined)fs.closeSync(fd);}
+   return [target,String(stat.ino),String(stat.size),head];
+  }
   catch(error){if(error.code==='ENOENT')return [target,null];throw error;}
  }));
 }
@@ -158,6 +187,20 @@ function mergeRetainedRows(existing,incoming){
 // WAL recovery and last-reader checkpoints can briefly lock the history file.
 const historyReadOptions={readOnly:true,timeout:1000};
 
+// Query usage and usage_daily separately so SQLite streams straight from
+// usage_source_page without a UNION ALL co-routine + TEMP B-TREE sort.
+function readHistoryRows(db,source,{since=null,sinceExclusive=false,until=null,untilExclusive=false}={}){
+ const where=[],params=[source];
+ if(since!=null){where.push(`time${sinceExclusive?'>':'>='}?`);params.push(since);}
+ if(until!=null){where.push(`time${untilExclusive?'<':'<='}?`);params.push(until);}
+ const filter=where.length?' AND '+where.join(' AND '):'';
+ const rows=[];
+ for(const row of db.prepare(`SELECT data FROM usage WHERE source=?${filter} ORDER BY time,id`).iterate(...params))rows.push(JSON.parse(row.data));
+ if(db.prepare("SELECT 1 FROM sqlite_master WHERE name='usage_daily'").get()){
+  for(const row of db.prepare(`SELECT data FROM usage_daily WHERE source=?${filter} ORDER BY time,model`).iterate(...params))rows.push(JSON.parse(row.data));
+ }
+ return rows;
+}
 function usageHistory(db){
  return db.prepare("SELECT 1 FROM sqlite_master WHERE name='usage_daily'").get()
   ? '(SELECT source,id,time,data FROM usage UNION ALL SELECT source,model AS id,time,data FROM usage_daily)'
@@ -294,7 +337,16 @@ export class ExternalUsage{
    const active=new Set(selected);let budget=0;for(const [file,item] of [...parsed].reverse()){budget+=item.bytes;if(!active.has(file)||budget>8*1024*1024)parsed.delete(file);}
    for(const row of messages.values())rows.push(row);
   }
-  else {const metered=new Set();for(const file of selected.filter(f=>path.basename(f)==='usage.json')){try{if(fs.statSync(file).size>4*1024*1024)continue;const usage=JSON.parse(fs.readFileSync(file,'utf8')),id=usage.sessionId||path.basename(path.dirname(file));if(!Array.isArray(usage.turns))continue;metered.add(id);for(const turn of usage.turns){const time=Date.parse(turn.endedAt||usage.updatedAt);if(!Number.isFinite(time))continue;const models=turn.modelUsage&&Object.keys(turn.modelUsage).length?Object.entries(turn.modelUsage):[[turn.primaryModelId||'未知模型',turn]];for(const [model,v] of models)rows.push({time,model,sessionId:id,input:number(v.inputTokens),output:number(v.outputTokens),cacheRead:number(v.cachedReadTokens),cacheWrite:number(v.cacheCreationTokens),reasoning:number(v.reasoningTokens),requests:number(v.modelCalls),turns:model===turn.primaryModelId?1:0});}}catch{}}meteredSessions=metered.size;const activity=new Set();for(const file of selected.filter(f=>path.basename(f)==='events.jsonl')){let model='未知模型';for await(const record of jsonl(file)){if(record.type!=='turn_started')continue;const time=Date.parse(record.ts),id=record.session_id||path.basename(path.dirname(file));if(!Number.isFinite(time)||metered.has(id))continue;if(record.model_id)model=record.model_id;activity.add(id);rows.push({time,model,sessionId:id,turns:1});}}activityOnlySessions=activity.size;}
+  else {
+   const scanned=await rustScanRows({source:'grok',root,...(windowStart!=null?{sinceMs:windowStart}:{})});
+   if(scanned){
+    rows.push(...scanned.rows);
+    meteredSessions=Number(scanned.coverage.meteredSessions)||0;
+    activityOnlySessions=Number(scanned.coverage.activityOnlySessions)||0;
+   }else{
+    const metered=new Set();for(const file of selected.filter(f=>path.basename(f)==='usage.json')){try{if(fs.statSync(file).size>4*1024*1024)continue;const usage=JSON.parse(fs.readFileSync(file,'utf8')),id=usage.sessionId||path.basename(path.dirname(file));if(!Array.isArray(usage.turns))continue;metered.add(id);for(const turn of usage.turns){const time=Date.parse(turn.endedAt||usage.updatedAt);if(!Number.isFinite(time))continue;const models=turn.modelUsage&&Object.keys(turn.modelUsage).length?Object.entries(turn.modelUsage):[[turn.primaryModelId||'未知模型',turn]];for(const [model,v] of models)rows.push({time,model,sessionId:id,input:number(v.inputTokens),output:number(v.outputTokens),cacheRead:number(v.cachedReadTokens),cacheWrite:number(v.cacheCreationTokens),reasoning:number(v.reasoningTokens),requests:number(v.modelCalls),turns:model===turn.primaryModelId?1:0});}}catch{}}meteredSessions=metered.size;const activity=new Set();for(const file of selected.filter(f=>path.basename(f)==='events.jsonl')){let model='未知模型';for await(const record of jsonl(file)){if(record.type!=='turn_started')continue;const time=Date.parse(record.ts),id=record.session_id||path.basename(path.dirname(file));if(!Number.isFinite(time)||metered.has(id))continue;if(record.model_id)model=record.model_id;activity.add(id);rows.push({time,model,sessionId:id,turns:1});}}activityOnlySessions=activity.size;
+   }
+  }
   const result={signature,rows:this.retain(source,windowStart==null?rows:rows.filter(r=>r.time>=windowStart),{activeStart:windowStart}),meteredSessions,activityOnlySessions,checkedAt:Date.now()};this.cache.set(source,result);return result;
  }
  rotate(){
@@ -312,8 +364,9 @@ export class ExternalUsage{
   }
   // Another worker can already have compacted these rows.
   if(this.lastCutoff!==undefined){
-   this.cache.clear();this.summaries.clear();this.dailyUsage?.clear();
+   this.cache.clear();this.summaries.clear();this.rustSummaries?.clear();this.dailyUsage?.clear();
    this.openCodeActivityDays=null;this.claudeFiles?.clear();this.deepseekFiles?.clear();
+   clearTimeout(this.openCodeRefreshTimer);this.openCodeRefreshTimer=null;this.openCodeRefreshAt=0;this.openCodeMeta=null;
   }
   this.lastCutoff=cutoff;
  }
@@ -445,12 +498,15 @@ export class ExternalUsage{
   // registered synchronously so concurrent requests still single-flight.
   let resolveDone;
   const job=new Promise(resolve=>{resolveDone=resolve;}),cutoff=this.lastCutoff;
+  // Give an immediate follow-up request time to be served from the in-memory
+  // snapshot before a synchronous scan occupies this worker lane.
+  const delay=this.refreshMs>0?300:0;
   setTimeout(()=>{
     Promise.resolve().then(scan)
      .then(data=>{if(data&&cutoff===this.lastCutoff)this.cache.set(source,data);})
      .catch(()=>{})
      .finally(()=>{this.backgroundRefreshes.delete(source);resolveDone();});
-  },0);
+  },delay);
   this.backgroundRefreshes.set(source,job);job.catch(()=>{});
  }
  scanSource(source){
@@ -519,7 +575,15 @@ export class ExternalUsage{
   // told the window start up front, so old files/rows are never parsed or
   // returned — only first backfill (no sealed rows yet) reads everything.
   const windowStart=this.sealedWindowStart(source);
-  const native=source==='pi'?await readPiUsage(this.home,this.environment,windowStart!=null?{sinceMs:windowStart}:{}):readResearchAgentUsage(researchDir,windowStart!=null?{sinceMs:windowStart}:{});
+  const native=source==='pi'
+   ?((await rustScanRows({source:'pi',root:piSessionsRoot(this.home,this.environment),...(windowStart!=null?{sinceMs:windowStart}:{})}))??await readPiUsage(this.home,this.environment,windowStart!=null?{sinceMs:windowStart}:{}))
+   :((await (async()=>{
+    if(!usageReaderInstalled)return null;
+    try{
+     const reply=await readUsageProjection('research_and_opencode_activity',{mode:'research',dataDir:researchDir,...(windowStart!=null?{sinceMs:windowStart}:{})});
+     return reply&&Array.isArray(reply.rows)&&reply.coverage?reply:null;
+    }catch{return null;}
+   })())??readResearchAgentUsage(researchDir,windowStart!=null?{sinceMs:windowStart}:{}));
   const recent=this.cache.get(source);
   if(recent&&isDeepStrictEqual(recent.nativeRows,native.rows)&&isDeepStrictEqual(recent.nativeCoverage,native.coverage)){recent.checkedAt=Date.now();return recent;}
   const {saved,bounds}=this.retainActive(source,recent,windowStart==null?native.rows:native.rows.filter(r=>r.time>=windowStart));
@@ -530,7 +594,8 @@ export class ExternalUsage{
   const home=source==='deepseek'?process.env.DSH_HOME||path.join(this.home,'.dsh'):process.env.HERMES_HOME||path.join(process.env.LOCALAPPDATA||path.join(this.home,'AppData','Local'),'hermes');
   const recent=this.cache.get(source);
   const windowStart=this.sealedWindowStart(source);
-   const native=source==='hermes'?readHermesUsage(home,windowStart!=null?{sinceMs:windowStart}:{}):await readDeepSeekUsage(home,{cache:this.deepseekFiles??=new Map(),...(windowStart!=null?{sinceMs:windowStart}:{})});
+   const native=(await rustScanRows({source,home,...(windowStart!=null?{sinceMs:windowStart}:{})}))
+    ??(source==='hermes'?readHermesUsage(home,windowStart!=null?{sinceMs:windowStart}:{}):await readDeepSeekUsage(home,{cache:this.deepseekFiles??=new Map(),...(windowStart!=null?{sinceMs:windowStart}:{})}));
   if(recent&&isDeepStrictEqual(recent.nativeRows,native.rows)&&isDeepStrictEqual(recent.nativeCoverage,native.coverage)){recent.checkedAt=Date.now();return recent;}
   const {saved,bounds}=this.retainActive(source,recent,windowStart==null?native.rows:native.rows.filter(r=>r.time>=windowStart));
   return {rows:saved,...bounds,nativeRows:native.rows,nativeCoverage:native.coverage,coverage:{...native.coverage,available:native.coverage.available||saved.length>0,historyOnly:!native.coverage.available&&saved.length>0},checkedAt:Date.now()};
@@ -570,16 +635,7 @@ export class ExternalUsage{
    // Read usage and activity from one snapshot when widening an OpenCode window.
    db.exec('BEGIN');
    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").get())return null;
-   let sql='SELECT data FROM '+usageHistory(db)+' WHERE source=?',params=[];
-   if(since!=null){sql+=` AND time${sinceExclusive?'>':'>='}?`;params.push(since);}
-   if(until!=null){sql+=` AND time${untilExclusive?'<':'<='}?`;params.push(until);}
-   sql+=' ORDER BY time,id';
-   const query=db.prepare(sql);
-   return sources.map(source=>{
-    const rows=[];
-    for(const row of query.iterate(source,...params))rows.push(JSON.parse(row.data));
-    return rows;
-   });
+   return sources.map(source=>readHistoryRows(db,source,{since,sinceExclusive,until,untilExclusive}));
   }finally{db.close();}
  }
  /** Ranges a bounded snapshot still lacks for the requested window. */
@@ -640,14 +696,15 @@ export class ExternalUsage{
    try{
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").get())return null;
     const at=db.prepare('SELECT at FROM usage_source_state WHERE source=?').get(source)?.at;
+    const hasDaily=!!db.prepare("SELECT 1 FROM sqlite_master WHERE name='usage_daily'").get();
+    const hasRows=!!db.prepare('SELECT 1 FROM usage WHERE source=? LIMIT 1').get(source)||(hasDaily&&!!db.prepare('SELECT 1 FROM usage_daily WHERE source=? LIMIT 1').get(source));
     if(window){
-     if(!db.prepare(`SELECT 1 FROM ${usageHistory(db)} WHERE source=? LIMIT 1`).get(source))return null;
-     const rows=[];
-     for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source=? AND time>=? AND time<=? ORDER BY time,id`).iterate(source,window.since,window.until))rows.push(JSON.parse(row.data));
+     if(!hasRows)return null;
+     const rows=readHistoryRows(db,source,{since:window.since,until:window.until});
      return {rows,coverage:{available:true,historyOnly:true},checkedAt:0,readAt:at?Number(at):0,restored:true,historySince:window.since,historyUntil:window.until};
     }
-    const rows=[];
-    for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source=?`).iterate(source))rows.push(JSON.parse(row.data));
+    if(!hasRows)return null;
+    const rows=readHistoryRows(db,source);
     if(!rows.length)return null;
     return {rows,coverage:{available:true,historyOnly:true},checkedAt:0,readAt:at?Number(at):0,restored:true};
    }finally{db.close();}
@@ -659,13 +716,15 @@ export class ExternalUsage{
    const db=new DatabaseSync(file,historyReadOptions);
    try{
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").get())return null;
-    const rows=[];
+    const hasDaily=!!db.prepare("SELECT 1 FROM sqlite_master WHERE name='usage_daily'").get();
+    const hasRows=!!db.prepare("SELECT 1 FROM usage WHERE source='deepseek' LIMIT 1").get()||(hasDaily&&!!db.prepare("SELECT 1 FROM usage_daily WHERE source='deepseek' LIMIT 1").get());
     if(window){
-     if(!db.prepare(`SELECT 1 FROM ${usageHistory(db)} WHERE source='deepseek' LIMIT 1`).get())return null;
-     for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source='deepseek' AND time>=? AND time<=? ORDER BY time,id`).iterate(window.since,window.until))rows.push(JSON.parse(row.data));
+     if(!hasRows)return null;
+     const rows=readHistoryRows(db,'deepseek',{since:window.since,until:window.until});
      return {rows,coverage:{available:true,historyOnly:true,periodBasis:'native_events'},checkedAt:0,historySince:window.since,historyUntil:window.until};
     }
-    for(const row of db.prepare(`SELECT data FROM ${usageHistory(db)} WHERE source='deepseek'`).iterate())rows.push(JSON.parse(row.data));
+    if(!hasRows)return null;
+    const rows=readHistoryRows(db,'deepseek');
     return rows.length?{rows,coverage:{available:true,historyOnly:true,periodBasis:'native_events'},checkedAt:0}:null;
    }finally{db.close();}
   }
@@ -756,8 +815,10 @@ export class ExternalUsage{
     db.exec('BEGIN');
     const stored=db.prepare('SELECT data FROM opencode_snapshot WHERE id=1').get();
     if(!stored)return null;
-    const {schema,signature,readAt,coverage,versions}=JSON.parse(stored.data);
-    if(schema!==1||typeof signature!=='string'||!Number.isFinite(readAt)||!coverage||!isDeepStrictEqual(versions,this.openCodeSnapshotVersions(db)))return null;
+    const {schema,signature,readAt,coverage}=JSON.parse(stored.data);
+    // The retained rows are read live below; a version bump only means newer
+    // rows were retained since this snapshot, not that its stamp/coverage is unusable.
+    if(schema!==1||typeof signature!=='string'||!Number.isFinite(readAt)||!coverage)return null;
     const rows=[],events=[];
     if(window){
      // Only the requested window is parsed; the snapshot bounds let
@@ -775,14 +836,91 @@ export class ExternalUsage{
    }finally{db.close();}
   }catch{return null;}
  }
+ readOpenCodeSnapshotMeta(){
+  try{
+   const db=new DatabaseSync(path.join(this.historyDir,'external-history.sqlite'),historyReadOptions);
+   try{
+    db.exec('BEGIN');
+    const stored=db.prepare('SELECT data FROM opencode_snapshot WHERE id=1').get();
+    if(!stored)return null;
+    const {schema,signature,readAt,coverage}=JSON.parse(stored.data);
+    if(schema!==1||typeof signature!=='string'||!Number.isFinite(readAt)||!coverage)return null;
+    return {signature,readAt,coverage,sourceChangedDuringRead:false};
+   }finally{db.close();}
+  }catch{return null;}
+ }
+ async tryRustOpenCodeActivity(range,bounds,window,coverage){
+  if(!usageReaderInstalled||this.skipRustSummary)return null;
+  const file=path.join(this.historyDir,'external-history.sqlite');
+  if(!fs.existsSync(file))return null;
+  const buckets=this.rustWindowBuckets(window);
+  if(!buckets.dayStarts.length)return null;
+  const store=this.rustOpenCodeActivities??=new Map();
+  const key=JSON.stringify([range,window.since,bounds]);
+  const prev=store.get(key);
+  const cached=this.cache.get('opencode'),stamp=cached?.checkedAt??null,rows=cached?.rows??null;
+  if(prev?.result&&cached&&prev.stamp===stamp&&prev.rows===rows&&isDeepStrictEqual(prev.coverage,coverage))return prev.result;
+  if(prev?.result&&!cached&&prev.stamp===null&&prev.rows===null&&isDeepStrictEqual(prev.coverage,coverage))return prev.result;
+  let reply;
+  try{
+   reply=await readUsageProjection('research_and_opencode_activity',{
+    mode:'opencode_activity',file,since:window.since,until:window.until,
+    dayStarts:buckets.dayStarts,localDates:buckets.localDates,
+    ...(prev?.version!=null?{version:prev.version}:{}),
+    ...(coverage?{coverage}:{}),
+   });
+  }catch{return null;}
+  if(!reply||typeof reply!=='object')return null;
+  if(reply.unchanged===true&&prev?.result&&reply.version===prev.version){
+   const result=isDeepStrictEqual(prev.coverage,coverage)?prev.result:{...prev.result,coverage};
+   store.delete(key);store.set(key,{version:prev.version,coverage,result,stamp,rows});
+   return result;
+  }
+  if(!reply.totals||!Array.isArray(reply.series)||!Array.isArray(reply.tools))return null;
+  const {version,...result}=reply;
+  if(version!=null){
+   store.delete(key);store.set(key,{version,coverage,result,stamp,rows});
+   if(store.size>24)store.delete(store.keys().next().value);
+  }
+  return result;
+ }
+ // Defer heavy projection scans so an immediate follow-up poll is served by
+ // the retained snapshot before the same worker thread starts the rescan.
+ scheduleOpenCodeRefresh(home,signature,base){
+  if(this.openCodeRefreshTimer||this.backgroundRefreshes?.has('opencode'))return;
+  const last=Math.max(base?.readAt||0,this.openCodeRefreshAt||0);
+  if(Date.now()-last<15000)return;
+  this.openCodeRefreshTimer=setTimeout(()=>{
+   this.openCodeRefreshTimer=null;
+   if(this.backgroundRefreshes?.has('opencode'))return;
+   if(Date.now()-(this.openCodeRefreshAt||0)<15000)return;
+   this.openCodeRefreshAt=Date.now();
+   this.kickRefresh('opencode',()=>this.readOpenCodeSnapshot(home,signature));
+  },1000);
+  this.openCodeRefreshTimer.unref?.();
+ }
  async opencode(range,bounds,{allowRetained=false}={}){
   this.rotate();
   const home=path.join(this.environment.XDG_DATA_HOME||path.join(this.home,'.local','share'),'opencode'),signature=openCodeSourceStamp(home);
   const window=calendarRange(range,Date.now(),bounds);
+  if(allowRetained&&usageReaderInstalled&&!this.skipRustSummary){
+   const base=this.cache.get('opencode')??this.openCodeMeta??(this.openCodeMeta=this.readOpenCodeSnapshotMeta());
+   if(base){
+    const [rustSummary,rustActivity]=await Promise.all([
+     this.tryRustSummary('opencode',range,bounds,window),
+     this.tryRustOpenCodeActivity(range,bounds,window,base.coverage),
+    ]);
+    if(rustSummary&&rustActivity){
+     const cached=base.signature===signature;
+     if(!cached)this.scheduleOpenCodeRefresh(home,signature,base);
+     return {...rustSummary,range,activity:rustActivity,freshness:{readAt:base.readAt,checkedAt:Date.now(),cached,sourceChangedDuringRead:!!base.sourceChangedDuringRead,stale:!cached}};
+    }
+   }
+  }
   let data=this.cache.get('opencode')??(allowRetained?this.restoreOpenCodeSnapshot(window):null);
   const cached=data?.signature===signature;
   if(!cached){
-   if(data&&allowRetained)this.kickRefresh('opencode',()=>this.readOpenCodeSnapshot(home,signature));
+   if(data&&allowRetained)this.scheduleOpenCodeRefresh(home,signature,data);
    else data=await this.readOpenCodeSnapshot(home,signature);
   }
   this.cache.set('opencode',data);
@@ -820,13 +958,81 @@ export class ExternalUsage{
    : {...harnessSummary(source,[],calendarRange(range,Date.now(),bounds),coverage,this.daysFor(source)),range};
   return {...result,coverage,freshness:{state:'building',readAt:0,stale:true}};
  }
+ // DST-safe local day/hour bucket tables passed to Rust so date/hour labels
+ // match JS localDate/localHour across spring-forward and fall-back days.
+ rustWindowBuckets(window){
+  const dayStarts=[],localDates=[],hourStarts=[],hourLabels=[];
+  const d=new Date(window.since);d.setHours(0,0,0,0);
+  while(d.getTime()<=window.until&&dayStarts.length<400){
+   const start=d.getTime();dayStarts.push(start);localDates.push(localDate(start));
+   const next=new Date(start);next.setDate(next.getDate()+1);
+   const h=new Date(start);
+   while(h.getTime()<next.getTime()){
+    const ht=h.getTime();
+    if(ht<=window.until){hourStarts.push(ht);hourLabels.push(localHour(ht));}
+    h.setTime(ht+3600000);
+   }
+   d.setTime(next.getTime());
+  }
+  return {dayStarts,localDates,hourStarts,hourLabels};
+ }
+ async tryRustSummary(source,range,bounds,window){
+  if(!usageReaderInstalled||this.skipRustSummary)return null;
+  const file=path.join(this.historyDir,'external-history.sqlite');
+  if(!fs.existsSync(file))return null;
+  const store=this.rustSummaries??=new Map();
+  const key=JSON.stringify([source,range,window.since,bounds]);
+  const prev=store.get(key);
+  const buckets=this.rustWindowBuckets(window);
+  if(!buckets.dayStarts.length)return null;
+  const cached=this.cache.get(source);
+  const simple=source==='claude'||source==='grok';
+  const coverage=cached?{...(simple?{kind:'tokens',available:true,reasoningIncludedInOutput:true,meteredSessions:cached.meteredSessions,activityOnlySessions:cached.activityOnlySessions}:cached.coverage)}:{available:true,historyOnly:true,...(simple?{kind:'tokens',reasoningIncludedInOutput:true}:{})};
+  if(prev?.result&&prev.checkedAt!=null&&cached&&cached.checkedAt===prev.checkedAt&&cached.rows===prev.rows&&isDeepStrictEqual(prev.coverage,coverage))return prev.result;
+  // Before any scan has retained rows in this worker the table cannot move
+  // underneath the previous result, so skip the per-request Rust round trip.
+  if(prev?.result&&!cached&&prev.checkedAt===null&&prev.rows===null&&isDeepStrictEqual(prev.coverage,coverage))return prev.result;
+  let reply;
+  try{
+   reply=await readUsageProjection('external_usage_summary',{
+    file,source,range,since:window.since,until:window.until,
+    ...buckets,
+    ...(prev?.version!=null?{version:prev.version}:{}),
+    coverage,
+   });
+  }catch{return null;}
+  if(!reply||typeof reply!=='object')return null;
+  if(reply.unchanged===true&&prev?.result&&reply.version===prev.version){
+   // Coverage can change after a refresh without touching the metered rows.
+   // Keep the unchanged totals and return them with the new coverage.
+   const result=isDeepStrictEqual(prev.coverage,coverage)?prev.result:{...prev.result,coverage};
+   store.delete(key);store.set(key,{version:prev.version,result,coverage,checkedAt:cached?.checkedAt??null,rows:cached?.rows??null});
+   return result;
+  }
+  if(!reply.totals||!Array.isArray(reply.groups)||!Array.isArray(reply.modelSeries))return null;
+  if(Number(reply.meta?.usageRows||0)===0&&Number(reply.meta?.dailyRows||0)===0&&!cached)return null;
+  const {meta:_meta,version,...result}=reply;
+  if(version!=null){
+   store.delete(key);store.set(key,{version,result,coverage,checkedAt:cached?.checkedAt??null,rows:cached?.rows??null});
+   if(store.size>48)store.delete(store.keys().next().value);
+  }
+  return result;
+ }
  async summary(source,range='week',bounds={}){
   this.rotate();
   if(!['zcode','claude','grok','deepseek','hermes','opencode','pi','research'].includes(source))throw new Error('统计来源无效');
   if(source==='opencode')return this.opencode(range,bounds,{allowRetained:true});
+  const window=calendarRange(range,Date.now(),bounds);
+  const simple=source==='claude'||source==='grok';
+  const rust=await this.tryRustSummary(source,range,bounds,window);
+  if(rust){
+   const data=this.cache.get(source);
+   const ttl=simple?this.refreshMs:this.refreshMsFor(source);
+   if(!data||Date.now()-(data.checkedAt||0)>=ttl)this.kickRefresh(source,simple?()=>this.records(source):undefined);
+   return rust;
+  }
   if(['zcode','pi','research','deepseek','hermes'].includes(source)){
    let data=this.cache.get(source);
-   const window=calendarRange(range,Date.now(),bounds);
    if(!data){
     data=this.restorePersistedUsage(source,window)??(source==='deepseek'?this.restoreDeepSeekUsage(window):null);
     if(!data){this.kickRefresh(source);return this.buildingSummary(source,range,bounds);}
@@ -839,7 +1045,6 @@ export class ExternalUsage{
   // Awaiting records() here used to walk and stat every history file on the
   // request path once the 60s window expired.
   let data=this.cache.get(source);
-  const window=calendarRange(range,Date.now(),bounds);
   if(!data){
    data=this.restorePersistedUsage(source,window);
    if(!data){this.kickRefresh(source,()=>this.records(source));return this.buildingSummary(source,range,bounds);}

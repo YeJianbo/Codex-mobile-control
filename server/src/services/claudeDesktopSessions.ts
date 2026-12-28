@@ -1,4 +1,4 @@
-import {promises as fs} from 'node:fs';
+import {promises as fs,readdirSync,readFileSync,statSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {watch} from 'chokidar';
@@ -49,6 +49,9 @@ export class ClaudeDesktopSessions{
   private lastPeers:RustPeer[]=[];
   private lastRows:RustDesktopRow[]=[];
   private printProcesses=new Map<string,{value:boolean;verified:boolean;checkedAt:number}>();
+  private livePeers=new Set<string>();
+  private peerBySession=new Map<string,RustPeer>();
+  private desktopMetaCache=new Map<string,{mtimeMs:number;value:Record<string,unknown>}>
   private async isPrintProcess(pid:number,started:unknown):Promise<boolean>{
     const startedKey=String(started??''),key=`${pid}:${startedKey}`,cached=this.printProcesses.get(key);
     // A live process's command line cannot change, so a verdict keyed by pid
@@ -74,6 +77,43 @@ export class ClaudeDesktopSessions{
     return value;
   }
   invalidate(){this.at=0;}
+  peek(id:string){return this.cache.find(row=>row.thread.id===id)||null;}
+  // Any live desktop peer process (busy or idle) owns its session transcript;
+  // resuming the same cliSessionId from the gateway would double-write it.
+  hasLivePeer(id:string){const row=this.peek(id);return row?this.livePeers.has(row.cliSessionId):true;}
+  // The live desktop peer's current inbox, read fresh from its registry file so
+  // a session that just exited or switched sockets is never messaged.
+  livePeer(id:string){
+    const row=this.peek(id);if(!row)return null;
+    const peer=this.peerBySession.get(row.cliSessionId);if(!peer)return null;
+    try{
+      const data=JSON.parse(readFileSync(path.join(home(),'sessions',`${peer.pid}.json`),'utf8'));
+      if(data?.sessionId!==row.cliSessionId||data?.pid!==peer.pid)return null;
+      return {
+        pid:peer.pid,sessionId:row.cliSessionId,
+        socketPath:typeof data.messagingSocketPath==='string'?data.messagingSocketPath:undefined,
+        status:typeof data.status==='string'?data.status:undefined,
+        version:typeof data.version==='string'?data.version:undefined,
+        name:typeof data.name==='string'?data.name:undefined,
+      };
+    }catch{return null;}
+  }
+  desktopMeta(id:string){
+    const uuid=/^claude-desktop-([0-9a-f-]{36})$/i.exec(id)?.[1];if(!uuid)return null;
+    for(const root of desktopRoots()){
+      let accounts:string[];try{accounts=readdirSync(root);}catch{continue;}
+      for(const account of accounts){
+        let scopes:string[];try{scopes=readdirSync(path.join(root,account));}catch{continue;}
+        for(const scope of scopes){
+          const file=path.join(root,account,scope,'local_'+uuid+'.json');
+          let stat;try{stat=statSync(file);}catch{continue;}
+          const hit=this.desktopMetaCache.get(file);if(hit&&hit.mtimeMs===stat.mtimeMs)return hit.value;
+          try{const value=JSON.parse(readFileSync(file,'utf8'));this.desktopMetaCache.set(file,{mtimeMs:stat.mtimeMs,value});if(this.desktopMetaCache.size>64)this.desktopMetaCache.delete(this.desktopMetaCache.keys().next().value!);return value;}catch{return null;}
+        }
+      }
+    }
+    return null;
+  }
   async list(){
     if(Date.now()-this.at<1500)return this.cache;
     this.pending??=this.scan().finally(()=>{this.pending=undefined;});
@@ -88,6 +128,8 @@ export class ClaudeDesktopSessions{
         livePeers.push(peer);
       }
     }
+    this.livePeers=new Set(livePeers.map(peer=>peer.sessionId));
+    this.peerBySession=new Map(livePeers.map(peer=>[peer.sessionId,peer]));
     // Bound process creation when a cold scan finds several legacy peers.
     for(let offset=0;offset<livePeers.length;offset+=4){
       await Promise.all(livePeers.slice(offset,offset+4).map(async peer=>{

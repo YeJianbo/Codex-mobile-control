@@ -14,6 +14,26 @@ export const DESKTOP_PROFILE_ID='69b046e6-16ce-44f0-b6a8-929637258190';
 const PROFILE_ID=DESKTOP_PROFILE_ID;
 const ROLES=[['sonnet','claude-sonnet-5','ANTHROPIC_DEFAULT_SONNET_MODEL'],['opus','claude-opus-5','ANTHROPIC_DEFAULT_OPUS_MODEL'],['haiku','claude-haiku-4-5','ANTHROPIC_DEFAULT_HAIKU_MODEL']];
 const safeModel=/^(?:anthropic\/)?claude-(sonnet|opus|haiku)-[a-z0-9][a-z0-9-]*$/i;
+function isOpencodeHost(targetUrl){try{const h=new URL(targetUrl).hostname.toLowerCase();return h==='opencode.ai'||h.endsWith('.opencode.ai');}catch{return false;}}
+function firstUserMessageText(messages){
+  const msg=Array.isArray(messages)?messages.find(item=>item?.role==='user'):null;
+  if(!msg)return '';
+  if(typeof msg.content==='string')return msg.content;
+  if(Array.isArray(msg.content))return msg.content.map(part=>typeof part==='string'?part:(typeof part?.text==='string'?part.text:'')).join('\n');
+  return '';
+}
+export function applyOpencodeSessionHeader(headers,reqHeaders,targetUrl,payload){
+  if(!isOpencodeHost(targetUrl)||headers.has('x-opencode-session'))return;
+  const pick=key=>{const raw=reqHeaders?.[key];const value=Array.isArray(raw)?raw[0]:raw;return String(value||'').trim();};
+  const explicit=pick('x-opencode-session')||pick('x-claude-code-session-id');
+  if(explicit){headers.set('x-opencode-session',explicit);return;}
+  const userId=typeof payload?.metadata?.user_id==='string'?payload.metadata.user_id.trim():'';
+  const sessionMatch=/(?:session[_-]?id[=:]|session[_-])([a-z0-9-]{8,})/i.exec(userId);
+  if(sessionMatch){headers.set('x-opencode-session','ses_'+sessionMatch[1]);return;}
+  const seed=userId||firstUserMessageText(payload?.messages)||pick('x-claude-code-agent-id')||new URL(targetUrl).pathname;
+  const digest=crypto.createHash('sha256').update(String(seed)).digest('hex').slice(0,24);
+  headers.set('x-opencode-session','ses_lc_'+digest);
+}
 const json=file=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{};
 const write=(file,value)=>{fs.mkdirSync(path.dirname(file),{recursive:true});const temp=file+'.tmp-'+process.pid;fs.writeFileSync(temp,JSON.stringify(value,null,2)+'\n',{mode:0o600});fs.renameSync(temp,file);};
 const tokenFile=dir=>path.join(dir,'claude-desktop-token');
@@ -36,7 +56,7 @@ function paths(localAppData=process.env.LOCALAPPDATA||path.join(os.homedir(),'Ap
 function ownsDesktopProfile(p){const profile=json(p.profile),meta=json(p.meta);return meta.appliedId===PROFILE_ID&&Array.isArray(meta.entries)&&meta.entries.some(e=>e.id===PROFILE_ID&&String(e.name||'').startsWith('Local Console - '))&&profile.inferenceProvider==='gateway';}
 function backup(paths,dir){const root=path.join(dir,'claude-desktop-backup');if(fs.existsSync(path.join(root,'manifest.json')))return root;fs.mkdirSync(root,{recursive:true});const manifest={createdAt:new Date().toISOString(),files:{}};for(const [name,file] of Object.entries(paths)){if(fs.existsSync(file)){const bytes=fs.readFileSync(file);fs.writeFileSync(path.join(root,name+'.bin'),bytes);manifest.files[name]=true;}else manifest.files[name]=false;}write(path.join(root,'manifest.json'),manifest);return root;}
 export function desktopStatus({localAppData,dir,userHome,dbPath}={}){const p=paths(localAppData),profile=json(p.profile),selected=dir?json(providerFile(dir)).providerId:null,applied=ownsDesktopProfile(p);let routes=[],error=null;if(applied&&selected?.startsWith('local:'))routes=(profile.inferenceModels||[]).map(({name,labelOverride,supports1m})=>({name,label:labelOverride||name,supports1m:!!supports1m}));else try{routes=desktopRoutes(desktopSettings({dir,userHome,dbPath}).env).map(({role,name,label,supports1m})=>({role,name,label,supports1m}));}catch(e){error=e.message;}return {mode:json(p.regular).deploymentMode||'1p',profileApplied:applied,baseUrl:profile.inferenceGatewayBaseUrl||null,providerId:selected||null,routes,backup:dir?fs.existsSync(path.join(dir,'claude-desktop-backup','manifest.json')):false,error};}
-export function applyDesktop({localAppData,dir,userHome,dbPath,providerId,resolvedProfile,port=25819,useLocalRelay=false}={}){if(!dir)throw new Error('缺少工作台数据目录');const config=desktopSettings({dir,userHome,dbPath,providerId,resolvedProfile}),routes=desktopRoutes(config.env,config.direct?(config.model||config.env.ANTHROPIC_MODEL):undefined),direct=config.direct&&!useLocalRelay,p=paths(localAppData),token=direct?config.credential:localToken(dir);backup(p,dir);const watched={...p,selection:providerFile(dir)},snapshots=Object.fromEntries(Object.entries(watched).map(([k,file])=>[k,fs.existsSync(file)?fs.readFileSync(file):null]));try{for(const file of [p.regular,p.threep])write(file,{...json(file),deploymentMode:'3p'});const models=config.direct?[...new Map(routes.map(r=>[r.label,{name:r.label,labelOverride:r.label,...(r.supports1m?{supports1m:true}:{})}])).values()]:routes.map(r=>({name:r.name,labelOverride:r.label,...(r.supports1m?{supports1m:true}:{})}));write(p.profile,{inferenceProvider:'gateway',inferenceGatewayBaseUrl:direct?config.base:`http://127.0.0.1:${port}/claude-desktop`,inferenceGatewayAuthScheme:direct?config.authScheme:'bearer',inferenceGatewayApiKey:token,inferenceModels:labelDesktopEcnuHaiku(models,dir,direct)});const meta=json(p.meta),entries=Array.isArray(meta.entries)?meta.entries.filter(e=>e.id!==PROFILE_ID):[];entries.push({id:PROFILE_ID,name:'Local Console - '+(config.providerName||'Claude')});write(p.meta,{...meta,entries,appliedId:PROFILE_ID});if(config.providerId)write(providerFile(dir),{providerId:config.providerId});else fs.rmSync(providerFile(dir),{force:true});return desktopStatus({localAppData,dir,userHome,dbPath});}catch(error){for(const [key,file] of Object.entries(watched)){const old=snapshots[key];try{if(old===null)fs.rmSync(file,{force:true});else fs.writeFileSync(file,old);}catch{}}throw error;}}
+export function applyDesktop({localAppData,dir,userHome,dbPath,providerId,resolvedProfile,port=25819,useLocalRelay=false}={}){if(!dir)throw new Error('缺少工作台数据目录');const config=desktopSettings({dir,userHome,dbPath,providerId,resolvedProfile}),routes=desktopRoutes(config.env,config.direct?(config.model||config.env.ANTHROPIC_MODEL):undefined),direct=config.direct&&!useLocalRelay,p=paths(localAppData),token=direct?config.credential:localToken(dir);backup(p,dir);const watched={...p,selection:providerFile(dir)},snapshots=Object.fromEntries(Object.entries(watched).map(([k,file])=>[k,fs.existsSync(file)?fs.readFileSync(file):null]));try{for(const file of [p.regular,p.threep])write(file,{...json(file),deploymentMode:'3p'});const models=config.direct?[...new Map(routes.map(r=>[r.label,{name:r.label,labelOverride:r.label,...(r.supports1m?{supports1m:true}:{})}])).values()]:routes.map(r=>({name:r.name,labelOverride:r.label,...(r.supports1m?{supports1m:true}:{})}));write(p.profile,{inferenceProvider:'gateway',inferenceGatewayAutoModeServerChecks:false,inferenceGatewayBaseUrl:direct?config.base:`http://127.0.0.1:${port}/claude-desktop`,inferenceGatewayAuthScheme:direct?config.authScheme:'bearer',inferenceGatewayApiKey:token,inferenceModels:labelDesktopEcnuHaiku(models,dir,direct)});const meta=json(p.meta),entries=Array.isArray(meta.entries)?meta.entries.filter(e=>e.id!==PROFILE_ID):[];entries.push({id:PROFILE_ID,name:'Local Console - '+(config.providerName||'Claude')});write(p.meta,{...meta,entries,appliedId:PROFILE_ID});if(config.providerId)write(providerFile(dir),{providerId:config.providerId});else fs.rmSync(providerFile(dir),{force:true});return desktopStatus({localAppData,dir,userHome,dbPath});}catch(error){for(const [key,file] of Object.entries(watched)){const old=snapshots[key];try{if(old===null)fs.rmSync(file,{force:true});else fs.writeFileSync(file,old);}catch{}}throw error;}}
 export function setDesktopOfficial({localAppData,dir,userHome,dbPath}={}){if(!dir)throw new Error('缺少工作台数据目录');const p=paths(localAppData),files=[p.regular,p.threep],snapshots=files.map(file=>fs.existsSync(file)?fs.readFileSync(file):null);try{for(const file of files)write(file,{...json(file),deploymentMode:'1p'});return desktopStatus({localAppData,dir,userHome,dbPath});}catch(error){for(let i=0;i<files.length;i++){try{if(snapshots[i]===null)fs.rmSync(files[i],{force:true});else fs.writeFileSync(files[i],snapshots[i]);}catch{}}throw error;}}
 export function restoreDesktop({localAppData,dir}={}){const p=paths(localAppData),root=path.join(dir||'','claude-desktop-backup'),manifest=json(path.join(root,'manifest.json'));if(!manifest.files)throw new Error('没有可恢复的 Claude Desktop 原配置');if(!ownsDesktopProfile(p))throw new Error('Claude Desktop 当前由其他工具管理，不能用旧备份覆盖');const selected=providerFile(dir),watched={...p,selected},snapshots=Object.fromEntries(Object.entries(watched).map(([key,file])=>[key,fs.existsSync(file)?fs.readFileSync(file):null]));const original=name=>manifest.files[name]?JSON.parse(fs.readFileSync(path.join(root,name+'.bin'),'utf8')):null;
   try{for(const name of ['regular','threep']){const file=p[name],live=json(file),prior=original(name);if(prior&&Object.hasOwn(prior,'deploymentMode'))live.deploymentMode=prior.deploymentMode;else delete live.deploymentMode;if(Object.keys(live).length)write(file,live);else fs.rmSync(file,{force:true});}const meta=json(p.meta),prior=original('meta'),entries=Array.isArray(meta.entries)?meta.entries.filter(entry=>entry.id!==PROFILE_ID):[];meta.entries=entries;if(prior?.appliedId&&entries.some(entry=>entry.id===prior.appliedId))meta.appliedId=prior.appliedId;else delete meta.appliedId;if(Object.keys(meta).length)write(p.meta,meta);else fs.rmSync(p.meta,{force:true});fs.rmSync(p.profile,{force:true});fs.rmSync(selected,{force:true});return {restored:true};}catch(error){for(const [key,file] of Object.entries(watched)){const old=snapshots[key];try{if(old===null)fs.rmSync(file,{force:true});else fs.writeFileSync(file,old);}catch{}}throw error;}
@@ -88,7 +108,14 @@ export async function relayDesktop(req,res,{dir,userHome,localAppData,dbPath,fet
   const routes=desktopRoutes(config.env,config.model||config.env.ANTHROPIC_MODEL);
   if(req.method==='GET'&&resource==='/v1/models'){res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({data:routes.map(r=>({type:'model',id:r.name,created_at:'2024-01-01T00:00:00Z'})),has_more:false}));return;}
   if(req.method!=='POST'||!['/v1/messages','/v1/messages/count_tokens'].includes(resource)){res.writeHead(404);res.end();return;}
-  let bytes=0,body='';for await(const chunk of req){bytes+=chunk.length;if(bytes>16*1024*1024)throw new Error('Claude Desktop 请求过大');body+=chunk.toString();}
+  // A UTF-8 character can straddle two chunks. Preserve it before parsing
+  // so TCP framing cannot alter the model's prompt or its cached prefix.
+  const decoder=new StringDecoder('utf8');let bytes=0,body='';
+  for await(const chunk of req){
+    bytes+=chunk.length;if(bytes>16*1024*1024)throw new Error('Claude Desktop 请求过大');
+    body+=decoder.write(chunk);
+  }
+  body+=decoder.end();
   const payload=JSON.parse(body),requestedModel=payload.model;
   const ecnu=json(path.join(dir,'claude-desktop-ecnu.json'));
   const ecnuHaiku=ecnu.haiku===true&&/^(?:anthropic\/)?claude-haiku-/i.test(String(requestedModel));
@@ -101,11 +128,12 @@ export async function relayDesktop(req,res,{dir,userHome,localAppData,dbPath,fet
   }else{
     headers.set(config.authScheme==='x-api-key'?'x-api-key':'authorization',config.authScheme==='x-api-key'?config.credential:'Bearer '+config.credential);
   }
-  for(const key of ['anthropic-version','anthropic-beta','accept','x-claude-code-session-id','x-claude-code-agent-id'])if(req.headers[key])headers.set(key,Array.isArray(req.headers[key])?req.headers[key].join(','):req.headers[key]);
+  for(const key of ['anthropic-version','anthropic-beta','accept','x-claude-code-session-id','x-claude-code-agent-id','x-opencode-session'])if(req.headers[key])headers.set(key,Array.isArray(req.headers[key])?req.headers[key].join(','):req.headers[key]);
   if(ecnuHaiku&&!headers.has('anthropic-version'))headers.set('anthropic-version','2023-06-01');
   const controller=new AbortController();
   res.on('close',()=>{if(!res.writableEnded)controller.abort();});
   const target=(ecnuHaiku?'https://chat.ecnu.edu.cn/open/api/anthropic':config.base.replace(/\/$/,''))+resource,bodyJson=JSON.stringify(payload),maxAttempts=5;
+  applyOpencodeSessionHeader(headers,req.headers,target,payload);
   for(let attempt=1;attempt<=maxAttempts;attempt++){
     let timer;
     try{

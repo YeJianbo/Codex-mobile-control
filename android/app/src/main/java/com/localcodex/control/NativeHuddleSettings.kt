@@ -62,8 +62,8 @@ internal fun HuddleSettings.changedFieldsFrom(current:HuddleSettings):JSONObject
 }
 
 private fun huddleSettingsError(error:Exception)=
-    if(error is LocalConsoleRequestException&&error.status==404)"电脑网关需要更新后才能设置 Huddle"
-    else error.message?.take(300).orEmpty().ifBlank{"Huddle 设置暂时不可用，请重试"}
+    if(error is LocalConsoleRequestException&&error.status==404)"电脑网关需要更新后才能设置会话协作"
+    else error.message?.take(300).orEmpty().ifBlank{"协作设置暂时不可用，请重试"}
 
 @Composable internal fun NativeHuddleSettings(vm:NativeViewModel){
     val connected=vm.state.connected
@@ -84,7 +84,7 @@ private fun huddleSettingsError(error:Exception)=
                 val raw=vm.managementRequest(HUDDLE_SETTINGS_ROUTE)
                 val value=parseHuddleSettings(raw)
                 if(readRevision==revision&&!busy){
-                    if(value==null){settings=null;error="Huddle 设置读取失败，请重试"}
+                    if(value==null){settings=null;error="协作设置读取失败，请重试"}
                     else{settings=value;version++;error=""}
                 }
             }catch(cancelled:CancellationException){throw cancelled}
@@ -112,7 +112,7 @@ private fun huddleSettingsError(error:Exception)=
     val current=settings
     if(current==null){
         if(error.isNotBlank())Text(error,color=MaterialTheme.colors.error)
-        else if(!connected)Text("连接电脑后修改 Huddle 设置",color=NativeMuted)
+        else if(!connected)Text("连接电脑后修改协作设置",color=NativeMuted)
         else LinearProgressIndicator(Modifier.fillMaxWidth())
         return
     }
@@ -120,7 +120,7 @@ private fun huddleSettingsError(error:Exception)=
 }
 
 @Composable internal fun NativeHuddleSettingsPage(vm:NativeViewModel,back:()->Unit){
-    NativeManagementPage("Huddle","",back){
+    NativeManagementPage("会话协作","",back){
         NativeSettingsBody {
             NativeHuddleSettings(vm)
         }
@@ -160,7 +160,7 @@ private fun huddleSettingsError(error:Exception)=
     val editable=connected&&!busy
     val canSave=editable&&desired!=null&&changes.length()>0
     Column(Modifier.fillMaxWidth().testTag("huddleSettings"),verticalArrangement=Arrangement.spacedBy(20.dp)){
-        if(!connected)Text("连接电脑后修改 Huddle 设置",fontSize=12.sp,color=muted)
+        if(!connected)Text("连接电脑后修改协作设置",fontSize=12.sp,color=muted)
         NativeSettingsSection("提醒与合并"){
             NativeSettingsGroup{
                 Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){

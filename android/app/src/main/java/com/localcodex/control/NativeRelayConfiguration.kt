@@ -27,7 +27,7 @@ private data class RelayConfirmation(val action:String,val title:String,val deta
 private data class RelayModelSettingsDraft(val id:String,val displayName:String,val context:String,val enabled:Boolean,val official:Boolean,val route:String="")
 
 /** Credentials use the connected gateway; no console token or stored API key enters the UI. */
-@Composable internal fun NativeRelayConfiguration(vm:NativeViewModel,back:()->Unit){
+@Composable internal fun NativeRelayConfiguration(vm:NativeViewModel,back:()->Unit,title:String="Codex 中转配置",header:(@Composable ()->Unit)?=null){
     val active=LocalManagementPageActive.current
     val connected=vm.state.connected
     val source=vm.accountsState
@@ -73,7 +73,7 @@ private data class RelayModelSettingsDraft(val id:String,val displayName:String,
             pending=""
         }
     }
-    NativeRelayConfigurationContent(state,connected,editor,includeOfficial,back,
+    NativeRelayConfigurationContent(state,connected,editor,includeOfficial,title,header,back,
         refresh={vm.loadAccounts("codex-relay")},edit={editor=it},
         onOfficial={includeOfficial=it},
         onAction={action,body->
@@ -103,7 +103,7 @@ private data class RelayModelSettingsDraft(val id:String,val displayName:String,
 }
 
 @Composable private fun NativeRelayConfigurationContent(
-    state:NativeAccountsState,connected:Boolean,editor:RelayProviderDraft?,includeOfficial:Boolean,back:()->Unit,
+    state:NativeAccountsState,connected:Boolean,editor:RelayProviderDraft?,includeOfficial:Boolean,title:String,header:(@Composable ()->Unit)?,back:()->Unit,
     refresh:()->Unit,edit:(RelayProviderDraft?)->Unit,onOfficial:(Boolean)->Unit,onAction:(String,JSONObject)->Unit,
 ){
     val busy=state.loading||state.busy.isNotBlank()
@@ -121,8 +121,9 @@ private data class RelayModelSettingsDraft(val id:String,val displayName:String,
             else if(state.result!=null&&state.result!==modelSaveResult){modelSaving=false;modelEditor=null}
         }
     }
-    NativeManagementPage(if(editor==null)"Codex 中转配置" else if(editor.id.isBlank())"添加中转" else "编辑中转","",if(editor!=null)({edit(null)}) else back,
+    NativeManagementPage(if(editor==null)title else if(editor.id.isBlank())"添加中转" else "编辑中转","",if(editor!=null)({edit(null)}) else back,
         modifier=Modifier.testTag("codexRelayConfiguration"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=connected&&!busy&&editor==null)}){
+        if(editor==null)header?.invoke()
         LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp)),verticalArrangement=Arrangement.spacedBy(12.dp)){
             if(!connected)item{Text("连接电脑后管理中转服务")}
             if(state.error.isNotBlank())item{Text(state.error,color=MaterialTheme.colors.error,fontSize=13.sp)}

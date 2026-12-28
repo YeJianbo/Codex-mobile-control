@@ -29,10 +29,11 @@ function shortText(value,label,max=256){if(typeof value!=='string'||!value.trim(
 export class HarnessProfiles {
   constructor({home=os.homedir(),dbPath=path.join(home,'.cc-switch','cc-switch.db'),storeDir,seal=value=>protect(value),unseal=value=>protect(value,true),environment=process.env}={}){this.home=home;this.dbPath=dbPath;this.storeDir=storeDir||path.join(home,'.codex','codexmate','local-console');this.stateFile=path.join(this.storeDir,'harness-switch','state.json');this.localFile=path.join(this.storeDir,'harness-profiles.json');this.seal=seal;this.unseal=unseal;this.environment=environment;this.pending=Promise.resolve();this.opencode=new OpenCodeConfiguration({home,storeDir:this.storeDir,environment});}
   local(){const value=readJson(this.localFile);return Array.isArray(value.items)?value.items:[];}
-  rows(app){if(!APPS.includes(app))throw new Error('不支持的 Harness');let rows=[];if(fs.existsSync(this.dbPath)){const db=new DatabaseSync(this.dbPath,{readOnly:true});try{rows=db.prepare('SELECT id,name,category,settings_config,is_current FROM providers WHERE app_type=? ORDER BY sort_index,name').all(app);}finally{db.close();}}return [...rows,...(['claude','claude-desktop'].includes(app)?this.local().map(item=>({...item,settings_config:JSON.stringify(item.settings),source:'Local Console',is_current:0})):[])];}
+  rows(app){if(!APPS.includes(app))throw new Error('不支持的 Harness');let rows=[];if(fs.existsSync(this.dbPath)){const db=new DatabaseSync(this.dbPath,{readOnly:true});try{rows=db.prepare('SELECT id,name,category,settings_config,is_current FROM providers WHERE app_type=? ORDER BY sort_index,name').all(app);}finally{db.close();}}return [...rows,...(['claude','claude-desktop'].includes(app)?this.local().filter(item=>app==='claude'||!item.cliOnly).map(item=>({...item,settings_config:JSON.stringify(item.settings),source:'Local Console',is_current:0})):[])];}
   profile(app,id){if(typeof id!=='string'||id.length>160)throw new Error('供应商 ID 无效');const row=this.rows(app).find(row=>row.id===id);if(!row)throw new Error('CC Switch 中没有这个供应商');return {...row,settings:parseObject(row.settings_config)};}
   state(){try{return readJson(this.stateFile);}catch{return {};}}
-  live(app){if(app==='opencode'){try{return this.opencode.live();}catch{return null;}}if(app==='claude'){const file=path.join(this.home,'.claude','settings.json');return claudeProjection(readJson(file));}if(app==='gemini'){const root=path.join(this.home,'.gemini'),file=path.join(root,'.env');return geminiProjection(fs.existsSync(file)?fs.readFileSync(file,'utf8'):'',readJson(path.join(root,'settings.json')));}return null;}
+  claudeSettingsFile(){return path.join(this.environment.CLAUDE_CONFIG_DIR||path.join(this.home,'.claude'),'settings.json');}
+  live(app){if(app==='opencode'){try{return this.opencode.live();}catch{return null;}}if(app==='claude')return claudeProjection(readJson(this.claudeSettingsFile()));if(app==='gemini'){const root=path.join(this.home,'.gemini'),file=path.join(root,'.env');return geminiProjection(fs.existsSync(file)?fs.readFileSync(file,'utf8'):'',readJson(path.join(root,'settings.json')));}return null;}
   matches(app,row,live){let settings;try{settings=parseObject(row.settings_config);}catch{return false;}if(app==='opencode')return this.opencode.matchesProfile({...row,settings},live);if(app==='claude'){if(row.source==='Local Console'){const clean={...live,env:Object.fromEntries(Object.entries(live.env).filter(([key])=>!CLAUDE_SECRETS.includes(key)))};return fingerprint(live.env)===row.authFingerprint&&JSON.stringify(claudeProjection(settings))===JSON.stringify(clean);}return JSON.stringify(claudeProjection(settings))===JSON.stringify(live);}if(app==='gemini'){const target=object(settings.env)?settings.env:{},expected={env:Object.fromEntries([...GEMINI_KEYS].filter(key=>target[key]!=null).sort().map(key=>[key,String(target[key])])),auth:row.category==='official'?'oauth-personal':'gemini-api-key'};return JSON.stringify(expected)===JSON.stringify(live);}return false;}
   read(app,id){if(app!=='claude')throw new Error('当前仅支持编辑 Claude 配置');const row=this.profile(app,id);return {...publicProfile(row),settings:publicSettings(row.settings),hasKey:row.source==='Local Console'?!!row.hasKey:!!Object.keys(secretProjection(row.settings.env)).length,authType:row.authType||(row.settings.env?.ANTHROPIC_API_KEY?'apiKey':'authToken')};}
   async resolvedProfile(app,id){const row=this.profile(app,id);if(row.source!=='Local Console')return row;let secrets;try{secrets=JSON.parse(await this.unseal(row.secret));}catch{throw new Error('无法解密本机 Claude 配置，请使用保存时的 Windows 用户');}return {...row,settings:{...row.settings,env:{...(row.settings.env||{}),...secrets}}};}
@@ -50,17 +51,51 @@ export class HarnessProfiles {
     if(key)env[authType==='apiKey'?'ANTHROPIC_API_KEY':'ANTHROPIC_AUTH_TOKEN']=key;
     const merged={...(previous?.settings||{}),env};for(const field of ['model','effortLevel']){if(Object.hasOwn(settings,field)){if(settings[field]===null||settings[field]==='')delete merged[field];else merged[field]=shortText(settings[field],field==='model'?'模型 ID':'思考强度');}}
     if(merged.effortLevel&&!['low','medium','high','max'].includes(merged.effortLevel))throw new Error('Claude 思考强度应为 low、medium、high 或 max');
-    const local=this.local(),id=previous?.source==='Local Console'?previous.id:'local:'+crypto.randomUUID(),record={id,name,category,settings:publicSettings(merged),hasKey:!!key,authType,authFingerprint:fingerprint(env),secret:await this.seal(JSON.stringify(secretProjection(env))),updatedAt:new Date().toISOString()};
-    const index=local.findIndex(item=>item.id===id);if(index<0)local.push(record);else local[index]=record;if(local.length>100)throw new Error('最多保存 100 个 Claude 本机配置');
-    if(fs.existsSync(this.localFile)){const backup=path.join(this.storeDir,'harness-profile-backups',Date.now()+'-'+crypto.randomUUID()+'.json');atomicWrite(backup,fs.readFileSync(this.localFile));}atomicWrite(this.localFile,jsonText({version:1,items:local}));return {...this.read('claude',id),message:previous&&previous.source!=='Local Console'?'已另存本机配置，原 CC Switch 配置保留':'Claude 配置已保存，切换后生效'};
+    const id=previous?.source==='Local Console'?previous.id:'local:'+crypto.randomUUID();
+    await this.persistClaudeProfile({id,name,category,settings:merged,authType,cliOnly:previous?.cliOnly});
+    return {...this.read('claude',id),message:previous&&previous.source!=='Local Console'?'已另存本机配置，原 CC Switch 配置保留':'Claude 配置已保存，切换后生效'};
+  }
+  async persistClaudeProfile({id,name,category,settings,authType,cliOnly}){
+    const secrets=secretProjection(settings.env),secret=await this.seal(JSON.stringify(secrets));
+    const record={id,name,category,settings:publicSettings(settings),hasKey:Object.keys(secrets).length>0,authType,authFingerprint:fingerprint(settings.env),secret,updatedAt:new Date().toISOString(),...(cliOnly?{cliOnly:true}:{})};
+    const local=this.local(),index=local.findIndex(item=>item.id===id);
+    if(index<0)local.push(record);else local[index]=record;
+    if(local.length>100)throw new Error('最多保存 100 个 Claude 本机配置');
+    if(fs.existsSync(this.localFile)){
+      const backup=path.join(this.storeDir,'harness-profile-backups',Date.now()+'-'+crypto.randomUUID()+'.json');
+      atomicWrite(backup,fs.readFileSync(this.localFile));
+    }
+    atomicWrite(this.localFile,jsonText({version:1,items:local}));
+  }
+  preserveClaudeRelay(current,target){
+    const live=claudeProjection(current),base=live.env.ANTHROPIC_BASE_URL;
+    if(!base||current.env?.CLAUDE_CODE_OAUTH_TOKEN||JSON.stringify(live)===JSON.stringify(claudeProjection(target)))return;
+    let endpoint;
+    try{endpoint=new URL(validBase(base));}catch{return;}
+    if(endpoint.origin==='https://api.anthropic.com')return;
+    const operation=this.pending.then(async()=>{
+      if(this.rows('claude').some(row=>this.matches('claude',row,live)))return;
+      const settings=publicSettings(current);
+      settings.env=live.env;
+      await this.persistClaudeProfile({id:'local:'+crypto.randomUUID(),name:endpoint.host,category:'custom',settings,authType:live.env.ANTHROPIC_API_KEY?'apiKey':'authToken',cliOnly:true});
+    });
+    this.pending=operation.catch(()=>{});
+    return operation;
   }
   delete(app,id){if(app!=='claude')throw new Error('当前仅支持编辑 Claude 配置');const rows=this.local(),item=rows.find(row=>row.id===id);if(!item)throw new Error('只能删除工作台保存的本机配置');if(this.list().apps.claude.activeId===id)throw new Error('当前正在使用此配置，请先切换到其他配置再删除');const backup=path.join(this.storeDir,'harness-profile-backups',Date.now()+'-'+crypto.randomUUID()+'.json');atomicWrite(backup,fs.readFileSync(this.localFile));atomicWrite(this.localFile,jsonText({version:1,items:rows.filter(row=>row.id!==id)}));return {app,id,message:'Claude 本机配置已删除'};}
   list(){const state=this.state(),apps={};for(const app of APPS){const rows=this.rows(app),live=this.live(app),matching=live?rows.filter(row=>this.matches(app,row,live)):[];const preferred=matching.find(row=>row.id===state[app]?.providerId)||matching.find(row=>row.is_current)||matching[0];apps[app]={profiles:rows.map(publicProfile),activeId:preferred?.id||null,external:!!live&&!preferred,managed:app==='claude'||app==='claude-desktop'||app==='gemini'||app==='opencode',ccSwitchCurrentId:rows.find(row=>row.is_current)?.id||null};}return {apps,sourceAvailable:fs.existsSync(this.dbPath)};}
   switch(app,id){if(app==='opencode')return this.opencode.applyProfile(this.profile(app,id));if(!['claude','gemini'].includes(app))throw new Error('该 Harness 暂无安全的配置切换实现');if(app==='claude'&&['ANTHROPIC_AUTH_TOKEN','ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','CLAUDE_CODE_OAUTH_TOKEN'].some(key=>this.environment[key]))throw new Error('Claude 配置被当前进程环境变量覆盖，请先移除对应变量再切换');const row=this.profile(app,id);if(row.source==='Local Console')return this.resolvedProfile(app,id).then(value=>this.applyProfile(app,id,value));return this.applyProfile(app,id,row);}
-  applyProfile(app,id,row){const root=path.join(this.storeDir,'harness-switch'),files=app==='claude'?[path.join(this.home,'.claude','settings.json')]:[path.join(this.home,'.gemini','.env'),path.join(this.home,'.gemini','settings.json')],previousState=this.state();let next;
-    if(app==='claude'){const current=readJson(files[0]),target=row.settings,env=object(target.env)?target.env:{};if(Object.entries(env).some(([key,value])=>!CLAUDE_KEY.test(key)||typeof value!=='string'))throw new Error('Claude 供应商环境变量格式无效');const merged={...current,env:{...(object(current.env)?current.env:{})}};for(const key of Object.keys(merged.env))if(CLAUDE_KEY.test(key)||key==='CLAUDE_CODE_OAUTH_TOKEN')delete merged.env[key];Object.assign(merged.env,env);for(const key of ['model','effortLevel']){if(Object.hasOwn(target,key))merged[key]=target[key];else delete merged[key];}next=[jsonText(merged)];}
+  async applyProfile(app,id,row){const root=path.join(this.storeDir,'harness-switch'),files=app==='claude'?[this.claudeSettingsFile()]:[path.join(this.home,'.gemini','.env'),path.join(this.home,'.gemini','settings.json')];let next;
+    if(app==='claude'){const current=readJson(files[0]),target=row.settings,env=object(target.env)?target.env:{};if(Object.entries(env).some(([key,value])=>!CLAUDE_KEY.test(key)||typeof value!=='string'))throw new Error('Claude 供应商环境变量格式无效');const merged={...current,env:{...(object(current.env)?current.env:{})}};for(const key of Object.keys(merged.env))if(CLAUDE_KEY.test(key)||key==='CLAUDE_CODE_OAUTH_TOKEN')delete merged.env[key];Object.assign(merged.env,env);for(const key of ['model','effortLevel']){if(Object.hasOwn(target,key))merged[key]=target[key];else delete merged[key];}
+      next=[jsonText(merged)];
+      const preservation=this.preserveClaudeRelay(current,merged);
+      if(preservation){
+        await preservation;
+        if(JSON.stringify(readJson(files[0]))!==JSON.stringify(current))throw Error('Claude 配置已变化，请重新预览');
+      }
+    }
     else {const env=object(row.settings.env)?row.settings.env:{};if(Object.entries(env).some(([key,value])=>!GEMINI_KEYS.has(key)||typeof value!=='string'||/[\r\n]/.test(value)))throw new Error('Gemini 供应商环境变量格式无效');const original=fs.existsSync(files[0])?fs.readFileSync(files[0],'utf8'):'';const kept=original.split(/\r?\n/).filter(line=>!/^\s*(?:GOOGLE_GEMINI_BASE_URL|GEMINI_API_KEY|GEMINI_MODEL)\s*=/.test(line));while(kept.length&&kept.at(-1)==='')kept.pop();for(const [key,value] of Object.entries(env))kept.push(key+'='+(/\s|#/.test(value)?JSON.stringify(value):value));const settings=readJson(files[1]);settings.security={...(object(settings.security)?settings.security:{}),auth:{...(object(settings.security?.auth)?settings.security.auth:{}),selectedType:row.category==='official'?'oauth-personal':'gemini-api-key'}};next=[kept.join('\n')+'\n',jsonText(settings)];}
     if(files.every((file,i)=>fs.existsSync(file)&&fs.readFileSync(file,'utf8')===next[i]))return {app,id,name:row.name,changed:false};
-    const backupDir=path.join(root,'backups',new Date().toISOString().replace(/[:.]/g,'-')+'-'+crypto.randomBytes(3).toString('hex')),saved=snapshot(files,backupDir);try{for(let i=0;i<files.length;i++)atomicWrite(files[i],next[i]);atomicWrite(this.stateFile,jsonText({...previousState,[app]:{providerId:id,at:new Date().toISOString(),backup:path.basename(backupDir)}}));return {app,id,name:row.name,changed:true};}catch(error){restore(saved);throw error;}
+    const previousState=this.state(),backupDir=path.join(root,'backups',new Date().toISOString().replace(/[:.]/g,'-')+'-'+crypto.randomBytes(3).toString('hex')),saved=snapshot(files,backupDir);try{for(let i=0;i<files.length;i++)atomicWrite(files[i],next[i]);atomicWrite(this.stateFile,jsonText({...previousState,[app]:{providerId:id,at:new Date().toISOString(),backup:path.basename(backupDir)}}));return {app,id,name:row.name,changed:true};}catch(error){restore(saved);throw error;}
   }
 }

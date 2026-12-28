@@ -23,17 +23,13 @@ export function parseClaudeUsage(value){
   return result;
 }
 
-export async function fetchClaudeUsage(accessToken,{fetchImpl=fetch,version='2.1.0'}={}){
-  if(typeof accessToken!=='string'||!accessToken.trim()||/[\r\n\0]/.test(accessToken))throw new Error('Claude OAuth 凭据无效');
-  const safeVersion=/^[\w.+-]{1,40}$/.test(version)?version:'2.1.0';
-  const headers={Authorization:'Bearer '+accessToken,Accept:'application/json','Content-Type':'application/json','anthropic-beta':'oauth-2025-04-20','User-Agent':`claude-cli/${safeVersion} (external, cli)`};
-  const request=async(optional=true)=>fetchImpl('https://api.anthropic.com/api/oauth/usage'+(optional?'?cedar_ember=1':''),{method:'GET',headers:optional?headers:{...headers,'User-Agent':`claude-code/${safeVersion}`},redirect:'error',cache:'no-store',signal:AbortSignal.timeout(30000)});
-  let response;
-  try{response=await request();if(response.status===400||response.status===403){const body=(await response.text()).slice(0,32768);if(response.status===400||!body.includes('user:profile'))response=await request(false);}}
-  catch{throw new Error('无法连接 Claude 官方额度接口，请检查网络后刷新');}
-  if(response.status===401)throw new Error('Claude OAuth 登录已失效，请先在 Claude Code 重新登录后导入');
-  if(response.status===403)throw new Error('Claude OAuth 无额度读取权限，需要包含 user:profile 的订阅登录');
-  if(response.status===429){const error=new Error('Claude 官方额度接口限流，请稍后刷新');const raw=response.headers.get('retry-after'),seconds=Number(raw);error.retryAt=raw?(Number.isFinite(seconds)&&seconds>=0?Date.now()+seconds*1000:Date.parse(raw)):Date.now()+60000;if(!Number.isFinite(error.retryAt))error.retryAt=Date.now()+60000;throw error;}
-  if(!response.ok)throw new Error('Claude 官方额度接口返回 HTTP '+response.status);
-  try{return parseClaudeUsage(await response.json());}catch(error){if(error.message==='Claude 未返回可识别的额度窗口')throw error;throw new Error('Claude 返回的额度数据暂不可读取');}
+// The CLI writes quota and account identity together in its profile JSON.
+export function readClaudeCliUsage(profile,accountUuid,now=Date.now()){
+  const cached=profile.cachedUsageUtilization;
+  if(typeof accountUuid!=='string'||!accountUuid||cached?.accountUuid!==accountUuid)return null;
+  const fetched=cached.fetchedAtMs;
+  if(!Number.isSafeInteger(fetched)||fetched<=0||fetched>now)return null;
+  const at=new Date(fetched).toISOString();
+  const windows=parseClaudeUsage(cached.utilization);
+  return {at,status:'ok',source:'cli-cache',windows};
 }

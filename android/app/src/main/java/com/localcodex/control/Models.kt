@@ -166,12 +166,43 @@ data class NativeUploadedFile(val id:String,val name:String,val mime:String,val 
 data class NativeModel(val id: String, val name: String, val efforts: List<String>, val defaultEffort: String,val available:Boolean=true,val unavailableReason:String="",val providerId:String="",val providerName:String="",val shortName:String="",val harness:String=nativeAgent(id),val dispatchAvailable:Boolean=true,val dispatchReason:String="",val contextWindow:Long?=null)
 data class NativeBackend(val agent:String,val available:Boolean,val reason:String="",val installed:Boolean=false,val supportsImages:Boolean?=null,val supportsPlanMode:Boolean?=null,val supportsGoal:Boolean=false,val supportsCompact:Boolean=false,val canStart:Boolean=false)
 /** One live Huddle member from GET /api/console-management/huddle/state; every text field is server-provided and blank when absent. */
-data class NativeHuddleMember(val agentId:String="",val sessionId:String="",val taskId:String="",val name:String="",val charter:String="",val doing:String="",val doingSource:String="",val status:String="",val terminalState:String="",val activityLabel:String="",val currentTask:String="",val files:List<String> =emptyList(),val initiatorLabel:String="",val initiatorKind:String="",val externalMail:List<String> = emptyList()) {
+data class NativeHuddleActivity(val label:String="",val status:String="",val kind:String="",val updatedAt:String="")
+data class NativeHuddleMember(
+    val agentId:String="",
+    val sessionId:String="",
+    val taskId:String="",
+    val name:String="",
+    val charter:String="",
+    val doing:String="",
+    val doingSource:String="",
+    val status:String="",
+    val terminalState:String="",
+    val activityLabel:String="",
+    val currentTask:String="",
+    val files:List<String> = emptyList(),
+    val initiatorLabel:String="",
+    val initiatorKind:String="",
+    val externalMail:List<String> = emptyList(),
+    val workspace:String="",
+    val projectName:String="",
+    val groupId:String="",
+    val harness:String="",
+    val role:String="",
+    val recentActivities:List<NativeHuddleActivity> = emptyList(),
+) {
     val currentWork:String? get()=doing.takeIf {
         it.isNotBlank() && terminalState.isBlank() &&
             (status=="running" || status=="waiting_approval" || status=="waiting_lease") &&
             (doingSource=="reported" || doingSource=="plan" || doingSource=="commentary")
     }
+    val activeSummary:String? get(){
+        val placeholder=Regex("^(处理中|进行中|运行中|正在处理|正在思考|思考中|thinking|processing|working)[.…]*$",RegexOption.IGNORE_CASE)
+        return currentWork?.takeUnless{placeholder.matches(it.trim())}
+            ?: activityLabel.takeIf { it.isNotBlank() && terminalState.isBlank() && !placeholder.matches(it.trim()) }
+            ?: currentTask.takeIf { it.isNotBlank() && !placeholder.matches(it.trim()) }
+    }
+    val isActive:Boolean get()=
+        terminalState.isBlank() && status in setOf("running","waiting_approval","waiting_lease")
 }
 /** One Huddle counterpart summary for a thread; createdAt is its latest message time. */
 data class NativeHuddleConversationPeer(val peerId:String,val name:String="",val preview:String="",val createdAt:String="",val count:Int=0,val threadId:String="",val threadTitle:String="")

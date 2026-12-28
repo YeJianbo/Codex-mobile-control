@@ -36,6 +36,8 @@ export function createThreadWorkflows({
   let threadId = '';
   let request = 0;
   let reading = false;
+  let queued = false;
+  let unchanged = 0;
   let timer = null;
   let signature = '';
   const dismissed = new Set();
@@ -159,6 +161,10 @@ export function createThreadWorkflows({
     const id = state?.page === 'chat' ? String(state.threadId || '') : '';
     ensureShell();
     if (id !== threadId) {
+      stopPanel();
+      if (dialog?.open) dialog.close();
+      request++;
+      unchanged = 0;
       threadId = id;
       workflows = [];
       signature = '';
@@ -167,6 +173,9 @@ export function createThreadWorkflows({
       paintDock();
     }
     if (!id || !connected()) {
+      stopPoll();
+      stopPanelTimer();
+      request++;
       workflows = [];
       paintEntry();
       paintDock();
@@ -178,25 +187,23 @@ export function createThreadWorkflows({
   }
 
   function ensurePoll() {
-    if (timer || reading) return;
+    if (timer || document.hidden) return;
+    if (reading) return;
     void read();
-    timer = setInterval(() => {
-      const state = getState();
-      if (document.hidden || state?.page !== 'chat' || !connected()) return;
-      void read();
-    }, activeWorkflows().length ? 12_000 : 45_000);
+    if (open) void loadPanel();
   }
 
   function stopPoll() {
-    if (timer) clearInterval(timer);
+    if (timer) clearTimeout(timer);
     timer = null;
   }
 
   async function read() {
-    if (reading) return;
+    if (reading) { queued = true; return; }
     const state = getState();
     const id = threadId;
-    if (!id || state?.page !== 'chat' || !connected()) return;
+    if (document.hidden || !id || state?.page !== 'chat' || !connected()) return;
+    stopPoll();
     reading = true;
     const ticket = ++request;
     try {
@@ -206,16 +213,24 @@ export function createThreadWorkflows({
       const next = JSON.stringify(workflows.map((workflow) => [workflow.id, workflow.runId, workflow.status,
         (workflow.nodes || []).map((node) => [node.nodeId, node.status, node.activity])]));
       if (next !== signature) {
+        unchanged = 0;
         signature = next;
         paintEntry();
         paintDock();
-      }
+      } else unchanged = Math.min(3, unchanged + 1);
       if (open) syncPanel();
     } catch {
       // A failed badge read is not evidence that the run finished. Keep the
       // last rows and let the next poll or a thread change retry.
     } finally {
       reading = false;
+      const again = queued || ticket !== request;
+      queued = false;
+      if (again) void read();
+      else if (!document.hidden && connected() && threadId) {
+        const delay = activeWorkflows().length ? Math.min(60000, 12000 * 2 ** unchanged) : Math.min(180000, 45000 * 2 ** unchanged);
+        timer = setTimeout(() => { timer = null; void read(); }, delay);
+      }
     }
   }
 
@@ -225,9 +240,13 @@ export function createThreadWorkflows({
     if (open) void loadPanel();
   }
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { stopPoll(); stopPanelTimer(); return; }
+    if (threadId && connected()) changed({threadId});
+  });
+
   function showList() {
     ensureDialog();
-    open = null;
     stopPanel();
     dialogTitle.textContent = '本会话工作流';
     dialogStatus.textContent = workflows.length ? workflows.length + ' 个' : '暂无工作流';
@@ -254,27 +273,17 @@ export function createThreadWorkflows({
 
   async function openWorkflow(workflow) {
     ensureDialog();
+    stopPanel();
     open = {workflowId: workflow.id, runId: workflow.runId || '', selected: '', view: null, request: 0, session: null, sessionRequest: 0};
     dialogTitle.textContent = workflow.title || '工作流';
     dialogStatus.textContent = label(workflow.status);
     dialogBody.replaceChildren(el('p', 'cwf-empty', '正在读取工作流…'));
     if (!dialog.open) dialog.showModal();
     await loadPanel();
-    startPanelPoll();
-  }
-
-  function startPanelPoll() {
-    stopPanelTimer();
-    if (!open) return;
-    open.timer = setInterval(() => {
-      if (!open || document.hidden || !dialog.open) return;
-      if (open.view && !ACTIVE.has(open.view.status)) { stopPanelTimer(); return; }
-      void loadPanel();
-    }, 4_000);
   }
 
   function stopPanelTimer() {
-    if (open?.timer) clearInterval(open.timer);
+    if (open?.timer) clearTimeout(open.timer);
     if (open) open.timer = null;
   }
 
@@ -286,23 +295,36 @@ export function createThreadWorkflows({
   }
 
   async function loadPanel() {
-    if (!open) return;
+    if (!open || document.hidden || !dialog.open || !connected()) return;
     const owner = open;
+    if (owner.loading) { owner.queued = true; return; }
+    stopPanelTimer();
+    owner.loading = true;
     const ticket = ++owner.request;
     try {
       const query = new URLSearchParams({workflowId: owner.workflowId});
       if (owner.runId) query.set('runId', owner.runId);
       const view = await api('/api/console-management/workflow-studio/view?' + query.toString());
       if (open !== owner || ticket !== owner.request) return;
+      const next = JSON.stringify([view.status, view.nodes, view.messages]);
+      owner.delay = owner.signature === next ? Math.min(30000, owner.delay * 2) : 4000;
+      owner.signature = next;
       owner.view = view;
       if (!owner.selected || !(view.nodes || []).some((node) => node.nodeId === owner.selected)) {
         owner.selected = pickNode(view);
       }
       paintPanel();
-      if (ACTIVE.has(view.status)) void refreshSession();
+      if (owner.session) await refreshSession();
     } catch (failure) {
       if (open !== owner || ticket !== owner.request) return;
       dialogBody.replaceChildren(el('p', 'cwf-empty cwf-error', errorMessage(failure) || '读取工作流失败'));
+      owner.delay = 4000;
+    } finally {
+      owner.loading = false;
+      if (open === owner && dialog.open && !document.hidden && connected()) {
+        if (owner.queued) { owner.queued = false; void loadPanel(); }
+        else if (!owner.view || ACTIVE.has(owner.view.status)) owner.timer = setTimeout(loadPanel, owner.delay);
+      }
     }
   }
 
@@ -432,6 +454,7 @@ export function createThreadWorkflows({
     if (!open) return;
     const current = workflows.find((workflow) => workflow.id === open.workflowId);
     if (current) {
+      if (open.view && ACTIVE.has(open.view.status) && !ACTIVE.has(current.status) && (!open.runId || current.runId === open.runId)) void loadPanel();
       dialogTitle.textContent = current.title || dialogTitle.textContent;
       dialogStatus.textContent = label(current.status);
     }
@@ -566,6 +589,8 @@ export function createThreadWorkflows({
   }
 
   function reset() {
+    request++;
+    unchanged = 0;
     stopPoll();
     stopPanel();
     workflows = [];

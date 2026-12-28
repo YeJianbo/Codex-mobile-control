@@ -7,7 +7,9 @@ import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.os.Build
+import android.util.Size
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -17,6 +19,10 @@ import kotlinx.coroutines.ensureActive
 internal const val NativePickedImageLimit=20*1024*1024
 internal const val NativeUploadedImageLimit=5*1024*1024
 internal data class NativePreparedImageUpload(val bytes:ByteArray,val mime:String)
+internal data class NativeDecodedImage(val bitmap:Bitmap,val originalSize:Size,val mime:String)
+
+private fun hasImageTransform(orientation:Int)=
+    orientation in ExifInterface.ORIENTATION_FLIP_HORIZONTAL..ExifInterface.ORIENTATION_ROTATE_270
 
 /** Picker MIME labels and filename extensions can disagree with the actual image encoding. */
 internal fun nativeImageContentMime(bytes:ByteArray):String? {
@@ -39,40 +45,75 @@ internal fun nativeImageUploadSize(width:Int,height:Int):Pair<Int,Int> {
     return maxOf(1,(width*scale).toInt()) to maxOf(1,(height*scale).toInt())
 }
 
-internal suspend fun prepareNativeImageUpload(bytes:ByteArray):NativePreparedImageUpload {
-    require(bytes.isNotEmpty()){ "图片为空" }
-    require(bytes.size<=NativePickedImageLimit){"原图片不能超过 20 MB"}
+private fun nativeImageOrientation(bytes:ByteArray,mime:String?):Int {
+    if(mime!="image/jpeg"&&mime!="image/png"&&mime!="image/webp")return ExifInterface.ORIENTATION_NORMAL
+    return try {
+        bytes.inputStream().use{ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL)}
+    }catch(_:IOException){
+        ExifInterface.ORIENTATION_NORMAL
+    }
+}
+
+internal fun decodeNativeImage(bytes:ByteArray,targetSize:(Int,Int)->Pair<Int,Int>):NativeDecodedImage {
     val mime=nativeImageContentMime(bytes)
-    if(bytes.size<=NativeUploadedImageLimit&&mime in setOf("image/png","image/jpeg","image/gif","image/webp"))
-        return NativePreparedImageUpload(bytes,mime!!)
-    currentCoroutineContext().ensureActive()
-    var bitmap=if(Build.VERSION.SDK_INT>=28){
-        ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))){decoder,info,_->
-            val (width,height)=nativeImageUploadSize(info.size.width,info.size.height)
+    return decodeNativeImage(bytes,mime,nativeImageOrientation(bytes,mime),targetSize)
+}
+
+private fun decodeNativeImage(
+    bytes:ByteArray,mime:String?,orientation:Int,targetSize:(Int,Int)->Pair<Int,Int>,
+):NativeDecodedImage {
+    val hasOrientation=hasImageTransform(orientation)
+    // ImageDecoder applies JPEG EXIF and HEIF container transforms. Apply
+    // PNG/WebP EXIF explicitly because support varies by Android version.
+    if(Build.VERSION.SDK_INT>=28&&(!hasOrientation||mime=="image/jpeg")){
+        lateinit var originalSize:Size
+        lateinit var decodedMime:String
+        val bitmap=ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))){decoder,info,_->
+            originalSize=info.size
+            decodedMime=info.mimeType
+            val (width,height)=targetSize(originalSize.width,originalSize.height)
             decoder.allocator=ImageDecoder.ALLOCATOR_SOFTWARE
             decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
             decoder.setTargetSize(width,height)
         }
-    }else{
-        val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true}
-        BitmapFactory.decodeByteArray(bytes,0,bytes.size,bounds)
-        val target=nativeImageUploadSize(bounds.outWidth,bounds.outHeight)
-        var sample=1
-        while(bounds.outWidth/sample>target.first||bounds.outHeight/sample>target.second)sample*=2
-        val decoded=BitmapFactory.decodeByteArray(bytes,0,bytes.size,BitmapFactory.Options().apply{inSampleSize=sample})
-            ?:error("无法解码此图片，请保存为 JPEG 或 PNG 后选择")
-        val orientation=bytes.inputStream().use{ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL)}
-        val matrix=Matrix().apply{when(orientation){
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL->setScale(-1f,1f)
-            ExifInterface.ORIENTATION_ROTATE_180->setRotate(180f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL->setScale(1f,-1f)
-            ExifInterface.ORIENTATION_TRANSPOSE->{setRotate(90f);postScale(-1f,1f)}
-            ExifInterface.ORIENTATION_ROTATE_90->setRotate(90f)
-            ExifInterface.ORIENTATION_TRANSVERSE->{setRotate(-90f);postScale(-1f,1f)}
-            ExifInterface.ORIENTATION_ROTATE_270->setRotate(-90f)
-        }}
-        if(matrix.isIdentity)decoded else Bitmap.createBitmap(decoded,0,0,decoded.width,decoded.height,matrix,true).also{if(it!==decoded)decoded.recycle()}
+        return NativeDecodedImage(bitmap,originalSize,decodedMime)
     }
+    val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true}
+    BitmapFactory.decodeByteArray(bytes,0,bytes.size,bounds)
+    require(bounds.outWidth>0&&bounds.outHeight>0){"图片格式无法解码"}
+    val swapsAxes=orientation in ExifInterface.ORIENTATION_TRANSPOSE..ExifInterface.ORIENTATION_ROTATE_270
+    val originalSize=if(swapsAxes)Size(bounds.outHeight,bounds.outWidth) else Size(bounds.outWidth,bounds.outHeight)
+    val (width,height)=targetSize(originalSize.width,originalSize.height)
+    var sample=1
+    while(originalSize.width/sample>width||originalSize.height/sample>height)sample*=2
+    val decoded=BitmapFactory.decodeByteArray(bytes,0,bytes.size,BitmapFactory.Options().apply{
+        inSampleSize=sample
+        inPreferredColorSpace=ColorSpace.get(ColorSpace.Named.SRGB)
+    })?:error("图片格式无法解码")
+    val matrix=Matrix().apply{when(orientation){
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL->setScale(-1f,1f)
+        ExifInterface.ORIENTATION_ROTATE_180->setRotate(180f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL->setScale(1f,-1f)
+        ExifInterface.ORIENTATION_TRANSPOSE->{setRotate(90f);postScale(-1f,1f)}
+        ExifInterface.ORIENTATION_ROTATE_90->setRotate(90f)
+        ExifInterface.ORIENTATION_TRANSVERSE->{setRotate(-90f);postScale(-1f,1f)}
+        ExifInterface.ORIENTATION_ROTATE_270->setRotate(-90f)
+    }}
+    val bitmap=if(matrix.isIdentity)decoded else try{
+        Bitmap.createBitmap(decoded,0,0,decoded.width,decoded.height,matrix,true)
+    }finally{decoded.recycle()}
+    return NativeDecodedImage(bitmap,originalSize,bounds.outMimeType?:"image/png")
+}
+
+internal suspend fun prepareNativeImageUpload(bytes:ByteArray):NativePreparedImageUpload {
+    require(bytes.isNotEmpty()){ "图片为空" }
+    require(bytes.size<=NativePickedImageLimit){"原图片不能超过 20 MB"}
+    val mime=nativeImageContentMime(bytes)
+    val orientation=nativeImageOrientation(bytes,mime)
+    if(bytes.size<=NativeUploadedImageLimit&&!hasImageTransform(orientation)&&mime in setOf("image/png","image/jpeg","image/gif","image/webp"))
+        return NativePreparedImageUpload(bytes,mime!!)
+    currentCoroutineContext().ensureActive()
+    var bitmap=decodeNativeImage(bytes,mime,orientation,::nativeImageUploadSize).bitmap
     try {
         repeat(4){attempt->
             currentCoroutineContext().ensureActive()

@@ -50,6 +50,14 @@ arboard = { version = "3.6.1", default-features = false }
 
 # Screen capture, input injection and the dialogs. windows-sys is the plain binding
 # crate and is all the flat C API needs.
+[target.'cfg(windows)'.dependencies]
+ring = "0.17"
+base64 = "0.22.1"
+x509-parser = "0.18.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync"] }
+
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [
@@ -59,6 +67,12 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_StationsAndDesktops",

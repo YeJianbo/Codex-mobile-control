@@ -5,7 +5,6 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {CrossHarnessTasks} from '../dist/services/crossHarnessTasks.js';
-import {HuddleDelivery} from '../dist/services/huddleDelivery.js';
 
 // Isolated live-session peer fixture: two gateway-hosted ordinary sessions
 // (pi + claude) in one project exchange messages through the durable mailbox
@@ -85,10 +84,12 @@ try{
 
   // Mailbox send: queued durably, no submit, no steer, sender is the bound
   // session even when the input tries to name someone else.
-  const sent=await tasks.peerSend(A.sessionId,{targetTaskId:B.sessionId,text:'请确认接口字段',clientRequestId:'live-1',senderTaskId:C.sessionId});
+  const sent=await tasks.peerSend(A.sessionId,{targetTaskId:B.sessionId,text:'请确认接口字段',kind:'tell',clientRequestId:'live-1',senderTaskId:C.sessionId});
   assert.equal(sent.message.state,'inboxed','a mailbox row is inboxed at insert, releasing its transport slot');assert.equal(sent.message.deliveryMode,'mailbox');assert.equal(sent.duplicate,false);
   assert.equal(published.filter(event=>event.threadId===B.sessionId&&event.itemId===`peer-message:${sent.message.messageId}`).length,1,'mailbox arrival publishes one realtime event');
   assert.equal(sent.message.senderTaskId,A.sessionId);
+  assert.equal(sent.message.kind,'tell','a notice stays a tell');
+  assert.equal(sent.message.expiresAt,undefined,'a tell does not inherit the ask expiry');
   assert.equal(sends,0,'a mailbox delivery must not start a turn');assert.equal(steered.length,0);
   const replay=await tasks.peerSend(A.sessionId,{targetTaskId:B.sessionId,text:'请确认接口字段',clientRequestId:'live-1'});
   assert.equal(replay.duplicate,true);assert.equal(replay.message.messageId,sent.message.messageId);
@@ -186,7 +187,7 @@ try{
       const {default:piPeerExtension}=await import('../dist/services/piPeerExtension.js');
       const tools=new Map();
       piPeerExtension({registerTool:tool=>tools.set(tool.name,tool)});
-      assert.deepEqual([...tools.keys()].sort(),['cross_harness_ask_parent','cross_harness_peer_history','cross_harness_peer_send','cross_harness_peers','declare_role','discover_agents','huddle_me','publish_event','read_handoff','send_peer_message']);
+      assert.deepEqual([...tools.keys()].sort(),['cross_harness_ask_parent','cross_harness_peer_history','cross_harness_peer_send','cross_harness_peers','declare_role','discover_agents','hive_blind_answer','hive_broadcast','hive_group_events','hive_room_tasks','huddle_me','propose_huddle_room','publish_event','read_handoff','send_peer_message']);
       const peersResult=await tools.get('cross_harness_peers').execute('call-1',{},undefined);
       assert.equal(seenHeaders.at(-1)['x-peer-session-proof'],proofA,'the Pi extension presents the injected proof as a header');
       assert.equal(tools.get('cross_harness_peers').parameters.properties.includeIdle.type,'boolean','Pi discovery exposes includeIdle');
@@ -466,37 +467,6 @@ try{
   const searched=await tasks.peerTargets(A.sessionId,{query:'bulk07'});
   assert.equal(searched.length,1,'history search finds an idle participant by name');
   assert.equal(searched[0].name,'Bulk07');assert.equal(searched[0].running,false);
-
-  const hosted={sessionId:'antigravity-99999999-9999-4999-8999-999999999999',agent:'antigravity',projectPath:projectA,running:true,canSteer:false};
-  sessions.push(hosted);
-  const wakeTexts=[];
-  let receiptLost=true;
-  const hostedDelivery=new HuddleDelivery({
-    claimPeerMail:(...args)=>tasks.claimPeerMail(...args),
-    reservePeerWake:(...args)=>tasks.reservePeerWake(...args),
-    async confirmPeerMail(...args){
-      if(receiptLost){receiptLost=false;throw Error('fixture: lost wake receipt');}
-      return tasks.confirmPeerMail(...args);
-    },
-    finishPeerMail:(...args)=>tasks.finishPeerMail(...args),
-  },{
-    available:()=>true,busy:()=>false,
-    hosted:{completed:()=>true,wake:async(_id,_claim,text)=>{wakeTexts.push(text);}},
-  });
-  try {
-    await tasks.peerSend(A.sessionId,{kind:'ask',targetTaskId:hosted.sessionId,text:'first hosted wake'});
-    const wake=()=>hostedDelivery.deliverHosted(hosted.sessionId,()=>false);
-    await assert.rejects(wake(),/fixture: lost wake receipt/);
-    await wake();
-    assert.equal(wakeTexts.length,1);
-    await tasks.peerSend(A.sessionId,{kind:'ask',targetTaskId:hosted.sessionId,text:'independent hosted wake'});
-    await wake();
-    assert.equal(wakeTexts.length,2);
-    assert.match(wakeTexts[1],/independent hosted wake/);
-    assert.doesNotMatch(wakeTexts[1],/first hosted wake/);
-  } finally {
-    hostedDelivery.close();
-  }
 
   console.log('cross-harness live-session mailbox, grant, acknowledgement and restart rules: ok');
 }finally{

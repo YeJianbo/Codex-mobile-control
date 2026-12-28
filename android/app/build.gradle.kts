@@ -31,8 +31,8 @@ android {
         applicationId = "com.localcodex.control"
         minSdk = 26
         targetSdk = 35
-        versionCode = 646
-        versionName = "0.6.674"
+        versionCode = 654
+        versionName = "0.6.682"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

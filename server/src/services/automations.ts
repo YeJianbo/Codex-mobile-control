@@ -1,12 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {DatabaseSync} from 'node:sqlite';
 import TOML from '@iarna/toml';
 import {codexHome} from './paths.js';
 import {randomUUID} from 'node:crypto';
 import {visibleThreadTitle,readRustIndexEntries} from './codexSessions.js';
 import {subagentMetadata} from './subagentThreads.js';
 import {automationRule,type AutomationSchedule} from './automationSchedule.js';
+import {rustRead} from './rustRead.js';
 
 export type AutomationEdit={name?:string;prompt?:string;status?:'ACTIVE'|'PAUSED';schedule?:AutomationSchedule;threadId?:string;model?:string;effort?:string};
 const validId=(id:string)=>/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,159}$/.test(id);
@@ -18,16 +18,9 @@ async function read(id:string,home:string){
   if(task.id!==id||task.version!==1||!['heartbeat','cron'].includes(task.kind))throw Error('定时任务配置不兼容');
   return task;
 }
-function timings(home:string){
-  for(const name of ['codex-dev.db','codex.db']){
-    let db:DatabaseSync|undefined;
-    try{
-      db=new DatabaseSync(path.join(home,'sqlite',name),{readOnly:true});
-      const rows=db.prepare('SELECT id,status,rrule,next_run_at,last_run_at FROM automations').all() as Array<Record<string,any>>;
-      return new Map(rows.map(row=>[row.id,row]));
-    }catch{}finally{db?.close();}
-  }
-  return new Map<string,Record<string,any>>();
+async function timings(home:string){
+  const res=await rustRead<{rows?:Record<string,Record<string,any>>}>('codex_automations',{home,mode:'timings'});
+  return new Map(Object.entries(res?.rows??{}));
 }
 async function indexedNames(home:string,ids?:string[]){
   let rows:Awaited<ReturnType<typeof readRustIndexEntries>>;
@@ -38,39 +31,27 @@ async function threadTargets(ids:string[],home:string){
   const names=await indexedNames(home,[...new Set(ids.filter(Boolean))]);
   const targets=new Map<string,{threadTitle:string;threadPath:string}>();
   for(const id of ids)if(names.has(id))targets.set(id,{threadTitle:visibleThreadTitle(names.get(id)!),threadPath:''});
-  let db:DatabaseSync|undefined;
-  try{
-    db=new DatabaseSync(path.join(home,'state_5.sqlite'),{readOnly:true});
-    const columns=new Set((db.prepare('PRAGMA table_info(threads)').all() as {name:string}[]).map(row=>row.name));
-    const fields=['name','title','cwd'].filter(name=>columns.has(name));
-    if(!fields.length)return targets;
-    const query=db.prepare(`SELECT ${fields.join(',')} FROM threads WHERE id=?`);
-    for(const id of new Set(ids.filter(Boolean))){
-      const row=query.get(id) as Record<string,unknown>|undefined;
-      if(row)targets.set(id,{threadTitle:visibleThreadTitle(String(row.name||'').trim()||names.get(id)||String(row.title||'').trim()),threadPath:String(row.cwd||'')});
-    }
-  }catch{}finally{db?.close();}
+  const res=await rustRead<{rows?:Record<string,Record<string,unknown>>}>('codex_automations',{home,mode:'targets',ids:[...new Set(ids.filter(Boolean))]});
+  for(const [id,row] of Object.entries(res?.rows??{})){
+    targets.set(id,{threadTitle:visibleThreadTitle(String(row.name||'').trim()||names.get(id)||String(row.title||'').trim()),threadPath:String(row.cwd||'')});
+  }
   return targets;
 }
 // Metadata only: choosing a destination never resumes a conversation or reads its messages.
 export async function listAutomationTargets(query='',limit=60,home=codexHome()){
   const names=await indexedNames(home);
-  const db=new DatabaseSync(path.join(home,'state_5.sqlite'),{readOnly:true});
-  try{
-    const columns=new Set((db.prepare('PRAGMA table_info(threads)').all() as {name:string}[]).map(row=>row.name));
-    const fields=['id','name','title','cwd','source','agent_nickname','agent_role','agent_path'].filter(name=>columns.has(name));
-    const order=columns.has('updated_at_ms')?'updated_at_ms DESC':'rowid DESC';
-    const needle=query.trim().replaceAll('\\','/').toLocaleLowerCase();
-    const found=[];
-    for(const row of db.prepare(`SELECT ${fields.join(',')} FROM threads WHERE archived=0 ORDER BY ${order}`).iterate() as Iterable<Record<string,any>>){
-      if(subagentMetadata(row))continue;
-      const title=visibleThreadTitle(String(row.name||'').trim()||names.get(String(row.id))||String(row.title||'').trim())||'未命名会话';
-      if(needle&&![row.id,title,row.cwd].some(value=>String(value||'').replaceAll('\\','/').toLocaleLowerCase().includes(needle)))continue;
-      found.push({id:String(row.id),title,projectPath:String(row.cwd||'')});
-      if(found.length>limit)break;
-    }
-    return {threads:found.slice(0,limit),hasMore:found.length>limit};
-  }finally{db.close();}
+  const res=await rustRead<{rows?:Array<Record<string,any>>}>('codex_automations',{home,mode:'list_targets'});
+  const rows=res?.rows??[];
+  const needle=query.trim().replaceAll('\\','/').toLocaleLowerCase();
+  const found=[];
+  for(const row of rows){
+    if(subagentMetadata(row))continue;
+    const title=visibleThreadTitle(String(row.name||'').trim()||names.get(String(row.id))||String(row.title||'').trim())||'未命名会话';
+    if(needle&&![row.id,title,row.cwd].some(value=>String(value||'').replaceAll('\\','/').toLocaleLowerCase().includes(needle)))continue;
+    found.push({id:String(row.id),title,projectPath:String(row.cwd||'')});
+    if(found.length>limit)break;
+  }
+  return {threads:found.slice(0,limit),hasMore:found.length>limit};
 }
 function view(task:Record<string,any>,time?:Record<string,any>){
   const synced=!!time&&time.status===task.status&&String(time.rrule).replace(/^RRULE:/,'')===String(task.rrule).replace(/^RRULE:/,'');
@@ -80,7 +61,7 @@ function view(task:Record<string,any>,time?:Record<string,any>){
 }
 export async function listAutomations(home=codexHome()){
   let names:string[];try{names=(await fs.readdir(path.join(home,'automations'),{withFileTypes:true})).filter(e=>e.isDirectory()&&!e.isSymbolicLink()&&validId(e.name)).map(e=>e.name)}catch(e:any){if(e.code==='ENOENT')return [];throw e;}
-  const times=timings(home);
+  const times=await timings(home);
   const tasks=await Promise.all(names.map(async id=>{try{const task=await read(id,home);return task.status==='DELETED'?null:view(task,times.get(id))}catch{return null}}));
   const rows=tasks.filter((t):t is NonNullable<typeof t>=>t!==null).sort((a,b)=>b.updatedAt-a.updatedAt);
   const targets=await threadTargets(rows.map(task=>task.threadId),home);

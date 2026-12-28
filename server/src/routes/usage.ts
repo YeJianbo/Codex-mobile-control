@@ -149,6 +149,14 @@ export function registerUsageRoutes(app: FastifyInstance, deps: UsageRoutesDeps)
       // Fold cached reads into input for legacy AGY-ACP snapshots recorded
       // before cache-in-input accounting was enabled (mirrors agentSessions.ts).
       if(!nativeTokens&&tokens)tokens=normalizeAgyAcpLegacyTokens(meta,tokens);
+      // Repair persisted ACP 1M theoretical windows (1048576) and historic
+      // cumulative-total overflows (>5M) on read so existing threads reflect
+      // the ~512K estimate immediately without waiting for another turn.
+      if(!nativeTokens&&tokens&&((meta?.transport==='acp'&&tokens.contextWindow===1_048_576)||(typeof tokens.contextWindow==='number'&&tokens.contextWindow>5_000_000))){
+        const observed=typeof tokens.context==='number'&&Number.isFinite(tokens.context)&&tokens.context>0?tokens.context:null;
+        const estimated=await agyWorkerCall<number|null>('agyContextWindow',[meta?.actualModel||storedModel||selectedModel,{observedContext:observed}]).catch(()=>null);
+        if(estimated)tokens={...tokens,contextWindow:estimated,contextState:'estimated'};
+      }
       if(query.threadId&&isDesktop&&host){
         const modelHint=storedModel||desktopModel||selectedModel;
         const desktop=await agyDesktopUsage(query.threadId.slice('antigravity-'.length),host,modelHint).catch(()=>null);

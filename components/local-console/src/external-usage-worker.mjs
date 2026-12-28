@@ -1,4 +1,4 @@
-import {usageWorkerOptions} from './usage-reader.mjs';
+import {usageWorkerOptions,usageReaderInstalled,readUsageProjection} from './usage-reader.mjs';
 import {Worker,isMainThread,parentPort,workerData} from 'node:worker_threads';
 import {isDeepStrictEqual} from 'node:util';
 
@@ -10,7 +10,16 @@ export class ExternalUsageIndexer{
   // `timeoutMs` is injectable so regression tests can accelerate the deadline.
   // `now` is injectable for the same reason: the summary cache windows are
   // wall-clock based.
-  constructor(directory,{timeoutMs=60000,now=Date.now,freshMs=10000,staleMs=30000,idleMs=60000}={}){this.directory=directory;this.worker=null;this.activityWorker=null;this.openCodeWorker=null;this.pending=null;this.progress={running:false};this.requests=new Map();this.orphaned=new Map();this.inflight=new Map();this.summaries=new Map();this.summaryBytes=0;this.summaryRefreshing=new Set();this.nextRequest=0;this.timeoutMs=timeoutMs;this.now=now;this.freshMs=freshMs;this.staleMs=staleMs;this.idleMs=idleMs;this.idleTimers=new Map();this.closed=false;}
+  constructor(directory,{timeoutMs=60000,now=Date.now,freshMs=15000,staleMs=120000,idleMs=600000}={}){this.directory=directory;this.worker=null;this.activityWorker=null;this.openCodeWorker=null;this.piWorker=null;this.lightWorker=null;this.pending=null;this.progress={running:false};this.requests=new Map();this.orphaned=new Map();this.inflight=new Map();this.summaries=new Map();this.summaryBytes=0;this.summaryRefreshing=new Set();this.nextRequest=0;this.timeoutMs=timeoutMs;this.now=now;this.freshMs=freshMs;this.staleMs=staleMs;this.idleMs=idleMs;this.idleTimers=new Map();this.closed=false;}
+  // Isolate heavy sources (opencode, pi) and keep fast sources (claude/grok/
+  // hermes/deepseek/research) off the zcode lane so one large rebuild cannot
+  // head-of-line block unrelated statistics cards.
+  summaryLane(source){
+    if(source==='opencode')return 'openCodeWorker';
+    if(source==='pi')return 'piWorker';
+    if(source==='zcode')return 'worker';
+    return 'lightWorker';
+  }
   // Each lane retires independently. An orphan still owns its worker until
   // the late result or cancellation acknowledgement arrives.
   scheduleIdle(){
@@ -19,7 +28,7 @@ export class ExternalUsageIndexer{
     for(const request of this.requests.values())busy.add(request.worker);
     for(const orphan of this.orphaned.values())busy.add(orphan.worker);
     if(this.pending)busy.add(this.worker);
-    for(const lane of ['worker','activityWorker','openCodeWorker']){
+    for(const lane of ['worker','activityWorker','openCodeWorker','piWorker','lightWorker']){
       const worker=this[lane];
       if(!worker||busy.has(worker)||this.idleTimers.has(lane))continue;
       const timer=setTimeout(()=>{
@@ -38,7 +47,7 @@ export class ExternalUsageIndexer{
     if(!this[lane]){
       // OpenCode v2 expands inline message content while reading SQLite. Its
       // peak heap must not share the budget used by ZCode and other indexes.
-      const maxOldGenerationSizeMb=lane==='openCodeWorker'?256:192;
+      const maxOldGenerationSizeMb=lane==='openCodeWorker'||lane==='piWorker'?256:192;
       const worker=new Worker(new URL(import.meta.url),{...usageWorkerOptions({directory:this.directory,lane}),execArgv:[],resourceLimits:{maxOldGenerationSizeMb}});
       this[lane]=worker;
       worker.on('message',message=>this.handle(message));
@@ -109,7 +118,7 @@ export class ExternalUsageIndexer{
     }
   }
   refreshQuery(source){
-    return this.query(source==='opencode'?'openCodeWorker':'worker',{type:'summary',operation:'refresh-source',source,range:'year',bounds:{}}).then(result=>{
+    return this.query(this.summaryLane(source),{type:'summary',operation:'refresh-source',source,range:'year',bounds:{}}).then(result=>{
       if(result.changed)this.invalidateSummaries([source]);
       return result;
     });
@@ -121,7 +130,7 @@ export class ExternalUsageIndexer{
     // statistics page polls, while analytics/refresh keep their own paths.
     // The local day is part of the key because every range is relative to it.
     const command={type:'summary',source,range,bounds};
-    const lane=source==='opencode'?'openCodeWorker':'worker';
+    const lane=this.summaryLane(source);
     const key=JSON.stringify([source,range,bounds,new Date(this.now()).setHours(0,0,0,0)]);
     const cached=this.summaries.get(key),age=cached===undefined?Infinity:this.now()-cached.at;
     if(cached&&age<this.staleMs){
@@ -200,8 +209,8 @@ export class ExternalUsageIndexer{
     const closed=Error('用量扫描线程已关闭');
     this.reject?.(closed);
     for(const [id,request] of this.requests){clearTimeout(request.timer);request.reject(closed);this.requests.delete(id);}
-    await Promise.all([this.worker?.terminate(),this.activityWorker?.terminate(),this.openCodeWorker?.terminate()]);
-    this.requests.clear();this.orphaned.clear();this.worker=null;this.activityWorker=null;this.openCodeWorker=null;
+    await Promise.all([this.worker?.terminate(),this.activityWorker?.terminate(),this.openCodeWorker?.terminate(),this.piWorker?.terminate(),this.lightWorker?.terminate()]);
+    this.requests.clear();this.orphaned.clear();this.worker=null;this.activityWorker=null;this.openCodeWorker=null;this.piWorker=null;this.lightWorker=null;
   }
 }
 
@@ -219,26 +228,48 @@ export async function speedAnalytics({directory,source,range,bounds,filters,sinc
   const marker=ExternalUsage.sourceMarker(file,source);
   const key=JSON.stringify([source,range,bounds,filters,new Date().setHours(0,0,0,0)]),cached=cache.get(key);
   if(cached?.marker===marker&&Date.now()-cached.at<300000)return cached.result;
-  const readRows=()=>{
-    const rows=[];
-    if(existsSync(file)){
-      const db=new DatabaseSync(file,{readOnly:true});
-      try{
-        db.exec('PRAGMA busy_timeout=250');
-        if(source==='agy'){
-          const seen=new Set();
-          for(const r of db.prepare('SELECT file,idx,data FROM usage WHERE time>=? AND time<=?').iterate(since,until)){
-            const v=JSON.parse(r.data),identity=v.messageId?JSON.stringify([v.model,v.messageId]):r.file+':'+r.idx;
-            if(!seen.has(identity)){seen.add(identity);rows.push(v);}
-          }
-        }else for(const r of db.prepare('SELECT data FROM usage WHERE source=? AND time>=? AND time<=?').iterate(source,since,until))rows.push(JSON.parse(r.data));
-      }finally{db.close();}
-    }
-    return rows;
-  };
-  const result=harnessSpeed(source,readRows(),filters);
+  let result=null,rustVersion=null;
+  if(usageReaderInstalled&&existsSync(file)){
+    try{
+      const reply=await readUsageProjection('external_usage_speed',{
+        mode:'harness',file,source,since,until,filters,
+        ...(source!=='agy'&&cached?.source===source&&cached?.version!=null?{version:cached.version}:{}),
+      });
+      if(reply&&typeof reply==='object'){
+        if(reply.unchanged===true&&cached?.result&&reply.version===cached.version){
+          cached.marker=marker;cached.at=Date.now();
+          return cached.result;
+        }
+        if(reply.totals&&Array.isArray(reply.groups)&&Array.isArray(reply.recent)){
+          const {meta:_meta,version,...rest}=reply;
+          result=rest;
+          if(version!=null)rustVersion=version;
+        }
+      }
+    }catch{result=null;}
+  }
+  if(!result){
+    const readRows=()=>{
+      const rows=[];
+      if(existsSync(file)){
+        const db=new DatabaseSync(file,{readOnly:true});
+        try{
+          db.exec('PRAGMA busy_timeout=250');
+          if(source==='agy'){
+            const seen=new Set();
+            for(const r of db.prepare('SELECT file,idx,data FROM usage WHERE time>=? AND time<=?').iterate(since,until)){
+              const v=JSON.parse(r.data),identity=v.messageId?JSON.stringify([v.model,v.messageId]):r.file+':'+r.idx;
+              if(!seen.has(identity)){seen.add(identity);rows.push(v);}
+            }
+          }else for(const r of db.prepare('SELECT data FROM usage WHERE source=? AND time>=? AND time<=?').iterate(source,since,until))rows.push(JSON.parse(r.data));
+        }finally{db.close();}
+      }
+      return rows;
+    };
+    result=harnessSpeed(source,readRows(),filters);
+  }
   for(const [name,item] of cache)if(item.source===source&&item.marker!==marker)cache.delete(name);
-  cache.set(key,{source,marker,at:Date.now(),result});
+  cache.set(key,{source,marker,version:rustVersion,at:Date.now(),result});
   if(cache.size>24)cache.delete(cache.keys().next().value);
   return result;
 }
@@ -319,16 +350,79 @@ if(!isMainThread&&workerData?.directory){
           const sources=command.source==='all'?ACTIVITY_SOURCES:[command.source];
           if(sources.some(source=>!ACTIVITY_SOURCES.includes(source)))throw Error('统计来源无效');
           const items={},failedSources=[];
+          // Batch non-agy speed sources through a single SQLite scan and one IPC
+          // round trip when viewing all harnesses together.
+          const speedCache=command.view==='speed'?(usage.speedSummaries??=new Map()):null;
+          let batchHandled=new Set();
+          if(command.view==='speed'&&usageReaderInstalled&&sources.length>1){
+            const {existsSync}=await import('node:fs'),{join}=await import('node:path');
+            const {ExternalUsage}=await import('./external-usage.mjs');
+            const file=join(workerData.directory,'external-history.sqlite');
+            if(existsSync(file)){
+              const day=new Date().setHours(0,0,0,0);
+              const pending=[],versions={},markers={};
+              let markerMap=null;
+              try{
+                const {DatabaseSync}=await import('node:sqlite');
+                const db=new DatabaseSync(file,{readOnly:true});
+                try{
+                  db.exec('PRAGMA busy_timeout=250');
+                  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_source_state'").get()){
+                    markerMap=new Map();
+                    for(const row of db.prepare('SELECT source,version FROM usage_source_state').all())markerMap.set(row.source,'v'+(row.version??0));
+                  }
+                }finally{db.close();}
+              }catch{markerMap=null;}
+              for(const s of sources){
+                if(s==='agy')continue;
+                const marker=markerMap?(markerMap.get(s)??'v0'):ExternalUsage.sourceMarker(file,s);
+                const key=JSON.stringify([s,command.range,command.bounds,command.filters,day]);
+                const cached=speedCache.get(key);
+                if(cached?.marker===marker&&Date.now()-cached.at<300000){
+                  items[s]=cached.result;batchHandled.add(s);continue;
+                }
+                pending.push(s);markers[s]=marker;
+                if(cached?.source===s&&cached?.version!=null)versions[s]=cached.version;
+              }
+              if(pending.length){
+                try{
+                  const reply=await readUsageProjection('external_usage_speed',{
+                    mode:'harness_batch',file,sources:pending,since,until,filters:command.filters,versions,
+                  });
+                  if(reply&&reply.sources&&typeof reply.sources==='object'){
+                    for(const s of pending){
+                      const entry=reply.sources[s];
+                      if(!entry||typeof entry!=='object')continue;
+                      const key=JSON.stringify([s,command.range,command.bounds,command.filters,day]);
+                      const cached=speedCache.get(key);
+                      if(entry.unchanged===true&&cached?.result&&entry.version===cached.version){
+                        cached.marker=markers[s];cached.at=Date.now();
+                        items[s]=cached.result;batchHandled.add(s);continue;
+                      }
+                      if(entry.totals&&Array.isArray(entry.groups)&&Array.isArray(entry.recent)){
+                        const {meta:_meta,version,...rest}=entry;
+                        for(const [name,item] of speedCache)if(item.source===s&&item.marker!==markers[s])speedCache.delete(name);
+                        speedCache.set(key,{source:s,marker:markers[s],version:version??null,at:Date.now(),result:rest});
+                        if(speedCache.size>24)speedCache.delete(speedCache.keys().next().value);
+                        items[s]=rest;batchHandled.add(s);
+                      }
+                    }
+                  }
+                }catch{}
+              }
+            }
+          }
           // Sources are independent transcript trees, so they scan concurrently.
           // Serially this is 10 × full-history walks and blocks the first paint
           // for >10s on every cold cache.
           const one=async source=>{
+            if(batchHandled.has(source))return;
             try{
               if(command.view==='refresh'){
                 activity.refreshRequested.add(source);
                 items[source]={refreshed:true};
               }else if(command.view==='speed'){
-                items[source]=await speedAnalytics({directory:workerData.directory,source,range:command.range,bounds:command.bounds,filters:command.filters,since,until,cache:usage.speedSummaries??=new Map()});
+                items[source]=await speedAnalytics({directory:workerData.directory,source,range:command.range,bounds:command.bounds,filters:command.filters,since,until,cache:speedCache});
               }else items[source]=await activity.activity(source,command.range,command.bounds);
             }catch{failedSources.push(source);}
           };

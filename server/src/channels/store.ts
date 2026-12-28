@@ -1,33 +1,68 @@
-import {DatabaseSync} from 'node:sqlite';
 import {mkdirSync} from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {appHome} from '../services/paths.js';
+import {rustReadSync,rustWriteSync} from '../services/rustSync.js';
+import {rustRead} from '../services/rustRead.js';
 import type {ChannelAccount,ChannelBinding} from './types.js';
 
 export class ChannelStore {
-  private database?:DatabaseSync;
   private bindingsCache?:ChannelBinding[];
   private readonly bindingsByThread=new Map<string,ChannelBinding[]>();
+  // Accounts and private values change only through this store's writes, so
+  // they follow the same write-through cache as bindings: every read used to
+  // spawn a process, and the channel service reads them per thread event.
+  private accountsCache?:ChannelAccount[];
+  private readonly privateCache=new Map<string,unknown>();
+  private initialized=false;
   constructor(private readonly file=path.join(appHome(),'channels.sqlite')){}
-  private db(){
-    if(!this.database){
-      mkdirSync(path.dirname(this.file),{recursive:true});
-      const db=new DatabaseSync(this.file);
-      db.exec(`PRAGMA journal_mode=WAL;
-        PRAGMA busy_timeout=100;
-        PRAGMA foreign_keys=ON;
-        CREATE TABLE IF NOT EXISTS channel_accounts(id TEXT PRIMARY KEY,channel TEXT NOT NULL,label TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS channel_bindings(id TEXT PRIMARY KEY,accountId TEXT NOT NULL REFERENCES channel_accounts(id) ON DELETE CASCADE,chatId TEXT NOT NULL,senderId TEXT NOT NULL,threadId TEXT NOT NULL,UNIQUE(accountId,chatId,senderId));
-        CREATE TABLE IF NOT EXISTS channel_requests(accountId TEXT NOT NULL,messageId TEXT NOT NULL,chatId TEXT NOT NULL,senderId TEXT NOT NULL,threadId TEXT NOT NULL,requestId TEXT NOT NULL UNIQUE,PRIMARY KEY(accountId,chatId,senderId,messageId));
-        CREATE TABLE IF NOT EXISTS channel_private(accountId TEXT NOT NULL REFERENCES channel_accounts(id) ON DELETE CASCADE,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(accountId,key));`);
-      this.database=db;
+  // Called before the store is handed to the service or its event subscriber.
+  async prepareRestore(){
+    const read=<T>(action:string,extra:Record<string,unknown>={})=>
+      rustRead<T>('channels_store',{file:this.file,action,...extra});
+    const [accounts,bindings]=await Promise.all([read<ChannelAccount[]>('accounts'),read<ChannelBinding[]>('bindings')]);
+    if(bindings){
+      this.bindingsCache=bindings;
+      for(const binding of bindings)this.indexBinding(binding);
     }
-    return this.database;
+    if(!accounts)return;
+    this.accountsCache=accounts;
+    await Promise.all(accounts.map(async({id,channel})=>{
+      const load=async(key:string)=>{
+        const value=await read<unknown>('privateValue',{accountId:id,key});
+        if(value!==undefined)this.privateCache.set(ChannelStore.privateKey(id,key),value??undefined);
+        return value;
+      };
+      if(await load('enabled')){
+        await load(channel);
+        if(channel==='weixin')await load('weixin-cursor');
+      }
+    }));
+  }
+  private static privateKey(accountId:string,key:string){return accountId+'\u0000'+key;}
+  private dropPrivate(accountId:string){
+    const prefix=accountId+'\u0000';
+    for(const key of [...this.privateCache.keys()])if(key.startsWith(prefix))this.privateCache.delete(key);
+  }
+  private ensureDir(){
+    if(!this.initialized){
+      mkdirSync(path.dirname(this.file),{recursive:true});
+      this.initialized=true;
+    }
+  }
+  private read<T>(action:string,extra:Record<string,unknown>={}):T{
+    return rustReadSync<T>('channels_store',{file:this.file,action,...extra});
+  }
+  private write<T=Record<string,unknown>>(action:string,extra:Record<string,unknown>={}):T{
+    this.ensureDir();
+    const raw=rustWriteSync(['--channels'],{id:1,input:{file:this.file,action,...extra}});
+    const parsed=JSON.parse(raw) as {value?:T&{status?:string}};
+    if(parsed.value?.status!=='ok')throw Object.assign(new Error(`channels_store.${action} 写入未确认，请检查 cmc-write 和 channels.sqlite`),{statusCode:503});
+    return parsed.value;
   }
   private loadBindings(){
     if(this.bindingsCache)return;
-    this.bindingsCache=this.db().prepare('SELECT * FROM channel_bindings ORDER BY rowid').all() as ChannelBinding[];
+    this.bindingsCache=this.read<ChannelBinding[]>('bindings')??[];
     this.bindingsByThread.clear();
     for(const row of this.bindingsCache)this.indexBinding(row);
   }
@@ -49,39 +84,88 @@ export class ChannelStore {
     this.bindingsCache=this.bindingsCache.filter(row=>!predicate(row));
     for(const row of removed)this.unindexBinding(row);
   }
-  accounts(){return this.db().prepare('SELECT * FROM channel_accounts ORDER BY rowid').all() as ChannelAccount[];}
-  account(id:string){return this.db().prepare('SELECT * FROM channel_accounts WHERE id=?').get(id) as ChannelAccount|undefined;}
-  addAccount(channel:ChannelAccount['channel'],label:string){const row={id:randomUUID(),channel,label};this.db().prepare('INSERT INTO channel_accounts VALUES(?,?,?)').run(row.id,channel,label);return row;}
+  private dropAllBindings(){this.bindingsCache=undefined;this.bindingsByThread.clear();}
+  accounts(){if(!this.accountsCache)this.accountsCache=this.read<ChannelAccount[]>('accounts')??[];return this.accountsCache.slice();}
+  account(id:string){const row=this.accounts().find(item=>item.id===id);return row?{...row}:undefined;}
+  addAccount(channel:ChannelAccount['channel'],label:string){
+    const id=randomUUID();
+    try{return this.write<{row:ChannelAccount}>('addAccount',{id,channel,label}).row;}
+    finally{this.accountsCache=undefined;}
+  }
   bindings(){this.loadBindings();return this.bindingsCache!.slice();}
   bindingsForThread(threadId:string){this.loadBindings();return (this.bindingsByThread.get(threadId)??[]).slice();}
   hasBindingForThread(threadId:string){this.loadBindings();return (this.bindingsByThread.get(threadId)?.length??0)>0;}
   bind(input:Omit<ChannelBinding,'id'>){
     this.loadBindings();
-    const existing=this.db().prepare('SELECT id FROM channel_bindings WHERE accountId=? AND chatId=? AND senderId=?').get(input.accountId,input.chatId,input.senderId) as {id:string}|undefined;
-    const row={...input,id:existing?.id??randomUUID()};
-    this.db().prepare('INSERT INTO channel_bindings VALUES(?,?,?,?,?) ON CONFLICT(accountId,chatId,senderId) DO UPDATE SET threadId=excluded.threadId').run(row.id,row.accountId,row.chatId,row.senderId,row.threadId);
+    let result:{row:ChannelBinding};
+    try{result=this.write<{row:ChannelBinding}>('bind',{id:randomUUID(),...input});}
+    catch(error){this.dropAllBindings();throw error;}
+    const row=result.row;
     const index=this.bindingsCache!.findIndex(item=>item.id===row.id);
     if(index>=0){this.unindexBinding(this.bindingsCache![index]);this.bindingsCache![index]=row;}
     else this.bindingsCache!.push(row);
     this.indexBinding(row);
     return row;
   }
-  unbind(id:string){this.db().prepare('DELETE FROM channel_bindings WHERE id=?').run(id);this.dropCachedBindings(row=>row.id===id);}
-  removeAccount(id:string){this.db().prepare('DELETE FROM channel_accounts WHERE id=?').run(id);this.dropCachedBindings(row=>row.accountId===id);}
-  resetIdentity(id:string){const db=this.db();db.exec('BEGIN IMMEDIATE');try{for(const table of ['channel_bindings','channel_requests'])db.prepare(`DELETE FROM ${table} WHERE accountId=?`).run(id);db.prepare("DELETE FROM channel_private WHERE accountId=? AND key<>'projectPath'").run(id);db.exec('COMMIT');}catch(error){if(db.isTransaction)try{db.exec('ROLLBACK');}catch{}throw error;}this.dropCachedBindings(row=>row.accountId===id);}
-  privateValue<T>(accountId:string,key:string):T|undefined{const row=this.db().prepare('SELECT value FROM channel_private WHERE accountId=? AND key=?').get(accountId,key) as {value:string}|undefined;return row?JSON.parse(row.value) as T:undefined;}
-  putPrivate(accountId:string,key:string,value:unknown){this.db().prepare('INSERT INTO channel_private VALUES(?,?,?) ON CONFLICT(accountId,key) DO UPDATE SET value=excluded.value').run(accountId,key,JSON.stringify(value));}
-  assignRequest(accountId:string,requestId:string,threadId:string){return Number(this.db().prepare("UPDATE channel_requests SET threadId=? WHERE accountId=? AND requestId=? AND threadId=''").run(threadId,accountId,requestId).changes)>0;}
-  acceptThread(requestId:string,threadId:string){const row=this.db().prepare("SELECT accountId,chatId,senderId FROM channel_requests WHERE requestId=? AND threadId=''").get(requestId) as {accountId:string;chatId:string;senderId:string}|undefined;if(row&&this.account(row.accountId)&&this.assignRequest(row.accountId,requestId,threadId))this.bind({...row,threadId});}
-  findRequest(accountId:string,chatId:string,senderId:string,messageId:string){
-    return this.db().prepare('SELECT requestId,threadId FROM channel_requests WHERE accountId=? AND chatId=? AND senderId=? AND messageId=?').get(accountId,chatId,senderId,messageId) as {requestId:string;threadId:string}|undefined;
+  unbind(id:string){try{this.write('unbind',{id});}finally{this.dropCachedBindings(row=>row.id===id);}}
+  removeAccount(id:string){
+    try{this.write('removeAccount',{id});}
+    finally{this.dropCachedBindings(row=>row.accountId===id);this.accountsCache=undefined;this.dropPrivate(id);}
+  }
+  resetIdentity(id:string){
+    try{this.write('resetIdentity',{id});}
+    finally{this.dropCachedBindings(row=>row.accountId===id);this.dropPrivate(id);}
+  }
+  privateValue<T>(accountId:string,key:string):T|undefined{
+    const cacheKey=ChannelStore.privateKey(accountId,key);
+    if(this.privateCache.has(cacheKey))return this.privateCache.get(cacheKey) as T|undefined;
+    const value=this.read<T|null>('privateValue',{accountId,key});
+    const parsed=value===null?undefined:value;
+    this.privateCache.set(cacheKey,parsed);
+    return parsed;
+  }
+  putPrivate(accountId:string,key:string,value:unknown){
+    try{this.write('putPrivate',{accountId,key,rawValue:JSON.stringify(value)});}
+    finally{this.privateCache.delete(ChannelStore.privateKey(accountId,key));}
+  }
+  assignRequest(accountId:string,requestId:string,threadId:string){
+    return this.write<{changed:boolean}>('assignRequest',{accountId,requestId,threadId}).changed;
+  }
+  acceptThread(requestId:string,threadId:string){
+    let result:{binding:ChannelBinding|null};
+    try{result=this.write<{binding:ChannelBinding|null}>('acceptThread',{requestId,threadId,suggestedBindingId:randomUUID()});}
+    catch(error){this.dropAllBindings();throw error;}
+    const row=result.binding;
+    if(row&&this.bindingsCache){
+      const index=this.bindingsCache.findIndex(item=>item.id===row.id);
+      if(index>=0){this.unindexBinding(this.bindingsCache[index]);this.bindingsCache[index]=row;}
+      else this.bindingsCache.push(row);
+      this.indexBinding(row);
+    }
+  }
+  /** Resident-reader read: inbound messages must not block the event loop. A
+   * missing reply is a read failure, never "no earlier request", so a replay
+   * cannot be resubmitted on an uncertain answer. */
+  async findRequestAsync(accountId:string,chatId:string,senderId:string,messageId:string) {
+    const row=await rustRead<{requestId:string;threadId:string}|null>('channels_store',{file:this.file,action:'findRequest',accountId,chatId,senderId,messageId});
+    if(row===undefined)throw Error('读取通道请求记录未得到结果');
+    return row??undefined;
   }
   request(binding:ChannelBinding,messageId:string){
-    const db=this.db();
     // Persist the ID and original thread before submitting; replays never target a newly bound thread.
-    db.prepare('INSERT OR IGNORE INTO channel_requests VALUES(?,?,?,?,?,?)').run(binding.accountId,messageId,binding.chatId,binding.senderId,binding.threadId,randomUUID());
-    return this.findRequest(binding.accountId,binding.chatId,binding.senderId,messageId)!;
+    const result=this.write<{row:{requestId:string;threadId:string}}>('request',{
+      accountId:binding.accountId,messageId,chatId:binding.chatId,senderId:binding.senderId,threadId:binding.threadId,requestId:randomUUID(),
+    });
+    return result.row;
   }
-  close(){this.database?.close();this.database=undefined;this.bindingsCache=undefined;this.bindingsByThread.clear();}
-  transaction<T>(operation:()=>T):T{const db=this.db();db.exec('BEGIN IMMEDIATE');try{const result=operation();db.exec('COMMIT');return result;}catch(error){if(db.isTransaction)try{db.exec('ROLLBACK');}catch{}this.bindingsCache=undefined;this.bindingsByThread.clear();throw error;}}
+  revokeQqAccess(accountId:string){
+    try{this.write('revokeQqAccess',{accountId});}
+    finally{this.dropCachedBindings(row=>row.accountId===accountId);this.dropPrivate(accountId);}
+  }
+  claimQqPairing(accountId:string,senderId:string,digestHex:string,nowMs:number):boolean{
+    // The claim rewrites qq-authorized and qq-pairing inside the same write.
+    try{return this.write<{accepted:boolean}>('claimQqPairing',{accountId,senderId,digestHex,nowMs}).accepted;}
+    finally{this.dropPrivate(accountId);}
+  }
+  close(){this.dropAllBindings();this.accountsCache=undefined;this.privateCache.clear();}
 }

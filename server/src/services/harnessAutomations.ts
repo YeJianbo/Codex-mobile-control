@@ -5,7 +5,7 @@ import {appHome} from './paths.js';
 import {listAutomations,listAutomationTargets,saveAutomation,deleteAutomation,type AutomationEdit} from './automations.js';
 import {automationRule,nextAutomationAt,type AutomationSchedule} from './automationSchedule.js';
 import {threadAgent,type Agent} from './agentProtocol.js';
-import {zcodeAutomationRequest,zcodeAutomationView,saveZcodeAutomation,zcodeAutomationModels,zcodeFailedDispatches,type ZcodeFailedDispatch} from './zcodeAutomations.js';
+import {zcodeAutomationRequest,zcodeAutomationView,saveZcodeAutomation,zcodeAutomationModels,zcodeFailedDispatchesAsync,type ZcodeFailedDispatch} from './zcodeAutomations.js';
 import {deepseekAutomationRequest,deepseekAutomationView,saveDeepseekAutomation} from './deepseekAutomations.js';
 import {zcodeNativeSessions} from './zcodeNativeSessions.js';
 import {deepseekNativeSessions} from './deepseekNativeSessions.js';
@@ -186,7 +186,7 @@ export class HarnessAutomations{
     }
     if(this.options.recoverNativeZcode&&Date.now()>=this.nextNativeRecoveryAt){
       this.nextNativeRecoveryAt=Date.now()+30000;
-      for(const task of zcodeFailedDispatches()){
+      for(const task of await zcodeFailedDispatchesAsync()){
         if(this.nativeRecoveryAttempts.has(task.runId))continue;
         const key=(value:string)=>process.platform==='win32'?path.resolve(value).toLowerCase():path.resolve(value);
         // A desktop or manual direct turn may already be working on this scope.

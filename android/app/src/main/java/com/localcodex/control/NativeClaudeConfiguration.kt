@@ -27,7 +27,7 @@ private val claudeModelFields=listOf(
     "ANTHROPIC_DEFAULT_HAIKU_MODEL" to "Haiku 模型",
 )
 
-@Composable internal fun NativeClaudeConfiguration(vm:NativeViewModel,back:()->Unit){
+@Composable internal fun NativeClaudeConfiguration(vm:NativeViewModel,back:()->Unit,title:String="Claude 中转配置",header:(@Composable ()->Unit)?=null){
     val active=LocalManagementPageActive.current
     val connected=vm.state.connected
     val source=vm.accountsState
@@ -48,7 +48,7 @@ private val claudeModelFields=listOf(
             pending=""
         }
     }
-    NativeClaudeConfigurationContent(state,connected,editor,back,{vm.loadAccounts("claude-profile")},{editor=it}){action,body->
+    NativeClaudeConfigurationContent(state,connected,editor,title,header,back,{vm.loadAccounts("claude-profile")},{editor=it}){action,body->
         if(action=="delete")deleting=body else send(action,body)
     }
     deleting?.let{body->NativeAlertDialog(onDismissRequest={deleting=null},title={Text("删除 Claude 配置")},text={Text("将删除此本机配置及其保存的密钥。当前正在使用的配置需要先切换后才能删除。")},confirmButton={TextButton(onClick={deleting=null;send("delete",body)},enabled=connected&&state.busy.isBlank()){Text("删除",color=MaterialTheme.colors.error)}},dismissButton={TextButton(onClick={deleting=null}){Text("取消")}})}
@@ -63,14 +63,15 @@ private val claudeModelFields=listOf(
 }
 
 @Composable private fun NativeClaudeConfigurationContent(
-    state:NativeAccountsState,connected:Boolean,editor:ClaudeProfileDraft?,back:()->Unit,refresh:()->Unit,
+    state:NativeAccountsState,connected:Boolean,editor:ClaudeProfileDraft?,title:String,header:(@Composable ()->Unit)?,back:()->Unit,refresh:()->Unit,
     edit:(ClaudeProfileDraft?)->Unit,action:(String,JSONObject)->Unit,
 ){
     val busy=state.loading||state.busy.isNotBlank()
     val claude=state.data?.optJSONObject("apps")?.optJSONObject("claude")
     val profiles=relayObjects(claude?.optJSONArray("profiles"))
-    NativeManagementPage(if(editor==null)"Claude 中转配置" else if(editor.id.isBlank())"添加 Claude 配置" else "编辑 Claude 配置","",if(editor!=null)({edit(null)}) else back,
+    NativeManagementPage(if(editor==null)title else if(editor.id.isBlank())"添加 Claude 配置" else "编辑 Claude 配置","",if(editor!=null)({edit(null)}) else back,
         modifier=Modifier.testTag("claudeRelayConfiguration"),actions={ChromeButton(R.drawable.ic_lucide_rotate_cw,"刷新",refresh,enabled=connected&&!busy&&editor==null)}){
+        if(editor==null)header?.invoke()
         LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=rememberNativeManagementListState(),contentPadding=nativeManagementPadding(PaddingValues(16.dp)),verticalArrangement=Arrangement.spacedBy(12.dp)){
             if(!connected)item{Text("连接电脑后管理 Claude 配置")}
             if(state.error.isNotBlank())item{Text(state.error,color=MaterialTheme.colors.error,fontSize=13.sp)}

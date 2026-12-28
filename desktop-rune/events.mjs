@@ -1,3 +1,6 @@
+import { historyMessageId, persistedMessageId, runeAssistantId, runeInboxId, sessionId, taskLink } from './scope.mjs'
+import { parentQuestionNotice, questionReplyKey, questionReplyText } from './questions.mjs'
+
 const TEXT_PHASES = new Set(['commentary', 'final_answer'])
 const SUCCESS_STATUSES = new Set(['completed', 'ok', 'success'])
 const DIFF_HUNK = /^@@/
@@ -394,10 +397,201 @@ const TOOL_KIND_NAMES = {
   search: 'grep', fetch: 'webfetch',
 }
 
+// Codex native collaboration tools reach the bridge as snake_case toolNames
+// (live camelCase is already unified by the gateway) with toolKind
+// `collabAgentToolCall` / `subAgentActivity` and a JSON detail carrying
+// `action`. Rune only presents `task` as a subagent (session-view rules:
+// task -> subagent, Subagents category), so spawn_agent must map to `task`;
+// the other actions keep their own names to avoid one fake subagent card per
+// operation on the same child.
+const COLLAB_ACTIONS = {
+  spawnagent: 'spawn_agent', spawn_agent: 'spawn_agent',
+  sendinput: 'send_input', send_input: 'send_input',
+  sendmessage: 'send_message', send_message: 'send_message',
+  wait: 'wait_agent', waitagent: 'wait_agent', wait_agent: 'wait_agent',
+  closeagent: 'close_agent', close_agent: 'close_agent',
+  resumeagent: 'resume_agent', resume_agent: 'resume_agent',
+  followuptask: 'followup_task', followup_task: 'followup_task',
+  interruptagent: 'interrupt_agent', interrupt_agent: 'interrupt_agent',
+  listagents: 'list_agents', list_agents: 'list_agents',
+  subagentactivity: 'subagent_activity', subagent_activity: 'subagent_activity',
+}
+const COLLAB_TOOL_KINDS = new Set(['collabagenttoolcall', 'subagentactivity'])
+
+function collabAction(rawName, toolKind, parsedInput) {
+  const kind = typeof toolKind === 'string' ? toolKind.toLowerCase() : ''
+  if (kind === 'subagentactivity') return 'subagent_activity'
+  const raw = typeof rawName === 'string' ? rawName.trim().toLowerCase() : ''
+  const tail = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw
+  const fromRaw = COLLAB_ACTIONS[tail]
+  const field = parsedInput && typeof parsedInput.action === 'string'
+    ? COLLAB_ACTIONS[parsedInput.action.trim().toLowerCase()] : undefined
+  if (COLLAB_TOOL_KINDS.has(kind)) return field || fromRaw
+  return tail === 'wait' ? undefined : fromRaw
+}
+
+function collabActionOfEvent(event) {
+  if (!event || typeof event !== 'object') return undefined
+  return collabAction(event.toolName || event.name || event.title, event.toolKind, parseJsonObject(event.detail))
+}
+
+function collabResultText(action, parsed) {
+  if (!parsed) return undefined
+  if (action === 'spawn_agent') {
+    if (typeof parsed.task_name === 'string' && parsed.task_name) return '已启动子代理：' + parsed.task_name
+    if (Array.isArray(parsed.receiverThreadIds) && parsed.receiverThreadIds.length) return '子代理已启动'
+    return undefined
+  }
+  if (action === 'wait_agent' && typeof parsed.message === 'string' && parsed.message) return parsed.message
+  if (action === 'list_agents' && Array.isArray(parsed.agents)) {
+    const names = parsed.agents.map(entry => {
+      if (typeof entry === 'string') return entry
+      const row = objectValue(entry)
+      return row ? (stringValue(row.task_name) || stringValue(row.name) || stringValue(row.agentPath) || stringValue(row.path)) : undefined
+    }).filter(Boolean)
+    return names.length ? names.join('\n') : undefined
+  }
+  return undefined
+}
+
+// CMC cross-harness dispatches and their completion receipts (gateway
+// `tool.completed` events carrying `subagentReceipt`, itemIds
+// `subagent-notification:<childId>` / `subagent-batch:<batchId>`) reuse the
+// same Rune `task` card as native spawns. A card only gains
+// `metadata.sessionId` (via scope.sessionId) when the events carry a real,
+// openable child thread id; verified receipt fields only, never invented.
+function toolNameTail(rawName) {
+  const raw = typeof rawName === 'string' ? rawName.trim().toLowerCase().replace(/^mcp tool\s+/, '') : ''
+  let tail = raw.split(/[./]/).at(-1) ?? raw
+  if (tail.startsWith('mcp__')) tail = tail.split('__').at(-1) ?? tail
+  return tail
+}
+
+export function dispatchActionOfEvent(event) {
+  if (!event || typeof event !== 'object') return undefined
+  const tail = toolNameTail(event.toolName || event.name || event.title)
+  if (tail === 'cross_harness_start' || tail === 'cross_harness_followup') return 'start'
+  if (tail === 'cross_harness_batch_start') return 'batch_start'
+  return undefined
+}
+
+export function deferredToolEvents(events) {
+  const calls = new Set(events.filter(event => event.type === 'tool.started' && dispatchActionOfEvent(event))
+    .map(event => event.itemId).filter(Boolean))
+  return events.filter(event => {
+    if (!event.detailsDeferred || !event.eventId) return false
+    if (calls.has(event.itemId)) {
+      return event.type === 'tool.started' || event.type === 'tool.output' || event.type === 'tool.completed'
+    }
+    // Older OpenCode ACP records used the whole command as both tool name and
+    // title. Recover the structured input before rendering ambiguous rows.
+    return event.type === 'tool.started' && event.threadId?.startsWith('opencode-') &&
+      !event.command && !event.toolKind && !event.detail && event.toolName === event.title &&
+      /\s/.test(event.toolName || '') && !/^mcp(?:\s|[._])/i.test(event.toolName)
+  })
+}
+
+function linkableId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value.trim()) ? value.trim() : undefined
+}
+
+function receiptRecordOf(value) {
+  const pick = candidate => {
+    const row = objectValue(candidate)
+    if (!row) return undefined
+    if (typeof row.taskId === 'string' && row.taskId) return row
+    if (typeof row.batchId === 'string' && Array.isArray(row.tasks)) return row
+    if (typeof row.task_name === 'string' || typeof row.taskName === 'string' ||
+      (typeof row.childId === 'string' && row.childId)) return row
+    if (typeof row.action === 'string' && (row.status || row.agentsStates || row.receiverThreadIds)) return row
+    return undefined
+  }
+  const direct = pick(value) || pick(objectValue(value)?.structuredContent)
+  if (direct) return direct
+  const content = Array.isArray(objectValue(value)?.content) ? value.content : undefined
+  if (content) {
+    for (const part of content) {
+      const row = objectValue(part)
+      if (!row || typeof row.text !== 'string') continue
+      const inner = parseJsonObject(row.text)
+      const found = pick(inner) || pick(objectValue(inner)?.structuredContent)
+      if (found) return found
+    }
+  }
+  return undefined
+}
+
+function receiptOfText(text) {
+  const parsed = parseJsonObject(text)
+  return parsed ? receiptRecordOf(parsed) : undefined
+}
+
+function dispatchChildId(receipt) {
+  const threadId = linkableId(receipt?.threadId)
+  return linkableId(receipt?.childId) || (threadId !== receipt?.parentThreadId ? threadId : undefined)
+}
+
+function spawnChildId(detail) {
+  const receivers = Array.isArray(detail?.receiverThreadIds) ? detail.receiverThreadIds.map(linkableId).filter(Boolean) : []
+  return receivers.length === 1 ? receivers[0] : undefined
+}
+
+const START_STATE_LABELS = {
+  starting: '启动中', running: '运行中', waiting_approval: '等待审批', completed: '已完成',
+  failed: '失败', error: '失败', interrupted: '已停止', cancelled: '已停止', canceled: '已停止',
+  stopped: '已停止', queued: '等待中', pending: '等待中',
+}
+
+function startReceiptText(receipt) {
+  if (!receipt) return undefined
+  const modelRaw = stringValue(receipt.actualModel) || stringValue(receipt.model) || ''
+  const model = modelRaw.includes('::') ? modelRaw.slice(modelRaw.indexOf('::') + 2) : modelRaw
+  const state = stringValue(receipt.state)
+  const parts = ['已创建子代理', model, stringValue(receipt.effort),
+    state ? (START_STATE_LABELS[state] || state) : undefined].filter(Boolean)
+  return parts.join(' · ')
+}
+
+function subagentReceiptChildId(event) {
+  const receipt = objectValue(event?.subagentReceipt)
+  const childLine = /^子任务会话：([^\r\n]+)/m.exec(event.detail ?? '')
+  const fromReceipt = linkableId(receipt?.childId) || linkableId(childLine?.[1])
+  if (fromReceipt) return fromReceipt
+  const taskId = subagentReceiptTaskId(event)
+  const sourceId = linkableId(objectValue(event?.messageSource)?.threadId)
+  if (sourceId && sourceId !== taskId) return sourceId
+  const itemId = typeof event?.itemId === 'string' ? event.itemId : ''
+  if (itemId.startsWith('subagent-notification:')) {
+    const suffix = linkableId(itemId.slice('subagent-notification:'.length).split('|')[0])
+    if (suffix && suffix !== taskId) return suffix
+  }
+  return undefined
+}
+
+function subagentReceiptTaskId(event) {
+  const taskLine = /^子任务：([^\r\n]+)/m.exec(event.detail ?? '')
+  return linkableId(event.subagentReceipt?.taskId) || linkableId(taskLine?.[1])
+}
+
+function subagentReceiptEventOf(event) {
+  if (!event || typeof event !== 'object') return undefined
+  const itemId = typeof event.itemId === 'string' ? event.itemId : ''
+  if (itemId.startsWith('subagent-batch:'))
+    return { batch: true, batchId: linkableId(itemId.slice('subagent-batch:'.length)) }
+  if (itemId.startsWith('subagent-notification:') || objectValue(event.subagentReceipt)) {
+    return { batch: false, childId: subagentReceiptChildId(event), taskId: subagentReceiptTaskId(event) }
+  }
+  return undefined
+}
+
 function canonicalToolName(rawName, toolKind, parsedInput) {
   const raw = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : ''
   const lower = raw.toLowerCase()
   const tail = lower.includes('.') ? lower.slice(lower.lastIndexOf('.') + 1) : lower
+  const collab = collabAction(raw, toolKind, parsedInput)
+  if (collab === 'spawn_agent') return 'task'
+  if (collab) return collab
+  if (dispatchActionOfEvent({ toolName: raw }) === 'start') return 'task'
   const mapped = TOOL_NAME_ALIASES[lower] || TOOL_NAME_ALIASES[tail]
   if (mapped) return mapped
   const kind = typeof toolKind === 'string' ? toolKind.toLowerCase() : ''
@@ -424,7 +618,7 @@ function canonicalToolName(rawName, toolKind, parsedInput) {
     }
     if (pattern) return 'grep'
   }
-  return raw || 'CMC'
+  return singleLineToolName(raw)
 }
 
 function pathFromInput(input) {
@@ -465,6 +659,49 @@ function normalizeToolInput(event, name, files) {
     if (typeof description === 'string' && !input.description) input.description = description
     const agent = parsed.agent ?? parsed.subagent_type
     if (typeof agent === 'string' && !input.agent && /task|subagent/i.test(name)) input.agent = agent
+    const collab = collabActionOfEvent(event)
+    if (collab) {
+      if (typeof parsed.message === 'string' && typeof input.prompt !== 'string') input.prompt = parsed.message
+      if (collab === 'spawn_agent') {
+        const agentType = parsed.agent_type ?? parsed.agent ?? parsed.subagent_type
+        if (typeof agentType === 'string' && !input.agent) input.agent = agentType
+        if (typeof input.description !== 'string' || !input.description) {
+          const promptLine = typeof input.prompt === 'string'
+            ? input.prompt.split(/\r?\n/).map(line => line.trim()).find(Boolean)?.slice(0, 80)
+            : undefined
+          const description = (typeof parsed.task_name === 'string' && parsed.task_name) || promptLine || stringValue(event.title)
+          if (description) input.description = description
+        }
+        // Codex thread ids (receiverThreadIds / agentThreadId) are not Rune
+        // session ids; never expose one as `sessionID`, which Rune would
+        // render as a link to a nonexistent child session.
+        delete input.sessionID
+      } else if ((typeof input.description !== 'string' || !input.description) && stringValue(event.title)) {
+        input.description = event.title
+      }
+    }
+    const dispatch = dispatchActionOfEvent(event)
+    if (dispatch) {
+      if (typeof parsed.text === 'string' && typeof input.prompt !== 'string') input.prompt = parsed.text
+      const role = parsed.role ?? parsed.need
+      if (typeof role === 'string' && !input.agent) input.agent = role
+      if (dispatch === 'start') {
+        if (typeof input.description !== 'string' || !input.description) {
+          const promptLine = typeof input.prompt === 'string'
+            ? input.prompt.split(/\r?\n/).map(line => line.trim()).find(Boolean)?.slice(0, 80)
+            : undefined
+          const description = (typeof parsed.label === 'string' && parsed.label) || promptLine || stringValue(event.title)
+          if (description) input.description = description
+        }
+      } else if (typeof input.description !== 'string' || !input.description) {
+        const firstLabel = Array.isArray(parsed.tasks) ? stringValue(objectValue(parsed.tasks[0])?.label) : undefined
+        const description = firstLabel ||
+          (Array.isArray(parsed.tasks) && parsed.tasks.length ? `批量派发 · ${parsed.tasks.length} 项` : undefined) ||
+          stringValue(event.title)
+        if (description) input.description = description
+      }
+      delete input.sessionID
+    }
   } else if (detail) {
     input = name === 'bash' ? { command: detail } : { detail: detail.slice(0, 4096) }
   } else {
@@ -473,6 +710,19 @@ function normalizeToolInput(event, name, files) {
 
   const command = stringValue(event.command)
   if (command && !input.command) input.command = command
+  // AGY ACP embeds the command line or "File <path>" directly in toolName/title
+  // with an empty detail; recover the structured field so Rune renders cleanly.
+  const rawLabel = (stringValue(event.toolName) || stringValue(event.name) || stringValue(event.title) || '').trim()
+  if (name === 'bash' && !input.command && rawLabel && !/^(?:bash|sh|shell|pwsh|powershell|exec|execute|terminal|command|run_command|exec_command|execute_command|run_shell_command|shell_command|run_terminal_cmd|cmc|工具)$/i.test(rawLabel)) {
+    input.command = rawLabel
+  }
+  if (name === 'read' && !input.filePath && !input.path && /^File\s+(.+)$/i.test(rawLabel)) {
+    const filePath = /^File\s+(.+)$/i.exec(rawLabel)[1].trim()
+    if (filePath) input.filePath = filePath
+  }
+  if (!input.detail && !parsed && rawLabel !== name && singleLineToolName(rawLabel) === name) {
+    input.detail = rawLabel
+  }
   if (files.length) {
     if (!input.filePath && !input.path) {
       if (name === 'read' || name === 'write' || name === 'edit' || /file/i.test(name) || !input.command) {
@@ -535,7 +785,9 @@ function formatMissingAttachment(entry, kind) {
 
 function buildUserMessage(event, time, nextId) {
   const textParts = []
-  const rawText = typeof event.text === 'string' ? event.text : typeof event.content === 'string' ? event.content : ''
+  const replyText = questionReplyText(event.questionReplies)
+  const rawText = replyText || (Array.isArray(event.questionReplies) && event.questionReplies.some(item => item?.isSecret || item?.is_secret)
+    ? '' : typeof event.text === 'string' ? event.text : typeof event.content === 'string' ? event.content : '')
   const files = []
   const metadataAttachments = []
   const missing = []
@@ -575,6 +827,9 @@ function buildUserMessage(event, time, nextId) {
     if (!additions.includes(line) && !text.includes(line)) additions.push(line)
   }
   if (additions.length) text = [text, ...additions].filter(Boolean).join('\n')
+  if (!text && Array.isArray(event.questionReplies) && event.questionReplies.length &&
+    event.questionReplies.some(item => item?.isSecret || item?.is_secret))
+    text = '已回答敏感问题'
   if (!text && !files.length && !metadataAttachments.length) return undefined
 
   return {
@@ -587,13 +842,54 @@ function buildUserMessage(event, time, nextId) {
   }
 }
 
-export function transcript(events) {
+function planTool(event) {
+  if (typeof event.text !== 'string') return
+  const states = { '✓': 'completed', '进行中': 'in_progress', '待开始': 'pending', '失败': 'cancelled', '跳过': 'cancelled' }
+  const todos = event.text.split(/\r?\n/).flatMap(line => {
+    const match = /^(✓|进行中|待开始|失败|跳过)\s+(.+)$/.exec(line.trim())
+    return match ? [{ content: match[2], status: states[match[1]] }] : []
+  })
+  if (!todos.length) return
+  const identity = event.eventId || [event.turnId, event.createdAt, event.text]
+  return { id: historyMessageId(event.threadId || '', 'plan', identity), name: 'todowrite', input: { todos } }
+}
+
+export function transcript(events, sessionID) {
   const input = Array.isArray(events) ? events : []
+  const firstRequests = new Map()
+  if (sessionID) {
+    for (const event of input) {
+      if (event?.type !== 'user.message' || event.questionReplyId || event.steer || parentQuestionNotice(event.text) || event.status === 'queued' || !event.turnId || firstRequests.has(event.turnId)) continue
+      firstRequests.set(event.turnId, runeInboxId(sessionID, event.requestId))
+    }
+  }
+  // Live subAgentActivity items repeat a spawn_agent call for the same
+  // child; collect the spawned Codex thread ids first so those activity
+  // items never become a second visible part.
+  const collabSpawnThreadIds = new Set()
+  for (const event of input) {
+    if (collabActionOfEvent(event) !== 'spawn_agent') continue
+    const parsed = parseJsonObject(event?.detail)
+    if (!parsed) continue
+    if (Array.isArray(parsed.receiverThreadIds)) {
+      for (const id of parsed.receiverThreadIds) if (typeof id === 'string' && id) collabSpawnThreadIds.add(id)
+    }
+    const states = objectValue(parsed.agentsStates)
+    if (states) for (const id of Object.keys(states)) collabSpawnThreadIds.add(id)
+    if (typeof parsed.agentThreadId === 'string' && parsed.agentThreadId) collabSpawnThreadIds.add(parsed.agentThreadId)
+  }
+  const identifiedReplies = new Set()
+  const replyOccurrences = new Map()
   const data = []
   const seenEventIds = new Set()
   const seenUserRequests = new Set()
   const finishedTurns = new Set()
+  const finishedSteps = new Map()
   const tools = new Map()
+  const taskByChildId = new Map()
+  const taskByRound = new Map()
+  const taskByTaskId = new Map()
+  const dispatchedBatches = new Set()
   const running = new Map()
   let sequence = 0
   let stepSequence = 0
@@ -603,8 +899,13 @@ export function transcript(events) {
   let step = null
   let pendingError = null
   let activeTurnId
+  let activePromptId
+  let activePromptIsQuestion = false
   let activeTurnClosed = false
   let turnTextParts = []
+  let turnReasoning = new Map()
+  const turnFinals = new Map()
+  let activeFinal
 
   const nextMessageId = () => 'msg_' + String(++sequence).padStart(8, '0')
 
@@ -637,6 +938,16 @@ export function transcript(events) {
   const beginStep = created => {
     if (step) return step
     const message = { type: 'assistant', id: nextMessageId(), time: { created }, content: [] }
+    const inboxID = firstRequests.get(activeTurnId)
+    if (inboxID && !activePromptIsQuestion && !identifiedReplies.has(inboxID)) {
+      identifiedReplies.add(inboxID)
+      message[persistedMessageId] = runeAssistantId(inboxID)
+    } else if (sessionID && (activePromptId || activeTurnId)) {
+      const anchor = activePromptId ?? activeTurnId
+      const ordinal = replyOccurrences.get(anchor) ?? 0
+      replyOccurrences.set(anchor, ordinal + 1)
+      message[persistedMessageId] = historyMessageId(sessionID, 'assistant', [anchor, ordinal])
+    }
     data.push(message)
     step = {
       message, created, lastAt: created, sequence: ++stepSequence,
@@ -683,6 +994,16 @@ export function transcript(events) {
     if (!record.completed) running.set(record.key, record)
   }
 
+  const linkTaskChild = (record, childId) => {
+    const clean = linkableId(childId)
+    if (!record || !clean) return
+    const metadata = record.part.state.metadata || (record.part.state.metadata = {})
+    metadata.sessionID = sessionId(clean)
+    record.part[taskLink] = { ...record.part[taskLink], childId: clean }
+    taskByChildId.set(clean, record)
+    record.childId = clean
+  }
+
   const completeRecord = (record, time, ok, detail, status) => {
     if (record.completed) return
     const part = record.part
@@ -727,15 +1048,24 @@ export function transcript(events) {
     }
   }
 
+  const rememberFinal = (part, target) => {
+    activeFinal = { part, target, reasoning: turnReasoning }
+    if (activeTurnId) turnFinals.set(activeTurnId, activeFinal)
+  }
+
   const appendFinalText = (time, fullText) => {
     const finalText = typeof fullText === 'string' ? fullText : ''
     if (!finalText.trim()) return
     const trimmedFinal = finalText.trim()
-    const existing = turnTextParts.filter(part => typeof part.text === 'string' && part.text.trim())
-    if (existing.some(part => {
+    const existing = turnTextParts.filter(part => part.native?.phase !== 'commentary' && typeof part.text === 'string' && part.text.trim())
+    const matching = existing.findLast(part => {
       const value = part.text.trim()
       return value === trimmedFinal || value.endsWith('\n' + trimmedFinal) || value.endsWith(trimmedFinal)
-    })) return
+    })
+    if (matching) {
+      matching.native = { phase: 'final_answer' }
+      return
+    }
     const joined = existing.map(part => part.text.trim()).join('\n')
     if (joined === trimmedFinal) return
     const lastPart = existing[existing.length - 1]
@@ -759,6 +1089,7 @@ export function transcript(events) {
     const part = { type: 'text', text: suffix, native: { phase: 'final_answer' } }
     targetStep.message.content.push(part)
     turnTextParts.push(part)
+    rememberFinal(part, targetStep.message.content)
   }
 
   const finishTurnBoundary = time => {
@@ -774,10 +1105,15 @@ export function transcript(events) {
     const type = event.type
     if (type === 'user.message') {
       if (event.status === 'queued') return
+      const question = questionReplyKey(event.questionReplyId)
+      if (parentQuestionNotice(event.text)) return
+      if (question && event.userVisible === false) return
       const requestId = typeof event.requestId === 'string' ? event.requestId : undefined
-      if (requestId) {
-        if (seenUserRequests.has(requestId)) return
-        seenUserRequests.add(requestId)
+      const identity = question ? 'question:' + question
+        : requestId || event.itemId || event.eventId
+      if (identity) {
+        if (seenUserRequests.has(identity)) return
+        seenUserRequests.add(identity)
         if (seenUserRequests.size > 4096) seenUserRequests.delete(seenUserRequests.values().next().value)
       }
       const eventTurnId = typeof event.turnId === 'string' ? event.turnId : undefined
@@ -788,26 +1124,39 @@ export function transcript(events) {
         activeTurnId = eventTurnId
         activeTurnClosed = false
         turnTextParts = []
+        turnReasoning = new Map()
+        activeFinal = undefined
       }
       sealTextStreams(step)
       sealReasoningStreams(step, time)
       closeStep(time)
       const message = buildUserMessage(event, time, nextMessageId)
       if (!message) return
+      activePromptId = sessionID && identity
+        ? ((question ? undefined : runeInboxId(sessionID, requestId, true)) ?? historyMessageId(sessionID, 'user', identity))
+        : undefined
+      activePromptIsQuestion = Boolean(question)
+      if (activePromptId) message[persistedMessageId] = activePromptId
       data.push(message)
       step = null
       return
     }
     if (type === 'turn.started') {
+      const turnId = typeof event.turnId === 'string' ? event.turnId : undefined
+      if (turnId && (activeTurnId === turnId || finishedTurns.has(turnId))) return
       if (pendingError || (activeTurnId && !activeTurnClosed)) finishTurnBoundary(time)
       else {
         failRunningTools(time, '未收到工具结果')
         closeStep(time)
       }
       turnSequence++
-      activeTurnId = typeof event.turnId === 'string' ? event.turnId : undefined
+      activeTurnId = turnId
+      activePromptId = undefined
+      activePromptIsQuestion = false
       activeTurnClosed = false
       turnTextParts = []
+      turnReasoning = new Map()
+      activeFinal = undefined
       pendingError = null
       step = null
       return
@@ -820,7 +1169,7 @@ export function transcript(events) {
       sealReasoningStreams(step, time)
       const phase = TEXT_PHASES.has(event.phase) ? event.phase : undefined
       const itemId = event.itemId != null ? String(event.itemId) : ''
-      const key = itemId + '\0' + (phase || '')
+      const key = itemId ? 'item:' + itemId : 'phase:' + (phase || '')
       let record = step.textStreams.get(key)
       const replace = Boolean(event.textComplete || event.textSnapshot)
       if (record && record.complete && !replace) return
@@ -839,39 +1188,42 @@ export function transcript(events) {
       if (replace) record.part.text = text
       else record.part.text += text
       if (phase) record.part.native = { phase }
+      if (phase === 'final_answer') rememberFinal(record.part, step.message.content)
       if (event.textComplete) record.complete = true
       return
     }
     if (type === 'reasoning.summary') {
-      if (!step) ensureStep(time)
-      else step.lastAt = Math.max(step.lastAt, time)
-      sealTextStreams(step)
       const raw = typeof event.text === 'string' ? event.text : typeof event.delta === 'string' ? event.delta : ''
       const fallback = !raw && event.detailsDeferred && event.status === undefined && typeof event.title === 'string' ? event.title : ''
-      const text = raw || fallback
+      const value = raw || fallback
+      const text = /^(?:"\s*"|'\s*'|\u201c\s*\u201d|\u2018\s*\u2019)$/.test(value.trim()) ? '' : value
       const replace = Boolean(event.textComplete || event.textSnapshot)
       const closed = event.textComplete || event.status === 'ok' || event.status === 'error'
       const key = event.itemId != null ? String(event.itemId) : ''
-      if (!text && !closed) return
-      let record = step.reasoningStreams.get(key)
-      if (!text) {
+      const final = event.turnId ? turnFinals.get(event.turnId) : activeFinal
+      const records = final?.reasoning ?? turnReasoning
+      let record = key ? records.get(key) : step?.reasoningStreams.get('')
+      if (!text.trim() && (!record || !text || replace)) {
         if (record && closed) {
           record.part.time.completed = time
           record.complete = true
-        } else if (closed && !key) {
-          for (const item of step.reasoningStreams.values()) {
-            item.part.time.completed = time
-            item.complete = true
-          }
-        }
+        } else if (closed && !key && step) sealReasoningStreams(step, time)
         return
       }
       if (record && record.complete && !replace) return
       if (!record) {
         const part = { type: 'reasoning', text: '', time: { created: time } }
-        step.message.content.push(part)
         record = { part, complete: false }
-        step.reasoningStreams.set(key, record)
+        if (final) {
+          final.target.splice(final.target.indexOf(final.part), 0, part)
+          part.time.completed = time
+        } else {
+          const targetStep = ensureStep(time)
+          sealTextStreams(targetStep)
+          targetStep.message.content.push(part)
+          targetStep.reasoningStreams.set(key, record)
+        }
+        if (key) records.set(key, record)
       }
       if (replace) record.part.text = text
       else record.part.text += text
@@ -881,7 +1233,30 @@ export function transcript(events) {
       }
       return
     }
+    if (type === 'plan.updated') {
+      const plan = planTool(event)
+      if (!plan) return
+      const target = (event.turnId && finishedSteps.get(event.turnId)) || step
+      sealTextStreams(target)
+      sealReasoningStreams(target, time)
+      const message = target?.message || (activeTurnClosed
+        ? data.findLast(message => message.type === 'assistant') : ensureStep(time).message)
+      if (!message) return
+      const content = message.content
+      const tool = { type: 'tool', id: plan.id, name: plan.name,
+        state: { status: 'completed', input: plan.input },
+        time: { created: time, ran: time, completed: time } }
+      const answer = content.findIndex(part => part.native?.phase === 'final_answer')
+      content.splice(answer < 0 ? content.length : answer, 0, tool)
+      return
+    }
     if (type === 'tool.started') {
+      const collab = collabActionOfEvent(event)
+      const dispatch = dispatchActionOfEvent(event)
+      if (collab === 'subagent_activity') {
+        const agentThreadId = parseJsonObject(event.detail)?.agentThreadId
+        if (typeof agentThreadId === 'string' && collabSpawnThreadIds.has(agentThreadId)) return
+      }
       sealTextStreams(step)
       sealReasoningStreams(step, time)
       const targetStep = ensureStep(time)
@@ -898,6 +1273,8 @@ export function transcript(events) {
       if (existing) {
         if (existing.completed) return
         existing.part.name = name
+        if (collab) existing.collabAction = collab
+        if (dispatch) existing.dispatchAction = dispatch
         Object.assign(existing.part.state.input, input)
         const metadata = initialToolMetadata(event)
         if (Object.keys(metadata).length) existing.part.state.metadata = { ...(existing.part.state.metadata || {}), ...metadata }
@@ -920,11 +1297,17 @@ export function transcript(events) {
       targetStep.message.content.push(part)
       const record = {
         key, part, message: targetStep.message, step: targetStep,
-        output: '', completed: false, itemId: undefined, commandId: undefined,
+        output: '', completed: false, itemId: undefined, commandId: undefined, collabAction: collab,
+        dispatchAction: dispatch,
       }
       recordAliases(record, event)
       tools.set(key, record)
       addRunning(record)
+      if (collab === 'spawn_agent') {
+        const receivers = parseJsonObject(event.detail)?.receiverThreadIds
+        const clean = Array.isArray(receivers) ? receivers.filter(id => linkableId(id)) : []
+        if (clean.length === 1) linkTaskChild(record, clean[0])
+      }
       targetStep.lastAt = Math.max(targetStep.lastAt, time)
       return
     }
@@ -940,6 +1323,71 @@ export function transcript(events) {
       return
     }
     if (type === 'tool.completed') {
+      if (collabActionOfEvent(event) === 'subagent_activity') {
+        const agentThreadId = parseJsonObject(event.detail)?.agentThreadId
+        if (typeof agentThreadId === 'string' && collabSpawnThreadIds.has(agentThreadId)) return
+      }
+      const receiptCard = subagentReceiptEventOf(event)
+      if (receiptCard) {
+        const receiptKey = typeof event.itemId === 'string' && event.itemId ? event.itemId : undefined
+        if (receiptCard.batch && receiptKey && tools.has(receiptKey)) return
+        if (receiptCard.batch && dispatchedBatches.has(receiptCard.batchId)) return
+        sealTextStreams(step)
+        sealReasoningStreams(step, time)
+        const receiptState = stringValue(objectValue(event.subagentReceipt)?.state) ||
+          (event.status === 'ok' || event.status === 'completed' || event.status === 'success' ? 'completed'
+            : event.status === 'cancelled' ? 'interrupted' : 'failed')
+        const failed = receiptState === 'failed' || receiptState === 'error' || receiptState === 'errored'
+        const detailText = typeof event.detail === 'string' ? event.detail : ''
+        const receiptRound = linkableId(event.subagentReceipt?.roundId) || linkableId(/^轮次：([^\r\n]+)/m.exec(detailText)?.[1])
+        const candidate = (receiptRound && taskByRound.get(receiptRound)) ||
+          (receiptCard.childId && taskByChildId.get(receiptCard.childId)) ||
+          (receiptCard.taskId && taskByTaskId.get(receiptCard.taskId))
+        const previousRound = candidate?.part[taskLink]?.roundId
+        const linked = receiptRound && previousRound && previousRound !== receiptRound ? null : candidate
+        if (linked) {
+          if (receiptCard.childId && !linked.part[taskLink]?.childId) linkTaskChild(linked, receiptCard.childId)
+          if (receiptCard.taskId) {
+            linked.part[taskLink] = { ...linked.part[taskLink], taskId: receiptCard.taskId, roundId: receiptRound || previousRound }
+            taskByTaskId.set(receiptCard.taskId, linked)
+          }
+          linked.part.state.status = failed ? 'error' : 'completed'
+          delete linked.part.state.error
+          if (failed) linked.part.state.error = { message: detailText || '子代理执行失败' }
+          if (detailText) linked.part.state.content = [{ type: 'text', text: detailText }]
+          linked.part.time.completed = time
+          linked.completed = true
+          running.delete(linked.key)
+          return
+        }
+        const targetStep = ensureStep(time)
+        const description = stringValue(objectValue(event.messageSource)?.name) || stringValue(event.title) ||
+          (receiptCard.batch ? '子代理批次' : '子代理')
+        const part = {
+          type: 'tool', id: receiptKey || 'cmc-subagent-' + (++toolOrdinal), name: receiptCard.batch ? 'cross_harness_batch' : 'task',
+          state: {
+            status: failed ? 'error' : 'completed', input: { description },
+            ...(detailText ? { content: [{ type: 'text', text: detailText }] } : {}),
+            ...(failed ? { error: { message: detailText || '子代理执行失败' } } : {}),
+          },
+          time: { created: time, ran: time, completed: time },
+        }
+        targetStep.message.content.push(part)
+        const record = {
+          key: part.id, part, message: targetStep.message, step: targetStep,
+          output: '', completed: true, itemId: undefined, commandId: undefined,
+        }
+        if (receiptKey) {
+          recordAliases(record, event)
+          tools.set(receiptKey, record)
+        }
+        if (receiptCard.childId) linkTaskChild(record, receiptCard.childId)
+        if (receiptCard.taskId) record.part[taskLink] = { ...record.part[taskLink], taskId: receiptCard.taskId, roundId: linkableId(receiptRound) }
+        else if (receiptCard.batchId) record.part[taskLink] = { batchId: receiptCard.batchId }
+        if (!receiptCard.batch && receiptRound) taskByRound.set(receiptRound, record)
+        if (!receiptCard.batch && receiptCard.taskId) taskByTaskId.set(receiptCard.taskId, record)
+        return
+      }
       sealTextStreams(step)
       sealReasoningStreams(step, time)
       let record = findTool(event)
@@ -966,6 +1414,7 @@ export function transcript(events) {
         record = {
           key, part, message: targetStep.message, step: targetStep,
           output: '', completed: false, itemId: undefined, commandId: undefined,
+          collabAction: collabActionOfEvent(event), dispatchAction: dispatchActionOfEvent(event),
         }
         recordAliases(record, event)
         tools.set(key, record)
@@ -984,7 +1433,37 @@ export function transcript(events) {
         for (const entry of summaryEntries) record.step.changedFiles.add(entry.file)
         applySnapshot(record.step)
       }
-      completeRecord(record, time, ok, detail, event.status)
+      const dispatch = record.dispatchAction || dispatchActionOfEvent(event)
+      let displayDetail = detail
+      if (record.collabAction === 'spawn_agent') {
+        const parsedOut = parseJsonObject(detail)
+        linkTaskChild(record, spawnChildId(parsedOut))
+        displayDetail = collabResultText('spawn_agent', parsedOut) || detail
+      } else if (record.collabAction) {
+        displayDetail = collabResultText(record.collabAction, parseJsonObject(detail)) || detail
+      } else if (dispatch === 'batch_start') {
+        const receipt = receiptOfText(detail) || receiptOfText(record.output)
+        if (typeof receipt?.batchId === 'string' && receipt.batchId && receipt.batchId.length <= 160) {
+          dispatchedBatches.add(receipt.batchId)
+          record.part[taskLink] = { batchId: receipt.batchId, members: receipt.tasks }
+          displayDetail = `已派发 ${receipt.tasks.length} 个子代理`
+        }
+      } else if (dispatch === 'start') {
+        const receipt = receiptOfText(detail) || receiptOfText(record.output)
+        const text = startReceiptText(receipt)
+        if (text) displayDetail = text
+        const childId = dispatchChildId(receipt)
+        linkTaskChild(record, childId)
+        if (linkableId(receipt?.taskId)) {
+          record.part[taskLink] = { childId, taskId: receipt.taskId, roundId: linkableId(receipt.roundId) }
+          taskByTaskId.set(receipt.taskId, record)
+          if (record.part[taskLink].roundId) taskByRound.set(record.part[taskLink].roundId, record)
+        }
+        if (!record.part[taskLink]) record.part.name = 'cross_harness_start'
+        if (receipt && !record.part.state.input.description && stringValue(event.title))
+          record.part.state.input.description = event.title
+      }
+      completeRecord(record, time, ok, displayDetail, event.status)
       return
     }
     if (type === 'file.changed') {
@@ -1028,7 +1507,9 @@ export function transcript(events) {
       const diff = typeof event.diff === 'string' ? event.diff : ''
       const entries = fileEntriesFromEvent({ ...event, files: [], fileChanges: event.fileChanges })
       if (!diff.trim() && !entries.length) return
-      const targetStep = ensureStep(time)
+      // The persisted diff can arrive just after the terminal event. Keep it
+      // with the work that produced it and before that turn's final answer.
+      const targetStep = finishedSteps.get(event.turnId) ?? ensureStep(time)
       if (!targetStep.diffTool) {
         const key = 'cmc-diff-' + turnSequence + '-' + targetStep.sequence
         const part = {
@@ -1036,7 +1517,9 @@ export function transcript(events) {
           state: { status: 'completed', input: {}, metadata: { files: entries } },
           time: { created: time, ran: time, completed: time },
         }
-        targetStep.message.content.push(part)
+        const content = targetStep.message.content
+        const answer = content.findIndex(item => item.native?.phase === 'final_answer')
+        content.splice(answer < 0 ? content.length : answer, 0, part)
         sealTextStreams(targetStep)
         sealReasoningStreams(targetStep, time)
         const record = {
@@ -1086,8 +1569,15 @@ export function transcript(events) {
         appendFinalText(time, event.text)
       }
       if (event.turnId) {
+        if (activeFinal) turnFinals.set(event.turnId, activeFinal)
+        if (step) finishedSteps.set(event.turnId, step)
         finishedTurns.add(event.turnId)
-        if (finishedTurns.size > 4096) finishedTurns.delete(finishedTurns.values().next().value)
+        if (finishedTurns.size > 4096) {
+          const oldest = finishedTurns.values().next().value
+          finishedTurns.delete(oldest)
+          finishedSteps.delete(oldest)
+          turnFinals.delete(oldest)
+        }
       }
       failRunningTools(time, '未收到工具结果')
       closeStep(time)
@@ -1121,6 +1611,11 @@ export function transcript(events) {
   return { data }
 }
 
+function singleLineToolName(raw) {
+  const first = String(raw || 'CMC').replace(/\s*[\r\n]+\s*/g, ' ').replace(/\s{2,}/g, ' ').trim()
+  return (first || 'CMC').slice(0, 80)
+}
+
 export function toolEvents(emit) {
   const running = new Map()
   const outputs = new Map()
@@ -1144,18 +1639,33 @@ export function toolEvents(emit) {
 
   return event => {
     if (!event || typeof event !== 'object') return
+    if (event.type === 'plan.updated') {
+      const tool = planTool(event)
+      if (!tool || completedIds.has(tool.id)) return
+      emit('called', tool)
+      emit('success', { ...tool, result: '' })
+      markCompleted(tool.id)
+      return
+    }
     if (event.type === 'tool.started') {
       const id = event.itemId || event.commandId || 'cmc-' + (++ordinal)
       if (running.has(id) || completedIds.has(id)) return
-      const files = Array.isArray(event.editPaths) ? event.editPaths : Array.isArray(event.files) ? event.files : undefined
+      const files = [...new Set([
+        ...(Array.isArray(event.editPaths) ? event.editPaths : []),
+        ...(Array.isArray(event.files) ? event.files : []),
+      ].filter(value => typeof value === 'string' && value.trim()))]
+      const dispatch = dispatchActionOfEvent(event)
+      const spawn = collabActionOfEvent(event) === 'spawn_agent'
+      const task = spawn || dispatch === 'start'
+      const titleName = stringValue(event.toolName) || stringValue(event.name) || stringValue(event.title) || 'CMC'
+      const inference = parseJsonObject(event.detail) ||
+        (typeof event.command === 'string' && event.command ? { command: event.command } : files.length ? { filePath: files[0] } : undefined)
+      const name = task ? 'task' : singleLineToolName(canonicalToolName(titleName, event.toolKind, inference))
       const tool = {
         id,
-        name: event.title || event.toolName || 'CMC',
-        input: {
-          ...(typeof event.detail === 'string' && event.detail ? { detail: event.detail.slice(0, 2048) } : {}),
-          ...(files?.length ? { files } : {}),
-          ...(typeof event.command === 'string' && event.command ? { command: event.command } : {}),
-        },
+        name,
+        ...(task && { dispatch, spawn }),
+        input: normalizeToolInput(event, name, files),
       }
       running.set(id, tool)
       outputs.set(id, '')
@@ -1182,10 +1692,16 @@ export function toolEvents(emit) {
         if (found.length) completed.push(found)
       }
       for (const [id, tool] of completed) {
-        const ok = event.status === 'ok' || event.status === 'completed'
+        const ok = event.status === 'ok' || event.status === 'completed' || event.status === 'success'
         const detail = typeof event.detail === 'string' && event.detail ? event.detail : outputs.get(id) || ''
-        const result = (detail || String(event.status ?? '')).slice(0, 4096)
-        emit(ok ? 'success' : 'failed', { ...tool, result })
+        const receipt = tool.dispatch === 'start' ? receiptOfText(detail) : undefined
+        const parsedSpawn = tool.spawn ? parseJsonObject(detail) : undefined
+        const childId = tool.spawn ? spawnChildId(parsedSpawn) : dispatchChildId(receipt)
+        const summary = tool.spawn ? collabResultText('spawn_agent', parsedSpawn) : startReceiptText(receipt)
+        const result = (summary || detail || String(event.status ?? '')).slice(0, 4096)
+        emit(ok ? 'success' : 'failed', { ...tool, result,
+          ...(childId && { metadata: { sessionID: sessionId(childId) } }),
+        })
         running.delete(id)
         outputs.delete(id)
         markCompleted(id)

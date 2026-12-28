@@ -47,8 +47,8 @@ let fixture=await connect({CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:'child-a',CODEX
 try{
   const tools=await fixture.client.listTools();
   assert.deepEqual(tools.tools.map(row=>row.name).sort(),
-    ['cross_harness_peer_history','cross_harness_peer_send','cross_harness_peers','declare_role','discover_agents','huddle_me','publish_event','read_handoff','send_peer_message'],
-    'peer-only entry gains the Huddle tools plus stage-3 bus tools (publish_event/send_peer_message) and still no parent task tools');
+    ['cross_harness_peer_history','cross_harness_peer_send','cross_harness_peers','declare_role','discover_agents','hive_blind_answer','hive_broadcast','hive_group_events','hive_room_tasks','huddle_me','propose_huddle_room','publish_event','read_handoff','send_peer_message'],
+    'peer-only entry gains the Huddle tools plus stage-3 bus and Hive tools and still no parent task tools');
   const declareTool=tools.tools.find(row=>row.name==='declare_role');
   assert.deepEqual(Object.keys(declareTool.inputSchema.properties),['role'],'declare_role accepts only a role label');
   assert.equal(declareTool.inputSchema.properties.childId,undefined,'no tool accepts a sender identity');
@@ -85,6 +85,8 @@ try{
     'SDK metadata that disagrees with the injected child fails closed');
   assert.equal((await fixture.call('declare_role',{role:'x'.repeat(81)})).isError,true,'role declarations stay bounded');
   assert.equal((await fixture.call('read_handoff',{handoffId:''})).isError,true,'handoff ids stay bounded');
+  assert.equal((await fixture.call('hive_room_tasks',{action:'claim',groupId:'huddle-1'})).isError,true,'claim requires taskId before hitting gateway');
+  assert.equal((await fixture.call('hive_room_tasks',{action:'complete',groupId:'huddle-1'})).isError,true,'complete requires taskId before hitting gateway');
 
   // A discovered agent is addressed only through the existing peer send:
   // same injected sender, same proof header, same idempotency fields.

@@ -1,6 +1,31 @@
 import {execa} from 'execa';
+import {readFileSync} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type {PickerModel} from './modelCatalog.js';
 import {agentNames} from './agentProtocol.js';
+
+// Claude Code's own model catalog only lists its built-in aliases, even when
+// ~/.claude/settings.json routes them to third-party models (for example
+// ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek-v4.1-flash). Expose those configured
+// models as selectable entries so the phone names and chooses what the relay
+// actually serves instead of showing only Claude aliases.
+export function configuredClaudeModelIds(): string[]{
+  const file=path.join(process.env.CLAUDE_CONFIG_DIR||path.join(os.homedir(),'.claude'),'settings.json');
+  let settings:any;
+  try{settings=JSON.parse(readFileSync(file,'utf8'));}catch{return [];}
+  const ids=new Set<string>();
+  const add=(value:unknown)=>{
+    if(typeof value!=='string')return;
+    const id=value.trim();
+    if(!id||id==='default'||!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,100}$/.test(id))return;
+    ids.add(id);
+  };
+  add(settings?.model);
+  for(const key of Object.keys(settings?.modelSettings||{}))add(key);
+  for(const key of ['ANTHROPIC_MODEL','ANTHROPIC_REASONING_MODEL','ANTHROPIC_DEFAULT_OPUS_MODEL','ANTHROPIC_DEFAULT_SONNET_MODEL','ANTHROPIC_DEFAULT_HAIKU_MODEL','ANTHROPIC_DEFAULT_FABLE_MODEL'])add(settings?.env?.[key]);
+  return [...ids];
+}
 
 async function catalogHandshake(command:string,args:string[],request:unknown,agent:'claude'|'grok',run:typeof execa){
   const task=run(command,args,{input:JSON.stringify(request)+'\n',timeout:15000,windowsHide:true,reject:false});

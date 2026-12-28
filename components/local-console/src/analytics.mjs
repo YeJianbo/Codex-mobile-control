@@ -2,6 +2,8 @@ import {skillAnalytics} from './skill-analytics.mjs';
 import fs from 'node:fs';import path from 'node:path';import {Worker} from 'node:worker_threads';import {analyticsDb} from './analytics-db.mjs';import {calendarRange,classifyTool,ANALYTICS_CLASSIFIER_VERSION} from './analytics-core.mjs';
 import {tokenAnalytics} from './token-analytics.mjs';
 import {pricingVersion} from './token-pricing.mjs';
+import {readUsageProjection,usageReaderInstalled} from './usage-reader.mjs';
+import {localDate,localHour} from './usage-dates.mjs';
 
 // Local-day buckets partition [since,until] at local midnights so callers
 // can assign rows to days without evaluating strftime on every row. Bounds
@@ -141,5 +143,53 @@ export class Analytics {
     const tools=this.db.prepare("SELECT tool name,category,COUNT(*) count FROM events INDEXED BY events_tool_summary WHERE kind='tool' AND time>=? AND time<=? GROUP BY tool,category ORDER BY count DESC LIMIT 30").all(since,until);
     const totals=series.reduce((o,r)=>{for(const k of ['activeMinutes','input','cached','output','reasoning','writes','reads','commands','other','newSessions'])o[k]=(o[k]||0)+r[k];return o;},{});totals.totalTokens=totals.input+totals.output;totals.toolCalls=totals.writes+totals.reads+totals.commands+totals.other;totals.activeDays=series.filter(r=>r.activeMinutes>0).length;totals.activeSessions=this.db.prepare("SELECT COUNT(DISTINCT session) n FROM events WHERE kind='activity' AND time>=? AND time<=?").get(since,until).n;
     const scope=this.db.prepare('SELECT COUNT(*) files,COUNT(DISTINCT session) sessions,COALESCE(SUM(size),0) bytes,COALESCE(SUM(skipped),0) skippedRecords,COALESCE(SUM(size-offset),0) pendingBytes,SUM(CASE WHEN session IS NULL THEN 1 ELSE 0 END) unknownFiles FROM files').get();const result={range,since,until,series,tools,totals,scope,skills:!filters.view||['all','skills'].includes(filters.view)?skillAnalytics(this.db,since,until):undefined,tokens:!filters.view||filters.view==='all'?tokenAnalytics(this.db,since,until,filters,now):undefined,progress:this.progress,retention:{enabled:true,refreshSeconds:300},scopeLabel:'本机已采集历史；删除会话后保留计量记录',activityDefinition:'含日志事件的分钟数（估算，不是连续工作时长）',changeDefinition:'可识别读写与执行调用，不是 Git 变更行数'};return remember(result);
+  }
+  async summaryAsync(range='week',filters={},bounds={}){
+    if(!usageReaderInstalled||!fs.existsSync(this.file))return this.summary(range,filters,bounds);
+    const now=(this.now??Date.now)(),{since,until}=calendarRange(range,now,bounds);
+    const dayStarts=[],localDates=[],hourStarts=[],hourLabels=[];
+    const d=new Date(since);d.setHours(0,0,0,0);
+    while(d.getTime()<=until&&dayStarts.length<400){
+      const start=d.getTime();dayStarts.push(start);localDates.push(localDate(start));
+      const next=new Date(start);next.setDate(next.getDate()+1);
+      const h=new Date(start);
+      while(h.getTime()<next.getTime()){
+        const ht=h.getTime();
+        if(ht<=until){hourStarts.push(ht);hourLabels.push(localHour(ht));}
+        h.setTime(ht+3600000);
+      }
+      d.setTime(next.getTime());
+    }
+    if(!dayStarts.length)return this.summary(range,filters,bounds);
+    const store=this.rustSummaryCache??=new Map();
+    const view=filters.view==='changes'?'tools':filters.view;
+    const cacheDay=new Date(now).setHours(0,0,0,0);
+    const key=JSON.stringify([range,{...filters,view},bounds,cacheDay,pricingVersion(now)]);
+    const prev=store.get(key);
+    try{
+      const reply=await readUsageProjection('codex_analytics_summary',{
+        file:this.file,range,since,until,
+        rolling:range!=='custom'&&range!=='yesterday',
+        ...(filters.view!==undefined?{view:filters.view}:{}),
+        ...(filters.model!==undefined?{model:filters.model}:{}),
+        ...(filters.tier!==undefined?{tier:filters.tier}:{}),
+        ...(filters.effort!==undefined?{effort:filters.effort}:{}),
+        ...(filters.pricing!==undefined?{pricing:filters.pricing}:{}),
+        dayStarts,localDates,hourStarts,hourLabels,now,
+        ...(prev?.version!=null?{version:prev.version}:{}),
+      });
+      if(reply&&typeof reply==='object'){
+        if(reply.unchanged===true&&prev?.result&&reply.version===prev.version)return {...prev.result,progress:this.progress};
+        if(reply.range!==undefined&&reply.scope&&typeof reply.scope==='object'){
+          const {meta:_meta,version,...rest}=reply;
+          if(version!=null){
+            store.delete(key);store.set(key,{version,result:rest});
+            if(store.size>24)store.delete(store.keys().next().value);
+          }
+          return {...rest,progress:this.progress};
+        }
+      }
+    }catch{}
+    return this.summary(range,filters,bounds);
   }
 }

@@ -301,7 +301,7 @@ test('Gemini pricing unifies token-pricing and AGY rates, handles prefixes/effor
   const closeTo=(actual,expected)=>assert(Math.abs(actual-expected)<1e-12,`expected ${actual} ~= ${expected}`);
   const nov30='2026-11-30T23:59:59Z',dec01='2026-12-01T00:00:00Z',dec31='2026-12-31T23:59:59Z',jan01='2027-01-01T00:00:00Z';
 
-  assert.equal(PRICE_DATE,'2026-11-13');
+  assert.equal(PRICE_DATE,'2026-12-07');
   assert.equal(GEMINI_PRICE_SOURCE,'https://aistudio.google.com/docs/pricing');
 
   // 1. Both token-pricing and AGY share exact rates and UTC boundary transitions, while preserving other models.
@@ -365,7 +365,7 @@ test('Gemini pricing unifies token-pricing and AGY rates, handles prefixes/effor
   const beforeAgy=agy.readSummary('week');
   const beforeAnalytics=analytics.summary('week',{view:'tokens',pricing:'codex'});
   const beforeRec=records.read({range:'week',source:'router'});
-  assert.equal(beforeAgy.date,'2026-11-13');
+  assert.equal(beforeAgy.date,PRICE_DATE);
   assert.equal(beforeAgy.sources[0],'https://aistudio.google.com/docs/pricing');
   assert.equal(beforeAgy.rates['gemini-4-argon'].input,2);
   assert.equal(beforeAnalytics.tokens.cost.rates.find(r=>r.model==='gemini-4-argon').input,2);

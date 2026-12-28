@@ -130,6 +130,8 @@ export interface GroupEvent {
   toAgentId: string;
   text: string;
   generation: number;
+  mentions?: string[];
+  blindRoundId?: string | null;
   createdAt: string;
 }
 

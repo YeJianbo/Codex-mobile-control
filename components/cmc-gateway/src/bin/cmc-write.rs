@@ -15,6 +15,15 @@ use std::time::Duration;
 mod huddle_mail;
 #[path = "../peer_proofs.rs"]
 mod peer_proofs;
+#[allow(dead_code)]
+#[path = "../zcode_sqlite.rs"]
+mod zcode_sqlite;
+#[allow(dead_code)]
+#[path = "../handoff_continue.rs"]
+mod handoff_continue;
+#[allow(dead_code)]
+#[path = "../channels_store.rs"]
+mod channels_store;
 #[path = "../mux.rs"]
 mod mux;
 #[path = "../mux/write.rs"]
@@ -634,12 +643,20 @@ fn run_channel(args: &[std::ffi::OsString], input: &mut dyn BufRead, out: &mut d
     let mut path: Option<PathBuf> = None;
     let mut huddle = false;
     let mut proofs = false;
+    let mut zcode_sync = false;
+    let mut handoff = false;
     for arg in args {
         if arg.as_os_str() == "--peer-proofs" {
-            if proofs || huddle {return 1;}
+            if proofs || huddle || zcode_sync || handoff {return 1;}
             proofs = true;
+        } else if arg.as_os_str() == "--zcode-sync" {
+            if proofs || huddle || zcode_sync || handoff {return 1;}
+            zcode_sync = true;
+        } else if arg.as_os_str() == "--handoff-continue" {
+            if proofs || huddle || zcode_sync || handoff {return 1;}
+            handoff = true;
         } else if arg.as_os_str() == "--huddle" {
-            if huddle || proofs {
+            if huddle || proofs || zcode_sync || handoff {
                 return 1;
             }
             huddle = true;
@@ -648,6 +665,12 @@ fn run_channel(args: &[std::ffi::OsString], input: &mut dyn BufRead, out: &mut d
         } else {
             return 1;
         }
+    }
+    if zcode_sync {
+        return zcode_sqlite::serve_sync(input, out);
+    }
+    if handoff {
+        return handoff_continue::serve(input, out);
     }
     let Some(path) = path else {
         return 1;
@@ -1071,6 +1094,7 @@ fn dispatch(args: &[std::ffi::OsString], input: &mut dyn BufRead, out: &mut dyn 
             i32::from(serve_store(input, out, followup_store::write).is_err())
         }
         Some("--uploads") => i32::from(serve_store(input, out, upload_write::write).is_err()),
+        Some("--channels") => i32::from(serve_store(input, out, channels_store::write).is_err()),
         Some("--sidebar") => i32::from(
             serve_store(input, out, |input: Value| {
                 match input.get("action").and_then(Value::as_str) {

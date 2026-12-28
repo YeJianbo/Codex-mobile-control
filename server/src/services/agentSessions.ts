@@ -5,7 +5,7 @@ import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import path from 'node:path';
-import {DatabaseSync} from 'node:sqlite';
+import {rustReadSync} from './rustSync.js';
 import {agentNames,agentUpdates,modelAgent,threadAgent,publicAgentAllowed,type Agent} from './agentProtocol.js';
 import {zcodeWorkflowProgressEvent} from './zcodeWorkflowProgress.js';
 import {desktopMediaInputs,imageInputs,resolveImageFiles,type ImageAttachment} from './imageUploads.js';
@@ -20,16 +20,19 @@ import {harnessAcp,readHarnessCatalog,subagentMcpServers} from './harnessAcp.js'
 import {piRpc,readPiRpcCatalog} from './piRpcAdapter.js';
 import {piPickerStamp} from './piProviderStore.js';
 import {findAgentExecutable,installedPathProbe,type AgentExecutable,type CliAgent} from './agentExecutable.js';
-import {readAgentCatalog} from './agentCatalog.js';
+import {readAgentCatalog,configuredClaudeModelIds} from './agentCatalog.js';
 import {deepseekConfigStamp,canonicalDeepseekModel} from './deepseekDesktopConfig.js';
 import {deepseekNativeSessions,deepseekGoal} from './deepseekNativeSessions.js';
 import {zcodeNativeSessions,zcodeGoal} from './zcodeNativeSessions.js';
 import {claudeDesktopSessions} from './claudeDesktopSessions.js';
+import {claudePeerInbox} from './claudePeerInbox.js';
+import {stopClaudeDesktopTurn,sendClaudeDesktopPrompt,claudeDesktopUiMessage,type ClaudeDesktopUiOutcome} from './claudeDesktopUi.js';
+import {readClaudeTranscriptSummary} from './claudeSessionTokens.js';
 import {AgyCliPool} from './agyCli.js';
 import {AgyAcpPool} from './agyAcp.js';
 import {agyProcess} from './agyProcess.js';
 import {agyCliIsolation} from './agyCliProfile.js';
-import type {Tokens as AgyTokens} from './agySessionTokens.js';
+import {agyBaselineContextWindow,type Tokens as AgyTokens} from './agySessionTokens.js';
 import {agyWorkerCall} from './historyWorkers.js';
 import {agyDesktopSessions,agyDesktopPageSelection,agyDesktopModelSelection,agyDesktopSummarySelection,agyDesktopTurnSelection} from './agyDesktopSessions.js';
 import {agyDesktopHost,ensureAgyDesktopHost,agyDesktopSend,agyDesktopModels,agyDesktopCreate,agyDesktopCancel,agyDesktopRunning,agyDesktopSteer,findDesktopPickerModel} from './agyDesktopSend.js';
@@ -222,13 +225,12 @@ export class AgentSessions {
   // issued here; the gateway bearer alone then only reaches the historical
   // child-task path, never a strict live-session identity.
   peerProofIssuer?:(childId:string)=>string|undefined|Promise<string>;
-  private crossHarnessDb?:DatabaseSync;
-  private crossHarnessDbFailed=false;
   private active=new Map<string,{process:any;stopped:boolean;turnId:string}>();
   private starting=new Set<string>();
   private catalog?:{at:number;models:PickerModel[]};
   // Probe attempts drive picker retries. Only successful reads advance the
   // separate pickerStamps used for dispatch validation.
+  private readonly sourceTimings=new Map<CliAgent,{agent:CliAgent;at:number;ms:number;status:string}>();
   private readonly pickerChecks=new Map<CliAgent,{at:number;stamp:string|undefined}>();
   private catalogRead?:Promise<PickerModel[]>;
   private refreshingAll=false;
@@ -253,14 +255,18 @@ export class AgentSessions {
   private healthDiscoveryAt=0;
   private healthDiscoveryRead?:Promise<void>;
   private lastFailures=new Map<CliAgent,{message:string;at:string}>();
-  private officialCatalogs=new Map<string,{at:number;models:PickerModel[];available:boolean;reason:string;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean}>();
-  private officialReads=new Map<string,Promise<{models:PickerModel[];available:boolean;reason:string;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean}>>();
-  async officialModels(agent:'claude'|'antigravity',refresh=false):Promise<{models:PickerModel[];available:boolean;reason:string;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean}>{
+  private officialCatalogs=new Map<string,{at:number;models:PickerModel[];available:boolean;reason:string;supportsImages?:boolean;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean;supportedCommands?:string[]}>();
+  private officialReads=new Map<string,Promise<{models:PickerModel[];available:boolean;reason:string;supportsImages?:boolean;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean;supportedCommands?:string[]}>>();
+  async officialModels(agent:'claude'|'antigravity',refresh=false):Promise<{models:PickerModel[];available:boolean;reason:string;supportsImages?:boolean;supportsPlan?:boolean;supportsResume?:boolean;supportsSteer?:boolean;supportedCommands?:string[]}>{
     const cached=this.officialCatalogs.get(agent);
     if(!refresh&&cached&&Date.now()-cached.at<60000)return cached;
     let pending=this.officialReads.get(agent);
     if(!pending){
-      pending=readOfficialAcpCatalog(agent,process.cwd()).then(result=>({models:result.models.map(model=>({...model,...(result.supportsImages?{inputModalities:['text','image']}:{})})),available:true,reason:'',...(result.supportsPlan!==undefined?{supportsPlan:result.supportsPlan}:{}),...(result.supportsSteer!==undefined?{supportsSteer:result.supportsSteer}:{}),...(result.supportsResume!==undefined?{supportsResume:result.supportsResume}:{})}),error=>({models:[],available:false,reason:String((error as Error).message)})).then(result=>{this.officialCatalogs.set(agent,{...result,at:Date.now()});return result;}).finally(()=>this.officialReads.delete(agent));
+      pending=readOfficialAcpCatalog(agent,process.cwd()).then(result=>{
+        if(agent==='antigravity'&&typeof result.supportsImages==='boolean')this.imageCapabilities.set('antigravity',result.supportsImages);
+        if(agent==='claude'&&Array.isArray(result.supportedCommands))this.commandCapabilities.set('claude',result.supportedCommands);
+        return {models:result.models.map(model=>({...model,...(result.supportsImages?{inputModalities:['text','image']}:{})})),available:true,reason:'',...(result.supportsImages!==undefined?{supportsImages:result.supportsImages}:{}),...(result.supportsPlan!==undefined?{supportsPlan:result.supportsPlan}:{}),...(result.supportsSteer!==undefined?{supportsSteer:result.supportsSteer}:{}),...(result.supportsResume!==undefined?{supportsResume:result.supportsResume}:{}),...(Array.isArray(result.supportedCommands)&&result.supportedCommands.length?{supportedCommands:result.supportedCommands}:{})};
+      },error=>({models:[],available:false,reason:String((error as Error).message)})).then(result=>{this.officialCatalogs.set(agent,{...result,at:Date.now()});return result;}).finally(()=>this.officialReads.delete(agent));
       this.officialReads.set(agent,pending);
     }
     return pending!;
@@ -307,21 +313,14 @@ export class AgentSessions {
     return thread;
   }
   private readCrossHarnessLink(childId:string):{parentTaskId?:string;roundId?:string;policy?:SubagentTaskPolicy}|undefined{
-    if(this.crossHarnessDbFailed)return undefined;
+    let res:{found?:boolean;task?:Record<string,unknown>;roundId?:string|null};
     try{
-      this.crossHarnessDb??=new DatabaseSync(path.join(appHome(),'cross-harness.sqlite'),{readOnly:true});
-    }catch(error){
-      // A missing database just means no unified task has ever run here yet;
-      // keep retrying so the fallback works once the file appears. Only real
-      // open failures (corrupt file, permissions) disable it permanently.
-      const message=String((error as Error)?.message||'');
-      if(!message.includes('unable to open database file'))this.crossHarnessDbFailed=true;
-      return undefined;
-    }
+      res=rustReadSync('legacy_links',{mode:'cross_harness_link',file:path.join(appHome(),'cross-harness.sqlite'),childId});
+    }catch{return undefined;}
+    if(!res?.found||!res.task)return undefined;
+    const task=res.task;
+    const round=res.roundId?{id:res.roundId}:undefined;
     try{
-      const task=this.crossHarnessDb.prepare('SELECT * FROM tasks WHERE childId=?').get(childId) as Record<string,unknown>|undefined;
-      if(!task)return undefined;
-      const round=this.crossHarnessDb.prepare('SELECT id FROM rounds WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(String(task.id)) as {id?:string}|undefined;
       let policy:SubagentTaskPolicy|undefined;
       if(typeof task.taskPolicy==='string'&&task.taskPolicy){
         try{const parsed=JSON.parse(task.taskPolicy);if(parsed&&typeof parsed==='object'&&(parsed.readOnly!==undefined||Array.isArray(parsed.writablePaths)))policy={readOnly:parsed.readOnly===true,...(parsed.writablePaths===null?{writablePaths:null}:Array.isArray(parsed.writablePaths)?{writablePaths:parsed.writablePaths.filter((p:unknown):p is string=>typeof p==='string')}:{}),...(['ask','auto','full'].includes(parsed.approval)?{approval:parsed.approval}:{}),...(typeof parsed.source==='string'?{source:parsed.source}:{}),...(typeof parsed.geminiWorkspace==='string'?{geminiWorkspace:parsed.geminiWorkspace}:{})};}catch{/* malformed policy annotation is ignored */}
@@ -377,8 +376,6 @@ export class AgentSessions {
       }catch(error){console.error(`[agent-sessions] 关闭子进程失败 ${threadId}：${String((error as Error)?.message||error)}`);}
     }));
     await Promise.all([this.agyCli.close(),this.agyAcp.close(),this.dshBridge.close()]);
-    try{this.crossHarnessDb?.close();}catch{/* already closed */}
-    this.crossHarnessDb=undefined;
   }
   async forget(id:string){if(this.owns(id))throw Error('任务仍在运行，请先停止再删除会话');await this.agyCli.forget(id);const meta=this.store.readAgentMeta(id);if(threadAgent(id)==='antigravity'&&meta?.transport==='acp'&&meta.session)await this.agyAcp.forget(meta.session);}
   // Located executables are cached: the locate spawns where.exe plus stats
@@ -392,7 +389,10 @@ export class AgentSessions {
     await Promise.all([this.models(),hostEnabled('deepseek')&&this.dshBridge.ensure()]);
     return this.backendSnapshot(viaPublic);
   }
-  async pickerCatalog(refresh=false,viaPublic=false,options?:{budgetMs?:number;piOnly?:boolean}){
+  async pickerCatalog(refresh=false,viaPublic=false,options?:{budgetMs?:number;piOnly?:boolean}):Promise<{
+    models:PickerModel[];pending:CliAgent[];backends:ReturnType<AgentSessions['backendSnapshot']>;piSourceStamp?:string;
+    sourceTimings?:{agent:CliAgent;at:number;ms:number;status:string}[];
+  }>{
     if(options?.piOnly){
       const models=await this.modelsForAgent('pi');
       return {models,pending:[],backends:this.backendSnapshot(viaPublic).filter(row=>row.agent==='pi'),
@@ -406,11 +406,12 @@ export class AgentSessions {
       hostEnabled('deepseek')&&catalogReadBudget(this.dshBridge.ensure(),options?.budgetMs)]);
     if(agy&&(this.pickerSources.has('antigravity')||this.pickerPending.has('antigravity')))void this.officialModels('antigravity',refresh);
     const acp=agy?this.officialCatalogs.get('antigravity'):undefined;
-    const models=[...this.pickerSources.values()].flat();
+    const agyImages=agy&&this.imageCapabilities.get('antigravity')===true;
+    const models=[...this.pickerSources.values()].flat().map(model=>agyImages&&model.model.startsWith('antigravity::')&&!model.inputModalities?{...model,inputModalities:['text','image']}:model);
     if(!viaPublic||publicAgentAllowed('antigravity'))models.push(...desktop);
     if(acp?.available)models.push(...acp.models.map(model=>({...model,model:model.model.replace('antigravity::','antigravity::acp/'),displayName:model.displayName+' · ACP',providerId:'antigravity-acp',providerName:'Antigravity ACP'})));
     const pending=new Set(this.pickerPending);if(agy&&(this.officialReads.has('antigravity')||desktopPending))pending.add('antigravity');
-    return {models:sortAgentModels(models),pending:[...pending],backends:this.backendSnapshot(viaPublic),
+    return {models:sortAgentModels(models),pending:[...pending],backends:this.backendSnapshot(viaPublic),sourceTimings:[...this.sourceTimings.values()],
       ...(this.pickerSources.has('pi')&&!pending.has('pi')&&!this.protocolErrors.has('pi')?
         {piSourceStamp:this.pickerStamps.get('pi')}:{})};
   }
@@ -426,7 +427,7 @@ export class AgentSessions {
       const usableCatalog=Boolean(this.pickerSources.get(agent)?.length);
       const liveDesktop=agent==='deepseek'&&this.dshBridge.available();
       const available=enabled&&installed&&!loginExpired&&(!protocolError||usableCatalog||liveDesktop)&&(!viaPublic||publicAllowed);
-      return {agent,name:agentNames[agent],installed,publicAllowed,available,supportsGoal:agent==='zcode'||agent==='deepseek'&&this.dshBridge.supportsControl('goal'),supportsCompact:agent==='zcode'||agent==='pi'||agent==='deepseek'&&this.dshBridge.supportsControl('compact')||this.commandCapabilities.get(agent)?.some(command=>command==='compact'||command==='compress')===true,supportsImages:liveDesktop?true:this.imageCapabilities.get(agent),supportsPlan,supportsPlanMode:supportsPlan,supportsApproval:agent!=='antigravity'&&agent!=='pi'&&agent!=='acp',accountStatus:loginExpired?'reauth-required':'not-checked',reason:available?'':!enabled?'此网关未启用该助手':viaPublic&&!publicAllowed?'此助手的公网访问已关闭':!installed?(this.discoveryErrors.get(agent)||'未检测到 CLI'):loginExpired?'登录已失效，请在账号中重新授权':protocolError,catalogError:protocolError,catalogStale:Boolean(protocolError&&usableCatalog),discovery:this.executables.get(agent)?.source};
+      return {agent,name:agentNames[agent],installed,publicAllowed,available,supportsGoal:agent==='zcode'||agent==='antigravity'||agent==='claude'||agent==='pi'||agent==='opencode'||agent==='grok'||agent==='deepseek'&&this.dshBridge.supportsControl('goal'),supportsCompact:agent==='zcode'||agent==='pi'||agent==='antigravity'||agent==='claude'||agent==='deepseek'&&this.dshBridge.supportsControl('compact')||this.commandCapabilities.get(agent)?.some(command=>command==='compact'||command==='compress')===true,supportsImages:liveDesktop?true:this.imageCapabilities.get(agent),supportsPlan,supportsPlanMode:supportsPlan,supportsApproval:agent!=='antigravity'&&agent!=='pi'&&agent!=='acp',accountStatus:loginExpired?'reauth-required':'not-checked',reason:available?'':!enabled?'此网关未启用该助手':viaPublic&&!publicAllowed?'此助手的公网访问已关闭':!installed?(this.discoveryErrors.get(agent)||'未检测到 CLI'):loginExpired?'登录已失效，请在账号中重新授权':protocolError,catalogError:protocolError,catalogStale:Boolean(protocolError&&usableCatalog),discovery:this.executables.get(agent)?.source};
     });
   }
   async health(refresh=false,viaPublic=false){
@@ -778,7 +779,8 @@ export class AgentSessions {
       }
       const add=(id:string,name:string)=>{
         const fixed=engine==='antigravity'?agyVariant.exec(id)?.[1]:undefined;
-        models.push({model:`${engine}::${id}`,displayName:`${agentNames[engine]} · ${name}`,supportedReasoningEfforts:fixed?[{reasoningEffort:fixed}]:[],defaultReasoningEffort:fixed});
+        const contextWindow=engine==='antigravity'?agyBaselineContextWindow(id):null;
+        models.push({model:`${engine}::${id}`,displayName:`${agentNames[engine]} · ${name}`,supportedReasoningEfforts:fixed?[{reasoningEffort:fixed}]:[],defaultReasoningEffort:fixed,...(contextWindow?{contextWindow}:{})});
       };
       if(engine==='antigravity'){
         // AGY catalogs encode effort as model variants (gemini-x-high). Collapse them into one
@@ -818,7 +820,8 @@ export class AgentSessions {
           if(existing){
             if(variant&&!existing.supportedReasoningEfforts.some(e=>e.reasoningEffort===variant))existing.supportedReasoningEfforts.push({reasoningEffort:variant});
           }else{
-            const entry:PickerModel={model:`${engine}::${base}`,displayName:`${agentNames[engine]} · ${name}`,supportedReasoningEfforts:variant?[{reasoningEffort:variant}]:[],defaultReasoningEffort:variant};
+            const contextWindow=agyBaselineContextWindow(base);
+            const entry:PickerModel={model:`${engine}::${base}`,displayName:`${agentNames[engine]} · ${name}`,supportedReasoningEfforts:variant?[{reasoningEffort:variant}]:[],defaultReasoningEffort:variant,...(contextWindow?{contextWindow}:{})};
             baseModels.set(base,entry);models.push(entry);
           }
         }
@@ -836,10 +839,20 @@ export class AgentSessions {
         const catalog=await readAgentCatalog(engine,command,this.discover).catch(()=>({models:[],supportsImages:undefined,supportedCommands:[]}));
         this.commandCapabilities.set(agent,catalog.supportedCommands);
         if(typeof catalog.supportsImages==='boolean')this.imageCapabilities.set(agent,catalog.supportsImages);
-        if(catalog.models.length){models.push(...catalog.models);succeeded=true;return {models,stamp:undefined,succeeded};}
+        const addConfiguredClaude=(base:PickerModel[])=>{
+          if(agent!=='claude')return;
+          const levels=base.find(entry=>entry.supportedReasoningEfforts?.length)?.supportedReasoningEfforts??[];
+          const present=new Set(base.map(entry=>entry.model));
+          for(const id of configuredClaudeModelIds()){const model=`claude::${id}`;if(present.has(model))continue;present.add(model);base.push({model,displayName:`${agentNames.claude} · ${id}`,supportedReasoningEfforts:levels.map(entry=>({...entry}))});}
+        };
+        if(catalog.models.length){
+          models.push(...catalog.models);
+          addConfiguredClaude(models);
+          succeeded=true;return {models,stamp:undefined,succeeded};
+        }
         add('default','默认模型');
         // Claude has no models subcommand: it treats this word as a prompt and starts a session.
-        if(agent==='claude'){succeeded=true;return {models,stamp:undefined,succeeded};}
+        if(agent==='claude'){addConfiguredClaude(models);succeeded=true;return {models,stamp:undefined,succeeded};}
         const result=await this.discover(command,['models'],{timeout:12000,windowsHide:true,reject:false});
         for(const line of result.stdout.split(/\r?\n/)){
           const match=/^\s*[-*]\s+([\w.-]+)(?:\s|$)/.exec(line);
@@ -862,7 +875,11 @@ export class AgentSessions {
     this.pickerPending.add(agent);
     const read=this.readAgentModels(agent,refresh).then(result=>{
       const stamp=agent==='zcode'?zcodeConfigStamp(started,result.stamp):result.stamp;
-      this.pickerChecks.set(agent,{at:Date.now(),stamp});
+      const at=Date.now();
+      const failure=this.protocolErrors.get(agent)||this.discoveryErrors.get(agent)||'';
+      const status=/timed? ?out|超时|ETIMEDOUT/i.test(failure)?'timeout':result.succeeded&&!this.protocolErrors.has(agent)?'ok':'failed';
+      this.sourceTimings.set(agent,{agent,at,ms:at-started,status});
+      this.pickerChecks.set(agent,{at,stamp});
       if(result.succeeded){
         this.pickerSources.set(agent,result.models);
         this.pickerStamps.set(agent,result.stamp);
@@ -892,7 +909,14 @@ export class AgentSessions {
       if(model&&!model.startsWith('antigravity::desktop/'))throw Error('这个 AGY 桌面会话只能选择 Antigravity 桌面模型');
       return;
     }
-    if((id&&meta?.transport==='acp'||model?.startsWith('antigravity::acp/'))&&(agent==='claude'||agent==='antigravity')){
+    if((id&&(meta?.transport==='acp'||id.startsWith('claude-desktop-'))||model?.startsWith('antigravity::acp/'))&&(agent==='claude'||agent==='antigravity')){
+      if(id?.startsWith('claude-desktop-')){
+        if(model&&!model.startsWith('claude::'))throw Error('这个会话属于 Claude，请在新会话中切换助手');
+        if(!claudeDesktopSessions.peek(id))await claudeDesktopSessions.find(id);
+        // A live desktop peer takes plain inbox messages in its own model, so
+        // its selection needs no ACP catalog probe before a phone send.
+        if(claudeDesktopSessions.livePeer(id)?.socketPath)return;
+      }
       const catalog=await this.officialModels(agent);
       if(!catalog.available)throw Error(catalog.reason);
       if(model&&!catalog.models.some(entry=>entry.model===model.replace('antigravity::acp/','antigravity::')))throw Error('该模型不在 ACP 目录中');
@@ -936,6 +960,15 @@ export class AgentSessions {
       const projection=live?.projection;
       if(projection&&projection.contextWindow>0&&projection.contextUsed>=0)contextSnapshot={context:projection.contextUsed,contextWindow:projection.contextWindow,contextState:'reported'};
     }
+    // Claude Desktop turns run inside the desktop CLI, so the gateway never
+    // records their usage events; the native transcript is the durable source.
+    if(agent==='claude'&&id?.startsWith('claude-desktop-')){
+      const row=claudeDesktopSessions.peek(id)??await claudeDesktopSessions.find(id).catch(()=>null);
+      if(row){
+        const native=await readClaudeTranscriptSummary(row.cliSessionId).catch(()=>null);
+        if(native?.tokens)tokens={...(tokens||{}),...native.tokens};
+      }
+    }
     // Tell a gateway running newer code that this snapshot already counts cache
     // inside input; older hosts omit the marker and get projected on the way in.
     if(agent==='pi'&&tokens)tokens={...tokens,cacheAccounting:'in-input'};
@@ -977,6 +1010,34 @@ export class AgentSessions {
         return;
       }
       throw Error('当前 DeepSeek 轮次不可引导，引导消息仍保留在队列中');
+    }
+    // A desktop Claude Code session that is still running owns its transcript and
+    // exposes Claude Code's local peer inbox. Route the guide there instead of
+    // refusing it as non-steerable; the desktop process queues it into the same
+    // conversation and writes both the message and the reply to its own JSONL.
+    if(!run&&id.startsWith('claude-desktop-')&&await this.claudeDesktopInboxSteer(id,text,images,files,requestId)){
+      return {delivery:'queue'} as const;
+    }
+    const claudeAcpGuide=threadAgent(id)==='claude'&&meta.transport==='acp';
+    if(claudeAcpGuide){
+      const steerable=()=>!!run&&!run.stopped&&typeof run.process.steer==='function'&&(typeof run.process.canSteer!=='function'||run.process.canSteer());
+      if(!steerable())throw new SubmissionNotStartedError('当前 Claude 轮次不可引导，请排队发送');
+      const [resolvedFiles,imageBlocks]=await Promise.all([resolveFiles(files),imageInputs(images)]);
+      const prompt=text+filePrompt(resolvedFiles);
+      const nativeImages=imageBlocks.map(image=>{
+        const match=/^data:([^;]+);base64,(.*)$/.exec(image.url)!;
+        return {mimeType:match[1],data:match[2]};
+      });
+      checkTurn();
+      if(this.active.get(id)!==run||run!.stopped||!steerable())throw new SubmissionNotStartedError('当前 Claude 轮次不可引导，请排队发送');
+      this.streamBuffer.flush(id);
+      try{await run!.process.steer(prompt,nativeImages);}
+      catch(error){
+        if(/不支持运行中引导|当前轮次不可引导/.test(String((error as Error)?.message)))throw new SubmissionNotStartedError('当前 Claude 轮次不可引导，请排队发送');
+        throw error;
+      }
+      this.hub.publish({type:'user.message',threadId:id,turnId:run!.turnId,text,images,files,...(requestId?{requestId}:{}),steer:true});
+      return {delivery:'guide'} as const;
     }
     const agyAcpGuide=threadAgent(id)==='antigravity'&&meta.transport==='acp';
     if(threadAgent(id)==='pi'||agyAcpGuide){
@@ -1047,6 +1108,34 @@ export class AgentSessions {
   }
   async settings(id:string){
     const meta:Meta=(await this.store.readAgentMetaBatch([id])).get(id)||{};
+    if(id.startsWith('claude-desktop-')){
+      const selection=await this.claudeDesktopSelection(id);
+      if(selection){
+        const permissionMode=typeof selection.raw?.permissionMode==='string'?selection.raw.permissionMode:'';
+        const run=this.active.get(id);
+        const inboxSteerable=Boolean(claudeDesktopSessions.livePeer(id)?.socketPath);
+        const canSteer=inboxSteerable||!!run&&!run.stopped&&typeof run.process.steer==='function'&&(typeof (run.process as any).canSteer!=='function'||(run.process as any).canSteer());
+        // The desktop meta stores the requested alias (claude-opus-5-5), while a
+        // configured relay may actually serve another model (deepseek-v4.1-flash).
+        // Report the model last served by the transcript when the catalog offers it
+        // so the phone's chip names the model that is really answering.
+        let model=meta.model||selection.model||'';
+        let actualModel=typeof meta.actualModel==='string'?meta.actualModel:undefined;
+        const row=claudeDesktopSessions.peek(id)??await claudeDesktopSessions.find(id).catch(()=>null);
+        if(row){
+          const native=await readClaudeTranscriptSummary(row.cliSessionId).catch(()=>null);
+          if(native?.model){
+            actualModel=native.model;
+            const candidate='claude::'+native.model;
+            const catalog=await this.modelsForAgent('claude').catch(()=>[] as PickerModel[]);
+            if(catalog.some(entry=>entry.model===candidate))model=candidate;
+          }
+        }
+        return {model,effort:meta.effort||selection.effort||'',canSteer,
+          ...(actualModel?{actualModel}:{}),
+          permission:meta.permission??(permissionMode==='bypassPermissions'?'full':permissionMode==='acceptEdits'?'auto':'ask')};
+      }
+    }
     // Surface the real channel on read too: a polluted selection repaired here
     // lets the phone's picker offer only the conversation's own channel models.
     const isAgy=threadAgent(id)==='antigravity';
@@ -1059,7 +1148,8 @@ export class AgentSessions {
     const run=this.active.get(id);
     // A desktop AGY turn is steerable through the desktop's own RPC even though
     // this process holds no child run for it.
-    const canSteer=!!run&&!run.stopped&&typeof run.process.steer==='function'
+    const runCanSteer=!!run&&!run.stopped&&typeof run.process.steer==='function'&&(typeof (run.process as any).canSteer!=='function'||(run.process as any).canSteer());
+    const canSteer=runCanSteer
       ||isAgyNonAcp&&isDesktop
       ||this.deepseekSteerableNow(id,meta);
     const legacy=isAgyNonAcp&&meta.model&&!meta.model.startsWith('antigravity::desktop/')?agyVariant.exec(meta.model):null;
@@ -1165,12 +1255,11 @@ export class AgentSessions {
     // depend on a catalog read having populated commandCapabilities in this
     // host process, nor on meta.session: start() derives the Pi session id
     // from the thread id when none is stored yet.
-    const compactCommand=agent==='pi'&&operation.kind==='compact'?'compact':this.commandCapabilities.get(agent as CliAgent)?.find(command=>command==='compact'||command==='compress');
+    const compactCommand=(agent==='pi'||agent==='antigravity')&&operation.kind==='compact'?'compact':this.commandCapabilities.get(agent as CliAgent)?.find(command=>command==='compact'||command==='compress');
     if(operation.kind==='compact'&&compactCommand){
       const meta=this.store.readAgentMeta(id)||{},thread=lookupStoreThread(this.store,id,true);
-      if((agent!=='pi'&&!meta.session)||!thread?.projectPath)throw Error('会话尚未建立');
+      if((agent!=='pi'&&!meta.session&&!id.startsWith('claude-desktop-'))||!thread?.projectPath)throw Error('会话尚未建立');
       if(this.owns(id))throw Error('任务仍在运行，请等待当前轮结束后压缩');
-      if(meta.transport==='acp'&&(agent==='claude'||agent==='antigravity'))throw Error('此会话的 ACP 接入尚未提供手动压缩');
       await this.start({type:'turn.start',threadId:id,projectPath:thread.projectPath,text:'/'+compactCommand,model:meta.model,effort:meta.effort,permission:meta.permission||'ask',controlCommand:'compact'});
       return {ok:true};
     }
@@ -1230,6 +1319,24 @@ export class AgentSessions {
         const meta:Meta=this.store.readAgentMeta(command.threadId)||{};
         const session=meta.session||(String(command.threadId).startsWith('deepseek-session-')?String(command.threadId).slice('deepseek-'.length):'');
         if(threadAgent(command.threadId)==='deepseek'&&session&&!meta.subagentPolicy&&(await deepseekNativeSessions.list()).find(row=>row.thread.id===command.threadId)?.thread.status==='running'&&await this.deepseekBridgeCancel(session))return;
+        if(command.threadId.startsWith('claude-desktop-')){
+          // The desktop CLI's cross-session inbox carries user messages and idle
+          // notices only; the running turn is stopped through the desktop
+          // window's own Stop button (UI Automation) while that session is the
+          // one on screen. No visible page match means refusing honestly.
+          claudeDesktopSessions.invalidate();
+          const desktop=await claudeDesktopSessions.find(command.threadId).catch(()=>null);
+          if(desktop&&claudeDesktopSessions.livePeer(command.threadId)?.socketPath){
+            const title=String(claudeDesktopSessions.desktopMeta(command.threadId)?.title??'').trim();
+            const stopped=await stopClaudeDesktopTurn(title).catch(():ClaudeDesktopUiOutcome=>({status:'failed'}));
+            if(stopped.status==='ok'||stopped.status==='not_running'){
+              this.hub.publish({type:'turn.completed',threadId:command.threadId,status:'interrupted'});
+              this.hub.publish({type:'thread.history.changed',threadId:command.threadId});
+              return;
+            }
+            throw new SubmissionNotStartedError(claudeDesktopUiMessage(stopped)||'请在桌面端点击停止');
+          }
+        }
         if(threadAgent(command.threadId)==='antigravity'&&await this.agyDesktopThreadAsync(command.threadId,meta)){
           // The summaries index lags the language server by seconds, so it can
           // still say running for a turn that already ended (Stop then returned
@@ -1334,6 +1441,79 @@ export class AgentSessions {
   // only the /cmc-huddle <claim> extension command — no message body — and
   // start() publishes no user.message for it. Dispatch, refusal and errors
   // surface from that one attempt as bounded failures; nothing retries.
+  // Claude Desktop's local Claude Code sessions share the CLI session id
+  // (cliSessionId names ~/.claude/projects/.../<cliSessionId>.jsonl), which
+  // claude-agent-acp resumes through session/load. Only while the desktop
+  // holds no live peer process for that session may the gateway become the
+  // writer; otherwise two processes would append the same transcript.
+  private async claudeDesktopSelection(id:string){
+    const desktop=await claudeDesktopSessions.find(id);
+    if(!desktop)return undefined;
+    const catalog=await this.officialModels('claude').catch(()=>({models:[] as PickerModel[]}));
+    const exact=desktop.model?catalog.models.find(entry=>entry.model===desktop.model):undefined;
+    // Desktop meta stores the full Claude Code model id (claude-sonnet-5), while
+    // the ACP catalog offers adapter aliases (claude::sonnet / claude::opus).
+    const role=desktop.model?/(opus|sonnet|haiku|fable)/i.exec(desktop.model)?.[1]?.toLowerCase():undefined;
+    const named=role?catalog.models.find(entry=>new RegExp(`^claude::(?:anthropic/)?(?:claude-)?${role}(?:-|$)`,'i').test(entry.model)):undefined;
+    const fallback=catalog.models.find(entry=>entry.model==='claude::default')??catalog.models[0];
+    const match=exact||named;
+    const effort=desktop.effort&&(!match||!match.supportedReasoningEfforts.length||match.supportedReasoningEfforts.some(level=>level.reasoningEffort===desktop.effort))?desktop.effort:undefined;
+    return {desktop,model:match?.model??fallback?.model??desktop.model,effort,raw:claudeDesktopSessions.desktopMeta(id)};
+  }
+  private async prepareClaudeDesktopTurn(id:string,command:any,meta:Meta):Promise<boolean>{
+    // A fresh scan is required before claiming the writer: the 1.5s list cache
+    // can miss a desktop peer that started during the window.
+    claudeDesktopSessions.invalidate();
+    const selection=await this.claudeDesktopSelection(id);
+    if(!selection)throw Error('会话不存在');
+    const permissionMode=typeof selection.raw?.permissionMode==='string'?selection.raw.permissionMode:'';
+    const peer=claudeDesktopSessions.livePeer(id);
+    if(peer?.socketPath){
+      // The desktop process is still running this conversation. Hand the phone
+      // message to its local inbox so that process stays the only writer and the
+      // reply lands in the same transcript; spawning a second CLI on the same
+      // session id would corrupt the transcript.
+      const text=String(command.initialText??command.text??'');
+      if(command.images?.length||command.files?.length)throw new SubmissionFailure('not_started','Claude Desktop 会话正在桌面端运行，暂不支持从手机发送图片或文件，请只发送文字');
+      if(!text.trim())throw Error('请输入消息或添加附件');
+      // Typing into the visible desktop prompt makes the phone's message a real
+      // user message there; the CLI inbox route is hidden by the desktop UI.
+      // Only the on-screen session can be driven, otherwise stay on the inbox.
+      const title=String(claudeDesktopSessions.desktopMeta(id)?.title??'').trim();
+      const typed=title?await sendClaudeDesktopPrompt(title,text).catch(():ClaudeDesktopUiOutcome=>({status:'failed'})):null;
+      if(typed?.status!=='ok')
+        await claudePeerInbox.send({pid:peer.pid,sessionId:peer.sessionId,text,fromMode:permissionMode==='bypassPermissions'?'bypass':'prompting'});
+      const requestId=typeof command.requestId==='string'?command.requestId:undefined;
+      await this.store.upsertThread({id,status:'running'});
+      // No turnId here: the desktop transcript's own user row (read by the
+      // watcher) defines the turn and its id; the receipt folds into it by text.
+      this.hub.publish({type:'user.message',threadId:id,text,images:command.images,files:command.files,...(requestId?{requestId}:{})});
+      return true;
+    }
+    if(claudeDesktopSessions.hasLivePeer(id))throw new SubmissionFailure('writer_occupied','Claude Desktop 会话正在桌面端运行，请在桌面端操作或结束后重试');
+    meta.session=selection.desktop.cliSessionId;meta.transport='acp';
+    if(!meta.model&&selection.model)meta.model=selection.model;
+    if(!meta.effort&&selection.effort)meta.effort=selection.effort;
+    if(command.permission===undefined&&meta.permission===undefined)command.permission=permissionMode==='bypassPermissions'?'full':permissionMode==='acceptEdits'?'auto':'ask';
+    if(permissionMode==='plan'&&!command.mode)command.mode='plan';
+    return false;
+  }
+  private async claudeDesktopInboxSteer(id:string,text:string,images:ImageAttachment[],files:FileAttachment[],requestId?:string){
+    claudeDesktopSessions.invalidate();
+    const selection=await this.claudeDesktopSelection(id);
+    if(!selection)return false;
+    const peer=claudeDesktopSessions.livePeer(id);
+    if(!peer?.socketPath)return false;
+    if(images.length||files.length)throw Error('Claude Desktop 会话正在桌面端运行，暂不支持从手机发送图片或文件，请只发送文字');
+    if(!text.trim())throw Error('引导消息不能为空');
+    const permissionMode=typeof selection.raw?.permissionMode==='string'?selection.raw.permissionMode:'';
+    const title=String(claudeDesktopSessions.desktopMeta(id)?.title??'').trim();
+    const typed=title?await sendClaudeDesktopPrompt(title,text).catch(():ClaudeDesktopUiOutcome=>({status:'failed'})):null;
+    if(typed?.status!=='ok')
+      await claudePeerInbox.send({pid:peer.pid,sessionId:peer.sessionId,text,fromMode:permissionMode==='bypassPermissions'?'bypass':'prompting'});
+    this.hub.publish({type:'user.message',threadId:id,text,images,files,...(requestId?{requestId}:{})});
+    return true;
+  }
   private async startHuddleWake(command:any){
     const threadId=command.threadId,claim=command.claim;
     if(typeof threadId!=='string'||!threadId)throw new SubmissionFailure('not_started','Huddle 唤醒缺少会话');
@@ -1356,7 +1536,7 @@ export class AgentSessions {
     this.starting.add(threadId);
     try{
       await this.start({type:'turn.start',threadId,projectPath:thread.projectPath,text:wakeText,
-        model:meta.model,effort:meta.effort,permission:meta.permission||'ask',
+        model:meta.model,effort:meta.effort,permission:meta.permission??(threadId.startsWith('claude-desktop-')?undefined:'ask'),
         ...(typeof command.requestId==='string'?{requestId:command.requestId}:{}),
         huddleWake:{claim}});
     }finally{this.starting.delete(threadId);}
@@ -1378,7 +1558,7 @@ export class AgentSessions {
     const summarySelection=agyDesktopSummarySelection(summary);
     const selection=agyDesktopTurnSelection({commandModel:command.model,commandEffort:command.effort,meta,summary});
     if(createdDesktop&&!selection.base)throw Error('请选择 AGY 桌面模型');
-    const storedPicked=agyDesktopModelSelection(meta.model||'');
+    const storedPicked=agyDesktopModelSelection(meta.model?.startsWith('antigravity::desktop/')?meta.model:'');
     let selectedEffort=selection.effort;
     const text=String(command.initialText??command.text??'');
     const files=await resolveFiles(command.files);
@@ -1392,12 +1572,14 @@ export class AgentSessions {
     // Native metadata records internal model spellings (`…-tiered-high`) that
     // are not catalog ids. Resolve against the live picker catalog first; the
     // picker is exactly the set of models the desktop will accept.
-    let catalog=await agyDesktopModels();
-    let modelInfo=findDesktopPickerModel(catalog,{model:`antigravity::desktop/${selection.base}`,label:summary?.modelLabel});
+    const pickerSelection={model:selection.model,label:selection.base===summarySelection.base?summary?.modelLabel:undefined};
+    const resolveModel=(catalog:Awaited<ReturnType<typeof agyDesktopModels>>)=>command.model
+      ?catalog.find(entry=>entry.model===pickerSelection.model)
+      :findDesktopPickerModel(catalog,pickerSelection);
+    let modelInfo=resolveModel(await agyDesktopModels());
     if(!modelInfo){
       // A model added since the 30s cache was filled still gets one fresh read.
-      catalog=await agyDesktopModels(true);
-      modelInfo=findDesktopPickerModel(catalog,{model:`antigravity::desktop/${selection.base}`,label:summary?.modelLabel});
+      modelInfo=resolveModel(await agyDesktopModels(true));
     }
     if(!modelInfo)throw Error('当前 AGY 桌面模型不在可用目录中，请重新选择模型');
     const selectedModel=modelInfo.model.slice('antigravity::desktop/'.length);
@@ -1413,11 +1595,11 @@ export class AgentSessions {
     // Accepted by the desktop host from here on. The receipt stays "accepted":
     // completion comes only from the native trajectory, never from this call.
     this.store.writeAgentMeta(id,{...meta,model:`antigravity::desktop/${selectedModel}`,effort:selectedEffort,...(command.permission!==undefined?{permission:command.permission}:{})});
-    const fromEffort=summarySelection.effort||storedPicked.effort||meta.effort||'';
-    const fromModel=summarySelection.base?`antigravity::desktop/${summarySelection.base}`:meta.model||'';
+    const fromModel=storedPicked.model||summarySelection.model;
+    const fromEffort=(storedPicked.model?storedPicked.effort||meta.effort:summarySelection.effort)||'';
     const toModel=selectedModel?`antigravity::desktop/${selectedModel}`:meta.model||'';
     if(fromModel!==toModel||fromEffort!==selectedEffort)
-      this.hub.publish({type:'model.changed',threadId:id,fromModel,toModel,fromEffort,toEffort:selectedEffort,thinkingLevel:selectedEffort,text:`${fromModel||'Antigravity'} → ${toModel||'Antigravity'}`});
+      this.hub.publish({type:'model.changed',threadId:id,turnId,fromModel,toModel,fromEffort,toEffort:selectedEffort,thinkingLevel:selectedEffort,text:`${fromModel||'Antigravity'} → ${toModel||'Antigravity'}`});
     await this.store.upsertThread({id,status:'running'});
     // The trajectory will replay the native user.message for the same text; the
     // history merge folds this receipt into it via the request id instead of
@@ -1454,7 +1636,7 @@ export class AgentSessions {
       if(String(command.initialText||'').trim()||command.images?.length||command.files?.length)await this.startAgyDesktopTurn(id,{...command,effort});
       return;
     }
-    if(id?.startsWith('claude-desktop-'))throw Error('Claude Desktop 会话目前支持查看，请在桌面端发送消息');
+    // claude-desktop-* threads are resumed below only while the desktop holds no live peer.
     // AGY Desktop conversations keep living in the desktop app: a send hands
     // the text to the desktop's own language server (its logged-in account)
     // instead of resuming the conversation through the CLI, so the native
@@ -1496,9 +1678,19 @@ export class AgentSessions {
     if(id&&(incomingWorkflowPeer||incomingWorkflowCoordinator)&&!matchedWorkflowNode&&!matchedWorkflowCoordinator){
       throw Error('会话不存在');
     }
-    const existingThread=id
+    let existingThread=id
       ?(matchedWorkflowNode||matchedWorkflowCoordinator?this.findStoredWorkflowThread(id):lookupStoreThread(this.store,id))
       :undefined;
+    if(id&&!existingThread&&id.startsWith('claude-desktop-')){
+      // The desktop watcher mirrors native sessions asynchronously; a phone
+      // send right after the desktop creates a session must not fail on that lag.
+      claudeDesktopSessions.invalidate();
+      const desktop=await claudeDesktopSessions.find(id);
+      if(desktop){
+        existingThread=await this.store.upsertThread(desktop.thread);
+        this.hub.publish({type:'thread.started',threadId:id,thread:desktop.thread});
+      }
+    }
     if(id&&!existingThread)throw Error('会话不存在');
     if(matchedWorkflowNode&&command.projectPath){
       const normalize=(value:string)=>process.platform==='win32'?canonicalPath(value).toLowerCase():canonicalPath(value);
@@ -1526,6 +1718,7 @@ export class AgentSessions {
     if(nativeZcode?.thread.status==='running'||nativeZcode&&await zcodeDesktopSteer.runtimeTurnActive(id))
       throw new SubmissionFailure('writer_occupied','ZCode 桌面会话仍在运行，请等待当前轮完成');
     const meta:Meta=id?{...this.store.readAgentMeta(id)}:{};
+    if(id?.startsWith('claude-desktop-')&&await this.prepareClaudeDesktopTurn(id,command,meta))return;
     // Restore the real CLI model before this turn resolves its own selection,
     // so a polluted meta cannot steer validation or the launch either.
     if(id&&threadAgent(id)==='antigravity'&&meta.transport!=='acp'&&meta.model?.startsWith('antigravity::desktop/')){
@@ -1760,9 +1953,12 @@ export class AgentSessions {
     const agyAcpWorkflowPeerOnly=official&&agent==='antigravity'&&Boolean(workflowPeer)&&!binding.geminiScoped&&command.execution!=='native-schedule'?id:undefined;
     // A workflow wake carries a task policy but resumes the same proof-bound peer.
     const agyPeerProof=agent==='antigravity'&&(!taskPolicy||agyAcpWorkflowPeerOnly)&&!binding.geminiScoped&&command.execution!=='native-schedule'?await issuePeerProof(id):undefined;
+    const claudePeerOnlyThreadId=agent==='claude'&&!binding.geminiScoped?(peerOnlyMcpThreadId??(Boolean(workflowPeer)&&command.execution!=='native-schedule'?id:undefined)??(!taskPolicy&&!workflowPeer&&command.execution!=='native-schedule'&&subagentMcpServers(id,false).length===0?id:undefined)):undefined;
+    const claudePeerProof=agent==='claude'&&!binding.geminiScoped?await issuePeerProof(id):undefined;
+    const claudePeerHookThread=agent==='claude'&&!binding.geminiScoped&&!taskPolicy&&!workflowPeer?String(id):undefined;
     const officialParentThreadId=agyAcpWorkflowPeerOnly?undefined:mcpParentThreadId;
     const officialSubagentMcp=agyAcpWorkflowPeerOnly?false:acpOptions.subagentMcp;
-    const child=agent==='zcode'?zcodeRun({executable,execution:command.execution,requestId:command.requestId,cwd:cwd||process.cwd(),session:meta.session,model:rawModel!,effort,mode:command.mode,permission:command.permission,prompt,images:await resolveImageFiles(command.images),parentThreadId:mcpParentThreadId,subagentMcp:acpOptions.subagentMcp,peerOnlyMcpThreadId:zcodePeerOnlyThreadId,...(zcodePeerProof?{peerProof:zcodePeerProof}:{}),inheritSessionModel:zcodeInheritSessionModel,approve:acpOptions.approve,ask:params=>this.askQuestions(id,params)},this.launch,this.terminate):official?officialAcp({agent,cwd,session:meta.session,model:rawModel,effort,permission:command.permission,mode:command.mode,content,parentThreadId:officialParentThreadId,subagentMcp:officialSubagentMcp,peerProof:agyPeerProof,...(agyAcpWorkflowPeerOnly?{peerOnlyMcpThreadId:agyAcpWorkflowPeerOnly}:{}),approve:acpOptions.approve},this.launch,this.terminate,this.agyAcp):agent==='grok'?grokAcp(acpOptions,this.launch,this.terminate):agent==='pi'?piRpc({cwd:cwd||process.cwd(),session:piSessionId,model:rawModel,effort,mode:command.mode,permission:command.permission,content,approve:acpOptions.approve,ask:params=>this.askQuestions(id,params),peer:piPeer,workspace:piWorkspace,progress:Boolean(taskPolicy||workflowPeer),...(piReadOnly?{readOnly:true}:{}),...(command.huddleWake?{huddleWake:command.huddleWake}:{}),controlCommand:command.controlCommand as 'compact'|undefined}):agent==='deepseek'||agent==='hermes'||agent==='opencode'||agent==='commandcode'||agent==='acp'?harnessAcp({agent,...acpOptions,ask:params=>this.askQuestions(id,params)},this.launch,this.terminate):agent==='antigravity'?(await this.agyCli.run(id,executable.command,args,cwd,input!,id,agyPeerProof)).process:this.launch(executable.command,args,{cwd,env:agentChildEnvironment(agent,{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:id}),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
+    const child=agent==='zcode'?zcodeRun({executable,execution:command.execution,interactiveMain:!taskPolicy&&!workflowPeer&&!workflowCoordinator&&command.execution!=='native-schedule',requestId:command.requestId,cwd:cwd||process.cwd(),session:meta.session,model:rawModel!,effort,mode:command.mode,permission:command.permission,prompt,images:await resolveImageFiles(command.images),parentThreadId:mcpParentThreadId,subagentMcp:acpOptions.subagentMcp,peerOnlyMcpThreadId:zcodePeerOnlyThreadId,...(zcodePeerProof?{peerProof:zcodePeerProof}:{}),inheritSessionModel:zcodeInheritSessionModel,approve:acpOptions.approve,ask:params=>this.askQuestions(id,params)},this.launch,this.terminate):official?officialAcp({agent,cwd,session:meta.session,model:rawModel,effort,permission:command.permission,mode:command.mode,content,parentThreadId:officialParentThreadId,subagentMcp:officialSubagentMcp,peerProof:agent==='claude'?claudePeerProof:agyPeerProof,...(agent==='claude'?(claudePeerOnlyThreadId?{peerOnlyMcpThreadId:claudePeerOnlyThreadId}:{}):(agyAcpWorkflowPeerOnly?{peerOnlyMcpThreadId:agyAcpWorkflowPeerOnly}:{})),...(claudePeerHookThread?{peerHookThread:claudePeerHookThread}:{}),approve:acpOptions.approve},this.launch,this.terminate,this.agyAcp):agent==='grok'?grokAcp(acpOptions,this.launch,this.terminate):agent==='pi'?piRpc({cwd:cwd||process.cwd(),session:piSessionId,model:rawModel,effort,mode:command.mode,permission:command.permission,content,approve:acpOptions.approve,ask:params=>this.askQuestions(id,params),peer:piPeer,workspace:piWorkspace,progress:Boolean(taskPolicy||workflowPeer),...(piReadOnly?{readOnly:true}:{}),...(command.huddleWake?{huddleWake:command.huddleWake}:{}),controlCommand:command.controlCommand as 'compact'|undefined}):agent==='deepseek'||agent==='hermes'||agent==='opencode'||agent==='commandcode'||agent==='acp'?harnessAcp({agent,...acpOptions,ask:params=>this.askQuestions(id,params)},this.launch,this.terminate):agent==='antigravity'?(await this.agyCli.run(id,executable.command,args,cwd,input!,id,agyPeerProof)).process:this.launch(executable.command,args,{cwd,env:agentChildEnvironment(agent,{CODEX_MOBILE_CONTROL_PARENT_THREAD_ID:id}),windowsHide:true,reject:false,buffer:false,stdin:'pipe'});
     if(agent==='claude'&&'stdin' in child)child.stdin?.write(input!);
     const turnId=randomUUID();
     const run={process:child,stopped:false,turnId,manualCompact:command.controlCommand==='compact'};this.active.set(id,run);
@@ -1874,6 +2070,10 @@ export class AgentSessions {
             const thread=await this.store.upsertThread({id,title});
             this.streamBuffer.flush(id);this.hub.publish({type:'thread.title.updated',threadId:id,title,updatedAt:thread.updatedAt},false);
           }
+        }
+        if(record.type==='commands'&&Array.isArray(record.commands)){
+          this.commandCapabilities.set(agent,record.commands.filter((name:any)=>typeof name==='string'));
+          continue;
         }
         if(agent==='claude'&&record.type==='system'){
           if(record.subtype==='status'&&record.status==='compacting'){
@@ -2006,7 +2206,7 @@ export class AgentSessions {
             if(legacyAgy&&resultSeen){agyResultStepCutoff=Math.max(agyResultStepCutoff,agyMaxTextStep);agyPostResultStep=-1;agyPostResultText='';}
             if(event.files?.length)toolFiles.set(itemId,event.files);
             const signature=JSON.stringify([event.name,event.text]);
-            if(!completedTools.has(itemId)&&toolSignatures.get(itemId)!==signature){seenTools.add(itemId);toolSignatures.set(itemId,signature);this.hub.publish({type:'tool.started',threadId:id,turnId,itemId,title:event.name||'执行工具',toolName:event.toolName||event.name,detail:event.text,editPaths:event.files});}
+            if(!completedTools.has(itemId)&&toolSignatures.get(itemId)!==signature){seenTools.add(itemId);toolSignatures.set(itemId,signature);this.hub.publish({type:'tool.started',threadId:id,turnId,itemId,title:event.name||'执行工具',toolName:event.toolName||event.name,...(event.toolKind?{toolKind:event.toolKind}:{}),detail:event.text,editPaths:event.files});}
           }
           if(event.kind==='output'){
             const value=event.text||'',previous=toolOutput.get(itemId)||'';
@@ -2056,10 +2256,12 @@ export class AgentSessions {
               const accumulate=(previous:number|null|undefined,value:number|null)=>value===null?previous??null:legacyAgy?value:(previous??0)+value;
               // Stream totals span multiple model calls and cannot measure context.
               // AGY context is read from the latest native generation instead.
-              const observedStepContext=input!==null?input+(output??0):metric(u.context_used)??old.context??null;
+              const observedStepContext=metric(u.context_used)??old.context??null;
               const reportedWindow=metric(u.context_window)??record.modelUsage?.[meta.actualModel||'']?.contextWindow;
-              const agyWindow=legacyAgy&&reportedWindow==null?await agyWorkerCall<number|null>('agyContextWindow',[meta.actualModel||meta.model||model,{observedContext:observedStepContext}]):null;
-              const contextWindow=reportedWindow??agyWindow??old.contextWindow??null;
+              const agyWindow=(legacyAgy||agyAcp)&&(agyAcp||reportedWindow==null)?await agyWorkerCall<number|null>('agyContextWindow',[meta.actualModel||meta.model||model,{observedContext:observedStepContext}]):null;
+              // AGY ACP reports the model's theoretical 1M ceiling (1048576);
+              // prefer the empirical ~512K estimate used by AGY CLI.
+              const contextWindow=agyAcp?(agyWindow??reportedWindow??old.contextWindow??null):(reportedWindow??agyWindow??old.contextWindow??null);
               const context=metric(u.context_used)??old.context??null;
               const last=agyAcp?(context??metric(u.total_tokens)??old.last??total):metric(u.total_tokens)??old.last??(legacyAgy?null:total);
               if(agent==='pi'&&u.cumulative===true){

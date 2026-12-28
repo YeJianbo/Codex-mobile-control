@@ -1,5 +1,5 @@
 import path from 'node:path';
-import {DatabaseSync} from 'node:sqlite';
+import {rustReadSync} from './rustSync.js';
 
 type Row=Record<string,any>;
 export function zcodeBoundAutomationTask(task:Row){
@@ -32,23 +32,23 @@ export function zcodeExecutionState(run?:Row,input?:Row,turn?:Row){
 }
 
 /** Bounded indexed lookups; never decode a transcript or use a previous session outcome. */
-export function zcodeAutomationExecutions(rows:Row[],runs:DatabaseSync,sessionFile?:string){
-  let sessions:DatabaseSync|undefined;
-  try{
-    if(sessionFile){try{sessions=new DatabaseSync(sessionFile,{readOnly:true});sessions.exec('PRAGMA busy_timeout=100');}catch{sessions?.close();sessions=undefined;}}
-    const latest=runs.prepare('SELECT * FROM automation_runs WHERE automation_id=? ORDER BY created_at DESC,run_id DESC LIMIT 1');
-    return rows.map(row=>{
-      const run=latest.get(row.automationId) as Row|undefined;
-      let input:Row|undefined,turn:Row|undefined;
-      if(run&&sessions){try{
-        input=sessions.prepare('SELECT status,promoted_message_id FROM session_input WHERE id=? AND session_id=?').get('queue_'+run.run_id,run.session_id) as Row|undefined;
-        if(input?.promoted_message_id){
-          const message=sessions.prepare('SELECT data FROM message WHERE id=? AND session_id=?').get(input.promoted_message_id,run.session_id) as Row|undefined;
-          const turnId=message&&JSON.parse(message.data)?.anchor?.turnId;
-          if(turnId)turn=sessions.prepare('SELECT status FROM turn_usage WHERE session_id=? AND turn_id=?').get(run.session_id,turnId) as Row|undefined;
-        }
-      }catch{/* Older native schemas still retain the dispatch evidence. */}}
-      return {...row,execution:zcodeExecutionState(run,input,turn)};
-    });
-  }finally{sessions?.close();}
+export function zcodeAutomationExecutions(rows:Row[],runs:{prepare:(sql:string)=>{get:(id:string)=>unknown}},sessionFile?:string){
+  const latest=runs.prepare('SELECT * FROM automation_runs WHERE automation_id=? ORDER BY created_at DESC,run_id DESC LIMIT 1');
+  const latestRuns=rows.map(row=>latest.get(row.automationId) as Row|undefined);
+  let evidence:Array<{input?:Row;turn?:Row}|null>=[];
+  if(sessionFile){
+    try{
+      const res=rustReadSync<{results?:Array<{input?:Row;turn?:Row}|null>}>('zcode_sqlite',{
+        mode:'session_evidence',
+        sessionFile,
+        items:latestRuns.map(run=>({runId:run?.run_id??'',sessionId:run?.session_id??''})),
+      });
+      evidence=res?.results??[];
+    }catch{/* Older native schemas still retain the dispatch evidence. */}
+  }
+  return rows.map((row,idx)=>{
+    const run=latestRuns[idx];
+    const hit=evidence[idx];
+    return {...row,execution:zcodeExecutionState(run,hit?.input??undefined,hit?.turn??undefined)};
+  });
 }

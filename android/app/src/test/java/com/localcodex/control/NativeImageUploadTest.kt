@@ -14,10 +14,10 @@ class NativeImageUploadTest {
     }
 
     @Test fun supportedImagesKeepOriginalBytesAndUseContentMime()=runBlocking {
-        val png=byteArrayOf(-119,80,78,71,13,10,26,10)+ByteArray(10)
-        val prepared=prepareNativeImageUpload(png)
-        assertSame(png,prepared.bytes)
-        assertEquals("image/png",prepared.mime)
+        val gif="GIF89a".toByteArray()+ByteArray(10)
+        val prepared=prepareNativeImageUpload(gif)
+        assertSame(gif,prepared.bytes)
+        assertEquals("image/gif",prepared.mime)
     }
 
     @Test fun decodingDimensionsAreBoundedBeforeAllocatingPixels() {

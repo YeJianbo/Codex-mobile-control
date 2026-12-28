@@ -1,8 +1,7 @@
-import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import type {ChannelStore} from './store.js';
 
 const digest=(code:string)=>createHash('sha256').update(code).digest();
-type Pairing={digest:string;expiresAt:number};
 export class QqAccess{
   private lastReply=new Map<string,number>();
   constructor(private store:ChannelStore,private now=Date.now){}
@@ -17,24 +16,14 @@ export class QqAccess{
   }
   revoke(accountId:string){
     this.account(accountId);
-    this.store.transaction(()=>{
-      this.store.putPrivate(accountId,'qq-authorized',[]);this.store.putPrivate(accountId,'qq-pairing',null);
-      for(const binding of this.store.bindings())if(binding.accountId===accountId)this.store.unbind(binding.id);
-    });
+    this.store.revokeQqAccess(accountId);
   }
   check(accountId:string,senderId:string,text:string):{allowed:boolean;reply?:string}{
     const claim=/^\/绑定(?:\s+(\S+))?$/.exec(text.trim());
     if(claim){
       const code=claim[1]||'';
-      const valid=(pairing:Pairing|null|undefined)=>/^[A-Za-z0-9_-]{16}$/.test(code)&&!!pairing&&pairing.expiresAt>this.now()&&/^[a-f0-9]{64}$/.test(pairing.digest)&&timingSafeEqual(Buffer.from(pairing.digest,'hex'),digest(code));
-      if(!valid(this.store.privateValue<Pairing|null>(accountId,'qq-pairing')))return this.denied(accountId,'绑定码无效或已过期，请在控制台重新生成。');
-      const accepted=this.store.transaction(()=>{
-        const pairing=this.store.privateValue<Pairing|null>(accountId,'qq-pairing');
-        if(!valid(pairing))return false;
-        const allowed=this.senders(accountId);if(!allowed.includes(senderId)){if(allowed.length>=8)return false;allowed.push(senderId);}
-        this.store.putPrivate(accountId,'qq-authorized',allowed);this.store.putPrivate(accountId,'qq-pairing',null);
-        return true;
-      });
+      if(!/^[A-Za-z0-9_-]{16}$/.test(code))return this.denied(accountId,'绑定码无效或已过期，请在控制台重新生成。');
+      const accepted=this.store.claimQqPairing(accountId,senderId,digest(code).toString('hex'),this.now());
       if(accepted)return {allowed:false,reply:'QQ 已绑定，可以直接与助理对话。'};
       return this.denied(accountId,'绑定码无效或已过期，请在控制台重新生成。');
     }

@@ -5,9 +5,10 @@ import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {protect} from './store.mjs';
-import {agyCliIsolation,agyCliProfile,readAgyIsolationConfig,saveAgyIsolationConfig} from './agy-cli-profile.mjs';
+import {agyCliIsolation,agyCliProfile,agyCliProfileFile,readAgyIsolationConfig,saveAgyIsolationConfig} from './agy-cli-profile.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url));
+const LIST_CACHE_TTL_MS=3000;
 const AGY_UNIFIED_TARGET='gemini:antigravity-unified';
 const safeText=value=>typeof value==='string'?value.slice(0,200):'';
 function read(file,fallback=null){try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch(error){if(error.code==='ENOENT')return fallback;throw new Error('无法读取 AGY 本机账号文件');}}
@@ -71,49 +72,56 @@ function credentialStore(request){
 }
 export class AgyAccountManager {
   #quotaOwner;
+  #listCache=null;
+  #listPending=null;
+  #listVersion=0;
   constructor({directory,home=os.homedir(),encrypt=protect,systemCredential=credentialStore,now=()=>Date.now(),acpCredentialFile=null,desktopRuntime=path.resolve(here,'../gateway/dist/services')}={}){
     if(!directory)throw new Error('缺少 AGY 账号存储目录');
     this.directory=path.join(directory,'agy-accounts');this.home=home;this.encrypt=encrypt;this.systemCredential=systemCredential;this.now=now;this.acpCredentialFile=acpCredentialFile;this.desktopRuntime=desktopRuntime;
     this.vaultFile=path.join(this.directory,'credentials.dpapi.json');this.historyFile=path.join(this.directory,'quota-history.json');this.cliFile=path.join(home,'.gemini','antigravity-cli','antigravity-oauth-token');this.toolsDir=path.join(home,'.antigravity_tools');this.pending=Promise.resolve();
   }
-  async vault(){const saved=read(this.vaultFile);if(!saved)return {version:1,accounts:[]};try{const value=JSON.parse(await this.encrypt(saved.ciphertext,true));if(!Array.isArray(value.accounts))throw new Error();return value;}catch{throw new Error('无法解密 AGY 账号，请使用保存账号的 Windows 用户');}}
-  async save(vault){write(this.vaultFile,{version:1,ciphertext:await this.encrypt(JSON.stringify(vault))});}
-  serialize(operation){const current=this.pending.then(operation);this.pending=current.catch(()=>{});return current;}
-  tools(){
-    const index=read(path.join(this.toolsDir,'accounts.json'),{accounts:[]});
-    return (Array.isArray(index.accounts)?index.accounts:[]).flatMap(entry=>{
-      if(!/^[a-zA-Z0-9-]{1,100}$/.test(entry.id||''))return [];
-      try{const account=read(path.join(this.toolsDir,'accounts',entry.id+'.json'));if(!account)return [];const native=toolsCredential(account);return [{sourceId:entry.id,email:safeText(account.email),name:safeText(account.name),disabled:!!account.disabled,credential:native,quota:account.quota}];}catch{return [];}
-    });
+  #invalidateList(){this.#listVersion++;this.#listCache=null;}
+  #listStamp(){
+    const stat=file=>{try{const value=fs.statSync(file,{bigint:true});return `${value.size}:${value.mtimeNs}:${value.ino}`;}catch(error){return error.code==='ENOENT'?'missing':'unreadable';}};
+    return [this.vaultFile,this.historyFile,this.cliFile,this.acpCredentialFile,path.join(this.toolsDir,'accounts.json'),agyCliProfileFile()].map(file=>file?stat(file):'-').join('|');
   }
-  // CLI account isolation: when enabled, the CLI file is the single source of
-  // the CLI account and the system keyring belongs to the desktop only. The
-  // config is validated on every call, so an invalid file or a missing native
-  // credential throws instead of silently falling back to the keyring.
-  #isolation(){return agyCliProfile();}
-  async current(target='cli'){
-    if(target==='acp')return this.acpCredentialFile?credential(read(this.acpCredentialFile)):null;
-    if(target==='desktop'){
-      const system=await this.systemCredential({action:'read'});return system.payload?credential(JSON.parse(system.payload)):null;
-    }
-    if(this.#isolation().active){
-      agyCliIsolation();
-      // 隔离启用：CLI 账号只来自本机 CLI 文件；keyring 属于桌面账号，不再参与。
-      // 文件缺失或格式错误直接抛出，不回落 keyring。
-      const value=read(this.cliFile);return value?credential(value):null;
-    }
-    const system=await this.systemCredential({action:'read'});
-    try{const value=system.payload?JSON.parse(system.payload):read(this.cliFile);return value?credential(value):null;}catch{throw new Error('当前 AGY 凭据格式不支持，请重新登录');}
+  #loadList(stamp=this.#listStamp()){
+    const version=this.#listVersion;
+    if(this.#listPending&&this.#listPending.version===version&&this.#listPending.stamp===stamp)return this.#listPending.promise;
+    const promise=this.#computeList().then(value=>{
+      if(this.#listVersion===version&&!value.current.error&&this.#listStamp()===stamp)this.#listCache={at:Date.now(),stamp,value};
+      return value;
+    });
+    const entry={version,stamp,promise};this.#listPending=entry;
+    const settle=()=>{if(this.#listPending===entry)this.#listPending=null;};
+    promise.then(settle,settle);
+    return promise;
   }
   async list(){
-    const vault=await this.vault(),sources=this.tools();let active=null,currentError=null,desktop=null,isolated=false,missingCli=false;
+    const stamp=this.#listStamp(),cached=this.#listCache;
+    if(cached&&cached.stamp===stamp){
+      if(Date.now()-cached.at<LIST_CACHE_TTL_MS)return structuredClone(cached.value);
+      // Stale-while-revalidate: keep the response instant and refresh in background.
+      void this.#loadList(stamp).catch(()=>{});
+      return structuredClone(cached.value);
+    }
+    return this.#loadList(stamp);
+  }
+  async #computeList(){
+    const sources=this.tools();let isolated=false;
     try{isolated=this.#isolation().active;}catch{}
-    try{active=await this.current();}catch(error){currentError=error.message;missingCli=isolated&&!fs.existsSync(this.cliFile)&&/CLI 凭据文件不存在/.test(error.message);}
+    const currentRead=this.current().then(value=>({value}),error=>({error}));
+    const systemRead=isolated?this.systemCredential({action:'read'}).then(system=>({system}),()=>({failed:true})):Promise.resolve({failed:true});
+    const [vault,currentResult,systemResult]=await Promise.all([this.vault(),currentRead,systemRead]);
+    let active=null,currentError=null,desktop=null,missingCli=false;
+    if('error' in currentResult){currentError=currentResult.error.message;missingCli=isolated&&!fs.existsSync(this.cliFile)&&/CLI 凭据文件不存在/.test(currentError);}
+    else active=currentResult.value;
     // 桌面身份投影：隔离启用时 keyring 属于桌面账号，这里只读展示，不参与切换；
     // 读取失败不阻塞列表（旧契约字段不变，desktop 仅在隔离时出现）。
     if(isolated){
       try{
-        const system=await this.systemCredential({action:'read'});
+        const system=systemResult.system;
+        if(!system)throw new Error();
         const native=system.payload?credential(JSON.parse(system.payload)):null;
         const saved=matchAccount(native,vault.accounts);
         desktop={configured:!!native,email:credentialEmail(native,saved?.email)||null,accountId:saved?.id||null,quotaAccountId:quotaIdentity(native,vault.accounts)};
@@ -146,6 +154,35 @@ export class AgyAccountManager {
     const isolation=readAgyIsolationConfig();
     return {items,current:{accountId:match?.id||null,quotaAccountId,email:match?.email||email||null,configured:!!active,error:currentError},isolation,targets:[{id:'cli',name:'Antigravity Cli',available:!currentError||missingCli},...(isolated?[{id:'desktop',name:'Antigravity',available:!!desktop?.configured}]:[]),{id:'acp',name:'Antigravity ACP',available:!!this.acpCredentialFile}],sources:sources.map(source=>({id:source.sourceId,email:source.email,name:source.name,disabled:source.disabled,imported:vault.accounts.some(account=>account.sourceId===source.sourceId),quotaUpdatedAt:Number.isFinite(source.quota?.last_updated)&&Number.isFinite(new Date(source.quota.last_updated*1000).valueOf())?new Date(source.quota.last_updated*1000).toISOString():null})),reference:'https://github.com/lbjlaq/Antigravity-Manager',...(desktop?{desktop,systemModels}:{})};
   }
+  async vault(){const saved=read(this.vaultFile);if(!saved)return {version:1,accounts:[]};try{const value=JSON.parse(await this.encrypt(saved.ciphertext,true));if(!Array.isArray(value.accounts))throw new Error();return value;}catch{throw new Error('无法解密 AGY 账号，请使用保存账号的 Windows 用户');}}
+  async save(vault){write(this.vaultFile,{version:1,ciphertext:await this.encrypt(JSON.stringify(vault))});this.#invalidateList();}
+  serialize(operation){const current=this.pending.then(operation);this.pending=current.catch(()=>{});return current;}
+  tools(){
+    const index=read(path.join(this.toolsDir,'accounts.json'),{accounts:[]});
+    return (Array.isArray(index.accounts)?index.accounts:[]).flatMap(entry=>{
+      if(!/^[a-zA-Z0-9-]{1,100}$/.test(entry.id||''))return [];
+      try{const account=read(path.join(this.toolsDir,'accounts',entry.id+'.json'));if(!account)return [];const native=toolsCredential(account);return [{sourceId:entry.id,email:safeText(account.email),name:safeText(account.name),disabled:!!account.disabled,credential:native,quota:account.quota}];}catch{return [];}
+    });
+  }
+  // CLI account isolation: when enabled, the CLI file is the single source of
+  // the CLI account and the system keyring belongs to the desktop only. The
+  // config is validated on every call, so an invalid file or a missing native
+  // credential throws instead of silently falling back to the keyring.
+  #isolation(){return agyCliProfile();}
+  async current(target='cli'){
+    if(target==='acp')return this.acpCredentialFile?credential(read(this.acpCredentialFile)):null;
+    if(target==='desktop'){
+      const system=await this.systemCredential({action:'read'});return system.payload?credential(JSON.parse(system.payload)):null;
+    }
+    if(this.#isolation().active){
+      agyCliIsolation();
+      // 隔离启用：CLI 账号只来自本机 CLI 文件；keyring 属于桌面账号，不再参与。
+      // 文件缺失或格式错误直接抛出，不回落 keyring。
+      const value=read(this.cliFile);return value?credential(value):null;
+    }
+    const system=await this.systemCredential({action:'read'});
+    try{const value=system.payload?JSON.parse(system.payload):read(this.cliFile);return value?credential(value):null;}catch{throw new Error('当前 AGY 凭据格式不支持，请重新登录');}
+  }
   import(input={}){return this.serialize(async()=>{
     const vault=await this.vault();let incoming=[];
     if(input.source==='tools'){
@@ -160,10 +197,12 @@ export class AgyAccountManager {
     for(const source of incoming){let account=vault.accounts.find(item=>item.credential.token.refresh_token===source.credential.token.refresh_token||source.sourceId&&item.sourceId===source.sourceId);if(!account){account={id:randomUUID(),importedAt:new Date(this.now()).toISOString()};vault.accounts.push(account);}Object.assign(account,{email:source.email,name:source.name,source:source.source,sourceId:source.sourceId,disabled:source.disabled,credential:source.credential});records.push({account,quota:source.quota});}
     await this.save(vault);
     for(const {account,quota} of records)if(quota&&Number.isFinite(quota.last_updated))this.recordQuota({updatedAt:new Date(quota.last_updated*1000).toISOString(),windows:(quota.models||[]).map(model=>({name:safeText(model.display_name||model.name),window:'模型额度',remainingPercent:model.percentage,resetsAt:model.reset_time}))},{accountId:account.id,source:'tools-cache'});
+    this.#invalidateList();
     return {imported:incoming.length,message:`已导入 ${incoming.length} 个 AGY 账号`,...await this.list()};
   });}
   updateIsolation(input={}){return this.serialize(async()=>{
     const next=saveAgyIsolationConfig({enabled:input.enabled,systemModels:input.systemModels});
+    this.#invalidateList();
     return {saved:true,message:next.enabled?'已启用 AGY 双账号隔离':'已关闭 AGY 双账号隔离',...await this.list()};
   });}
   select(input={}){return this.serialize(async()=>{
@@ -203,8 +242,10 @@ export class AgyAccountManager {
       }
     }catch(error){
       let recovered=true;try{if(file){if(priorFile===null){if(fs.existsSync(file))fs.unlinkSync(file);}else fs.writeFileSync(file,priorFile,{mode:0o600});}if(writesSystem)await this.systemCredential(priorSystem?{action:'write',payload:priorSystem,...(priorSystemTarget?{target:priorSystemTarget}:{})}:{action:'clear',...(priorSystemTarget?{target:priorSystemTarget}:{})});if(desktopApi)await desktopApi.agyDesktopRpc(desktopHost,'GetAuthStatus',{});}catch{recovered=false;}
+      this.#invalidateList();
       throw new Error(recovered?'AGY 账号切换失败，已恢复原凭据':`AGY 账号切换失败；自动恢复未完成，请使用本机备份 ${backupId}`);
     }
+    this.#invalidateList();
     return {switched:true,target:input.target,backupId,message:`已切换 ${input.target==='desktop'?'Antigravity':input.target==='cli'?'Antigravity Cli':'Antigravity ACP'} 账号`,...await this.list()};
   });}
   recordQuota(row,{accountId=null,source='cli-live'}={}){
@@ -215,10 +256,11 @@ export class AgyAccountManager {
     if(history.points.some(prior=>prior.at===point.at&&prior.accountId===accountId&&prior.source===source))return point;
     const previous=history.points.findLast(prior=>prior.accountId===accountId&&prior.source===source);
     if(previous&&time>=Date.parse(previous.at)&&time-Date.parse(previous.at)<60000&&JSON.stringify(previous.windows)===JSON.stringify(windows))return previous;
-    history.points.push(point);history.points.sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));history.points=history.points.slice(-12000);write(this.historyFile,history);return point;
+    history.points.push(point);history.points.sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));history.points=history.points.slice(-12000);write(this.historyFile,history);this.#invalidateList();return point;
   }
   async captureQuota(row){let accountId=null;try{accountId=(await this.list()).current.accountId;}catch{}return this.recordQuota(row,{accountId});}
   withQuotaRefresh(loadAccounts,{invalidateCache=()=>{}}={}){return this.serialize(async()=>{
+    this.#invalidateList();
     // 系统凭据也可由 Tools 修改；前后比较仅留在内存中，不把凭据放进历史。
     const readOwners=async()=>{
       const profile=this.#isolation();
@@ -244,6 +286,7 @@ export class AgyAccountManager {
       this.recordQuota(row,{accountId:quotaIdentity(entry.value,vault.accounts),source});
       return row;
     };
+    this.#invalidateList();
     return {...result,accounts:result.accounts.map(row=>row.app==='agy'?{...accept(row,0,'cli-live'),...(row.desktop?{desktop:accept(row.desktop,1,'desktop-live')}:{})}:row)};
   });}
   history({accountId,days=7}={}){const count=Math.max(1,Math.min(90,Number(days)||7)),since=this.now()-count*86400000;return {days:count,points:read(this.historyFile,{points:[]}).points.filter(point=>Date.parse(point.at)>=since&&(!accountId||point.accountId===accountId)),note:'历史从成功读取额度或导入本机缓存开始记录；缓存保留原始采集时间。'};}

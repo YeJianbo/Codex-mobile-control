@@ -5,6 +5,8 @@
 
 #[path = "huddle_bus.rs"]
 mod huddle_bus_read;
+#[path = "huddle_hive_write.rs"]
+mod huddle_hive_write;
 
 use super::peer_dispatch::peer_lifecycle;
 use rusqlite::{
@@ -673,6 +675,7 @@ pub fn run(db: &Connection, input: &Value) -> rusqlite::Result<Value> {
   CREATE UNIQUE INDEX IF NOT EXISTS huddle_events_client ON huddle_events(groupId, clientRequestId)
     WHERE clientRequestId IS NOT NULL;
   CREATE TABLE IF NOT EXISTS huddle_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+            huddle_hive_write::ensure_schema(&tx)?;
             tx.commit()?;
             Ok(json!({"ready":true}))
         }
@@ -683,12 +686,33 @@ pub fn run(db: &Connection, input: &Value) -> rusqlite::Result<Value> {
         Some("dissolveGroup") => dissolve_group(db, input),
         Some("insertEvent") => insert_group_event(db, input),
         Some("bumpRevision") => bump_revision_action(db),
+        Some("postGroupBroadcast") => huddle_hive_write::post_group_broadcast(db, input),
+        Some("createRoomTasks") => huddle_hive_write::create_room_tasks(db, input),
+        Some("claimRoomTask") => huddle_hive_write::claim_room_task(db, input),
+        Some("completeRoomTask") => huddle_hive_write::complete_room_task(db, input),
+        Some("startBlindRound") => huddle_hive_write::start_blind_round(db, input),
+        Some("submitBlindAnswer") => huddle_hive_write::submit_blind_answer(db, input),
+        Some("setSeatPolicy") => huddle_hive_write::set_seat_policy(db, input),
+        Some("proposeRoom") => huddle_hive_write::propose_room(db, input),
+        Some("decideRoomProposal") => huddle_hive_write::decide_room_proposal(db, input),
+        Some("upsertApprovalRule") => huddle_hive_write::upsert_approval_rule(db, input),
+        Some("deleteApprovalRule") => huddle_hive_write::delete_approval_rule(db, input),
         // Read-only fallback for the host: when the dedicated reader pipe
         // fails, the same queries run here on the writer connection instead
         // of the host scanning tables synchronously. No writes, no replay.
-        Some(action @ ("snapshot" | "groupEvents")) => {
+        Some(action @ ("snapshot" | "groupEvents" | "roomTasks" | "blindRounds" | "seatPolicies" | "roomProposals" | "approvalRules" | "matchApprovalRule")) => {
             let tx = db.unchecked_transaction()?;
-            let mode = if action == "snapshot" { "snapshot" } else { "group_events" };
+            let mode = match action {
+                "snapshot" => "snapshot",
+                "groupEvents" => "group_events",
+                "roomTasks" => "room_tasks",
+                "blindRounds" => "blind_rounds",
+                "seatPolicies" => "seat_policies",
+                "roomProposals" => "room_proposals",
+                "approvalRules" => "approval_rules",
+                "matchApprovalRule" => "match_approval_rule",
+                _ => unreachable!(),
+            };
             let mut query = input.clone();
             query["mode"] = json!(mode);
             huddle_bus_read::run_with_conn(&tx, &query)

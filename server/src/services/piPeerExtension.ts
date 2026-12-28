@@ -81,6 +81,7 @@ export default function piPeerExtension(pi: any) {
   if(!proof)return registerPeerTools(pi,child);
   let dirty=false,fetching=false,watch:AbortController|undefined;
   let remindAt=0,progressAck:string|null=null;
+  let displayedQuestions=new Set<string>();
   const subscribe=async(signal:AbortSignal)=>{
     let backoff=1000;
     while(!signal.aborted){
@@ -151,6 +152,13 @@ export default function piPeerExtension(pi: any) {
       if(Array.isArray(response?.lines)&&response.lines.length&&response.lines.every((line:unknown)=>typeof line==='string')){
         tail.push(text(response.lines.slice(0,3).join('\n')));
       }
+      const questions=new Set<string>();
+      for(const notice of Array.isArray(response?.questions)?response.questions:[]){
+        if(typeof notice?.id!=='string'||typeof notice?.text!=='string'||questions.has(notice.id))continue;
+        questions.add(notice.id);
+        if(!displayedQuestions.has(notice.id))tail.push(text(notice.text));
+      }
+      displayedQuestions=questions;
       const mail=response?.mail;
       if(typeof mail?.text==='string'&&mail.text&&typeof mail.claim==='string'&&mail.claim){
         tail.push(text(mail.text));
@@ -278,6 +286,9 @@ function registerPeerTools(pi:any,child:string){
       replaceMessageId: {type: 'string', minLength: 1, maxLength: 256, description: '替换自己发给同一收件人且尚未投递的消息。误发 tell 时传其 messageId 和 kind=ask。'},
       clientRequestId: {type: 'string', minLength: 1, maxLength: 160},
       expiresAt: {type: 'string', minLength: 1, maxLength: 64, description: 'ISO 过期时间（ask/tell，至多一周）；reply 不能单独设置。'},
+      rootAskId: {type: 'string', minLength: 1, maxLength: 256, description: '派生转问的根提问 ID（服务端按提问树防环并折半预算）。'},
+      parentAskId: {type: 'string', minLength: 1, maxLength: 256, description: '直接来源提问 ID（服务端查库校验 chainPath 并折半预算）。'},
+      budget: {type: 'number', minimum: 1, maximum: 64, description: '新根提问的初始转发额度（默认 16，转问时自动折半）。'},
     },
     required: ['targetTaskId', 'text'],
     additionalProperties: false,
@@ -294,6 +305,9 @@ function registerPeerTools(pi:any,child:string){
       ...(typeof params?.replaceMessageId === 'string' ? {replaceMessageId: params.replaceMessageId} : {}),
       ...(typeof params?.clientRequestId === 'string' ? {clientRequestId: params.clientRequestId} : {}),
       ...(typeof params?.expiresAt === 'string' ? {expiresAt: params.expiresAt} : {}),
+      ...(typeof params?.rootAskId === 'string' ? {rootAskId: params.rootAskId} : {}),
+      ...(typeof params?.parentAskId === 'string' ? {parentAskId: params.parentAskId} : {}),
+      ...(Number.isInteger(params?.budget) ? {budget: params.budget} : {}),
     };
     const value = await gatewayRequest('POST', '/api/cross-harness/peer/send', body, signal);
     return {content: [text(value)], details: value};
@@ -349,7 +363,7 @@ function registerPeerTools(pi:any,child:string){
   pi.registerTool({
     name: 'huddle_me',
     label: '更新协作信息',
-    description: '按需查看或更新协作名片：name 为显示名，charter 为长期职责，doing 为当前工作，空字符串可清除 doing。开工、派发和发消息无需登记。',
+    description: '主会话接手多步工作时用一次调用登记 name、charter（负责范围）和 doing（当前目标）。分工变化更新 charter，阶段变化更新 doing，空闲清空 doing。只传变化，不写工具流水。无参查看。',
     parameters: {
       type: 'object',
       properties: {name: {type:'string',minLength:1,maxLength:80},charter: {type:'string',maxLength:500},doing: {type:'string',maxLength:500}},
@@ -426,6 +440,110 @@ function registerPeerTools(pi:any,child:string){
     execute: async (_toolCallId: string, params: any, signal?: AbortSignal) => {
       const response = await gatewayRequest('POST', '/api/cross-harness/huddle/read-handoff', {childId: child, handoffId: String(params?.handoffId ?? ''), ...(Number.isInteger(params?.expectedGeneration) ? {expectedGeneration: params.expectedGeneration} : {})}, signal);
       const value = {handoff: response?.handoff};
+      return {content: [text(value)], details: value};
+    },
+  });
+  pi.registerTool({
+    name: 'hive_broadcast',
+    label: '群播 @ 唤醒',
+    description: '向协作组内广播消息。全员可读群事件，仅 mentions[] 显式点名的成员会写入信箱并触发唤醒（未点名不唤醒）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        groupId: {type: 'string', minLength: 1, maxLength: 256},
+        text: {type: 'string', minLength: 1, maxLength: 8000},
+        requestId: {type: 'string', minLength: 1, maxLength: 160},
+        mentions: {type: 'array', items: {type: 'string'}, maxItems: 16},
+        rootAskId: {type: 'string', minLength: 1, maxLength: 256},
+        parentAskId: {type: 'string', minLength: 1, maxLength: 256},
+      },
+      required: ['groupId', 'text', 'requestId'],
+      additionalProperties: false,
+    },
+    execute: async (_toolCallId: string, params: any, signal?: AbortSignal) => {
+      const value = await gatewayRequest('POST', '/api/cross-harness/huddle/broadcast', {childId: child, ...params}, signal);
+      return {content: [text(value)], details: value};
+    },
+  });
+  pi.registerTool({
+    name: 'hive_group_events',
+    label: '读取房间增量事件',
+    description: '读取协作组增量事件。盲答 open 轮次期间，服务端按宿主身份自动隔离他人尚未揭晓的答案。',
+    parameters: {
+      type: 'object',
+      properties: {
+        groupId: {type: 'string', minLength: 1, maxLength: 256},
+        cursor: {type: 'string', maxLength: 256},
+        limit: {type: 'number', minimum: 1, maximum: 100},
+      },
+      required: ['groupId'],
+      additionalProperties: false,
+    },
+    execute: async (_toolCallId: string, params: any, signal?: AbortSignal) => {
+      const value = await gatewayRequest('POST', '/api/cross-harness/huddle/group-events', {childId: child, ...params}, signal);
+      return {content: [text(value)], details: value};
+    },
+  });
+  pi.registerTool({
+    name: 'hive_room_tasks',
+    label: '房间分工看板',
+    description: '查看、认领或结项房间分工看板任务。claim 带 expectedRevision 乐观锁并做文件重叠冲突校验。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {type: 'string', enum: ['list', 'claim', 'complete']},
+        groupId: {type: 'string', minLength: 1, maxLength: 256},
+        taskId: {type: 'string', minLength: 1, maxLength: 128},
+        expectedRevision: {type: 'number', minimum: 1},
+        files: {type: 'array', items: {type: 'string'}, maxItems: 64},
+      },
+      required: ['action', 'groupId'],
+      additionalProperties: false,
+    },
+    execute: async (_toolCallId: string, params: any, signal?: AbortSignal) => {
+      const {action, ...rest} = params;
+      const endpoint = action === 'list' ? 'room-tasks' : action === 'claim' ? 'claim-task' : 'complete-task';
+      const value = await gatewayRequest('POST', `/api/cross-harness/huddle/${endpoint}`, {childId: child, ...rest}, signal);
+      return {content: [text(value)], details: value};
+    },
+  });
+  pi.registerTool({
+    name: 'hive_blind_answer',
+    label: '提交盲答答案',
+    description: '向当前盲答轮次提交本人独立答案。揭晓前他人不可见，全员交卷后原子揭晓。',
+    parameters: {
+      type: 'object',
+      properties: {
+        groupId: {type: 'string', minLength: 1, maxLength: 256},
+        roundId: {type: 'string', minLength: 1, maxLength: 128},
+        text: {type: 'string', minLength: 1, maxLength: 8000},
+      },
+      required: ['groupId', 'roundId', 'text'],
+      additionalProperties: false,
+    },
+    execute: async (_toolCallId: string, params: any, signal?: AbortSignal) => {
+      const value = await gatewayRequest('POST', '/api/cross-harness/huddle/blind-answer', {childId: child, ...params}, signal);
+      return {content: [text(value)], details: value};
+    },
+  });
+  pi.registerTool({
+    name: 'propose_huddle_room',
+    label: '提议创建协作房间',
+    description: '向人类管理者提议新建协作房间（模式、成员与初始席位权限），需经用户确认后才会实际创建。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {type: 'string', minLength: 1, maxLength: 120},
+        mode: {type: 'string', enum: ['free', 'split_work', 'blind']},
+        memberAgentIds: {type: 'array', items: {type: 'string'}, minItems: 1, maxItems: 16},
+        seatPolicies: {type: 'object'},
+        requestId: {type: 'string', minLength: 1, maxLength: 160},
+      },
+      required: ['title', 'mode', 'memberAgentIds'],
+      additionalProperties: false,
+    },
+    execute: async (_toolCallId: string, params: any, signal?: AbortSignal) => {
+      const value = await gatewayRequest('POST', '/api/cross-harness/huddle/propose-room', {childId: child, ...params}, signal);
       return {content: [text(value)], details: value};
     },
   });

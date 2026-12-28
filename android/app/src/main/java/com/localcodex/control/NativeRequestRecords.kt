@@ -131,7 +131,7 @@ private fun requestModelLabel(row:JSONObject):String{
     var model by rememberSaveable{mutableStateOf("")}
     var cursors by rememberSaveable(threadId){mutableStateOf(listOf(""))}
     var data by remember(vm,vm.state.address,threadId){mutableStateOf<JSONObject?>(null)}
-    var rangeSummary by remember(vm,vm.state.address,threadId,range){mutableStateOf<JSONObject?>(null)}
+    var rangeSummary by remember(vm,vm.state.address,threadId){mutableStateOf<JSONObject?>(null)}
     var error by remember{mutableStateOf("")}
     var loading by remember{mutableStateOf(false)}
     var revision by remember{mutableIntStateOf(0)}
