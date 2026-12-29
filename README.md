@@ -1,10 +1,10 @@
-# Codex Mobile Control
+# Cross-Harness Agent Platform
 
-在 Android、浏览器或 Windows 桌面控制台中连接电脑上的 AI 助手。你可以继续已有会话、处理审批、浏览工作区和查看用量。客户端通过同一台电脑上的网关访问助手，Local Console 负责账号、模型和设备管理。
+让不同的 Coding Agent 跨 Harness 协同工作，支持子任务派发、直接通信，以及通过桌面、Android 和远程 MCP 接入。在 Android、浏览器或 Windows 桌面控制台中连接电脑上的 AI 助手。你可以继续已有会话、处理审批、浏览工作区和查看用量。客户端通过同一台电脑上的网关访问助手，Local Console 负责账号、模型和设备管理。
 
 ## 下载与安装
 
-在 [GitHub Releases](https://github.com/YeJianbo/Codex-mobile-control-public/releases) 下载 Android APK 和 Windows 安装包。手机也可从应用内更新，或使用电脑控制台提供的下载地址。
+在 [GitHub Releases](https://github.com/YeJianbo/cross-harness-agent-platform/releases) 下载 Android APK 和 Windows 安装包。手机也可从应用内更新，或使用电脑控制台提供的下载地址。
 
 Windows 安装后打开 Web 控制台，在「接入 → 网关与手机」设置连接和密码，再用手机扫码绑定。已有用户可以覆盖安装 APK。详细步骤见 [安装与绑定](docs/installation.md) 和 [手机使用](docs/mobile-usage.md)。
 
